@@ -52,6 +52,9 @@ sound_list: dict[int, tuple[str, int | None, float]] = {
   AudibleAlert.warningSoft: ("critical.wav", None, MAX_VOLUME),
   AudibleAlert.warningImmediateSystem: ("critical.wav", None, MAX_VOLUME),
   AudibleAlert.warningImmediateUser: ("dm_critical.wav", None, MAX_VOLUME),
+  AudibleAlert.slowingDownSpeed: ("slowing_down_speed.wav", 1, MAX_VOLUME),
+  AudibleAlert.cruiseOn: ("cruise_on.wav", 1, MAX_VOLUME),
+  AudibleAlert.cruiseOff: ("cruise_off.wav", 1, MAX_VOLUME),
   CRITICAL_MAX: ("critical_max.wav", None, MAX_VOLUME),
   DM_CRITICAL_MAX: ("dm_critical_max.wav", None, MAX_VOLUME),
 }

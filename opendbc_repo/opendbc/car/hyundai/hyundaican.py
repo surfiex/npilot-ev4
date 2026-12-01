@@ -7,7 +7,7 @@ hyundai_checksum = mk_crc8_fun(CRC8J1850, init_crc=0xFD, xor_out=0xDF)
 def create_lkas11(packer, frame, CP, apply_torque, steer_req,
                   torque_fault, lkas11, sys_warning, sys_state, enabled,
                   left_lane, right_lane,
-                  left_lane_depart, right_lane_depart):
+                  left_lane_depart, right_lane_depart, ldws_opt=False):
   values = {s: lkas11[s] for s in [
     "CF_Lkas_LdwsActivemode",
     "CF_Lkas_LdwsSysState",
@@ -78,6 +78,9 @@ def create_lkas11(packer, frame, CP, apply_torque, steer_req,
     # Genesis and Optima fault when forwarding while engaged
     values["CF_Lkas_LdwsActivemode"] = 2
 
+  if ldws_opt:
+    values["CF_Lkas_LdwsOpt_USM"] = 3
+
   dat = packer.make_can_msg("LKAS11", 0, values)[1]
 
   if CP.flags & HyundaiFlags.CHECKSUM_CRC8:
@@ -114,18 +117,20 @@ def create_clu11(packer, frame, clu11, button, CP):
   values["CF_Clu_CruiseSwState"] = button
   values["CF_Clu_AliveCnt1"] = frame % 0x10
   # send buttons to camera on camera-scc based cars
-  bus = 2 if CP.flags & HyundaiFlags.CAMERA_SCC else 0
+  bus = 2 if (CP.flags & HyundaiFlags.CAMERA_SCC or CP.sccBus == 2) else 0
   return packer.make_can_msg("CLU11", bus, values)
 
 
-def create_lfahda_mfc(packer, enabled):
+def create_lfahda_mfc(packer, enabled, hda=0):
   values = {
     "LFA_Icon_State": 2 if enabled else 0,
+    "HDA_Active": 1 if hda > 0 else 0,
+    "HDA_Icon_State": 2 if hda > 0 else 0,
   }
   return packer.make_can_msg("LFAHDA_MFC", 0, values)
 
 
-def create_acc_commands(packer, enabled, accel, upper_jerk, idx, hud_control, set_speed, stopping, long_override, use_fca, CP):
+def create_acc_commands(packer, enabled, accel, upper_jerk, idx, hud_control, set_speed, stopping, long_override, use_fca, CP, stock_cam=False):
   commands = []
 
   scc11_values = {
@@ -139,6 +144,14 @@ def create_acc_commands(packer, enabled, accel, upper_jerk, idx, hud_control, se
     "ACC_ObjRelSpd": 0,
     "ACC_ObjDist": 1, # close lead makes controls tighter
     }
+  if not stock_cam:
+    try:
+      from openpilot.selfdrive.controls.neokii.navi_controller import SpeedLimiter
+      active_cam = SpeedLimiter.instance().get_cam_active()
+      scc11_values["Navi_SCC_Camera_Act"] = 2 if active_cam else 0
+      scc11_values["Navi_SCC_Camera_Status"] = 2 if active_cam else 0
+    except Exception:
+      pass
   commands.append(packer.make_can_msg("SCC11", 0, scc11_values))
 
   scc12_values = {

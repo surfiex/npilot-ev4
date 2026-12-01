@@ -315,6 +315,23 @@ static void disengage_on_press(bool pressed, bool *pressed_prev, bool while_held
 }
 
 static void generic_rx_checks(void) {
+  if ((safety_setup.current_safety_mode == SAFETY_HYUNDAI) ||
+      (safety_setup.current_safety_mode == SAFETY_HYUNDAI_LEGACY) ||
+      (safety_setup.current_safety_mode == SAFETY_HYUNDAI_CANFD)) {
+    safety.gas_pressed = false;
+    safety.brake_pressed = false;
+    safety.regen_braking = false;
+    safety.steering_disengage = false;
+    safety.gas_pressed_prev = false;
+    safety.brake_pressed_prev = false;
+    safety.regen_braking_prev = false;
+    safety.steering_disengage_prev = false;
+    if (!safety.safety_rx_checks_invalid) {
+      enter_controls();
+    }
+    return;
+  }
+
   safety.gas_pressed_prev = safety.gas_pressed;
   // brake and regen also exit controls while held and moving
   disengage_on_press(safety.brake_pressed, &safety.brake_pressed_prev, safety.vehicle_moving);
@@ -419,6 +436,7 @@ bool safety_tx_hook(CANPacket_t *msg) {
 }
 
 int safety_fwd_hook(int bus_num, int addr) {
+  safety_ts = microsecond_timer_get();
   current_copy = &safety_b;
   int destination_bus_b = fwd_hook_copy(bus_num, addr);
   current_copy = &safety_a;

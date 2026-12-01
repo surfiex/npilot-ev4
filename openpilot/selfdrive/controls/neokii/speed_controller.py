@@ -1,0 +1,402 @@
+import random
+import numpy as np
+
+from opendbc.car.common.conversions import Conversions as CV
+from opendbc.car.hyundai.values import Buttons
+from opendbc.car.structs import car
+from openpilot.cereal import log
+from openpilot.common.numpy_fast import clip
+from openpilot.common.params import Params
+from openpilot.selfdrive.car.cruise import (
+  V_CRUISE_ENABLE_MIN,
+  V_CRUISE_INITIAL,
+  V_CRUISE_MAX,
+  V_CRUISE_MIN,
+  V_CRUISE_UNSET,
+)
+from openpilot.selfdrive.controls.neokii.cruise_state_manager import (
+  V_CRUISE_DELTA_KM,
+  V_CRUISE_DELTA_MI,
+  V_CRUISE_MIN_CRUISE_STATE,
+  CruiseStateManager,
+)
+from openpilot.selfdrive.controls.neokii.navi_controller import SpeedLimiter
+from openpilot.selfdrive.controls.ntune import ntune_scc_get
+from openpilot.selfdrive.modeld.constants import ModelConstants
+
+TRAJECTORY_SIZE = 33
+SYNC_MARGIN = 3.
+CREEP_SPEED = 2.3
+
+CURVE_MIN_LOOKAHEAD_T = 1.0
+CURVE_MAX_LOOKAHEAD_T = 5.0
+
+CURVE_VALID_IDXS = [i for i, t in enumerate(ModelConstants.T_IDXS) if CURVE_MIN_LOOKAHEAD_T <= t <= CURVE_MAX_LOOKAHEAD_T]
+MIN_CURVE_SPEED = 32. * CV.KPH_TO_MS
+
+EventName = log.OnroadEvent.EventName
+ButtonType = car.CarState.ButtonEvent.Type
+
+
+class SpeedController:
+  def __init__(self, CP, CI):
+    self.CP = CP
+    self.CI = CI
+
+    self.long_control = CP.openpilotLongitudinalControl
+
+    self.params = Params()
+    self.read_param()
+
+    self.target_speed = 0.
+    self.wait_timer = 0
+    self.alive_timer = 0
+    self.btn = Buttons.NONE
+
+    self.alive_index = 0
+    self.wait_index = 0
+    self.alive_count = 0
+
+    if hasattr(CI, 'get_params_adjust_set_speed'):
+      self.wait_count_list, self.alive_count_list = CI.get_params_adjust_set_speed(CP)
+    else:
+      self.wait_count_list, self.alive_count_list = [16], [20]
+    self.wait_count_list = list(self.wait_count_list)
+    self.alive_count_list = list(self.alive_count_list)
+    random.shuffle(self.wait_count_list)
+    random.shuffle(self.alive_count_list)
+
+    self.slowing_down = False
+    self.slowing_down_alert = False
+    self.slowing_down_sound_alert = False
+    self.active_cam = False
+
+    self.max_speed_clu = 0.
+    self.curve_speed_ms = 0.
+
+    self.cruise_speed_kph = float(V_CRUISE_UNSET)
+    self.real_set_speed_kph = float(V_CRUISE_UNSET)
+
+    self.prev_cruise_enabled = False
+
+    self.prev_button = ButtonType.unknown
+    self.button_count = 0
+    self.long_pressed = False
+
+    self.limited_lead = False
+
+    self.v_cruise_kph = V_CRUISE_UNSET
+    self.v_cruise_cluster_kph = V_CRUISE_UNSET
+    self.v_cruise_kph_last = 0
+
+  def kph_to_clu(self, kph):
+    return int(kph * CV.KPH_TO_MS * self.speed_conv_to_clu)
+
+  def get_alive_count(self):
+    count = self.alive_count_list[self.alive_index]
+    self.alive_index = (self.alive_index + 1) % len(self.alive_count_list)
+    return count
+
+  def get_wait_count(self):
+    count = self.wait_count_list[self.wait_index]
+    self.wait_index = (self.wait_index + 1) % len(self.wait_count_list)
+    return count
+
+  def read_param(self):
+    self.slow_on_curves = True
+    self.sync_set_speed_while_gas_pressed = self.params.get_bool('SyncSetSpeedWhileGas')
+    self.is_metric = self.params.get_bool('IsMetric')
+    init_kph = self.params.get("InitialCruiseSpeedKph")
+    self.initial_cruise_speed_kph = int(init_kph) if init_kph is not None else V_CRUISE_INITIAL
+
+    self.speed_conv_to_ms = CV.KPH_TO_MS if self.is_metric else CV.MPH_TO_MS
+    self.speed_conv_to_clu = CV.MS_TO_KPH if self.is_metric else CV.MS_TO_MPH
+    self.min_set_speed_stock = 30
+    self.min_set_speed_clu = self.kph_to_clu(V_CRUISE_MIN) if CruiseStateManager.instance().is_cruise_enabled else self.kph_to_clu(self.min_set_speed_stock)
+    self.max_set_speed_clu = self.kph_to_clu(V_CRUISE_MAX)
+
+  def reset(self):
+    self.wait_timer = 0
+    self.alive_timer = 0
+    self.btn = Buttons.NONE
+    self.target_speed = 0.
+
+    self.max_speed_clu = 0.
+    self.curve_speed_ms = 0.
+
+    self.slowing_down = False
+    self.slowing_down_alert = False
+    self.slowing_down_sound_alert = False
+    self.cruise_speed_kph = float(V_CRUISE_UNSET)
+
+  def should_play_slowing_down(self, CS):
+    if CS.cruiseState.enabled and self.slowing_down_sound_alert:
+      self.slowing_down_sound_alert = False
+      return True
+    return False
+
+  def _cal_max_speed(self, CS, sm, clu_speed, v_cruise_kph):
+    apply_limit_speed, road_limit_speed, left_dist, first_started, cam_type, _ = \
+      SpeedLimiter.instance().get_max_speed(clu_speed, self.is_metric)
+
+    curv_limit = 0
+    self._cal_curve_speed(sm, CS.vEgo, sm.frame)
+    if self.slow_on_curves and self.curve_speed_ms >= MIN_CURVE_SPEED:
+      max_speed_clu = min(v_cruise_kph * CV.KPH_TO_MS, self.curve_speed_ms) * self.speed_conv_to_clu
+      curv_limit = int(max_speed_clu)
+    else:
+      max_speed_clu = self.kph_to_clu(v_cruise_kph)
+
+    self.active_cam = road_limit_speed > 0 and left_dist > 0
+
+    if apply_limit_speed >= self.kph_to_clu(10):
+      if first_started:
+        self.max_speed_clu = clu_speed
+
+      max_speed_clu = min(max_speed_clu, apply_limit_speed)
+
+      if clu_speed > apply_limit_speed:
+        if not self.slowing_down_alert and not self.slowing_down:
+          self.slowing_down_sound_alert = True
+          self.slowing_down = True
+        self.slowing_down_alert = True
+      else:
+        self.slowing_down_alert = False
+    else:
+      self.slowing_down_alert = False
+      self.slowing_down = False
+
+    lead_speed = self._get_long_lead_speed(clu_speed, sm)
+    if lead_speed >= self.min_set_speed_clu:
+      if lead_speed < max_speed_clu:
+        max_speed_clu = lead_speed
+        if not self.limited_lead:
+          self.max_speed_clu = clu_speed + 3.
+          self.limited_lead = True
+    else:
+      self.limited_lead = False
+
+    self._update_max_speed(int(round(max_speed_clu)), curv_limit != 0 and curv_limit == int(max_speed_clu))
+    return max_speed_clu
+
+  def get_lead(self, sm):
+    radar = sm['radarState']
+    if radar.leadOne.present:
+      return radar.leadOne
+    return None
+
+  def _get_long_lead_speed(self, clu11_speed, sm):
+    if self.long_control:
+      lead = self.get_lead(sm)
+      if lead is not None:
+        d = lead.dRel - 5.
+        if 0. < d < -lead.vRel * 11. * 2. and lead.vRel < -1.:
+          t = d / lead.vRel
+          accel = -(lead.vRel / t) * self.speed_conv_to_clu * 1.2
+          if accel < 0.:
+            target_speed = clu11_speed + accel
+            return max(target_speed, self.min_set_speed_clu)
+    return 0
+
+  def _cal_curve_speed(self, sm, v_ego, frame):
+    if frame % 20 == 0:
+      md = sm['modelV2']
+      if len(md.position.x) == TRAJECTORY_SIZE and len(md.position.y) == TRAJECTORY_SIZE:
+        x = np.asarray(md.position.x, dtype=np.float64)
+        y = np.asarray(md.position.y, dtype=np.float64)
+        if np.all(np.diff(x) > 1e-3):
+          dy = np.gradient(y, x)
+          d2y = np.gradient(dy, x)
+          curv = d2y / (1 + dy ** 2) ** 1.5
+
+          if CURVE_VALID_IDXS:
+            curv = curv[CURVE_VALID_IDXS[0]:CURVE_VALID_IDXS[-1] + 1]
+
+          a_y_max = 2.975 - v_ego * 0.0375
+          v_curvature = np.sqrt(max(a_y_max, 0.5) / np.clip(np.abs(curv), 1e-4, None))
+          model_speed = float(np.mean(v_curvature)) * 0.8
+
+          if model_speed < v_ego and not np.isnan(model_speed):
+            self.curve_speed_ms = float(max(model_speed, MIN_CURVE_SPEED))
+          else:
+            self.curve_speed_ms = 255.
+        else:
+          self.curve_speed_ms = 255.
+      else:
+        self.curve_speed_ms = 255.
+
+  def _cal_target_speed(self, CS, clu_speed, v_cruise_kph, cruise_btn_pressed):
+    override_speed = -1
+
+    if not self.long_control:
+      if CS.gasPressed and self.sync_set_speed_while_gas_pressed and not cruise_btn_pressed:
+        if clu_speed + SYNC_MARGIN > self.kph_to_clu(v_cruise_kph):
+          set_speed = clip(clu_speed + SYNC_MARGIN, self.min_set_speed_stock, self.max_set_speed_clu)
+          v_cruise_kph = int(round(set_speed * self.speed_conv_to_ms * CV.MS_TO_KPH))
+          override_speed = v_cruise_kph
+
+      self.target_speed = self.kph_to_clu(v_cruise_kph)
+      if self.max_speed_clu > self.min_set_speed_stock:
+        self.target_speed = clip(self.target_speed, self.min_set_speed_stock, self.max_speed_clu)
+
+    elif CS.cruiseState.enabled:
+      if CS.gasPressed and self.sync_set_speed_while_gas_pressed and not cruise_btn_pressed:
+        if clu_speed + SYNC_MARGIN > self.kph_to_clu(v_cruise_kph):
+          set_speed = clip(clu_speed + SYNC_MARGIN, self.min_set_speed_clu, self.max_set_speed_clu)
+          self.target_speed = set_speed
+          CruiseStateManager.instance().speed = set_speed * self.speed_conv_to_ms
+
+    return override_speed
+
+  def _update_max_speed(self, max_speed, limited_curv):
+    if not self.long_control or self.max_speed_clu <= 0:
+      self.max_speed_clu = max_speed
+    else:
+      kp = 0.01
+      error = max_speed - self.max_speed_clu
+      self.max_speed_clu = self.max_speed_clu + error * kp
+
+  def _get_button(self, current_set_speed):
+    if self.target_speed < self.min_set_speed_stock:
+      return Buttons.NONE
+    error = self.target_speed - current_set_speed
+    if abs(error) < 0.9:
+      return Buttons.NONE
+    return Buttons.RES_ACCEL if error > 0 else Buttons.SET_DECEL
+
+  def _initialize_v_cruise(self, CS):
+    initial = self.initial_cruise_speed_kph
+    if any(b.type in (ButtonType.accelCruise, ButtonType.resumeCruise) for b in CS.buttonEvents) and self.v_cruise_kph_last < 250:
+      self.v_cruise_kph = self.v_cruise_kph_last
+    else:
+      self.v_cruise_kph = int(round(clip(max(CS.vEgo * CV.MS_TO_KPH, initial), V_CRUISE_INITIAL, V_CRUISE_MAX)))
+
+    self.v_cruise_cluster_kph = self.v_cruise_kph
+    return self.v_cruise_kph
+
+  def _is_cruise_btn_pressed(self):
+    cs_obj = getattr(self.CI, 'CS', None)
+    cruise_btns = getattr(cs_obj, 'cruise_buttons', None)
+    if cruise_btns and len(cruise_btns) > 0:
+      return cruise_btns[-1] != Buttons.NONE
+    return False
+
+  def update_v_cruise(self, CS, sm, enabled):
+    self.v_cruise_kph_last = self.v_cruise_kph
+    v_cruise_kph = self.v_cruise_kph
+
+    manage_button = not self.CP.openpilotLongitudinalControl or not self.CP.pcmCruise
+    cruise_enabled = CS.cruiseState.enabled if self.CP.pcmCruise else enabled
+
+    if cruise_enabled:
+      if manage_button:
+        v_cruise_kph = self._update_cruise_button(v_cruise_kph, CS.buttonEvents, enabled, self.is_metric)
+      else:
+        v_cruise_kph = CS.cruiseState.speed * CV.MS_TO_KPH
+    else:
+      v_cruise_kph = V_CRUISE_UNSET
+
+    if self.prev_cruise_enabled != cruise_enabled:
+      self.prev_cruise_enabled = cruise_enabled
+      if cruise_enabled:
+        if not self.CP.pcmCruise:
+          v_cruise_kph = self._initialize_v_cruise(CS)
+        else:
+          v_cruise_kph = CS.cruiseState.speed * CV.MS_TO_KPH
+
+    self.real_set_speed_kph = float(v_cruise_kph)
+
+    if cruise_enabled:
+      v_clu_ms = CS.vEgoCluster if CS.vEgoCluster > 0 else CS.vEgo
+      clu_speed = v_clu_ms * self.speed_conv_to_clu
+
+      self._cal_max_speed(CS, sm, clu_speed, v_cruise_kph)
+      self.cruise_speed_kph = float(clip(v_cruise_kph, V_CRUISE_MIN,
+                                         self.max_speed_clu * self.speed_conv_to_ms * CV.MS_TO_KPH))
+
+      if CruiseStateManager.instance().cruise_state_control:
+        self.cruise_speed_kph = min(self.cruise_speed_kph, max(self.real_set_speed_kph, V_CRUISE_MIN_CRUISE_STATE))
+
+      override_speed = self._cal_target_speed(CS, clu_speed, self.real_set_speed_kph, self._is_cruise_btn_pressed())
+      if override_speed > 0:
+        v_cruise_kph = override_speed
+    else:
+      self.reset()
+
+    self.v_cruise_kph = v_cruise_kph
+    self._update_message(CS)
+
+  def spam_message(self, CS, can_sends):
+    if not hasattr(self.CI, 'create_buttons'):
+      return
+
+    ascc_enabled = CS.cruiseState.enabled and 1 < CS.cruiseState.speed < 255 and not CS.brakePressed
+    btn_pressed = self._is_cruise_btn_pressed()
+
+    if not self.long_control:
+      if not ascc_enabled or btn_pressed or not CruiseStateManager.instance().is_set_speed_spam_allowed(self.CP):
+        self.reset()
+        self.wait_timer = max(self.alive_count_list) + max(self.wait_count_list)
+        return
+
+    if not ascc_enabled:
+      self.reset()
+
+    if self.wait_timer > 0:
+      self.wait_timer -= 1
+    elif ascc_enabled and CS.vEgo > 0.1:
+      if self.alive_timer == 0:
+        current_set_speed_clu = int(round(CS.cruiseState.speed * self.speed_conv_to_clu))
+        self.btn = self._get_button(current_set_speed_clu)
+        self.alive_count = self.get_alive_count()
+
+      if self.btn != Buttons.NONE:
+        can = self.CI.create_buttons(self.btn)
+        if can is not None:
+          can_sends.append(can)
+
+        self.alive_timer += 1
+        if self.alive_timer >= self.alive_count:
+          self.alive_timer = 0
+          self.wait_timer = self.get_wait_count()
+          self.btn = Buttons.NONE
+      else:
+        if self.long_control and self.target_speed >= self.min_set_speed_stock:
+          self.target_speed = 0.
+    else:
+      if self.long_control:
+        self.target_speed = 0.
+
+  def _update_cruise_button(self, v_cruise_kph, buttonEvents, enabled, metric):
+    if enabled:
+      if self.button_count:
+        self.button_count += 1
+      for b in buttonEvents:
+        if b.pressed and not self.button_count and b.type in (ButtonType.accelCruise, ButtonType.decelCruise):
+          self.button_count = 1
+          self.prev_button = b.type
+        elif not b.pressed and self.button_count:
+          if not self.long_pressed and b.type == ButtonType.accelCruise:
+            v_cruise_kph += 1 if metric else 1 * CV.MPH_TO_KPH
+          elif not self.long_pressed and b.type == ButtonType.decelCruise:
+            v_cruise_kph -= 1 if metric else 1 * CV.MPH_TO_KPH
+          self.long_pressed = False
+          self.button_count = 0
+      if self.button_count > 70:
+        self.long_pressed = True
+        v_cruise_delta = V_CRUISE_DELTA_KM if metric else V_CRUISE_DELTA_MI
+        if self.prev_button == ButtonType.accelCruise:
+          v_cruise_kph += v_cruise_delta - v_cruise_kph % v_cruise_delta
+        elif self.prev_button == ButtonType.decelCruise:
+          v_cruise_kph -= v_cruise_delta - -v_cruise_kph % v_cruise_delta
+        self.button_count %= 70
+      v_cruise_kph = clip(v_cruise_kph, V_CRUISE_ENABLE_MIN, V_CRUISE_MAX)
+    return v_cruise_kph
+
+  def _update_message(self, CS):
+    exState = CS.exState
+    exState.vCruiseKph = float(self.v_cruise_kph)
+    exState.cruiseMaxSpeed = float(self.real_set_speed_kph)
+    exState.applyMaxSpeed = float(self.cruise_speed_kph)
+    exState.longActuatorDelay = float(ntune_scc_get('longActuatorDelay'))
+    exState.slowingDownAlert = bool(self.should_play_slowing_down(CS))

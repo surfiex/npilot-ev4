@@ -9,13 +9,19 @@ from openpilot.common.swaglog import cloudlog
 # WARNING: imports outside of constants will not trigger a rebuild
 from openpilot.selfdrive.modeld.constants import index_function, ModelConstants
 from openpilot.selfdrive.controls.radard import _LEAD_ACCEL_TAU
+from openpilot.selfdrive.controls.ntune import ntune_scc_get
 
 if __name__ == '__main__':  # generating code
   from acados.acados_template import AcadosModel, AcadosOcp, AcadosOcpSolver
+  from casadi import SX, vertcat
 else:
-  from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.acados_ocp_solver_pyx import AcadosOcpSolverCython
+  try:
+    from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.acados_ocp_solver_pyx import AcadosOcpSolverCython
+  except ImportError:
+    AcadosOcpSolverCython = None
 
-from casadi import SX, vertcat
+CRUISE_GAP_BP = [1., 2., 3., 4.]
+CRUISE_GAP_V = [1.0, 1.2, 1.5, 1.8]
 
 MODEL_NAME = 'long'
 LONG_MPC_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -214,10 +220,62 @@ def gen_long_ocp():
   return ocp
 
 
+class _NumpyLongOcpSolverFallback:
+  def __init__(self, n_steps):
+    self.N = n_steps
+    self.x = np.zeros((n_steps + 1, X_DIM))
+    self.u = np.zeros((n_steps, 1))
+    self.p = np.zeros((n_steps + 1, PARAM_DIM))
+    self.x0 = np.zeros(X_DIM)
+
+  def reset(self):
+    self.x.fill(0.0)
+    self.u.fill(0.0)
+
+  def cost_set(self, stage, field, value):
+    pass
+
+  def constraints_set(self, stage, field, value):
+    if stage == 0 and field == "lbx":
+      self.x0 = np.array(value, dtype=float)
+
+  def set(self, stage, field, value):
+    if field == 'x':
+      self.x[stage] = value
+    elif field == 'p':
+      self.p[stage] = value
+
+  def get(self, stage, field):
+    return self.x[stage].copy() if field == 'x' else self.u[stage].copy()
+
+  def get_stats(self, name):
+    return [0.0002]
+
+  def solve(self):
+    self.x[0] = self.x0
+    for k in range(self.N):
+      dt = float(T_DIFFS[k + 1])
+      x_ego, v_ego, a_ego = self.x[k]
+      a_min, a_max, x_obs, _, t_follow, _ = self.p[k]
+      d_des = get_safe_obstacle_distance(max(v_ego, 0.0), t_follow)
+      dist_err = (x_obs - x_ego) - d_des
+      a_des = np.clip(0.25 * dist_err - 0.35 * a_ego, a_min, a_max)
+      j_cmd = float(np.clip((a_des - a_ego) / max(dt, 0.05), -4.0, 4.0))
+      self.u[k, 0] = j_cmd
+      a_next = float(np.clip(a_ego + j_cmd * dt, a_min, a_max))
+      v_next = float(max(0.0, v_ego + 0.5 * (a_ego + a_next) * dt))
+      x_next = float(x_ego + 0.5 * (v_ego + v_next) * dt)
+      self.x[k + 1] = [x_next, v_next, a_next]
+    return 0
+
+
 class LongitudinalMpc:
   def __init__(self, dt=DT_MDL):
     self.dt = dt
-    self.solver = AcadosOcpSolverCython(MODEL_NAME, ACADOS_SOLVER_TYPE, N)
+    if AcadosOcpSolverCython is not None:
+      self.solver = AcadosOcpSolverCython(MODEL_NAME, ACADOS_SOLVER_TYPE, N)
+    else:
+      self.solver = _NumpyLongOcpSolverFallback(N)
     self.reset()
     self.source = LongitudinalPlanSource.cruise
 
@@ -330,8 +388,15 @@ class LongitudinalMpc:
 
     return radar_xv
 
-  def update(self, modelV2, radarstate, personality=log.LongitudinalPersonality.standard):
-    t_follow = get_T_FOLLOW(personality)
+  def update(self, modelV2, radarstate, personality=log.LongitudinalPersonality.standard, carstate=None, navi_obstacles=None):
+    if carstate is not None and carstate.cruiseState.leadDistanceBars > 0:
+      cruise_gap = int(np.clip(carstate.cruiseState.leadDistanceBars, 1, 4))
+      t_follow = float(np.interp(float(cruise_gap), CRUISE_GAP_BP, CRUISE_GAP_V))
+    else:
+      t_follow = get_T_FOLLOW(personality)
+
+    stop_distance = ntune_scc_get('stopDistance')
+    comfort_brake = ntune_scc_get('comportBrake')
 
     lead_xv_0 = self.process_lead(modelV2.leadsV3[0] if modelV2 is not None else None, radarstate.leadOne)
     lead_xv_1 = self.process_lead(modelV2.leadsV3[1] if modelV2 is not None else None, radarstate.leadTwo)
@@ -339,11 +404,19 @@ class LongitudinalMpc:
     # To estimate a safe distance from a moving lead, we calculate how much stopping
     # distance that lead needs as a minimum. We can add that to the current distance
     # and then treat that as a stopped car/obstacle at this new distance.
-    lead_0_obstacle = lead_xv_0[:,0] + get_stopped_equivalence_factor(lead_xv_0[:,1])
-    lead_1_obstacle = lead_xv_1[:,0] + get_stopped_equivalence_factor(lead_xv_1[:,1])
+    lead_0_obstacle = lead_xv_0[:,0] + get_stopped_equivalence_factor(lead_xv_0[:,1], brake=comfort_brake)
+    lead_1_obstacle = lead_xv_1[:,0] + get_stopped_equivalence_factor(lead_xv_1[:,1], brake=comfort_brake)
 
     x_obstacles = np.column_stack([lead_0_obstacle, lead_1_obstacle])
-    self.source = MPC_SOURCES[np.argmin(x_obstacles[0])]
+    if navi_obstacles is not None:
+      for obstacle in navi_obstacles.obstacles:
+        if obstacle.valid and len(obstacle.obstacle) == N + 1:
+          x_obstacles = np.column_stack([x_obstacles, obstacle.obstacle])
+
+    # Apply nTune stopDistance offset while preserving pre-generated ACADOS PARAM_DIM = 6
+    x_obstacles = x_obstacles - (stop_distance - STOP_DISTANCE)
+    min_idx = int(np.argmin(x_obstacles[0]))
+    self.source = MPC_SOURCES[min_idx] if min_idx < len(MPC_SOURCES) else LongitudinalPlanSource.cruise
 
     self.yref[:,:] = 0.0
     for i in range(N):

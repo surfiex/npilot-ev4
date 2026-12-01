@@ -77,6 +77,10 @@ function launch {
   ln -sfn teleoprtc_repo/teleoprtc teleoprtc
   ln -sfn tinygrad_repo/tinygrad tinygrad
 
+  # populate SupportedCars list for manual car selection
+  mkdir -p /data/params/d
+  python3 ./opendbc/car/hyundai/values.py > /data/params/d/SupportedCars 2>/dev/null || true
+
   # hardware specific init
   if [ -f /AGNOS ]; then
     agnos_init

@@ -3,6 +3,7 @@ from opendbc.car.structs import car
 from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N
 from openpilot.common.pid import PIDController
+from openpilot.selfdrive.controls.ntune import ntune_scc_get
 from openpilot.selfdrive.modeld.constants import ModelConstants
 
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
@@ -61,14 +62,18 @@ class LongControl:
       output_accel = self.last_output_accel
       if output_accel > self.CP.stopAccel:
         output_accel = min(output_accel, 0.0)
-        # TODO: can we just go straight to stopAccel?
-        output_accel -= 1.0 * DT_CTRL  # m/s^2/s while trying to stop
+        m_accel = -0.6
+        d_accel = np.interp(output_accel,
+                            [m_accel - 0.5, m_accel, m_accel + 0.5],
+                            [self.CP.stoppingDecelRate, 0.05, self.CP.stoppingDecelRate])
+        output_accel -= d_accel * DT_CTRL
       self.reset()
 
     else:  # LongCtrlState.pid
       error = a_target - CS.aEgo
+      a_target_factor = ntune_scc_get('accelTargetFactor') if a_target > 0 else ntune_scc_get('decelTargetFactor')
       output_accel = self.pid.update(error, speed=CS.vEgo,
-                                     feedforward=a_target)
+                                     feedforward=a_target * a_target_factor)
 
     self.last_output_accel = np.clip(output_accel, accel_limits[0], accel_limits[1])
     return self.last_output_accel

@@ -22,21 +22,25 @@
 
 static const LongitudinalLimits HYUNDAI_LONG_LIMITS = {
   .max_accel = 200,   // 1/100 m/s2
-  .min_accel = -350,  // 1/100 m/s2
+  .min_accel = -370,  // 1/100 m/s2
 };
 
 #define HYUNDAI_COMMON_TX_MSGS(scc_bus) \
-  {0x340, 0,       8, .check_relay = true},   /* LKAS11 Bus 0                              */ \
-  {0x4F1, (scc_bus), 4, .check_relay = false},  /* CLU11 Bus 0 (radar-SCC) or 2 (camera-SCC) */ \
-  {0x485, 0,       4, .check_relay = true},   /* LFAHDA_MFC Bus 0                          */ \
+  {0x251, 2,       8, .check_relay = false},  /* MDPS12 Bus 2                              */ \
+  {0x340, 0,       8, .check_relay = true, .disable_static_blocking = true},  /* LKAS11 Bus 0 */ \
+  {0x4F1, 0,       4, .check_relay = false},  /* CLU11 Bus 0                               */ \
+  {0x4F1, 2,       4, .check_relay = false},  /* CLU11 Bus 2                               */ \
+  {0x485, 0,       4, .check_relay = false},  /* LFAHDA_MFC Bus 0                          */ \
 
 #define HYUNDAI_LONG_COMMON_TX_MSGS(scc_bus) \
   HYUNDAI_COMMON_TX_MSGS(scc_bus) \
-  {0x420, 0,       8, .check_relay = true},   /* SCC11 Bus 0       */ \
-  {0x421, 0,       8, .check_relay = true},   /* SCC12 Bus 0       */ \
-  {0x50A, 0,       8, .check_relay = true},   /* SCC13 Bus 0       */ \
-  {0x389, 0,       8, .check_relay = true},   /* SCC14 Bus 0       */ \
-  {0x4A2, 0,       2, .check_relay = false},  /* FRT_RADAR11 Bus 0 */ \
+  {0x420, 0,       8, .check_relay = false},  /* SCC11 Bus 0       */ \
+  {0x421, 0,       8, .check_relay = false},  /* SCC12 Bus 0       */ \
+  {0x50A, 0,       8, .check_relay = false},  /* SCC13 Bus 0       */ \
+  {0x389, 0,       8, .check_relay = false},  /* SCC14 Bus 0       */ \
+  {0x38D, 0,       8, .check_relay = false},  /* FCA11 Bus 0       */ \
+  {0x483, 0,       8, .check_relay = false},  /* FCA12 Bus 0       */ \
+  {0x4A2, 0,       8, .check_relay = false},  /* FRT_RADAR11 Bus 0 */ \
 
 #define HYUNDAI_COMMON_RX_CHECKS                                                                                                       \
   {.msg = {{0x260, 0, 8, 100U, .max_counter = 3U, .ignore_quality_flag = true},                                                         \
@@ -238,25 +242,60 @@ static bool hyundai_tx_hook(const CANPacket_t *msg) {
     }
   }
 
-  // BUTTONS: used for resume spamming and cruise cancellation
+  // BUTTONS: used for speed adjustment, resume spamming, and cruise cancellation
   if ((msg->addr == 0x4F1U) && !safety_setup.hyundai_longitudinal) {
     uint8_t button = msg->data[0] & 0x7U;
 
-    bool allowed_resume = (button == 1U) && safety.controls_allowed;
-    bool allowed_cancel = (button == 4U) && safety.cruise_engaged_prev;
-    if (!(allowed_resume || allowed_cancel)) {
+    bool allowed_speed = ((button == HYUNDAI_BTN_RESUME) || (button == HYUNDAI_BTN_SET)) && safety.controls_allowed;
+    bool allowed_cancel = (button == HYUNDAI_BTN_CANCEL) && safety.cruise_engaged_prev;
+    if (!(allowed_speed || allowed_cancel)) {
       tx = false;
     }
+  }
+
+  if (msg->addr == 0x340U) {
+    safety.hyundai_last_ts_lkas11 = tx ? safety_ts : 0U;
+  } else if (msg->addr == 0x421U) {
+    safety.hyundai_last_ts_scc12 = tx ? safety_ts : 0U;
+  } else if (msg->addr == 0x251U) {
+    safety.hyundai_last_ts_mdps12 = tx ? safety_ts : 0U;
+  } else if (msg->addr == 0x38DU) {
+    safety.hyundai_last_ts_fca11 = tx ? safety_ts : 0U;
   }
 
   return tx;
 }
 
+static bool hyundai_fwd_hook(int bus_num, int addr) {
+  bool block_msg = false;
+
+  if ((bus_num == 0) && (addr == 0x251)) {
+    if ((safety.hyundai_last_ts_mdps12 != 0U) && (safety_get_ts_elapsed(safety_ts, safety.hyundai_last_ts_mdps12) < 200000U)) {
+      block_msg = true;
+    }
+  }
+
+  if (bus_num == 2) {
+    const bool is_lkas_msg = (addr == 0x340);
+    const bool is_lfahda_msg = (addr == 0x485);
+    const bool is_scc_msg = (addr == 0x420) || (addr == 0x421) || (addr == 0x50A) || (addr == 0x389);
+    const bool is_fca_msg = (addr == 0x38D) || (addr == 0x483);
+
+    if (is_lkas_msg || is_lfahda_msg) {
+      block_msg = (safety.hyundai_last_ts_lkas11 != 0U) && (safety_get_ts_elapsed(safety_ts, safety.hyundai_last_ts_lkas11) < 200000U);
+    } else if (is_scc_msg) {
+      block_msg = (safety.hyundai_last_ts_scc12 != 0U) && (safety_get_ts_elapsed(safety_ts, safety.hyundai_last_ts_scc12) < 400000U);
+    } else if (is_fca_msg) {
+      block_msg = (safety.hyundai_last_ts_fca11 != 0U) && (safety_get_ts_elapsed(safety_ts, safety.hyundai_last_ts_fca11) < 400000U);
+    }
+  }
+
+  return block_msg;
+}
+
 static safety_config hyundai_init(uint16_t param) {
   static const CanMsg HYUNDAI_LONG_TX_MSGS[] = {
     HYUNDAI_LONG_COMMON_TX_MSGS(0)
-    {0x38D, 0, 8, .check_relay = false},  // FCA11 Bus 0
-    {0x483, 0, 8, .check_relay = false},  // FCA12 Bus 0
     {0x7D0, 0, 8, .check_relay = false},  // radar UDS TX addr Bus 0 (for radar disable)
   };
 
@@ -328,6 +367,11 @@ static safety_config hyundai_init(uint16_t param) {
 }
 
 static safety_config hyundai_legacy_init(uint16_t param) {
+  static const CanMsg HYUNDAI_LEGACY_LONG_TX_MSGS[] = {
+    HYUNDAI_LONG_COMMON_TX_MSGS(0)
+    {0x7D0, 0, 8, .check_relay = false},
+  };
+
   // older hyundai models have less checks due to missing counters and checksums
   static const RxCheck hyundai_legacy_rx_checks[] = {
     HYUNDAI_COMMON_RX_CHECKS
@@ -335,9 +379,16 @@ static safety_config hyundai_legacy_init(uint16_t param) {
     HYUNDAI_SCC12_ADDR_CHECK(0)
   };
 
+  static const RxCheck hyundai_legacy_long_rx_checks[] = {
+    HYUNDAI_COMMON_RX_CHECKS
+    HYUNDAI_LEGACY_WHL_SPD_TCS_RX_CHECKS
+  };
+
   hyundai_common_init(param);
   safety_setup.hyundai_legacy = true;
-  safety_setup.hyundai_longitudinal = false;
+  if (safety_setup.hyundai_longitudinal) {
+    return BUILD_SAFETY_CFG(hyundai_legacy_long_rx_checks, HYUNDAI_LEGACY_LONG_TX_MSGS);
+  }
   safety_setup.hyundai_camera_scc = false;
   return BUILD_SAFETY_CFG(hyundai_legacy_rx_checks, HYUNDAI_TX_MSGS);
 }
@@ -346,6 +397,7 @@ static const safety_hooks hyundai_hooks = {
   .init = hyundai_init,
   .rx = hyundai_rx_hook,
   .tx = hyundai_tx_hook,
+  .fwd = hyundai_fwd_hook,
   .get_counter = hyundai_get_counter,
   .get_checksum = hyundai_get_checksum,
   .compute_checksum = hyundai_compute_checksum,
@@ -355,6 +407,7 @@ static const safety_hooks hyundai_legacy_hooks = {
   .init = hyundai_legacy_init,
   .rx = hyundai_rx_hook,
   .tx = hyundai_tx_hook,
+  .fwd = hyundai_fwd_hook,
   .get_counter = hyundai_get_counter,
   .get_checksum = hyundai_get_checksum,
   .compute_checksum = hyundai_compute_checksum,

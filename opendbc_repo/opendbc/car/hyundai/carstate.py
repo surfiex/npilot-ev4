@@ -6,8 +6,9 @@ from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai.hyundaicanfd import CanBus
-from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, Buttons, CarControllerParams
+from opendbc.car.hyundai.values import HyundaiFlags, HyundaiExFlags, CAR, DBC, Buttons, CarControllerParams
 from opendbc.car.interfaces import CarStateBase
+from openpilot.selfdrive.controls.neokii.cruise_state_manager import CruiseStateManager
 
 ButtonType = structs.CarState.ButtonEvent.Type
 
@@ -62,6 +63,16 @@ class CarState(CarStateBase):
     self.cluster_speed_counter = CLUSTER_SAMPLE_RATE
 
     self.params = CarControllerParams(CP)
+    self.mdps_error_cnt = 0
+    self.cruise_unavail_cnt = 0
+    self.lfa_btn = 0
+    self.lfa_enabled = False
+    self.canfd_buttons = None
+    self.mdps12 = None
+    self.scc11 = None
+    self.scc12 = None
+    self.scc13 = None
+    self.scc14 = None
 
   def recent_button_interaction(self) -> bool:
     # On some newer model years, the CANCEL button acts as a pause/resume button based on the PCM state
@@ -77,7 +88,7 @@ class CarState(CarStateBase):
       return self.update_canfd(can_parsers)
 
     ret = structs.CarState()
-    cp_cruise = cp_cam if self.CP.flags & HyundaiFlags.CAMERA_SCC else cp
+    cp_cruise = cp_cam if (self.CP.flags & HyundaiFlags.CAMERA_SCC or self.CP.sccBus == 2) else cp
     self.is_metric = cp.vl["CLU11"]["CF_Clu_SPEED_UNIT"] == 0
     speed_conv = CV.KPH_TO_MS if self.is_metric else CV.MPH_TO_MS
 
@@ -106,6 +117,13 @@ class CarState(CarStateBase):
         self.cluster_speed = math.floor(self.cluster_speed * CV.KPH_TO_MPH + CV.KPH_TO_MPH)
 
     ret.vEgoCluster = self.cluster_speed * speed_conv
+    clu_speed = cp.vl["CLU11"]["CF_Clu_Vanz"]
+    decimal = cp.vl["CLU11"]["CF_Clu_VanzDecimal"]
+    if 0. < decimal < 0.5:
+      clu_speed += decimal
+    if clu_speed > 0:
+      ret.vEgoCluster = clu_speed * speed_conv
+    ret.exState.vCluRatio = (ret.vEgo / ret.vEgoCluster) if (ret.vEgoCluster > 3. and ret.vEgo > 3.) else 1.0
 
     ret.steeringAngleDeg = cp.vl["SAS11"]["SAS_Angle"]
     ret.steeringRateDeg = cp.vl["SAS11"]["SAS_Speed"]
@@ -117,7 +135,7 @@ class CarState(CarStateBase):
     ret.steerFaultTemporary = cp.vl["MDPS12"]["CF_Mdps_ToiUnavail"] != 0 or cp.vl["MDPS12"]["CF_Mdps_ToiFlt"] != 0
 
     # cruise state
-    if self.CP.openpilotLongitudinalControl:
+    if self.CP.openpilotLongitudinalControl and self.CP.sccBus == 0:
       # These are not used for engage/disengage since openpilot keeps track of state using the buttons
       ret.cruiseState.available = cp.vl["TCS13"]["ACCEnable"] == 0
       ret.cruiseState.enabled = cp.vl["TCS13"]["ACC_REQ"] == 1
@@ -129,6 +147,8 @@ class CarState(CarStateBase):
       ret.cruiseState.standstill = cp_cruise.vl["SCC11"]["SCCInfoDisplay"] == 4.
       ret.cruiseState.nonAdaptive = cp_cruise.vl["SCC11"]["SCCInfoDisplay"] == 2.  # Shows 'Cruise Control' on dash
       ret.cruiseState.speed = cp_cruise.vl["SCC11"]["VSetDis"] * speed_conv
+      ret.cruiseState.speedCluster = ret.cruiseState.speed
+      ret.cruiseState.leadDistanceBars = int(cp_cruise.vl["SCC11"]["TauGapSet"])
 
     ret.brakePressed = cp.vl["TCS13"]["DriverOverride"] == 2  # 2 includes regen braking by user on HEV/EV
     ret.brakeHoldActive = cp.vl["TCS15"]["AVH_LAMP"] == 2  # 0 OFF, 1 ERROR, 2 ACTIVE, 3 READY
@@ -162,7 +182,7 @@ class CarState(CarStateBase):
 
     ret.gearShifter = self.parse_gear_shifter(self.shifter_values.get(gear))
 
-    if not self.CP.openpilotLongitudinalControl or self.CP.flags & HyundaiFlags.CAMERA_SCC:
+    if not self.CP.openpilotLongitudinalControl or self.CP.flags & HyundaiFlags.CAMERA_SCC or self.CP.sccBus == 2:
       aeb_src = "FCA11" if self.CP.flags & HyundaiFlags.USE_FCA.value else "SCC12"
       aeb_sig = "FCA_CmdAct" if self.CP.flags & HyundaiFlags.USE_FCA.value else "AEB_CmdAct"
       aeb_warning = cp_cruise.vl[aeb_src]["CF_VSM_Warn"] != 0
@@ -199,6 +219,43 @@ class CarState(CarStateBase):
     if ret.vEgo > (self.CP.minSteerSpeed + 4.):
       self.low_speed_alert = False
     ret.lowSpeedAlert = self.low_speed_alert
+
+    # npilot custom state
+    ret.blockPcmEnable = False
+    self.mdps12 = copy.copy(cp.vl["MDPS12"])
+    self.scc11 = copy.copy(cp_cruise.vl["SCC11"]) if (not self.CP.openpilotLongitudinalControl or self.CP.sccBus == 2 or self.CP.flags & HyundaiFlags.CAMERA_SCC) else None
+    self.scc12 = copy.copy(cp_cruise.vl["SCC12"]) if self.scc11 is not None else None
+    self.scc13 = copy.copy(cp_cruise.vl["SCC13"]) if self.CP.exFlags & HyundaiExFlags.SCC13 else None
+    self.scc14 = copy.copy(cp_cruise.vl["SCC14"]) if self.CP.exFlags & HyundaiExFlags.SCC14 else None
+
+    if not ret.standstill and cp.vl["MDPS12"]["CF_Mdps_ToiUnavail"] != 0:
+      self.mdps_error_cnt += 1
+    else:
+      self.mdps_error_cnt = 0
+    ret.steerFaultTemporary = self.mdps_error_cnt > 50 or cp.vl["MDPS12"]["CF_Mdps_ToiFlt"] != 0
+    ret.exState.brakeLights = bool(cp.vl["TCS13"]["BrakeLight"] or ret.brakePressed)
+
+    if self.scc12 is not None and "aReqValue" in self.scc12:
+      ret.exState.aReqValue = float(self.scc12["aReqValue"])
+
+    if self.CP.exFlags & HyundaiExFlags.TPMS:
+      tpms = ret.exState.tpms
+      tpms.enabled = True
+      tpms_unit = cp.vl["TPMS11"]["UNIT"] * 0.725 if int(cp.vl["TPMS11"]["UNIT"]) > 0 else 1.
+      tpms.fl = float(tpms_unit * cp.vl["TPMS11"]["PRESSURE_FL"])
+      tpms.fr = float(tpms_unit * cp.vl["TPMS11"]["PRESSURE_FR"])
+      tpms.rl = float(tpms_unit * cp.vl["TPMS11"]["PRESSURE_RL"])
+      tpms.rr = float(tpms_unit * cp.vl["TPMS11"]["PRESSURE_RR"])
+
+    if self.CP.exFlags & HyundaiExFlags.AUTOHOLD:
+      ret.exState.autoHold = int(cp.vl["ESP11"]["AVH_STAT"])
+
+    if self.CP.exFlags & HyundaiExFlags.NAVI:
+      ret.exState.navSpeedLimit = int(cp.vl["Navi_HU"]["SpeedLim_Nav_Clu"])
+
+    if self.CP.openpilotLongitudinalControl and CruiseStateManager.instance().cruise_state_control:
+      available = int(ret.cruiseState.available) if self.CP.sccBus == 2 else -1
+      CruiseStateManager.instance().update(ret, self.main_buttons, self.cruise_buttons, BUTTONS_DICT, available)
 
     return ret
 
@@ -289,7 +346,31 @@ class CarState(CarStateBase):
                         *create_button_events(self.main_buttons[-1], prev_main_buttons, {1: ButtonType.mainCruise}),
                         *create_button_events(self.lda_button, prev_lda_button, {1: ButtonType.lkas})]
 
-    ret.blockPcmEnable = not self.recent_button_interaction()
+    ret.blockPcmEnable = False
+    ret.exState.vCluRatio = (ret.vEgo / ret.vEgoCluster) if (ret.vEgoCluster > 3. and ret.vEgo > 3.) else 1.0
+    ret.exState.brakeLights = bool(ret.brakePressed)
+    self.canfd_buttons = copy.copy(cp.vl[self.cruise_btns_msg_canfd])
+
+    if self.lfa_btn != self.lda_button and self.lda_button:
+      self.lfa_enabled = not self.lfa_enabled
+    self.lfa_btn = self.lda_button
+    if not ret.cruiseState.enabled and self.lfa_enabled:
+      ret.cruiseState.available = True
+
+    if self.CP.exFlags & HyundaiExFlags.TPMS:
+      tpms = ret.exState.tpms
+      tpms.enabled = True
+      tpms_unit = cp.vl["TPMS"]["UNIT"] * 0.725 if int(cp.vl["TPMS"]["UNIT"]) > 0 else 1.
+      tpms.fl = float(tpms_unit * cp.vl["TPMS"]["PRESSURE_FL"])
+      tpms.fr = float(tpms_unit * cp.vl["TPMS"]["PRESSURE_FR"])
+      tpms.rl = float(tpms_unit * cp.vl["TPMS"]["PRESSURE_RL"])
+      tpms.rr = float(tpms_unit * cp.vl["TPMS"]["PRESSURE_RR"])
+
+    if self.CP.exFlags & HyundaiExFlags.AUTOHOLD:
+      ret.exState.autoHold = int(cp.vl["ESP_STATUS"]["AUTO_HOLD"])
+
+    if self.CP.openpilotLongitudinalControl and CruiseStateManager.instance().cruise_state_control:
+      CruiseStateManager.instance().update(ret, self.main_buttons, self.cruise_buttons, BUTTONS_DICT, -1)
 
     return ret
 

@@ -127,7 +127,7 @@ class CarEvents:
       events.add(EventName.speedTooHigh)
     if CS.cruiseState.nonAdaptive:
       events.add(EventName.wrongCruiseMode)
-    if CS.brakeHoldActive and self.CP.openpilotLongitudinalControl:
+    if CS.brakeHoldActive and self.CP.openpilotLongitudinalControl and self.CP.brand != 'hyundai':
       events.add(EventName.brakeHold)
     if CS.parkingBrake:
       events.add(EventName.parkBrake)
@@ -182,9 +182,23 @@ class CarEvents:
     # we engage when pcm is active (rising edge)
     # enabling can optionally be blocked by the car interface
     if pcm_enable:
-      if CS.cruiseState.enabled and not CS_prev.cruiseState.enabled and not CS.blockPcmEnable:
-        events.add(EventName.pcmEnable)
-      elif not CS.cruiseState.enabled:
-        events.add(EventName.pcmDisable)
+      if self.CP.brand == 'hyundai':
+        if CS.cruiseState.available and not CS_prev.cruiseState.available and not CS.blockPcmEnable:
+          events.add(EventName.pcmEnable)
+        elif not CS.cruiseState.available:
+          events.add(EventName.pcmDisable)
+        else:
+          if CS.cruiseState.enabled and not CS_prev.cruiseState.enabled:
+            events.add(EventName.cruiseOn)
+          elif not CS.cruiseState.enabled and CS_prev.cruiseState.enabled:
+            events.add(EventName.cruiseOff)
+      else:
+        if CS.cruiseState.enabled and not CS_prev.cruiseState.enabled and not CS.blockPcmEnable:
+          events.add(EventName.pcmEnable)
+        elif not CS.cruiseState.enabled:
+          events.add(EventName.pcmDisable)
+
+    if CS.exState.slowingDownAlert:
+      events.add(EventName.slowingDownSpeed)
 
     return events

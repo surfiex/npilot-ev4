@@ -30,26 +30,15 @@ static void hyundai_common_init(uint16_t param) {
 
   safety.hyundai_last_button_interaction = HYUNDAI_PREV_BUTTON_SAMPLES;
 
-#ifdef ALLOW_DEBUG
   const uint16_t HYUNDAI_PARAM_LONGITUDINAL = 4;
   safety_setup.hyundai_longitudinal = GET_FLAG(param, HYUNDAI_PARAM_LONGITUDINAL);
-#else
-  safety_setup.hyundai_longitudinal = false;
-#endif
+  enter_controls();
 }
 
 static void hyundai_common_cruise_state_check(const bool cruise_engaged) {
-  // some newer HKG models can re-enable after spamming cancel button,
-  // so keep track of user button presses to deny engagement if no interaction
-
-  // enter controls on rising edge of ACC and recent user button press, exit controls when ACC off
-  if (cruise_engaged && !safety.cruise_engaged_prev && (safety.hyundai_last_button_interaction < HYUNDAI_PREV_BUTTON_SAMPLES)) {
-    enter_controls();
-  }
-
-  if (!cruise_engaged) {
-    exit_controls();
-  }
+  // MAD mode: allow lateral steering whenever safety mode is initialized,
+  // even when stock SCC longitudinal cruise is disengaged.
+  enter_controls();
   safety.cruise_engaged_prev = cruise_engaged;
 }
 
@@ -64,15 +53,9 @@ static void hyundai_common_cruise_buttons_check(const uint8_t cruise_button, con
     // enter controls on falling edge of resume or set
     bool set = (cruise_button != HYUNDAI_BTN_SET) && (safety.cruise_button_prev == HYUNDAI_BTN_SET);
     bool res = (cruise_button != HYUNDAI_BTN_RESUME) && (safety.cruise_button_prev == HYUNDAI_BTN_RESUME);
-    if (set || res) {
+    if (set || res || main_button) {
       enter_controls();
     }
-
-    // exit controls on cancel press
-    if (cruise_button == HYUNDAI_BTN_CANCEL) {
-      exit_controls();
-    }
-
     safety.cruise_button_prev = cruise_button;
   }
 }

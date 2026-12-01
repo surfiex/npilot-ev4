@@ -29,6 +29,14 @@ DESCRIPTIONS = {
   'RecordFront': tr_noop("Upload data from the cabin camera and help improve the driver monitoring algorithm."),
   "IsMetric": tr_noop("Display speed in km/h instead of mph."),
   "RecordAudio": tr_noop("Record and store microphone audio while driving. The audio will be included in the dashcam video in comma connect."),
+  "UseLanelines": tr_noop("구형 차선인식(LaneLines + Lateral MPC) 모드를 사용합니다. 해제 시 신형 E2E 경로 제어를 사용합니다."),
+  "CruiseStateControl": tr_noop("오픈파일럿이 크루즈 활성/속도/차간거리 상태를 직접 제어합니다."),
+  "SccOnBus2": tr_noop("SCC 레이더/카메라가 CAN 버스 2에 연결된 차량(레이더트랙 개조 등)에서 사용합니다."),
+  "CanFdHda2": tr_noop("현대·기아·제네시스 CAN-FD HDA2 적용 차량에서 활성화합니다."),
+  "SyncSetSpeedWhileGas": tr_noop("크루즈 주행 중 가속 페달을 밟아 속도가 올라가면 설정 속도를 현재 속도에 동기화합니다."),
+  "IsLdwsCar": tr_noop("순정 LKAS 없이 LDWS만 장착된 차량에서 활성화합니다."),
+  "HapticFeedbackWhenSpeedCamera": tr_noop("과속단속 카메라 접근으로 자동 감속 시작 시 스티어링 휠 미세 진동 알림을 제공합니다."),
+  "UseExternalNaviRoutes": tr_noop("외부 네비게이션 앱(NDA/Tmap 연동)의 단속카메라 및 안전구간 데이터를 수신합니다."),
 }
 
 
@@ -79,6 +87,54 @@ class TogglesLayout(Widget):
         lambda: tr("Use Metric System"),
         DESCRIPTIONS["IsMetric"],
         "metric.png",
+        False,
+      ),
+      "UseLanelines": (
+        lambda: tr("구형 차선인식 사용 (Use Lanelines)"),
+        DESCRIPTIONS["UseLanelines"],
+        "road.png",
+        False,
+      ),
+      "CruiseStateControl": (
+        lambda: tr("크루즈 상태 직접 제어 (Cruise State Control)"),
+        DESCRIPTIONS["CruiseStateControl"],
+        "speed_limit.png",
+        True,
+      ),
+      "SccOnBus2": (
+        lambda: tr("SCC 버스 2 사용 (SCC on Bus 2)"),
+        DESCRIPTIONS["SccOnBus2"],
+        "settings.png",
+        True,
+      ),
+      "CanFdHda2": (
+        lambda: tr("CAN-FD HDA2 차량"),
+        DESCRIPTIONS["CanFdHda2"],
+        "chffr_wheel.png",
+        True,
+      ),
+      "SyncSetSpeedWhileGas": (
+        lambda: tr("가속 페달 시 설정속도 동기화"),
+        DESCRIPTIONS["SyncSetSpeedWhileGas"],
+        "disengage_on_accelerator.png",
+        False,
+      ),
+      "IsLdwsCar": (
+        lambda: tr("LDWS 전용 차량"),
+        DESCRIPTIONS["IsLdwsCar"],
+        "warning.png",
+        True,
+      ),
+      "HapticFeedbackWhenSpeedCamera": (
+        lambda: tr("과속카메라 감속 시 조향 진동 알림"),
+        DESCRIPTIONS["HapticFeedbackWhenSpeedCamera"],
+        "chffr_wheel.png",
+        False,
+      ),
+      "UseExternalNaviRoutes": (
+        lambda: tr("외부 네비게이션 경로/안전구간 연동"),
+        DESCRIPTIONS["UseExternalNaviRoutes"],
+        "network.png",
         False,
       ),
     }

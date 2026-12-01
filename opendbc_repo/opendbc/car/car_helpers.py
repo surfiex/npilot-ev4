@@ -156,6 +156,28 @@ def get_car(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_multip
     carlog.error({"event": "car doesn't match any fingerprints", "fingerprints": repr(fingerprints)})
     candidate = "MOCK"
 
+  try:
+    import json
+    from openpilot.common.params import Params
+    params = Params()
+    selected_car = params.get("SelectedCar_v2")
+    if selected_car:
+      if isinstance(selected_car, bytes):
+        selected_car = selected_car.decode('utf-8', errors='ignore')
+      selected_car = selected_car.strip()
+      if selected_car:
+        from opendbc.car.hyundai.values import CAR as HYUNDAI
+        for platform in HYUNDAI:
+          for doc in platform.config.car_docs:
+            if selected_car == doc.name:
+              candidate = platform
+              source = CarParams.FingerprintSource.fixed
+              exact_match = True
+              break
+    params.put("CarFingerprints", json.dumps(fingerprints))
+  except Exception:
+    pass
+
   CarInterface = interfaces[candidate]
   CP: CarParams = CarInterface.get_params(candidate, fingerprints, car_fw, alpha_long_allowed, is_release, docs=False)
   CP.carVin = vin

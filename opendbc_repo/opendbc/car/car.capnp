@@ -229,6 +229,33 @@ struct CarState {
   fuelGauge @41 :Float32; # battery or fuel tank level from [0.0, 1.0]
   charging @43 :Bool;
 
+  # neokii
+  exState @62 :ExState;
+
+  struct ExState {
+    vCruiseKph @0 :Float32;
+    vCluRatio @1 :Float32;
+    autoHold @2 :Int8;
+    tpms @3 :Tpms;
+    navSpeedLimit @4 :Int16;
+    aReqValue @5 :Float32;
+
+    applyMaxSpeed @6 :Float32;
+    cruiseMaxSpeed @7 :Float32;
+    autoTrGap @8 :UInt32;
+    longActuatorDelay @9 :Float32;
+    slowingDownAlert @10 :Bool;
+    brakeLights @11 :Bool;
+  }
+
+  struct Tpms {
+    enabled @0 :Bool;
+    fl @1 :Float32;
+    fr @2 :Float32;
+    rl @3 :Float32;
+    rr @4 :Float32;
+  }
+
   struct WheelSpeeds {
     # optional wheel speeds
     fl @0 :Float32;
@@ -244,6 +271,7 @@ struct CarState {
     available @2 :Bool;
     standstill @4 :Bool;
     nonAdaptive @5 :Bool;
+    leadDistanceBars @7 :Int8;
 
     deprecated :group {
       speedOffset @3 :Float32;
@@ -358,6 +386,7 @@ struct CarControl {
   currentCurvature @17 :Float32;  # From vehicle model
 
   driverMonitoringEscalation @18 :Bool; # trigger the car's stock driver monitoring escalation
+  steerRatio @19 :Float32;
 
   cruiseControl @4 :CruiseControl;
   hudControl @5 :HUDControl;
@@ -438,6 +467,10 @@ struct CarControl {
       prompt @6;
       promptRepeat @7;
       promptDistracted @8;
+
+      slowingDownSpeed @9;
+      cruiseOn @10;
+      cruiseOff @11;
     }
   }
 
@@ -524,6 +557,9 @@ struct CarParams {
 
   secOcRequired @75 :Bool;  # Car requires SecOC message authentication to operate
   secOcKeyAvailable @76 :Bool;  # Stored SecOC key loaded from params
+
+  sccBus @78 :Int8;
+  exFlags @79 :UInt32;
 
   struct SafetyConfig {
     safetyModel @0 :SafetyModel;

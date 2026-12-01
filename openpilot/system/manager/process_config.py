@@ -121,6 +121,9 @@ procs = [
   # debug procs
   PythonProcess("webrtcd", "openpilot.system.webrtc.webrtcd", or_(livestream, notcar)),
   PythonProcess("joystick", "openpilot.tools.joystick.joystick_control", and_(joystick, iscar)),
+
+  # neokii
+  PythonProcess("navi_controller", "openpilot.selfdrive.controls.neokii.navi_controller", always_run),
 ]
 
 managed_processes = {p.name: p for p in procs}

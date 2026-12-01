@@ -135,7 +135,7 @@ class SelfdriveD:
     self.rk = Ratekeeper(100, print_delay_threshold=None)
 
     # Determine startup event
-    self.startup_event = EventName.startup if build_metadata.openpilot.comma_remote and build_metadata.tested_channel else EventName.startupMaster
+    self.startup_event = EventName.startup
     if HARDWARE.get_device_type() == 'mici':
       self.startup_event = None
     if not car_recognized:
@@ -251,10 +251,12 @@ class SelfdriveD:
           self.events.add(EventName.pcmEnable)
 
       # Disable on rising edge of accelerator or brake. Also disable on brake when speed > 0
-      if (CS.gasPressed and not self.CS_prev.gasPressed and self.disengage_on_accelerator) or \
-        (CS.brakePressed and (not self.CS_prev.brakePressed or not CS.standstill)) or \
-        (CS.regenBraking and (not self.CS_prev.regenBraking or not CS.standstill)):
-        self.events.add(EventName.pedalPressed)
+      mad_mode = self.CP.brand == 'hyundai' and self.CP.pcmCruise
+      if not mad_mode:
+        if (CS.gasPressed and not self.CS_prev.gasPressed and self.disengage_on_accelerator) or \
+          (CS.brakePressed and (not self.CS_prev.brakePressed or not CS.standstill)) or \
+          (CS.regenBraking and (not self.CS_prev.regenBraking or not CS.standstill)):
+          self.events.add(EventName.pedalPressed)
 
       # Audible alert when stock cruise was already on at startup, since openpilot will cancel it
       if not self.startup_cruise_checked:
@@ -464,8 +466,8 @@ class SelfdriveD:
       if self.sm['modelV2'].frameDropPerc > 1 and not big_model_settling:
         self.events.add(EventName.modeldLagging)
 
-    # Decrement personality on distance button press
-    if self.CP.openpilotLongitudinalControl:
+    # Decrement personality on distance button press (skip when Hyundai CruiseStateManager manages 1-4 gap bars)
+    if self.CP.openpilotLongitudinalControl and not (self.CP.brand == 'hyundai' and self.CP.pcmCruise):
       if any(not be.pressed and be.type == ButtonType.gapAdjustCruise for be in CS.buttonEvents):
         self.personality = (self.personality - 1) % 3
         self.params.put('LongitudinalPersonality', self.personality)

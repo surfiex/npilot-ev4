@@ -96,8 +96,9 @@ def fill_model_msg(msg: capnp._DynamicStructBuilder, net_output_data: dict[str, 
   # action
   modelV2.action = action
 
-  # times at X_IDXS of edges and lines aren't used
-  LINE_T_IDXS: list[float] = []
+  # times at X_IDXS of edges and lines (used by UseLanelines LanePlanner)
+  plan_x = net_output_data['plan'][0,:,Plan.POSITION][:,0]
+  LINE_T_IDXS: list[float] = np.interp(ModelConstants.X_IDXS, plan_x, ModelConstants.T_IDXS).tolist()
 
   # lane lines
   modelV2.init('laneLines', 4)

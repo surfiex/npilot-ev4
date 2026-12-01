@@ -327,6 +327,10 @@ typedef struct {
   bool honda_fwd_brake;
 
   uint8_t hyundai_last_button_interaction;  // button messages since the user pressed an enable button
+  uint32_t hyundai_last_ts_lkas11;
+  uint32_t hyundai_last_ts_scc12;
+  uint32_t hyundai_last_ts_mdps12;
+  uint32_t hyundai_last_ts_fca11;
 
   bool tesla_stock_aeb;
   // Only rising edges while controls are not allowed are considered for these systems:

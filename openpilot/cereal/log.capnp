@@ -130,6 +130,9 @@ struct OnroadEvent @0xc4fa6047f024e718 {
     excessiveActuation @96;
     bigModelLoading @100;
     bigModelFailed @102;
+    slowingDownSpeed @106;
+    cruiseOn @107;
+    cruiseOff @108;
 
     lowBatteryDEPRECATED @40;
     soundsUnavailableDEPRECATED @47;
@@ -846,6 +849,10 @@ struct SelfdriveState {
 
     preAlert @9;
     complete @10;
+
+    slowingDownSpeed @12;
+    cruiseOn @13;
+    cruiseOff @14;
   }
 
   enum OpenpilotState @0xdbe58b96d2d1ac61 {
@@ -925,6 +932,9 @@ struct ControlsState @0x97ff69c53601abf1 {
     desiredLateralAccel @10 :Float32;
     desiredLateralJerk @11 :Float32;
     version @12 :Int32;
+    latAccelFactor @13 :Float32;
+    latAccelOffset @14 :Float32;
+    friction @15 :Float32;
    }
 
   struct LateralAngleState {
@@ -1314,6 +1324,8 @@ struct LateralPlan @0xe1e9318e2ae8b51e {
   solverExecutionTime @30 :Float32;
   solverCost @32 :Float32;
   solverState @33 :SolverState;
+  distances @34 :List(Float32);
+  position @35 :XYZTData;
 
   struct SolverState {
     x @0 :List(List(Float32));
@@ -2644,9 +2656,9 @@ struct Event {
     # DO change the name of the field and struct
     # DON'T change the ID (e.g. @107)
     # DON'T change which struct it points to
-    customReserved0 @107 :Custom.CustomReserved0;
-    customReserved1 @108 :Custom.CustomReserved1;
-    customReserved2 @109 :Custom.CustomReserved2;
+    naviData @107 :Custom.NaviData;
+    naviGps @108 :Custom.NaviGps;
+    naviObstacles @109 :Custom.NaviObstacles;
     customReserved3 @110 :Custom.CustomReserved3;
     customReserved4 @111 :Custom.CustomReserved4;
     customReserved5 @112 :Custom.CustomReserved5;
@@ -2704,7 +2716,7 @@ struct Event {
     pandaStateDEPRECATED @12 :PandaState;
     driverStateDEPRECATED @59 :Deprecated.DriverStateDEPRECATED;
     sensorEventsDEPRECATED @11 :List(SensorEventData);
-    lateralPlanDEPRECATED @64 :LateralPlan;
+    lateralPlan @64 :LateralPlan;
     navModelDEPRECATED @104 :Deprecated.NavModelData;
     uiPlanDEPRECATED @106 :UiPlan;
     liveLocationKalmanDEPRECATED @72 :LiveLocationKalman;
