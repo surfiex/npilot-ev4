@@ -94,6 +94,7 @@ function launch {
   if [ ! -f "$DIR/prebuilt" ]; then
     ./build.py
   fi
+  python3 "$DIR/opendbc/car/hyundai/values.py" > /data/params/d/SupportedCars 2>/dev/null || true
   ./manager.py
 
   # if broken, keep on screen error

@@ -14,3 +14,11 @@ openpilot/selfdrive/modeld/models/big_*_tinygrad.pkl filter=lfs diff=lfs merge=l
 
 openpilot/selfdrive/car/tests/test_models_segs.txt filter=lfs diff=lfs merge=lfs -text
 openpilot/common/hardware/comma/updater filter=lfs diff=lfs merge=lfs -text
+
+# Keep custom npilot audio assets as regular Git blobs so forks work without commaai/openpilot-lfs write access
+openpilot/selfdrive/assets/sounds/cruise_on.wav !filter !diff !merge -text
+openpilot/selfdrive/assets/sounds/cruise_off.wav !filter !diff !merge -text
+openpilot/selfdrive/assets/sounds/slowing_down_speed.wav !filter !diff !merge -text
+openpilot/selfdrive/assets/sounds/engage.wav !filter !diff !merge -text
+openpilot/selfdrive/assets/sounds/disengage.wav !filter !diff !merge -text
+openpilot/selfdrive/assets/sounds/refuse.wav !filter !diff !merge -text
