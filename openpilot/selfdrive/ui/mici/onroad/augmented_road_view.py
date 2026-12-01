@@ -26,6 +26,7 @@ OpState = log.SelfdriveState.OpenpilotState
 CALIBRATED = log.ExtrinsicsCalibration.Status.calibrated
 NARROW_ROAD_CAM = VisionStreamType.VISION_STREAM_NARROW_ROAD
 WIDE_CAM = VisionStreamType.VISION_STREAM_WIDE_ROAD
+CABIN_CAM = VisionStreamType.VISION_STREAM_CABIN
 VisualAlert = car.CarControl.HUDControl.VisualAlert
 DM_ALERTS = ('driverDistracted2', 'driverDistracted3')
 UNCOLORED_ALERTS = ('brakeHold', 'resumeRequired', 'laneChangeBlocked', 'driverUnresponsive1', 'driverUnresponsive2', 'driverUnresponsive3')
@@ -258,8 +259,9 @@ class AugmentedRoadView(CameraView):
     # Render the base camera view
     super()._render(self._content_rect)
 
-    # Draw all UI overlays
-    self._model_renderer.render(self._content_rect)
+    # Draw all UI overlays (hide road AR path when reverse cabin camera is active)
+    if self.stream_type != CABIN_CAM:
+      self._model_renderer.render(self._content_rect)
 
     # Fade out bottom of overlays for looks
     rl.draw_texture_ex(self._fade_texture, rl.Vector2(self._content_rect.x, self._content_rect.y), 0.0, 1.0, rl.WHITE)
@@ -318,9 +320,10 @@ class AugmentedRoadView(CameraView):
     self._driver_state_renderer.set_should_draw(not show_navigation or not self._hud_renderer.drawing_top_icons())
     self._driver_state_renderer.set_dimmed(1.0 if not ui_state.started else 0.0 if ui_state.always_on_dm else self._status.weight(UIStatus.DISENGAGED))
     self._driver_state_renderer.set_show_under_alerts(not show_navigation)
-    # the 52px cone is centered 36px from the top left
+    # the 52px cone is centered 36px from the top left (32px when custom 4-bar HUD is active)
     dm_size = self._driver_state_renderer.rect.width
-    self._driver_state_renderer.set_position(left_rect.x + (left_rect.width - dm_size) / 2, left_rect.y + 36 - dm_size / 2)
+    dm_cy = 32 if (ui_state.show_custom_hud and not show_navigation) else 36
+    self._driver_state_renderer.set_position(left_rect.x + (left_rect.width - dm_size) / 2, left_rect.y + dm_cy - dm_size / 2)
     self._driver_state_renderer.render()
     self._long_indicator.set_should_draw(not show_navigation or not self._hud_renderer.drawing_top_icons())
     self._long_indicator.set_has_lead(ui_state.started and self._model_renderer.has_lead)
@@ -332,7 +335,9 @@ class AugmentedRoadView(CameraView):
     super().close()
 
   def _switch_stream_if_needed(self, sm):
-    if sm['carParams'].openpilotLongitudinalControl and WIDE_CAM in self.available_streams:
+    if ui_state.driver_camera_on_reverse and sm['carState'].gearShifter == car.CarState.GearShifter.reverse and CABIN_CAM in self.available_streams:
+      target = CABIN_CAM
+    elif sm['carParams'].openpilotLongitudinalControl and WIDE_CAM in self.available_streams:
       v_ego = sm['carState'].vEgo
       if v_ego < WIDE_CAM_MAX_SPEED:
         target = WIDE_CAM
@@ -340,11 +345,12 @@ class AugmentedRoadView(CameraView):
         target = NARROW_ROAD_CAM
       else:
         # Hysteresis zone - keep current stream
-        target = self.stream_type
+        target = NARROW_ROAD_CAM if self.stream_type == CABIN_CAM else self.stream_type
     else:
       target = NARROW_ROAD_CAM
 
     if self.stream_type != target:
+      self._enhance_driver = target == CABIN_CAM
       self.switch_stream(target)
 
   def _update_calibration(self):
@@ -371,6 +377,12 @@ class AugmentedRoadView(CameraView):
       self.view_from_wide_calib = view_frame_from_device_frame @ wide_from_device @ device_from_calib
 
   def _calc_frame_matrix(self, rect: rl.Rectangle) -> np.ndarray:
+    if self.stream_type == CABIN_CAM:
+      base = super()._calc_frame_matrix(rect).copy()
+      base[0, 0] *= 1.35
+      base[1, 1] *= 1.35
+      return base
+
     cache_key = (
       ui_state.sm.recv_frame['extrinsicsCalibration'],
       int(self._content_rect.width),

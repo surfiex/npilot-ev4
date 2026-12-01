@@ -76,6 +76,8 @@ class UIState:
         "vehicleParameters",
         "testJoystick",
         "rawAudioData",
+        "naviData",
+        "lateralPlan",
       ]
     )
 
@@ -116,6 +118,10 @@ class UIState:
     self.is_body: bool | None = False
     self.CP: car.CarParams | None = None
     self.light_sensor: float = -1.0
+    self.use_lanelines: bool = self.params.get_bool("UseLanelines")
+    self.show_custom_hud: bool = self.params.get_bool("ShowCustomHud")
+    self.driver_camera_on_reverse: bool = self.params.get_bool("DriverCameraOnReverse")
+    self.selected_car: str = self.params.get("SelectedCar_v2") or ""
 
     self._params_thread: threading.Thread | None = None
 
@@ -265,6 +271,10 @@ class UIState:
     self.personality_param = self.params.get("LongitudinalPersonality", return_default=True)
     self.navigation_enabled = self.params.get_bool("NavigationEnabled")
     self.nav_destination_set = self.params.get("NavDestination") is not None
+    self.use_lanelines = self.params.get_bool("UseLanelines")
+    self.show_custom_hud = self.params.get_bool("ShowCustomHud")
+    self.driver_camera_on_reverse = self.params.get_bool("DriverCameraOnReverse")
+    self.selected_car = self.params.get("SelectedCar_v2") or ""
     self.chestnut_active = self.params.get("ChestnutActive")
     self.chestnut_loading = self.params.get_bool("ChestnutLoading")
     self.chestnut_alert = any(self.params.get(k) is not None for k, a in OFFROAD_ALERTS.items() if k.startswith("Offroad_Chestnut") and a["severity"] >= 0)

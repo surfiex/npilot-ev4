@@ -1,0 +1,267 @@
+import json
+from collections.abc import Callable
+from openpilot.common.params import Params
+from openpilot.system.ui.lib.application import gui_app
+from openpilot.system.ui.widgets.scroller import NavScroller
+from openpilot.selfdrive.ui.layouts.settings.common import restart_needed_callback
+from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigMultiToggle, BigParamControl
+from openpilot.selfdrive.ui.ui_state import ui_state
+
+LANE_MODE_OPTIONS = ["신형 E2E (인공지능)", "구형 차선인식"]
+
+
+def load_hkg_cars_by_brand() -> dict[str, list[str]]:
+  brands: dict[str, set[str]] = {"Hyundai": set(), "Kia": set(), "Genesis": set()}
+  try:
+    from opendbc.car.hyundai.values import CAR as HYUNDAI
+    for platform in HYUNDAI:
+      if platform.config.car_docs:
+        for doc in platform.config.car_docs:
+          make = doc.make.strip() if doc.make else "Hyundai"
+          key = make if make in brands else ("Genesis" if "GENESIS" in doc.name.upper() or "EQ900" in doc.name.upper() else ("Kia" if "KIA" in doc.name.upper() else "Hyundai"))
+          brands.setdefault(key, set()).add(doc.name)
+      else:
+        val = str(platform.value)
+        key = "Genesis" if ("GENESIS" in val or "EQ900" in val) else ("Kia" if "KIA" in val else "Hyundai")
+        brands.setdefault(key, set()).add(val)
+  except Exception:
+    raw = Params().get("SupportedCars")
+    if raw:
+      try:
+        names = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+        for name in names:
+          upper = name.upper()
+          if upper.startswith("KIA"):
+            brands["Kia"].add(name)
+          elif upper.startswith("GENESIS") or "EQ900" in upper:
+            brands["Genesis"].add(name)
+          elif upper.startswith("HYUNDAI"):
+            brands["Hyundai"].add(name)
+      except Exception:
+        pass
+
+  return {b: sorted(models) for b, models in brands.items() if models}
+
+
+def _short_car_label(full_name: str) -> str:
+  if not full_name:
+    return "자동 인식 (Auto)"
+  for prefix in ("Hyundai ", "HYUNDAI ", "Kia ", "KIA ", "Genesis ", "GENESIS "):
+    if full_name.startswith(prefix):
+      return full_name[len(prefix):]
+  return full_name
+
+
+class LaneModeToggleMici(BigMultiToggle):
+  """Two-state BigMultiToggle bound to BOOL param UseLanelines ('0' = E2E, '1' = LaneLines)."""
+
+  def __init__(self):
+    super().__init__(
+      "차선 주행 모드",
+      LANE_MODE_OPTIONS,
+      select_callback=self._on_select,
+      description="신형 E2E 인공지능 경로 제어와 구형 차선인식(LaneLines + MPC) 모드를 실시간 전환합니다.",
+    )
+    self._params = Params()
+    self.refresh()
+
+  def _on_select(self, value: str):
+    use_ll = value == LANE_MODE_OPTIONS[1]
+    self._params.put_bool("UseLanelines", use_ll, block=True)
+    ui_state.use_lanelines = use_ll
+
+  def refresh(self):
+    use_ll = self._params.get_bool("UseLanelines")
+    ui_state.use_lanelines = use_ll
+    self.set_value(LANE_MODE_OPTIONS[1 if use_ll else 0])
+
+
+class CarModelSelectMici(NavScroller):
+  def __init__(self, brand: str, models: list[str], on_selected: Callable[[str], None]):
+    super().__init__()
+    self._params = Params()
+    cur_selected = (self._params.get("SelectedCar_v2") or "").strip()
+    txt_check = gui_app.texture("icons_mici/setup/driver_monitoring/dm_check.png", 52, 52)
+
+    cards: list[BigButton] = []
+    for full_name in models:
+      short_title = _short_car_label(full_name)
+      is_cur = full_name == cur_selected
+      sub = "현재 선택됨" if is_cur else brand.upper()
+      btn = BigButton(short_title, sub, icon=txt_check if is_cur else None, scroll=True)
+
+      def _pick(car_name: str = full_name):
+        self._params.put("SelectedCar_v2", car_name)
+        ui_state.selected_car = car_name
+        restart_needed_callback()
+        self.dismiss(lambda: on_selected(car_name))
+
+      btn.set_click_callback(_pick)
+      cards.append(btn)
+
+    self._scroller.add_widgets(cards)
+
+
+class CarBrandSelectMici(NavScroller):
+  def __init__(self, on_changed: Callable[[], None]):
+    super().__init__()
+    self._params = Params()
+    self._on_changed = on_changed
+    cars_by_brand = load_hkg_cars_by_brand()
+    cur_selected = (self._params.get("SelectedCar_v2") or "").strip()
+
+    txt_check = gui_app.texture("icons_mici/setup/driver_monitoring/dm_check.png", 52, 52)
+    txt_wheel = gui_app.texture("icons_mici/wheel.png", 54, 54)
+
+    auto_btn = BigButton(
+      "자동 인식 사용",
+      "현재 활성화됨" if not cur_selected else "수동 고정 해제",
+      icon=txt_check if not cur_selected else None,
+      description="차량 VIN 및 CAN 핑거프린트로 차종을 자동 인식합니다.",
+    )
+
+    def _select_auto():
+      self._params.remove("SelectedCar_v2")
+      ui_state.selected_car = ""
+      restart_needed_callback()
+      self.dismiss(self._on_changed)
+
+    auto_btn.set_click_callback(_select_auto)
+    widgets: list[BigButton] = [auto_btn]
+
+    brand_kr = {"Hyundai": "현대 (Hyundai)", "Kia": "기아 (Kia)", "Genesis": "제네시스 (Genesis)"}
+    for brand, models in cars_by_brand.items():
+      b_btn = BigButton(brand_kr.get(brand, brand), f"{len(models)}개 지원 차종", icon=txt_wheel)
+
+      def _open_models(b_name: str = brand, m_list: list[str] = models):
+        page = CarModelSelectMici(b_name, m_list, lambda _: self.dismiss(self._on_changed))
+        gui_app.push_widget(page)
+
+      b_btn.set_click_callback(_open_models)
+      widgets.append(b_btn)
+
+    self._scroller.add_widgets(widgets)
+
+
+class NPilotLayoutMici(NavScroller):
+  """Dedicated comma 4 (536x240) horizontal swipe settings panel for nPilot HKG & Custom HUD."""
+
+  def __init__(self):
+    super().__init__()
+    self._params = Params()
+
+    txt_wheel = gui_app.texture("icons_mici/wheel.png", 54, 54)
+    self._car_select_btn = BigButton(
+      "현대/기아 차량 선택",
+      _short_car_label(self._params.get("SelectedCar_v2") or ""),
+      icon=txt_wheel,
+      description="차종이 자동 인식되지 않거나 구형/개조 차량일 때 수동으로 차종을 고정합니다.",
+    )
+    self._car_select_btn.set_click_callback(lambda: gui_app.push_widget(CarBrandSelectMici(self._update_toggles)))
+
+    self._hud_toggle = BigParamControl(
+      "콤마4 커스텀 HUD",
+      "ShowCustomHud",
+      toggle_callback=lambda checked: setattr(ui_state, "show_custom_hud", checked),
+      description="주행 화면에 현재속도, 설정/적용속도, 단속카메라, 4단 차간거리, 브레이크/오토홀드, 4륜 TPMS를 표시합니다.",
+    )
+
+    self._lane_mode_toggle = LaneModeToggleMici()
+
+    self._navi_toggle = BigParamControl(
+      "단속카메라 자동감속",
+      "UseExternalNaviRoutes",
+      description="외부 내비게이션(NDA/Tmap 연동)의 과속·구간단속 및 방지턱 정보를 수신해 자동 감속합니다.",
+    )
+
+    self._haptic_cam_toggle = BigParamControl(
+      "카메라 감속 진동알림",
+      "HapticFeedbackWhenSpeedCamera",
+      description="단속카메라 접근으로 자동 감속이 시작될 때 핸들 미세 진동으로 알려줍니다.",
+    )
+
+    self._sync_gas_toggle = BigParamControl(
+      "가속페달 속도동기화",
+      "SyncSetSpeedWhileGas",
+      description="크루즈 주행 중 가속 페달을 밟아 가속하면 설정속도를 현재 속도에 자동 동기화합니다.",
+    )
+
+    self._cruise_ctrl_toggle = BigParamControl(
+      "크루즈 직접 제어",
+      "CruiseStateControl",
+      toggle_callback=restart_needed_callback,
+      description="오픈파일럿이 크루즈 활성, 설정속도 및 차간거리 상태를 직접 제어합니다.",
+    )
+
+    self._hda2_toggle = BigParamControl(
+      "CAN-FD HDA2 차량",
+      "CanFdHda2",
+      toggle_callback=restart_needed_callback,
+      description="현대·기아·제네시스 CAN-FD HDA2 사양 차량에서 활성화합니다.",
+    )
+
+    self._scc_bus2_toggle = BigParamControl(
+      "SCC 버스 2 개조",
+      "SccOnBus2",
+      toggle_callback=restart_needed_callback,
+      description="SCC 레이더 배선이 CAN 버스 2에 연결된 개조 차량에서 활성화합니다.",
+    )
+
+    self._ldws_toggle = BigParamControl(
+      "LDWS 전용 차량",
+      "IsLdwsCar",
+      toggle_callback=restart_needed_callback,
+      description="순정 LKAS 없이 LDWS만 장착된 구형 차량에서 활성화합니다.",
+    )
+
+    self._reverse_cam_toggle = BigParamControl(
+      "후진 시 운전자카메라",
+      "DriverCameraOnReverse",
+      toggle_callback=lambda checked: setattr(ui_state, "driver_camera_on_reverse", checked),
+      description="기어를 후진(R)에 넣으면 실내/후방 시야 확인용 카메라 화면으로 전환합니다.",
+    )
+
+    self._scroller.add_widgets([
+      self._car_select_btn,
+      self._hud_toggle,
+      self._lane_mode_toggle,
+      self._navi_toggle,
+      self._haptic_cam_toggle,
+      self._sync_gas_toggle,
+      self._cruise_ctrl_toggle,
+      self._hda2_toggle,
+      self._scc_bus2_toggle,
+      self._ldws_toggle,
+      self._reverse_cam_toggle,
+    ])
+
+    self._bool_toggles = (
+      ("ShowCustomHud", self._hud_toggle),
+      ("UseExternalNaviRoutes", self._navi_toggle),
+      ("HapticFeedbackWhenSpeedCamera", self._haptic_cam_toggle),
+      ("SyncSetSpeedWhileGas", self._sync_gas_toggle),
+      ("CruiseStateControl", self._cruise_ctrl_toggle),
+      ("CanFdHda2", self._hda2_toggle),
+      ("SccOnBus2", self._scc_bus2_toggle),
+      ("IsLdwsCar", self._ldws_toggle),
+      ("DriverCameraOnReverse", self._reverse_cam_toggle),
+    )
+
+    for restart_item in (self._car_select_btn, self._cruise_ctrl_toggle, self._hda2_toggle, self._scc_bus2_toggle, self._ldws_toggle):
+      restart_item.set_enabled(lambda: not ui_state.engaged)
+
+    ui_state.add_engaged_transition_callback(self._update_toggles)
+
+  def show_event(self):
+    super().show_event()
+    self._update_toggles()
+
+  def _update_toggles(self):
+    ui_state.update_params()
+    cur_car = self._params.get("SelectedCar_v2") or ""
+    if isinstance(cur_car, bytes):
+      cur_car = cur_car.decode("utf-8", errors="ignore")
+    self._car_select_btn.set_value(_short_car_label(cur_car.strip()))
+    self._lane_mode_toggle.refresh()
+    for key, toggle in self._bool_toggles:
+      toggle.set_checked(self._params.get_bool(key))

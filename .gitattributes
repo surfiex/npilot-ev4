@@ -22,3 +22,5 @@ openpilot/selfdrive/assets/sounds/slowing_down_speed.wav !filter !diff !merge -t
 openpilot/selfdrive/assets/sounds/engage.wav !filter !diff !merge -text
 openpilot/selfdrive/assets/sounds/disengage.wav !filter !diff !merge -text
 openpilot/selfdrive/assets/sounds/refuse.wav !filter !diff !merge -text
+openpilot/selfdrive/assets/fonts/NotoSansKR-Custom.ttf !filter !diff !merge -text
+openpilot/selfdrive/assets/icons_mici/npilot/*.png !filter !diff !merge -text

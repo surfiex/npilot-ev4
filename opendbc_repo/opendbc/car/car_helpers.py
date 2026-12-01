@@ -167,13 +167,23 @@ def get_car(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_multip
       selected_car = selected_car.strip()
       if selected_car:
         from opendbc.car.hyundai.values import CAR as HYUNDAI
+        matched_selected = False
         for platform in HYUNDAI:
+          if selected_car == platform.value:
+            candidate = platform
+            source = CarParams.FingerprintSource.fixed
+            exact_match = True
+            matched_selected = True
+            break
           for doc in platform.config.car_docs:
             if selected_car == doc.name:
               candidate = platform
               source = CarParams.FingerprintSource.fixed
               exact_match = True
+              matched_selected = True
               break
+          if matched_selected:
+            break
     params.put("CarFingerprints", json.dumps(fingerprints))
   except Exception:
     pass

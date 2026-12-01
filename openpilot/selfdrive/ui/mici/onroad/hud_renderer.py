@@ -1,8 +1,9 @@
 import math
 import raylib_nb as rl
 from dataclasses import dataclass
+from opendbc.car.structs import car
 from openpilot.common.constants import CV
-from openpilot.selfdrive.ui.mici.onroad import DIMMED_ICON_ALPHA, glow_highlight_texture
+from openpilot.selfdrive.ui.mici.onroad import DIMMED_ICON_ALPHA, SIDE_PANEL_WIDTH, glow_highlight_texture
 from openpilot.selfdrive.ui.mici.onroad.status import StatusFade, lerp_color
 from openpilot.selfdrive.ui.mici.onroad.torque_bar import TorqueBar
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus, ChestnutState
@@ -20,9 +21,24 @@ CRUISE_DISABLED_CHAR = '–'
 
 SET_SPEED_PERSISTENCE = 2.5  # seconds
 WHEEL_SIZE = 52
+WHEEL_COMPACT_SIZE = 44
 WHEEL_WHITE = rl.Color(255, 255, 255, 255)
 WHEEL_GREEN = rl.Color(0, 255, 64, 255)
 WHEEL_ORANGE = rl.Color(255, 115, 0, 255)
+
+REAR_CAMERA_TYPES = {75, 76, 86, 87, 88, 89}
+
+GEAR_LABELS = {
+  car.CarState.GearShifter.park: "P",
+  car.CarState.GearShifter.reverse: "R",
+  car.CarState.GearShifter.neutral: "N",
+  car.CarState.GearShifter.drive: "D",
+  car.CarState.GearShifter.sport: "S",
+  car.CarState.GearShifter.low: "L",
+  car.CarState.GearShifter.brake: "B",
+  car.CarState.GearShifter.eco: "E",
+  car.CarState.GearShifter.manumatic: "M",
+}
 
 
 @dataclass(frozen=True)
@@ -43,6 +59,24 @@ FONT_SIZES = FontSizes()
 COLORS = Colors()
 
 
+def _with_alpha(c: rl.Color, alpha: float) -> rl.Color:
+  return rl.Color(c.r, c.g, c.b, max(0, min(255, int(round(c.a * alpha)))))
+
+
+def _camera_type_label(cam_type: int, is_section: bool, rear_passed: bool) -> str:
+  if is_section or cam_type == 4:
+    return "구간"
+  if cam_type == 22:
+    return "방지턱"
+  if cam_type in REAR_CAMERA_TYPES:
+    return "후방통과" if rear_passed else "후방"
+  if cam_type in (2, 3):
+    return "신호과속"
+  if cam_type in (7, 8):
+    return "이동식"
+  return "과속"
+
+
 class HudRenderer(Widget):
   def __init__(self):
     super().__init__()
@@ -52,6 +86,7 @@ class HudRenderer(Widget):
     self.set_speed: float = SET_SPEED_NA
     self._set_speed_changed_time: float = 0
     self.speed: float = 0.0
+    self.a_ego: float = 0.0
     self.v_ego_cluster_seen: bool = False
     self._engaged: bool = False
     self._chestnut_fade_time: float = 0
@@ -68,16 +103,29 @@ class HudRenderer(Widget):
 
     self._txt_wheel: rl.Texture = gui_app.texture('icons_mici/wheel.png', WHEEL_SIZE, WHEEL_SIZE)
     self._txt_wheel_highlight = glow_highlight_texture('icons_mici/wheel.png', WHEEL_SIZE)
+    self._txt_wheel_compact: rl.Texture = gui_app.texture('icons_mici/wheel.png', WHEEL_COMPACT_SIZE, WHEEL_COMPACT_SIZE)
+    self._txt_wheel_compact_highlight = glow_highlight_texture('icons_mici/wheel.png', WHEEL_COMPACT_SIZE)
+
     self._txt_chestnut: rl.Texture = gui_app.texture('icons_mici/chestnut.png', 48, 36)
     self._txt_chestnut_green: rl.Texture = gui_app.texture('icons_mici/chestnut_green.png', 48, 36)
     self._txt_chestnut_orange: rl.Texture = gui_app.texture('icons_mici/chestnut_orange.png', 61, 36)
     self._chestnut_icon: rl.Texture | None = None
+
+    # Custom npilot HUD textures
+    self._txt_brake_disc: rl.Texture = gui_app.texture('icons_mici/npilot/brake_disc.png', 22, 22)
+    self._txt_tpms: rl.Texture = gui_app.texture('icons_mici/npilot/tire_pressure.png', 13, 28)
+    self._txt_speed_bump: rl.Texture = gui_app.texture('icons_mici/npilot/speed_bump.png', 38, 38)
+    self._txt_satellite: rl.Texture = gui_app.texture('icons_mici/npilot/satellite.png', 13, 11)
+
     self._status = StatusFade(0.1)
     self._wheel_critical_filter = FirstOrderFilter(0, 0.1, 1 / gui_app.target_fps)
     self._wheel_angle_filter = FirstOrderFilter(0, 0.1, 1 / gui_app.target_fps)
 
     self._set_speed_alpha_filter = FirstOrderFilter(0.0, 0.1, 1 / gui_app.target_fps)
     self._set_speed_alpha = 0.0
+    self._custom_hud_alpha_filter = FirstOrderFilter(1.0, 0.08, 1 / gui_app.target_fps)
+    self._custom_hud_alpha = 1.0
+    self._accel_filter = FirstOrderFilter(0.0, 0.15, 1 / gui_app.target_fps)
     self._chestnut_alpha_filter = FirstOrderFilter(0.0, 0.1, 1 / gui_app.target_fps)
 
   def set_wheel_critical_icon(self, critical: bool):
@@ -92,7 +140,8 @@ class HudRenderer(Widget):
     self._can_draw_top_icons = can_draw_top_icons
 
   def drawing_top_icons(self) -> bool:
-    # whether we're drawing any top icons currently
+    if ui_state.show_custom_hud:
+      return bool(self._custom_hud_alpha > 1e-2)
     return bool(self._set_speed_alpha > 1e-2)
 
   def _update_state(self) -> None:
@@ -102,6 +151,7 @@ class HudRenderer(Widget):
       self.is_cruise_set = False
       self.set_speed = SET_SPEED_NA
       self.speed = 0.0
+      self.a_ego = 0.0
       return
 
     car_state = sm['carState']
@@ -122,11 +172,15 @@ class HudRenderer(Widget):
     v_ego = v_ego_cluster if self.v_ego_cluster_seen else car_state.vEgo
     speed_conversion = CV.MS_TO_KPH if ui_state.is_metric else CV.MS_TO_MPH
     self.speed = max(0.0, v_ego * speed_conversion)
+    self.a_ego = float(self._accel_filter.update(car_state.aEgo))
 
   def _render(self, rect: rl.Rectangle) -> None:
     """Render HUD elements to the screen."""
-
     self._torque_bar.render(rect)
+
+    if ui_state.show_custom_hud:
+      self._render_custom_hud(rect)
+      return
 
     if self.is_cruise_set:
       self._draw_set_speed(rect)
@@ -136,6 +190,376 @@ class HudRenderer(Widget):
   def render_steering_wheel(self, rect: rl.Rectangle) -> None:
     """Draw the steering wheel centered at the bottom of rect, after render() has updated state."""
     self._draw_steering_wheel(rect)
+
+  # ---------------------------------------------------------------------------
+  # Drawing helpers for Phase 2 Custom HUD (536x240 OLED)
+  # ---------------------------------------------------------------------------
+  @staticmethod
+  def _draw_rounded_box(
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    radius: float,
+    fill: rl.Color,
+    outline: rl.Color | None = None,
+    outline_w: float = 1.4,
+  ) -> None:
+    if w <= 0 or h <= 0:
+      return
+    r_box = rl.Rectangle(x, y, w, h)
+    roundness = min(1.0, max(0.0, radius / max(1.0, min(w, h) * 0.5)))
+    if fill.a > 0:
+      rl.draw_rectangle_rounded(r_box, roundness, 8, fill)
+    if outline is not None and outline.a > 0:
+      rl.draw_rectangle_rounded_lines_ex(r_box, roundness, 8, outline_w, outline)
+
+  @staticmethod
+  def _draw_text_aligned(
+    font: rl.Font,
+    text: str,
+    x: float,
+    y: float,
+    font_size: int,
+    color: rl.Color,
+    align_x: str = "center",
+    align_y: str = "middle",
+    shadow_alpha: int = 0,
+    shadow_offset: float = 1.5,
+  ) -> None:
+    if not text or color.a <= 0:
+      return
+    sz = measure_text_cached(font, text, font_size)
+    px = x
+    if align_x == "center":
+      px = x - sz.x * 0.5
+    elif align_x == "right":
+      px = x - sz.x
+
+    py = y
+    if align_y == "middle":
+      py = y - sz.y * 0.5
+    elif align_y == "bottom":
+      py = y - sz.y
+
+    if shadow_alpha > 0:
+      rl.draw_text_ex(font, text, rl.Vector2(px + shadow_offset, py + shadow_offset), font_size, 0, rl.Color(0, 0, 0, shadow_alpha))
+    rl.draw_text_ex(font, text, rl.Vector2(px, py), font_size, 0, color)
+
+  def _render_custom_hud(self, rect: rl.Rectangle) -> None:
+    """Render Zones 1..6 of the comma 4 custom nPilot HUD without colliding with TorqueBar or ConfidenceBall."""
+    alpha = float(self._custom_hud_alpha_filter.update(1.0 if self._can_draw_top_icons else 0.0))
+    self._custom_hud_alpha = alpha
+    if alpha < 1e-2:
+      return
+
+    sm = ui_state.sm
+    has_car = ui_state.received_since_started("carState")
+    car_state = sm["carState"]
+    ex_state = car_state.exState
+    navi_alive = sm.alive["naviData"] and ui_state.received_since_started("naviData")
+    navi = sm["naviData"]
+
+    full_width = rect.width >= 400  # 464px normal camera view vs 275px split-screen navigation view
+    left_pad = 8.0 if full_width else 92.0  # avoid left overlay column when split-screen navigation is open
+
+    # =========================================================================
+    # ZONE 1: Set Speed (SET) + Applied Speed (적용속도) Box
+    # =========================================================================
+    conv = 1.0 if ui_state.is_metric else KM_TO_MILE
+    raw_cruise_kph = float(ex_state.cruiseMaxSpeed) if ex_state.cruiseMaxSpeed > 0 else float(car_state.vCruiseCluster)
+    raw_apply_kph = float(ex_state.applyMaxSpeed) if ex_state.applyMaxSpeed > 0 else raw_cruise_kph
+    cruise_on = has_car and (bool(car_state.cruiseState.enabled) or (0 < raw_cruise_kph < SET_SPEED_NA))
+
+    set_disp = round(raw_cruise_kph * conv) if cruise_on and 0 < raw_cruise_kph < SET_SPEED_NA else 0
+    apply_disp = round(raw_apply_kph * conv) if cruise_on and 0 < raw_apply_kph < SET_SPEED_NA else set_disp
+    is_decel_ctrl = cruise_on and 0 < apply_disp < set_disp
+
+    z1_x = rect.x + left_pad
+    z1_y = rect.y + 8.0
+    z1_w = 78.0 if full_width else 66.0
+    z1_h = 86.0 if full_width else 74.0
+
+    if is_decel_ctrl:
+      z1_border = _with_alpha(rl.Color(255, 175, 35, 225), alpha)
+    elif cruise_on:
+      z1_border = _with_alpha(rl.Color(80, 235, 130, 190), alpha)
+    else:
+      z1_border = _with_alpha(rl.Color(255, 255, 255, 70), alpha)
+
+    self._draw_rounded_box(z1_x, z1_y, z1_w, z1_h, 12.0, _with_alpha(rl.Color(8, 12, 18, 188), alpha), z1_border, 1.6)
+
+    self._draw_text_aligned(
+      self._font_bold, "SET", z1_x + 12.0, z1_y + 14.0, 9,
+      _with_alpha(rl.Color(160, 175, 190, 230), alpha), align_x="left"
+    )
+    set_str = str(set_disp) if set_disp > 0 else CRUISE_DISABLED_CHAR
+    set_col = rl.Color(90, 250, 140, 255) if set_disp > 0 else rl.Color(185, 195, 205, 170)
+    self._draw_text_aligned(
+      self._font_display, set_str, z1_x + z1_w - 10.0, z1_y + 14.0, 14,
+      _with_alpha(set_col, alpha), align_x="right"
+    )
+
+    div_y = z1_y + 28.0
+    rl.draw_line_ex(rl.Vector2(z1_x + 8.0, div_y), rl.Vector2(z1_x + z1_w - 8.0, div_y), 1.0, _with_alpha(rl.Color(255, 255, 255, 48), alpha))
+
+    apply_lbl = "적용 ▼" if is_decel_ctrl else "적용속도"
+    apply_lbl_col = rl.Color(255, 195, 65, 250) if is_decel_ctrl else rl.Color(175, 190, 205, 215)
+    self._draw_text_aligned(self._font_bold, apply_lbl, z1_x + z1_w * 0.5, z1_y + 39.0, 9, _with_alpha(apply_lbl_col, alpha))
+
+    apply_str = str(apply_disp) if apply_disp > 0 else CRUISE_DISABLED_CHAR
+    apply_num_col = rl.Color(255, 185, 35, 255) if is_decel_ctrl else (rl.Color(255, 255, 255, 250) if apply_disp > 0 else rl.Color(185, 195, 205, 160))
+    self._draw_text_aligned(
+      self._font_display, apply_str, z1_x + z1_w * 0.5, z1_y + (64.0 if full_width else 58.0), 22 if full_width else 19,
+      _with_alpha(apply_num_col, alpha), shadow_alpha=int(120 * alpha), shadow_offset=1.2
+    )
+
+    # =========================================================================
+    # ZONE 2: Speed Camera / Section Camera + Distance (or Road Speed Limit)
+    # =========================================================================
+    cam_limit = int(navi.camLimitSpeed) if navi_alive else 0
+    cam_dist = int(navi.camLimitSpeedLeftDist) if navi_alive else 0
+    sec_limit = int(navi.sectionLimitSpeed) if navi_alive else 0
+    sec_dist = int(navi.sectionLeftDist) if navi_alive else 0
+    road_limit = int(navi.roadLimitSpeed) if navi_alive else 0
+    cam_type = int(navi.camType) if navi_alive else 0
+    rear_passed = bool(navi.camRearPassed) if navi_alive else False
+
+    active_limit = 0
+    left_dist = 0
+    is_section = False
+    if cam_limit > 0 and cam_dist > 0:
+      active_limit = cam_limit
+      left_dist = cam_dist
+    elif sec_limit > 0 and sec_dist > 0:
+      active_limit = sec_limit
+      left_dist = sec_dist
+      is_section = True
+    elif (not navi_alive or navi.active <= 0) and has_car and ex_state.navSpeedLimit > 0:
+      active_limit = int(ex_state.navSpeedLimit)
+
+    sign_cx = z1_x + z1_w + (38.0 if full_width else 30.0)
+    sign_cy = rect.y + 40.0
+
+    if active_limit > 0:
+      sign_r = 26.0 if full_width else 22.0
+      if cam_type == 22:
+        # Speed bump icon
+        self._draw_rounded_box(sign_cx - sign_r, sign_cy - sign_r, sign_r * 2, sign_r * 2, 12.0, _with_alpha(rl.Color(20, 22, 28, 210), alpha), _with_alpha(rl.Color(255, 200, 50, 220), alpha), 1.5)
+        rl.draw_texture_ex(
+          self._txt_speed_bump,
+          rl.Vector2(sign_cx - self._txt_speed_bump.width * 0.5, sign_cy - self._txt_speed_bump.height * 0.5),
+          0.0, 1.0, _with_alpha(rl.WHITE, alpha)
+        )
+      else:
+        # Korean Red Circle Speed Limit Sign
+        rl.draw_circle(int(round(sign_cx)), int(round(sign_cy + 1.5)), sign_r + 1.0, _with_alpha(rl.Color(0, 0, 0, 145), alpha))
+        rl.draw_circle(int(round(sign_cx)), int(round(sign_cy)), sign_r, _with_alpha(rl.Color(232, 32, 38, 255), alpha))
+        rl.draw_circle(int(round(sign_cx)), int(round(sign_cy)), sign_r - 6.0, _with_alpha(rl.Color(252, 252, 252, 255), alpha))
+        lim_font = 18 if active_limit < 100 else 15
+        self._draw_text_aligned(self._font_display, str(active_limit), sign_cx, sign_cy + 0.5, lim_font, _with_alpha(rl.Color(18, 18, 22, 255), alpha))
+
+      # Top camera type mini tag
+      type_lbl = _camera_type_label(cam_type, is_section, rear_passed)
+      tag_w = 46.0 if len(type_lbl) >= 4 else 36.0
+      self._draw_rounded_box(
+        sign_cx - tag_w * 0.5, rect.y + 5.0, tag_w, 15.0, 6.0,
+        _with_alpha(rl.Color(220, 28, 35, 245), alpha), _with_alpha(rl.Color(255, 255, 255, 210), alpha), 1.0
+      )
+      self._draw_text_aligned(self._font_bold, type_lbl, sign_cx, rect.y + 12.5, 8, _with_alpha(rl.WHITE, alpha))
+
+      # Bottom remaining distance pill
+      if left_dist > 0:
+        dist_str = f"{left_dist}m" if left_dist < 1000 else f"{left_dist / 1000.0:.1f}km"
+        self._draw_rounded_box(
+          sign_cx - 28.0, rect.y + 70.0, 56.0, 22.0, 8.0,
+          _with_alpha(rl.Color(25, 10, 12, 220), alpha), _with_alpha(rl.Color(255, 110, 90, 225), alpha), 1.3
+        )
+        self._draw_text_aligned(self._font_display, dist_str, sign_cx, rect.y + 81.0, 11, _with_alpha(rl.Color(255, 215, 90, 255), alpha))
+    elif 0 < road_limit < 200 and full_width:
+      r_small = 22.0
+      sc_y = rect.y + 36.0
+      rl.draw_circle(int(round(sign_cx)), int(round(sc_y)), r_small, _with_alpha(rl.Color(215, 42, 46, 225), alpha))
+      rl.draw_circle(int(round(sign_cx)), int(round(sc_y)), r_small - 5.0, _with_alpha(rl.Color(248, 248, 250, 238), alpha))
+      lim_font = 14 if road_limit < 100 else 12
+      self._draw_text_aligned(self._font_display, str(road_limit), sign_cx, sc_y + 0.5, lim_font, _with_alpha(rl.Color(20, 20, 25, 245), alpha))
+      self._draw_text_aligned(
+        self._font_bold, "도로제한", sign_cx, sc_y + 30.0, 8,
+        _with_alpha(rl.Color(220, 230, 240, 200), alpha), shadow_alpha=int(120 * alpha), shadow_offset=1.0
+      )
+
+    # =========================================================================
+    # ZONE 3: Current Vehicle Speed + Gear Shifter Badge (Sky Center-Top)
+    # =========================================================================
+    spd_cx = (rect.x + 232.0) if full_width else (rect.x + rect.width - 42.0)
+    spd_cy = rect.y + 39.0
+    spd_font = 46 if full_width else 36
+
+    if self.a_ego > 0.12:
+      t = min(1.0, (self.a_ego - 0.12) / 1.6)
+      spd_col = rl.Color(int(round(255 - 125 * t)), int(round(255 - 25 * t)), 255, 255)
+    elif self.a_ego < -0.12:
+      t = min(1.0, (-self.a_ego - 0.12) / 2.2)
+      spd_col = rl.Color(255, int(round(255 - 140 * t)), int(round(255 - 145 * t)), 255)
+    else:
+      spd_col = rl.Color(255, 255, 255, 255)
+
+    cur_spd_str = str(round(self.speed))
+    self._draw_text_aligned(
+      self._font_display, cur_spd_str, spd_cx, spd_cy, spd_font,
+      _with_alpha(spd_col, alpha), shadow_alpha=int(180 * alpha), shadow_offset=2.0
+    )
+
+    if full_width:
+      gear_str = GEAR_LABELS.get(car_state.gearShifter, "D") if has_car else "P"
+      gx = spd_cx + (50.0 if len(cur_spd_str) >= 3 else 42.0)
+      self._draw_rounded_box(
+        gx - 11.0, rect.y + 16.0, 22.0, 22.0, 6.0,
+        _with_alpha(rl.Color(0, 0, 0, 168), alpha), _with_alpha(rl.Color(120, 245, 160, 180), alpha), 1.2
+      )
+      self._draw_text_aligned(self._font_display, gear_str, gx, rect.y + 27.0, 11, _with_alpha(rl.Color(110, 255, 155, 255), alpha))
+      unit_str = "km/h" if ui_state.is_metric else "mph"
+      self._draw_text_aligned(
+        self._font_semi_bold, unit_str, gx, rect.y + 50.0, 9,
+        _with_alpha(rl.Color(220, 230, 240, 205), alpha), shadow_alpha=int(130 * alpha), shadow_offset=1.0
+      )
+
+    if not full_width:
+      # When split-screen navigation panel occupies 261px on the right, keep right/bottom auxiliary zones hidden
+      return
+
+    # =========================================================================
+    # ZONE 4: Top-Right Status Badges (NDA/HDA + E2E/LL + Traffic Light / GPS)
+    # Kept strictly <= x=486 so ConfidenceBall (x=494..526) never collides!
+    # =========================================================================
+    z4_x = rect.x + 312.0  # 384px on 536x240
+    active_nda = int(navi.active) if navi_alive else 0
+    if active_nda == 1:
+      nda_str = "NDA2" if navi.isNda2 else "NDA"
+      nda_bg, nda_bd, nda_fg = rl.Color(12, 42, 32, 215), rl.Color(70, 235, 145, 215), rl.Color(95, 255, 165, 255)
+    elif active_nda >= 2:
+      nda_str = "HDA2" if navi.isNda2 else "HDA"
+      nda_bg, nda_bd, nda_fg = rl.Color(12, 42, 32, 215), rl.Color(70, 235, 145, 215), rl.Color(95, 255, 165, 255)
+    else:
+      nda_str = "OP"
+      nda_bg, nda_bd, nda_fg = rl.Color(18, 22, 30, 185), rl.Color(255, 255, 255, 70), rl.Color(200, 212, 225, 215)
+
+    self._draw_rounded_box(z4_x, rect.y + 10.0, 50.0, 22.0, 7.0, _with_alpha(nda_bg, alpha), _with_alpha(nda_bd, alpha), 1.2)
+    self._draw_text_aligned(self._font_display, nda_str, z4_x + 25.0, rect.y + 21.0, 10, _with_alpha(nda_fg, alpha))
+
+    is_ll = ui_state.use_lanelines
+    lm_str = "LL" if is_ll else "E2E"
+    lm_bg = rl.Color(14, 36, 58, 215) if is_ll else rl.Color(38, 20, 62, 215)
+    lm_bd = rl.Color(85, 205, 255, 220) if is_ll else rl.Color(185, 125, 255, 220)
+    lm_fg = rl.Color(125, 225, 255, 255) if is_ll else rl.Color(215, 175, 255, 255)
+    self._draw_rounded_box(z4_x + 54.0, rect.y + 10.0, 48.0, 22.0, 7.0, _with_alpha(lm_bg, alpha), _with_alpha(lm_bd, alpha), 1.2)
+    self._draw_text_aligned(self._font_display, lm_str, z4_x + 78.0, rect.y + 21.0, 10, _with_alpha(lm_fg, alpha))
+
+    # Row 2: Live Traffic Signal (if available) OR GPS Accuracy pill
+    drew_ts = False
+    if navi_alive and navi.ts.distance > 0:
+      ts = navi.ts
+      if ts.isRedLightOn or ts.isLeftLightOn or ts.isGreenLightOn:
+        drew_ts = True
+        self._draw_rounded_box(
+          z4_x, rect.y + 37.0, 102.0, 26.0, 9.0,
+          _with_alpha(rl.Color(10, 14, 20, 218), alpha), _with_alpha(rl.Color(255, 255, 255, 70), alpha), 1.0
+        )
+        lamp_y = int(round(rect.y + 50.0))
+        red_col = rl.Color(252, 55, 58, 255) if ts.isRedLightOn else rl.Color(95, 35, 35, 170)
+        left_col = rl.Color(40, 232, 95, 255) if ts.isLeftLightOn else rl.Color(35, 78, 45, 170)
+        grn_col = rl.Color(40, 232, 95, 255) if ts.isGreenLightOn else rl.Color(35, 78, 45, 170)
+        rl.draw_circle(int(round(z4_x + 11.0)), lamp_y, 5.2, _with_alpha(red_col, alpha))
+        rl.draw_circle(int(round(z4_x + 27.0)), lamp_y, 5.2, _with_alpha(left_col, alpha))
+        rl.draw_circle(int(round(z4_x + 43.0)), lamp_y, 5.2, _with_alpha(grn_col, alpha))
+
+        remain_s = max(int(ts.greenLightRemainTime), int(ts.leftLightRemainTime), int(ts.redLightRemainTime))
+        if remain_s > 0:
+          ts_txt = f"{remain_s}s"
+          ts_fg = rl.Color(255, 105, 105, 255) if (ts.isRedLightOn and not ts.isGreenLightOn and not ts.isLeftLightOn) else rl.Color(95, 255, 140, 255)
+        else:
+          ts_txt = f"{int(ts.distance)}m"
+          ts_fg = rl.Color(225, 235, 245, 240)
+        self._draw_text_aligned(self._font_display, ts_txt, z4_x + 76.0, rect.y + 50.0, 11, _with_alpha(ts_fg, alpha))
+
+    if not drew_ts and sm.alive["gpsLocationExternal"] and ui_state.received_since_started("gpsLocationExternal"):
+      gps_acc = float(sm["gpsLocationExternal"].horizontalAccuracy)
+      if 0.01 <= gps_acc <= 25.0:
+        gx_pill = z4_x + 20.0
+        self._draw_rounded_box(
+          gx_pill, rect.y + 37.0, 82.0, 22.0, 8.0,
+          _with_alpha(rl.Color(10, 14, 20, 185), alpha), _with_alpha(rl.Color(255, 255, 255, 55), alpha), 1.0
+        )
+        rl.draw_texture_ex(self._txt_satellite, rl.Vector2(gx_pill + 7.0, rect.y + 42.5), 0.0, 1.0, _with_alpha(rl.Color(255, 255, 255, 230), alpha))
+        self._draw_text_aligned(self._font_bold, f"GPS {gps_acc:.1f}m", gx_pill + 49.0, rect.y + 48.0, 9, _with_alpha(rl.Color(210, 230, 245, 235), alpha))
+
+    # =========================================================================
+    # ZONE 5: Bottom-Left Status — Brake Light + AUTO HOLD (x=80..163, y=196..230)
+    # Sits cleanly left of TorqueBar (x=172..434)
+    # =========================================================================
+    z5_x = rect.x + 8.0
+    z5_y = rect.y + rect.height - 44.0
+    brake_on = has_car and bool(ex_state.brakeLights or car_state.brakePressed)
+    brk_bg = rl.Color(75, 16, 20, 225) if brake_on else rl.Color(12, 16, 22, 160)
+    brk_bd = rl.Color(255, 80, 80, 235) if brake_on else rl.Color(255, 255, 255, 45)
+    self._draw_rounded_box(z5_x, z5_y, 36.0, 34.0, 10.0, _with_alpha(brk_bg, alpha), _with_alpha(brk_bd, alpha), 1.3)
+    brk_ic_alpha = (1.0 if brake_on else 0.35) * alpha
+    rl.draw_texture_ex(
+      self._txt_brake_disc,
+      rl.Vector2(z5_x + 18.0 - self._txt_brake_disc.width * 0.5, z5_y + 17.0 - self._txt_brake_disc.height * 0.5),
+      0.0, 1.0, rl.Color(255, 255, 255, max(0, min(255, int(round(255 * brk_ic_alpha)))))
+    )
+
+    autohold_state = int(ex_state.autoHold) if has_car else 0
+    if has_car and car_state.brakeHoldActive and autohold_state == 0:
+      autohold_state = 1
+    if autohold_state > 1:
+      ah_bg, ah_bd, ah_fg = rl.Color(68, 44, 12, 225), rl.Color(255, 185, 50, 230), rl.Color(255, 205, 85, 250)
+    elif autohold_state == 1:
+      ah_bg, ah_bd, ah_fg = rl.Color(14, 52, 32, 220), rl.Color(75, 240, 135, 225), rl.Color(95, 255, 150, 250)
+    else:
+      ah_bg, ah_bd, ah_fg = rl.Color(12, 16, 22, 160), rl.Color(255, 255, 255, 45), rl.Color(180, 190, 200, 115)
+
+    ah_x = z5_x + 41.0
+    self._draw_rounded_box(ah_x, z5_y, 42.0, 34.0, 10.0, _with_alpha(ah_bg, alpha), _with_alpha(ah_bd, alpha), 1.3)
+    self._draw_text_aligned(self._font_display, "AUTO", ah_x + 21.0, z5_y + 11.0, 7, _with_alpha(ah_fg, alpha))
+    self._draw_text_aligned(self._font_display, "HOLD", ah_x + 21.0, z5_y + 23.0, 7, _with_alpha(ah_fg, alpha))
+
+    # =========================================================================
+    # ZONE 6: Bottom-Right Mini 4-Wheel TPMS (x=435..488, y=180..232)
+    # Sits between TorqueBar (x<=434) and ConfidenceBall (x>=494)
+    # =========================================================================
+    tpms = ex_state.tpms
+    tp_vals = (float(tpms.fl), float(tpms.fr), float(tpms.rl), float(tpms.rr)) if has_car else (0.0, 0.0, 0.0, 0.0)
+    if has_car and (tpms.enabled or any(5.0 <= v <= 65.0 for v in tp_vals)):
+      z6_x = rect.x + 363.0  # 435px
+      z6_y = rect.y + rect.height - 60.0  # 180px
+      self._draw_rounded_box(
+        z6_x, z6_y, 53.0, 52.0, 10.0,
+        _with_alpha(rl.Color(10, 14, 20, 188), alpha), _with_alpha(rl.Color(255, 255, 255, 55), alpha), 1.0
+      )
+      rl.draw_texture_ex(
+        self._txt_tpms,
+        rl.Vector2(z6_x + 26.5 - self._txt_tpms.width * 0.5, z6_y + 26.0 - self._txt_tpms.height * 0.5),
+        0.0, 1.0, rl.Color(255, 255, 255, int(round(190 * alpha)))
+      )
+      coords = (
+        (z6_x + 11.0, z6_y + 15.0, tp_vals[0]),
+        (z6_x + 42.0, z6_y + 15.0, tp_vals[1]),
+        (z6_x + 11.0, z6_y + 38.0, tp_vals[2]),
+        (z6_x + 42.0, z6_y + 38.0, tp_vals[3]),
+      )
+      for tx, ty, val in coords:
+        if 5.0 <= val <= 65.0:
+          v_str = str(round(val))
+          v_col = rl.Color(255, 95, 95, 255) if val < 31.0 else rl.Color(235, 245, 255, 240)
+        else:
+          v_str = "--"
+          v_col = rl.Color(170, 180, 190, 140)
+        self._draw_text_aligned(self._font_bold, v_str, tx, ty, 9, _with_alpha(v_col, alpha))
+
+    # Keep chestnut indicator functional if connected
+    self._draw_model_source(rect)
 
   def _draw_model_source(self, rect: rl.Rectangle) -> None:
     loading = ui_state.chestnut_state == ChestnutState.LOADING
@@ -159,7 +583,8 @@ class HudRenderer(Widget):
     if alpha < 1e-2:
       return
 
-    pos = rl.Vector2(rect.x + 14, rect.y + rect.height - 10 - icon.height)
+    y_off = 50 if ui_state.show_custom_hud else 10
+    pos = rl.Vector2(rect.x + 14, rect.y + rect.height - y_off - icon.height)
     rl.draw_texture_ex(icon, pos, 0.0, 1.0, rl.Color(255, 255, 255, int(255 * opacity * alpha)))
 
   def _draw_steering_wheel(self, rect: rl.Rectangle) -> None:
@@ -167,24 +592,33 @@ class HudRenderer(Widget):
     critical = self._wheel_critical_filter.update(self._show_wheel_critical) * engaged
     status_color = self._status.color({UIStatus.ENGAGED: WHEEL_GREEN, UIStatus.OVERRIDE: WHEEL_WHITE, UIStatus.DISENGAGED: WHEEL_WHITE})
     wheel_color = lerp_color(status_color, WHEEL_ORANGE, critical)
-    wheel_txt = self._txt_wheel
 
-    # pos
+    compact_mode = ui_state.show_custom_hud and abs(rect.width - SIDE_PANEL_WIDTH) < 2.0
+    wheel_txt = self._txt_wheel_compact if compact_mode else self._txt_wheel
+    wheel_hi = self._txt_wheel_compact_highlight if compact_mode else self._txt_wheel_highlight
+
     pos_x = int(rect.x + rect.width / 2)
-    pos_y = int(rect.y + rect.height - 10 - wheel_txt.height / 2)
-    # ease between the live angle and rest on ignition changes; carState keeps its last angle once stopped
-    rotation = -ui_state.sm['carState'].steeringAngleDeg * self._wheel_angle_filter.update(ui_state.started and ui_state.received_since_started('carState'))
+    pos_y = int(rect.y + 188) if compact_mode else int(rect.y + rect.height - 10 - wheel_txt.height / 2)
+
+    live_angle_w = self._wheel_angle_filter.update(ui_state.started and ui_state.received_since_started('carState'))
+    steer_deg = float(ui_state.sm['carState'].steeringAngleDeg) * live_angle_w
+    rotation = -steer_deg
 
     alpha = 255 * (1 - (1 - DIMMED_ICON_ALPHA) * self._status.weight(UIStatus.DISENGAGED))
     rl.draw_texture_pro(wheel_txt, rl.Rectangle(0, 0, wheel_txt.width, wheel_txt.height),
                         rl.Rectangle(pos_x, pos_y, wheel_txt.width, wheel_txt.height),
                         rl.Vector2(wheel_txt.width / 2, wheel_txt.height / 2), rotation, rl.Color(wheel_color.r, wheel_color.g, wheel_color.b, int(alpha)))
-    rl.draw_texture_pro(self._txt_wheel_highlight, rl.Rectangle(0, 0, wheel_txt.width, wheel_txt.height),
+    rl.draw_texture_pro(wheel_hi, rl.Rectangle(0, 0, wheel_txt.width, wheel_txt.height),
                         rl.Rectangle(pos_x, pos_y, wheel_txt.width, wheel_txt.height),
                         rl.Vector2(wheel_txt.width / 2, wheel_txt.height / 2), rotation, rl.Color(255, 255, 255, int(alpha * engaged)))
 
+    if compact_mode:
+      ang_str = f"{steer_deg:+.1f}°" if ui_state.started and ui_state.received_since_started('carState') else "0.0°"
+      ang_alpha = int(round(max(110.0, alpha)))
+      self._draw_text_aligned(self._font_bold, ang_str, rect.x + rect.width * 0.5, rect.y + 224.0, 11, rl.Color(255, 255, 255, ang_alpha))
+
   def _draw_set_speed(self, rect: rl.Rectangle) -> None:
-    """Draw the MAX speed indicator box."""
+    """Draw the stock MAX speed indicator box (when ShowCustomHud is disabled)."""
     alpha = self._set_speed_alpha_filter.update(0 < rl.get_time() - self._set_speed_changed_time < SET_SPEED_PERSISTENCE and self._can_draw_top_icons)
     alpha = self._set_speed_alpha = alpha * (1 - self._status.weight(UIStatus.DISENGAGED))
     if alpha < 1e-2:
@@ -193,7 +627,6 @@ class HudRenderer(Widget):
     x = rect.x
     y = rect.y
 
-    # draw drop shadow
     circle_radius = 162 // 2
     rl.draw_circle_gradient(rl.Vector2(x + circle_radius, y + circle_radius), circle_radius,
                             rl.Color(0, 0, 0, int(255 / 2 * alpha)), rl.BLANK)

@@ -72,14 +72,21 @@ FONT_SCALE = 1.242 if BIG_UI else 1.16
 
 ASSETS_DIR = files("openpilot.selfdrive").joinpath("assets")
 FONT_DIR = ASSETS_DIR.joinpath("fonts")
-EXTRA_FONT_CHARS = "–‑✓×°§•X⚙✕◀▶✔⌫⇧␣○●↳çêüñ–‑✓×°§•€£¥"
+EXTRA_FONT_CHARS = "–‑✓×°§•X⚙✕◀▶✔⌫⇧␣○●↳çêüñ–‑✓×°§•€£¥▼▲↔①②③④⑤⑥⑦·"
 NOTO_FONTS = {
   "ja": "NotoSansCJKjp-Regular.otf",
-  "ko": "NotoSansCJKkr-Regular.otf",
+  "ko": "NotoSansKR-Custom.ttf",
   "th": "NotoSansThai-Regular.ttf",
   "zh-CHS": "NotoSansCJKsc-Regular.otf",
   "zh-CHT": "NotoSansCJKtc-Regular.otf",
 }
+KOREAN_UI_CORE_CHARS = (
+  "적용속도과속구간이동식방지턱도로제한차선주행모드신형구형인식현대기아제네시스차량선택"
+  "단속카메라자동감속활성화크루즈제어원터치전환신호등브레이크오토홀드공기압타이어경고"
+  "후방통과실시간인공지능경로고정지원해제버스개조전용가속페달동기화조향진동알림외부내비"
+  "네비게이션안전연동운전자후진표시항목초기설정상태직접사용켜짐꺼짐대기중왼쪽오른쪽"
+  "근넣된될들랙럿륜린배순줍커콤텀픈핑핸휠"
+)
 
 
 class FontWeight(StrEnum):
@@ -107,8 +114,14 @@ class TextAlignmentVertical(IntEnum):
   BOTTOM = 2
 
 
-def font_fallback(font: rl.Font) -> rl.Font:
-  """Use a Noto fallback for languages not covered by Inter."""
+def _contains_hangul(text: str) -> bool:
+  return any('\uac00' <= ch <= '\ud7a3' or '\u3130' <= ch <= '\u318f' for ch in text)
+
+
+def font_fallback(font: rl.Font, text: str = "") -> rl.Font:
+  """Use a Noto fallback for languages or Hangul strings not covered by Inter."""
+  if text and _contains_hangul(text):
+    return gui_app.korean_font(text)
   if multilang.requires_font_fallback():
     return gui_app.fallback_font()
   return font
@@ -671,6 +684,8 @@ class GuiApplication:
 
   def fallback_font(self) -> rl.Font:
     language = multilang.language
+    if language == "ko":
+      return self.korean_font()
     if language not in self._fallback_fonts:
       chars = set(map(chr, range(32, 127))) | set(EXTRA_FONT_CHARS)
       chars.update(TRANSLATIONS_DIR.joinpath(f"app_{language}.po").read_text(encoding="utf-8"))
@@ -681,6 +696,31 @@ class GuiApplication:
       rl.set_texture_filter(font.texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
       self._fallback_fonts[language] = font
     return self._fallback_fonts[language]
+
+  def korean_font(self, extra_text: str = "") -> rl.Font:
+    kr_chars: set[str] | None = getattr(self, "_kr_font_chars", None)
+    need_reload = kr_chars is None or "ko" not in self._fallback_fonts
+    if kr_chars is None:
+      kr_chars = set(map(chr, range(32, 127))) | set(EXTRA_FONT_CHARS) | set(KOREAN_UI_CORE_CHARS)
+      kr_po = TRANSLATIONS_DIR.joinpath("app_ko.po")
+      if kr_po.is_file():
+        kr_chars.update(kr_po.read_text(encoding="utf-8"))
+      self._kr_font_chars = kr_chars
+    if extra_text and not set(extra_text).issubset(kr_chars):
+      kr_chars.update(extra_text)
+      need_reload = True
+    if need_reload:
+      if "ko" in self._fallback_fonts:
+        rl.unload_font(self._fallback_fonts["ko"])
+      codepoints = sorted(map(ord, kr_chars))
+      with as_file(FONT_DIR) as fspath:
+        font_file = fspath / NOTO_FONTS["ko"]
+        if not font_file.exists():
+          font_file = fspath / "unifont.otf"
+        font = rl.load_font_ex(font_file.as_posix(), 56, codepoints, len(codepoints))
+      rl.set_texture_filter(font.texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
+      self._fallback_fonts["ko"] = font
+    return self._fallback_fonts["ko"]
 
   @property
   def width(self):
@@ -716,7 +756,7 @@ class GuiApplication:
     orig_draw_text_ex = vars(rl).setdefault("_orig_draw_text_ex", rl.draw_text_ex)
 
     def _draw_text_ex_scaled(font, text, position, font_size, spacing, tint):
-      font = font_fallback(font)
+      font = font_fallback(font, text)
       return orig_draw_text_ex(font, text, position, font_size * FONT_SCALE, spacing, tint)
 
     vars(rl).update(draw_text_ex=_draw_text_ex_scaled)
