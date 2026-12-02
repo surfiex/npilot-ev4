@@ -18,6 +18,7 @@ SAMPLE_RATE = 48000
 SAMPLE_BUFFER = 4096 # (approx 100ms)
 MAX_VOLUME = 1.0
 MIN_VOLUME = 0.1
+DEFAULT_VOLUME = 0.55  # fallback when micd is not running (RecordAudio disabled)
 ALERT_RAMP_TIME = 4 # seconds to ramp critical alerts to max volume
 ALERT_MAX_TIME = 8 # seconds before critical alerts switch to the max sound
 SELFDRIVE_STATE_TIMEOUT = 5 # 5 seconds
@@ -82,10 +83,10 @@ class Soundd:
 
     self.current_alert = AudibleAlert.none
     self.current_sound = AudibleAlert.none
-    self.current_volume = MIN_VOLUME
+    self.current_volume = DEFAULT_VOLUME
     self.current_sound_frame = 0
 
-    self.ramp_start_volume = MIN_VOLUME
+    self.ramp_start_volume = DEFAULT_VOLUME
     self.ramp_start_time = 0.
 
     self.selfdrive_timeout_alert = False
@@ -200,6 +201,8 @@ class Soundd:
           self.spl_filter_weighted.update(sm["soundPressure"].soundPressureWeightedDb)
           if self.current_alert == AudibleAlert.none:
             self.current_volume = self.calculate_volume(float(self.spl_filter_weighted.x))
+        elif self.current_alert == AudibleAlert.none and not sm.alive['soundPressure']:
+          self.current_volume = DEFAULT_VOLUME
 
         self.get_audible_alert(sm)
 

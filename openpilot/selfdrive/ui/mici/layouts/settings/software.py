@@ -108,7 +108,7 @@ class CheckUpdateButton(BigButton):
       self.set_enabled(False)
       return
 
-    updater_state = ui_state.params.get("UpdaterState") or ""
+    updater_state = ui_state.params.get("UpdaterState") or "idle"
     failed_count = ui_state.params.get("UpdateFailedCount") or 0
     failed = int(failed_count) > 0
 
