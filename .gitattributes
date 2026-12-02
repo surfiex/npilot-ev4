@@ -24,3 +24,7 @@ openpilot/selfdrive/assets/sounds/disengage.wav !filter !diff !merge -text
 openpilot/selfdrive/assets/sounds/refuse.wav !filter !diff !merge -text
 openpilot/selfdrive/assets/fonts/NotoSansKR-Custom.ttf !filter !diff !merge -text
 openpilot/selfdrive/assets/icons_mici/npilot/*.png !filter !diff !merge -text
+
+# Keep vendored submodule doc/example assets as regular Git blobs (not hosted on commaai/openpilot-lfs)
+rednose_repo/** !filter !diff !merge -text
+tinygrad_repo/** !filter !diff !merge -text
