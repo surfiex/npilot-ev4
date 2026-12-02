@@ -179,12 +179,12 @@ class CruiseStateManager:
         self.leadDistanceBars -= 1
         if self.leadDistanceBars < 1:
           self.leadDistanceBars = 4
-        self.params.put_nonblocking("SccGapAdjust", str(self.leadDistanceBars))
+        self.params.put("SccGapAdjust", str(self.leadDistanceBars))
       else:
         # In openpilot 0.11.3 Autospeed is always active; long-press cycles LongitudinalPersonality (0, 1, 2)
         cur_p = self.params.get("LongitudinalPersonality")
         next_p = ((int(cur_p) if cur_p is not None else 1) - 1) % 3
-        self.params.put_nonblocking("LongitudinalPersonality", str(next_p))
+        self.params.put("LongitudinalPersonality", int(next_p))
 
     if btn == ButtonType.cancel:
       self.enabled = False

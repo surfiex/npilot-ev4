@@ -29,15 +29,15 @@ WHEEL_ORANGE = rl.Color(255, 115, 0, 255)
 REAR_CAMERA_TYPES = {75, 76, 86, 87, 88, 89}
 
 GEAR_LABELS = {
-  car.CarState.GearShifter.park: "P",
-  car.CarState.GearShifter.reverse: "R",
-  car.CarState.GearShifter.neutral: "N",
-  car.CarState.GearShifter.drive: "D",
-  car.CarState.GearShifter.sport: "S",
-  car.CarState.GearShifter.low: "L",
-  car.CarState.GearShifter.brake: "B",
-  car.CarState.GearShifter.eco: "E",
-  car.CarState.GearShifter.manumatic: "M",
+  int(car.CarState.GearShifter.park): "P",
+  int(car.CarState.GearShifter.reverse): "R",
+  int(car.CarState.GearShifter.neutral): "N",
+  int(car.CarState.GearShifter.drive): "D",
+  int(car.CarState.GearShifter.sport): "S",
+  int(car.CarState.GearShifter.low): "L",
+  int(car.CarState.GearShifter.brake): "B",
+  int(car.CarState.GearShifter.eco): "E",
+  int(car.CarState.GearShifter.manumatic): "M",
 }
 
 
@@ -411,7 +411,7 @@ class HudRenderer(Widget):
     )
 
     if full_width:
-      gear_str = GEAR_LABELS.get(car_state.gearShifter, "D") if has_car else "P"
+      gear_str = GEAR_LABELS.get(int(getattr(car_state.gearShifter, "raw", car_state.gearShifter)), "D") if has_car else "P"
       gx = spd_cx + (50.0 if len(cur_spd_str) >= 3 else 42.0)
       self._draw_rounded_box(
         gx - 11.0, rect.y + 16.0, 22.0, 22.0, 6.0,

@@ -99,7 +99,7 @@ class LongIndicator(Widget):
     dist_col = rl.Color(255, 255, 255, int(round(95 * panel_alpha)))
     if ui_state.started and ui_state.received_since_started('radarState'):
       lead_one = ui_state.sm['radarState'].leadOne
-      if lead_one.status and lead_one.dRel > 0:
+      if lead_one.present and lead_one.dRel > 0:
         lead_dist_str = f"{round(lead_one.dRel)}m"
         dist_col = rl.Color(170, 255, 195, int(round(240 * panel_alpha)))
 

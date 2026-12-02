@@ -267,7 +267,7 @@ def _display_lead(radar_state):
   leads = (getattr(radar_state, name, None) for name in ("leadOne", "leadTwo"))
   return min(
     (lead for lead in leads
-     if lead is not None and getattr(lead, "status", False) and lead.dRel > 0
+     if lead is not None and getattr(lead, "present", getattr(lead, "status", False)) and lead.dRel > 0
      and all(math.isfinite(v) for v in (lead.dRel, lead.yRel, lead.vRel))),
     key=lambda lead: lead.dRel,
     default=None,
