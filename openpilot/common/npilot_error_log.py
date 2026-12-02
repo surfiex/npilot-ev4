@@ -1,0 +1,127 @@
+import datetime
+import json
+import os
+from pathlib import Path
+
+try:
+  from openpilot.common.hardware.hw import Paths
+except Exception:
+  Paths = None
+
+ERROR_LOG_MAX_BYTES = 5 * 1024 * 1024
+DIAG_LOG_MAX_BYTES = 2 * 1024 * 1024
+DEFAULT_KEEP_FILES = 14
+
+
+def get_error_log_dir() -> Path:
+  """Return persistent directory for nPilot error and car diagnostic logs."""
+  override = os.environ.get("NPILOT_ERROR_LOG_DIR")
+  if override:
+    return Path(override)
+
+  media_root = Path("/data/media/0")
+  if media_root.exists():
+    return media_root / "npilot_errors"
+
+  if Paths is not None:
+    try:
+      return Path(Paths.log_root()).parent / "npilot_errors"
+    except Exception:
+      pass
+
+  return Path.home() / ".comma" / "media" / "0" / "npilot_errors"
+
+
+def _prune_old_files(err_dir: Path, pattern: str, keep: int) -> None:
+  if keep <= 0:
+    return
+  files = sorted(
+    (p for p in err_dir.glob(pattern) if p.is_file()),
+    key=lambda p: (p.stat().st_mtime_ns, p.name),
+    reverse=True,
+  )
+  for old in files[keep:]:
+    try:
+      old.unlink()
+    except OSError:
+      pass
+
+
+def _append_bounded(path: Path, text: str, max_bytes: int, pattern: str, keep: int) -> None:
+  path.parent.mkdir(parents=True, exist_ok=True)
+  if path.exists() and path.stat().st_size >= max_bytes:
+    return
+  with open(path, "a", encoding="utf-8", errors="replace") as f:
+    f.write(text)
+    if not text.endswith("\n"):
+      f.write("\n")
+  _prune_old_files(path.parent, pattern, keep)
+
+
+def append_error_record(raw_record: str, max_bytes: int = ERROR_LOG_MAX_BYTES) -> None:
+  """Persist ERROR/CRITICAL swaglog records and tracebacks to daily error logs."""
+  try:
+    now = datetime.datetime.now()
+    ts = now.strftime("%Y-%m-%d %H:%M:%S")
+    date_tag = now.strftime("%Y%m%d")
+
+    formatted = raw_record.strip()
+    try:
+      rec = json.loads(raw_record)
+      if isinstance(rec, dict):
+        ctx = rec.get("ctx") if isinstance(rec.get("ctx"), dict) else {}
+        daemon = ctx.get("daemon") or rec.get("name") or "unknown"
+        level = rec.get("level") or "ERROR"
+        fn = rec.get("filename") or ""
+        lineno = rec.get("lineno") or ""
+        loc = f"{fn}:{lineno}" if fn else ""
+        msg = rec.get("msg")
+        if msg is None:
+          msg = rec.get("msg$s")
+        if msg is None:
+          extra = {k: v for k, v in rec.items() if k not in ("ctx", "created", "level", "levelnum", "name", "filename", "lineno", "funcName", "exc_info")}
+          msg = json.dumps(extra, ensure_ascii=False)
+        elif not isinstance(msg, str):
+          msg = json.dumps(msg, ensure_ascii=False)
+
+        header = f"[{ts}] [{level}] [{daemon}]"
+        if loc:
+          header += f" {loc}"
+        lines = [f"{header} - {msg}"]
+        exc = rec.get("exc_info")
+        if exc:
+          lines.append(str(exc).rstrip())
+        formatted = "\n".join(lines)
+    except Exception:
+      formatted = f"[{ts}] [RAW] {formatted}"
+
+    err_dir = get_error_log_dir()
+    _append_bounded(err_dir / f"error_{date_tag}.log", formatted, max_bytes, "error_*.log", DEFAULT_KEEP_FILES)
+  except Exception:
+    pass
+
+
+def append_diag_line(tag: str, text: str, max_bytes: int = DIAG_LOG_MAX_BYTES) -> None:
+  """Persist car recognition, panda fault, and daemon crash diagnostics."""
+  try:
+    now = datetime.datetime.now()
+    ts = now.strftime("%Y-%m-%d %H:%M:%S")
+    date_tag = now.strftime("%Y%m%d")
+    line = f"[{ts}] [{tag}] {text}"
+    err_dir = get_error_log_dir()
+    _append_bounded(err_dir / f"car_diag_{date_tag}.log", line, max_bytes, "car_diag_*.log", DEFAULT_KEEP_FILES)
+  except Exception:
+    pass
+
+
+def write_snapshot(prefix: str, content: str, keep: int = 10) -> None:
+  """Write a timestamped snapshot file such as a scons build failure log."""
+  try:
+    err_dir = get_error_log_dir()
+    err_dir.mkdir(parents=True, exist_ok=True)
+    ts_tag = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    snap = err_dir / f"{prefix}_{ts_tag}.log"
+    snap.write_text(content, encoding="utf-8", errors="replace")
+    _prune_old_files(err_dir, f"{prefix}_*.log", keep)
+  except Exception:
+    pass

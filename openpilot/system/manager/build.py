@@ -5,6 +5,7 @@ import subprocess
 
 # NOTE: Do NOT import anything here that needs be built (e.g. params)
 from openpilot.common.basedir import BASEDIR
+from openpilot.common.npilot_error_log import write_snapshot
 from openpilot.common.spinner import Spinner
 from openpilot.common.text_window import TextWindow
 from openpilot.common.hardware import HARDWARE, AGNOS
@@ -56,6 +57,7 @@ def build() -> None:
   if scons.returncode != 0:
     # Build failed log errors
     error_s = b"\n".join(compile_output).decode('utf8', 'replace')
+    write_snapshot("build_error", error_s)
 
     # Show TextWindow
     spinner.close()

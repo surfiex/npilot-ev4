@@ -401,23 +401,24 @@ def create_tcs_messages(packer, CAN, CS):
   return [pack_from_rx_template(packer, "TCS", CAN.CAM, CS.tcs_raw, updates)]
 
 
-def create_alt2_adas_button_request(packer, CAN, frame, CC, CS, stopping, keep_stock_scc_main=False):
+def create_alt2_adas_button_request(packer, CAN, frame, CC, CS, stopping, keep_stock_scc_main=False, long_engaged=None):
   source = CS.cruise_buttons_alt2
   lfa_button = 0
   cruise_button = 0
+  cruise_active = bool(CC.enabled) if long_engaged is None else bool(long_engaged)
   driver_pressed = source["LFA_BTN"] != 0 or source["CRUISE_BUTTONS"] != 0
   if not driver_pressed:
     lfa_off = CS.lfahda_cluster is not None and CS.lfahda_cluster["HDA_LFA_SymSta"] == 0
     if lfa_off and 0 < frame % 200 < 12:
       lfa_button = 1
 
-    if (CC.enabled or keep_stock_scc_main) and not longitudinal_interlock_active(CS) and not lfa_button:
+    if (cruise_active or keep_stock_scc_main) and not longitudinal_interlock_active(CS) and not lfa_button:
       scc_pulse = 20 < frame % 200 <= 26 and CS.out.vEgo > 3.0
       if not CS.MainMode_ACC:
         cruise_button = 8 if scc_pulse else 0
-      elif CC.enabled and CS.ACCMode in (0, 4):
+      elif cruise_active and CS.ACCMode in (0, 4):
         cruise_button = 2 if scc_pulse else 0
-      elif CC.enabled and CS.scc_control is not None and CS.scc_control["InfoDisplay"] == 4 and not stopping:
+      elif cruise_active and CS.scc_control is not None and CS.scc_control["InfoDisplay"] == 4 and not stopping:
         cruise_button = 2 if 10 < frame % 30 <= 16 else 0
 
   address, data, bus = packer.make_can_msg(
@@ -473,7 +474,7 @@ def _encode_ccnc_0x161_curvature(steering_angle_deg: float, lat_active: bool, de
   return mag - 2  # raw = 16..30 -> (1 << 4) | (mag - 1)
 
 
-def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_warning, right_lane_warning, stopping):
+def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_warning, right_lane_warning, stopping, long_engaged=None):
   ret = []
   if not (CP.flags & HyundaiFlags.CANFD_CAMERA_SCC):
     return ret
@@ -483,6 +484,7 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
   except ImportError:
     speed_limiter = None
 
+  cruise_enabled = bool(CC.enabled) if long_engaged is None else bool(long_engaged)
   interlock = longitudinal_interlock_active(CS)
   radar_state = getattr(CS, "radar_state", None)
   model_v2 = getattr(CS, "model_v2", None)
@@ -504,7 +506,7 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
   if frame % 2 == 0:
     if CS.cruise_buttons_alt2 is not None:
       ret.append(create_alt2_adas_button_request(
-        packer, CAN, frame, CC, CS, stopping, keep_stock_scc_main=keep_stock_scc_main,
+        packer, CAN, frame, CC, CS, stopping, keep_stock_scc_main=keep_stock_scc_main, long_engaged=cruise_enabled,
       ))
     elif frame >= 10 and CS.canfd_buttons is not None and (CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS):
       btn_updates = {"NORMAL_CRUISE_MAIN_BTN": 0}
@@ -515,7 +517,7 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
       if not driver_pressed:
         if hda_lfa_sym == 0 and 0 < frame % 200 < 12:
           btn_updates["LDA_BTN"] = 1
-        elif CC.enabled and not interlock:
+        elif cruise_enabled and not interlock:
           if not CS.MainMode_ACC and 10 < frame % 200 <= 16 and CS.out.vEgo > 3.0:
             btn_updates["ADAPTIVE_CRUISE_MAIN_BTN"] = 1
           elif CS.ACCMode in (0, 4) and 10 < frame % 200 <= 16 and CS.out.vEgo > 3.0:
@@ -526,9 +528,8 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
 
   if frame % 5 == 0:
     lat_active = bool(CC.latActive)
-    cruise_enabled = bool(CC.enabled)
     main_enabled = bool(CS.out.cruiseState.available)
-    lat_icon = lat_active or (cruise_enabled and CS.out.standstill)
+    lat_icon = lat_active or (bool(CC.enabled) and CS.out.standstill)
     nav_active = bool((speed_limiter is not None and speed_limiter.get_active()) or CS.out.exState.navSpeedLimit > 0)
 
     if CS.ccnc_0x161 is not None:

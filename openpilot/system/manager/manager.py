@@ -19,6 +19,7 @@ from openpilot.system.athena.registration import register, UNREGISTERED_DONGLE_I
 from openpilot.common.swaglog import cloudlog, add_file_handler
 from openpilot.common.version import get_build_metadata
 from openpilot.common.hardware.hw import Paths
+from openpilot.common.npilot_error_log import append_diag_line
 
 
 def manager_init() -> None:
@@ -122,6 +123,9 @@ def manager_thread() -> None:
 
   started_prev = False
   ignition_prev = False
+  last_panda_diag_t = 0.0
+  prev_panda_sig = None
+  prev_dead_procs: set[str] = set()
 
   while True:
     sm.update(1000)
@@ -140,11 +144,54 @@ def manager_thread() -> None:
     # update offroad state for services that don't subscribe to deviceState
     if started != started_prev:
       params.put_bool("IsOffroad", not started, block=True)
+      append_diag_line(
+        "STATE",
+        f"started={started} SelectedCar_v2={params.get('SelectedCar_v2')!r} "
+        f"UseLanelines={params.get_bool('UseLanelines')} CruiseStateControl={params.get_bool('CruiseStateControl')} "
+        f"CanFdHda2={params.get_bool('CanFdHda2')} SccOnBus2={params.get_bool('SccOnBus2')}",
+      )
+
+    if sm.updated['carParams']:
+      cp = sm['carParams']
+      safeties = [(str(sc.safetyModel), sc.safetyParam) for sc in cp.safetyConfigs]
+      append_diag_line(
+        "CAR_PARAMS",
+        f"fp={cp.carFingerprint} brand={cp.brand} sccBus={getattr(cp, 'sccBus', 0)} "
+        f"steerCtrl={cp.steerControlType} opLong={cp.openpilotLongitudinalControl} pcmCruise={cp.pcmCruise} "
+        f"radarUnavail={cp.radarUnavailable} passive={cp.passive} source={cp.fingerprintSource} "
+        f"safety={safeties} fwCount={len(cp.carFw)}",
+      )
+
+    if sm.updated['pandaStates']:
+      sig = [
+        (str(ps.safetyModel), ps.safetyParam, [str(f) for f in ps.faults],
+         ps.safetyTxBlocked, ps.safetyRxInvalid, ps.safetyRxChecksInvalid, ps.heartbeatLost)
+        for ps in sm['pandaStates'] if ps.pandaType != log.PandaState.PandaType.unknown
+      ]
+      has_issue = any(
+        faults or tx_blk or rx_inv or rx_chk_inv or hb_lost
+        for _, _, faults, tx_blk, rx_inv, rx_chk_inv, hb_lost in sig
+      )
+      now_t = time.monotonic()
+      if has_issue and sig != prev_panda_sig and (now_t - last_panda_diag_t >= 5.0):
+        append_diag_line("PANDA_DIAG", str(sig))
+        prev_panda_sig = sig
+        last_panda_diag_t = now_t
+      elif not has_issue:
+        prev_panda_sig = None
 
     started_prev = started
     ignition_prev = ignition
 
     ensure_running(managed_processes.values(), started, params=params, CP=sm['carParams'], not_run=ignore)
+
+    dead_now: set[str] = set()
+    for p in managed_processes.values():
+      if p.proc is not None and not p.shutting_down and not p.proc.is_alive():
+        dead_now.add(p.name)
+        if p.name not in prev_dead_procs:
+          append_diag_line("PROC_DEAD", f"{p.name} exitCode={p.proc.exitcode}")
+    prev_dead_procs = dead_now
 
     running = ' '.join("{}{}\u001b[0m".format("\u001b[32m" if p.proc.is_alive() else "\u001b[31m", p.name)
                        for p in managed_processes.values() if p.proc)
@@ -189,6 +236,7 @@ def main() -> None:
   except Exception:
     traceback.print_exc()
     cloudlog.exception("crash")
+    append_diag_line("MANAGER_CRASH", traceback.format_exc())
   finally:
     manager_cleanup()
 
@@ -214,6 +262,7 @@ if __name__ == "__main__":
   except Exception:
     add_file_handler(cloudlog)
     cloudlog.exception("Manager failed to start")
+    append_diag_line("MANAGER_CRASH", traceback.format_exc())
 
     try:
       managed_processes['ui'].stop()

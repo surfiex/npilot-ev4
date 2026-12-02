@@ -88,6 +88,11 @@ function launch {
 
   # write tmux scrollback to a file
   tmux capture-pane -pq -S-1000 > /tmp/launch_log
+  if [ -d /data/media/0 ]; then
+    mkdir -p /data/media/0/npilot_errors || true
+    cp /tmp/launch_log "/data/media/0/npilot_errors/console_$(date +%Y%m%d_%H%M%S).log" 2>/dev/null || true
+    ls -1t /data/media/0/npilot_errors/console_*.log 2>/dev/null | tail -n +11 | xargs -r rm -f || true
+  fi
 
   # start manager
   cd openpilot/system/manager
@@ -96,6 +101,11 @@ function launch {
   fi
   python3 "$DIR/opendbc/car/hyundai/values.py" > /data/params/d/SupportedCars 2>/dev/null || true
   ./manager.py
+  if [ -d /data/media/0 ]; then
+    mkdir -p /data/media/0/npilot_errors || true
+    tmux capture-pane -pq -S-1000 > "/data/media/0/npilot_errors/console_$(date +%Y%m%d_%H%M%S)_exit.log" 2>/dev/null || true
+    ls -1t /data/media/0/npilot_errors/console_*.log 2>/dev/null | tail -n +11 | xargs -r rm -f || true
+  fi
 
   # if broken, keep on screen error
   while true; do sleep 1; done

@@ -6,6 +6,7 @@ from typing import NoReturn
 import openpilot.cereal.messaging as messaging
 from openpilot.common.logging_extra import SwagLogFileFormatter
 from openpilot.common.hardware.hw import Paths
+from openpilot.common.npilot_error_log import append_error_record
 from openpilot.common.swaglog import SWAGLOG_MAX_SIZE, cloudlog, get_file_handler
 
 
@@ -52,6 +53,7 @@ def main() -> NoReturn:
       log_message_sock.send(msg.to_bytes())
 
       if level >= 40:  # logging.ERROR
+        append_error_record(record)
         msg = messaging.new_message(None, valid=True, errorLogMessage=record)
         error_log_message_sock.send(msg.to_bytes())
   finally:

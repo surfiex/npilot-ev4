@@ -394,6 +394,11 @@ class CarController(CarControllerBase):
     camera_scc = bool(self.CP.flags & HyundaiFlags.CANFD_CAMERA_SCC)
     lka_steering = bool(self.CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG)
     lka_steering_long = lka_steering and self.CP.openpilotLongitudinalControl
+    if self.CP.openpilotLongitudinalControl:
+      long_engaged = bool(CC.enabled and CS.out.cruiseState.enabled) if self.CP.pcmCruise else bool(CC.enabled)
+    else:
+      long_engaged = bool(CC.enabled)
+    long_gas_override = bool(long_engaged and CC.cruiseControl.override)
 
     if camera_scc:
       can_sends.extend(hyundaicanfd.create_steering_messages_camera_scc(
@@ -413,7 +418,7 @@ class CarController(CarControllerBase):
         can_sends.append(msg)
 
     if self.frame % 5 == 0 and (not lka_steering or lka_steering_long or camera_scc):
-      msg = hyundaicanfd.create_lfahda_cluster(self.packer, self.CAN, CC.longActive if camera_scc else CC.enabled,
+      msg = hyundaicanfd.create_lfahda_cluster(self.packer, self.CAN, long_engaged if camera_scc else CC.enabled,
                                                CS=CS, lat_active=CC.latActive)
       if msg is not None:
         can_sends.append(msg)
@@ -426,7 +431,7 @@ class CarController(CarControllerBase):
         _, _, left_lane_warning, right_lane_warning = process_hud_alert(CC.enabled, self.car_fingerprint, hud_control)
         can_sends.extend(hyundaicanfd.create_ccnc_messages(
           self.CP, self.packer, self.CAN, self.frame, CC, CS, hud_control,
-          left_lane_warning, right_lane_warning, stopping,
+          left_lane_warning, right_lane_warning, stopping, long_engaged=long_engaged,
         ))
       elif lka_steering:
         can_sends.extend(hyundaicanfd.create_adrv_messages(self.packer, self.CAN, self.frame, CP=self.CP))
@@ -436,16 +441,16 @@ class CarController(CarControllerBase):
       if self.frame % 2 == 0:
         if camera_scc:
           msg, self.accel_value_last = hyundaicanfd.create_acc_control_scc2(
-            self.packer, self.CAN, CC.enabled, self.accel_value_last, accel, stopping,
-            CC.cruiseControl.override, set_speed_in_units, hud_control, CS,
+            self.packer, self.CAN, long_engaged, self.accel_value_last, accel, stopping,
+            long_gas_override, set_speed_in_units, hud_control, CS,
           )
           if msg is not None:
             can_sends.append(msg)
           can_sends.extend(hyundaicanfd.create_tcs_messages(self.packer, self.CAN, CS))
         else:
           can_sends.append(hyundaicanfd.create_acc_control(
-            self.packer, self.CAN, CC.enabled, self.accel_last, accel, stopping,
-            CC.cruiseControl.override, set_speed_in_units, hud_control,
+            self.packer, self.CAN, long_engaged, self.accel_last, accel, stopping,
+            long_gas_override, set_speed_in_units, hud_control,
           ))
         self.accel_last = accel
     else:
