@@ -126,6 +126,8 @@ class CANParser:
     self.vl_all: dict[int | str, dict[str, list[float]]] = {}
     self.ts_nanos: dict[int | str, dict[str, int]] = {}
     self.addresses: set[int] = set()
+    self.seen_addresses: set[int] = set()
+    self.dat: dict[int, bytes] = {}
     self.message_states: dict[int, MessageState] = {}
 
     for name_or_addr, freq in messages:
@@ -145,7 +147,8 @@ class CANParser:
     self._last_update_nanos: int = 0
     self._last_invalid_log_nanos: int | None = None
 
-  def _add_message(self, name_or_addr: str | int, freq: float | None = None) -> None:
+  def _add_message(self, name_or_addr: str | int, freq: float | None = None,
+                   ignore_counter: bool = False, ignore_checksum: bool = False) -> None:
     if isinstance(name_or_addr, numbers.Number):
       msg = self.dbc.addr_to_msg.get(int(name_or_addr))
     else:
@@ -169,8 +172,8 @@ class CANParser:
       size=msg.size,
       signals=list(msg.sigs.values()),
       ignore_alive=freq is not None and math.isnan(freq),
-      ignore_checksum=self.dbc.checksum_state.ignore_checksum if self.dbc.checksum_state else False,
-      ignore_counter=self.dbc.checksum_state.ignore_counter if self.dbc.checksum_state else False,
+      ignore_checksum=ignore_checksum or (self.dbc.checksum_state.ignore_checksum if self.dbc.checksum_state else False),
+      ignore_counter=ignore_counter or (self.dbc.checksum_state.ignore_counter if self.dbc.checksum_state else False),
     )
     if freq is not None and freq > 0:
       state.frequency = freq
@@ -231,10 +234,13 @@ class CANParser:
         if src != self.bus:
           continue
         bus_empty = False
+        if len(dat) <= 64:
+          self.seen_addresses.add(address)
         state = self.message_states.get(address)
         if state is None or len(dat) > 64:
           continue
         if state.parse(t, dat):
+          self.dat[address] = bytes(dat)
           updated_addrs.add(address)
 
           vl_addr = self.vl[address]

@@ -383,6 +383,8 @@ def publish_thread(server):
     navi = dat.naviData
     navi.active = active
     navi.roadLimitSpeed = road_limit.get("road_limit_speed", 0)
+    if not active and sm['carState'].exState.navSpeedLimit > 0:
+      navi.roadLimitSpeed = int(sm['carState'].exState.navSpeedLimit)
     navi.isHighway = road_limit.get("is_highway", False)
     navi.camType = road_limit.get("cam_type", 0)
     navi.camLimitSpeed = road_limit.get("cam_limit_speed", 0)

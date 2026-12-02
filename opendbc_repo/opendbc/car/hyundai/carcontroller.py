@@ -1,6 +1,6 @@
 import numpy as np
 from opendbc.can import CANPacker
-from opendbc.car import Bus, DT_CTRL, make_tester_present_msg, structs
+from opendbc.car import Bus, DT_CTRL, make_tester_present_msg, rate_limit, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai import hyundaican, hyundaican_community, hyundaicanfd
 from opendbc.car.hyundai.hyundaicanfd import CanBus
@@ -19,6 +19,20 @@ MAX_ANGLE_FRAMES = 89
 MAX_ANGLE_CONSECUTIVE_FRAMES = 2
 
 CANCEL_BUTTON_DELAY_FRAMES = 10
+
+DRIVER_TORQUE_FILTER_TAU = 0.12
+PRE_OVERRIDE_PREDICTION_TIME = 0.15
+PRE_OVERRIDE_START_RATIO = 0.90
+PRE_OVERRIDE_FULL_RATIO = 1.05
+PRE_OVERRIDE_RAW_MIN_RATIO = 0.70
+PRE_OVERRIDE_FILTERED_MIN_RATIO = 0.65
+PRE_OVERRIDE_MIN_RATE_RATIO = 0.50
+PRE_OVERRIDE_CONFIRM_FRAMES = 2
+PRE_OVERRIDE_MAX_TORQUE_DELTA = -10.0
+OVERRIDE_COUNT_MIN_FRAMES = int(0.3 / DT_CTRL)
+LOW_SPEED_ANGLE_RATE_RAMP_SPEED = 15.0 * CV.KPH_TO_MS
+MID_SPEED_ANGLE_RATE_LIMIT_SPEED = 40.0 * CV.KPH_TO_MS
+LARGE_ANGLE_UNWIND_RATE = 1.5
 
 
 def process_hud_alert(enabled, fingerprint, hud_control):
@@ -42,6 +56,61 @@ def process_hud_alert(enabled, fingerprint, hud_control):
   return sys_warning, sys_state, left_lane_warning, right_lane_warning
 
 
+def apply_steer_angle_limits_physics(desired_sw_deg: float,
+                                     last_sw_deg: float,
+                                     v_ego: float,
+                                     steering_sw_deg: float,
+                                     lat_active: bool,
+                                     wheelbase_m: float,
+                                     steer_ratio: float,
+                                     steer_sw_max_deg: float,
+                                     model_v2=None) -> float:
+  max_lat_accel = 8.5   # m/s^2
+  max_lat_jerk = 4.0    # m/s^3
+  y_std_1s = 0.1
+  if model_v2 is not None and hasattr(model_v2, "position") and len(model_v2.position.yStd) > 10:
+    model_y_std_1s = float(model_v2.position.yStd[10])
+    if np.isfinite(model_y_std_1s) and model_y_std_1s >= 0.0:
+      y_std_1s = model_y_std_1s
+  max_sw_rate_deg_per_tick = float(np.interp(y_std_1s, [0.1, 0.2, 0.4], [2.0, 1.5, 0.8]))
+  v = max(float(v_ego), 1.0)
+
+  target_sw = float(np.clip(desired_sw_deg, -steer_sw_max_deg, steer_sw_max_deg))
+  if v_ego < MID_SPEED_ANGLE_RATE_LIMIT_SPEED:
+    low_mid_speed_cap = float(np.interp(
+      v_ego,
+      [0.0, LOW_SPEED_ANGLE_RATE_RAMP_SPEED, MID_SPEED_ANGLE_RATE_LIMIT_SPEED],
+      [0.8, 1.1, 0.8],
+    ))
+    max_sw_rate_deg_per_tick = min(max_sw_rate_deg_per_tick, low_mid_speed_cap)
+
+  target_rw = target_sw / steer_ratio
+  last_rw = float(last_sw_deg) / steer_ratio
+
+  rw_max_rad = np.arctan((max_lat_accel * wheelbase_m) / (v * v))
+  rw_max = float(np.degrees(rw_max_rad))
+
+  sec2 = 1.2
+  max_drw_dt = (max_lat_jerk * wheelbase_m) / (v * v * sec2)
+  max_drw_per_tick_deg = float(np.degrees(max_drw_dt * DT_CTRL))
+
+  if abs(target_sw - last_sw_deg) > 20.0:
+    max_sw_rate_deg_per_tick = min(max_sw_rate_deg_per_tick, 1.0)
+
+  unwinding_large_angle = abs(last_sw_deg) >= MAX_ANGLE and last_sw_deg * (target_sw - last_sw_deg) < 0.0
+  if unwinding_large_angle:
+    max_sw_rate_deg_per_tick = max(max_sw_rate_deg_per_tick, LARGE_ANGLE_UNWIND_RATE)
+
+  max_drw_per_tick_deg = min(max_drw_per_tick_deg, max_sw_rate_deg_per_tick / steer_ratio)
+  cmd_rw = float(rate_limit(target_rw, last_rw, -max_drw_per_tick_deg, max_drw_per_tick_deg))
+  cmd_rw = float(np.clip(cmd_rw, -rw_max, rw_max))
+
+  if not lat_active:
+    cmd_rw = float(steering_sw_deg) / steer_ratio
+
+  return float(np.clip(cmd_rw * steer_ratio, -steer_sw_max_deg, steer_sw_max_deg))
+
+
 class CarController(CarControllerBase):
   def __init__(self, dbc_names, CP):
     super().__init__(dbc_names, CP)
@@ -50,17 +119,149 @@ class CarController(CarControllerBase):
     self.packer = CANPacker(dbc_names[Bus.pt])
     self.angle_limit_counter = 0
 
-    self.accel_last = 0
+    self.accel_last = 0.0
+    self.accel_value_last = 0.0
     self.apply_torque_last = 0
+    self.apply_angle_last = 0.0
     self.car_fingerprint = CP.carFingerprint
     self.last_button_frame = 0
     self.cancel_counter = 0
+
+    # Angle-control authority ramp & driver override handover state
+    self.steering_template_ready = False
+    self.lkas_max_torque = 0.0
+    self.angle_max_torque = float(self.params.ANGLE_MAX_TORQUE)
+    self.steering_pressed_prev = False
+    self.recovering_from_override = False
+    self.full_recovery_frames = 0
+    self.repeated_override_count = 0
+    self.steering_pressed_frames = 0
+    self.override_latched = False
+    self.override_release_frames = 0
+    self.driver_torque_filtered = 0.0
+    self.driver_torque_filtered_prev = 0.0
+    self.pre_override_frames = 0
 
     self.param = Params()
     self.ldws_opt = self.param.get_bool('IsLdwsCar')
     self.stock_accel_weight = 0.0
 
+  def _update_angle_authority(self, CC, CS) -> int:
+    steering_pressed_rising = CS.out.steeringPressed and not self.steering_pressed_prev
+    if steering_pressed_rising:
+      self.recovering_from_override = True
+    self.steering_pressed_frames = self.steering_pressed_frames + 1 if (CS.out.steeringPressed and CC.latActive) else 0
+    if self.steering_pressed_frames == OVERRIDE_COUNT_MIN_FRAMES:
+      if 0 < self.full_recovery_frames < int(5.0 / DT_CTRL):
+        self.repeated_override_count = min(self.repeated_override_count + 1, 3)
+      self.full_recovery_frames = 0
+
+    torque_threshold = max(float(self.params.STEER_THRESHOLD), 1.0)
+    driver_torque = float(CS.out.steeringTorque)
+    driver_torque_abs = abs(driver_torque)
+    if not CC.latActive:
+      self.driver_torque_filtered = driver_torque
+      self.driver_torque_filtered_prev = driver_torque
+      self.pre_override_frames = 0
+    else:
+      alpha = DT_CTRL / (DRIVER_TORQUE_FILTER_TAU + DT_CTRL)
+      self.driver_torque_filtered_prev = self.driver_torque_filtered
+      self.driver_torque_filtered += alpha * (driver_torque - self.driver_torque_filtered)
+
+    filtered_abs = abs(self.driver_torque_filtered)
+    prev_abs = abs(self.driver_torque_filtered_prev)
+    torque_rate = max(0.0, (filtered_abs - prev_abs) / DT_CTRL)
+    torque_ratio = filtered_abs / torque_threshold
+    raw_ratio = driver_torque_abs / torque_threshold
+    predicted_ratio = (filtered_abs + torque_rate * PRE_OVERRIDE_PREDICTION_TIME) / torque_threshold
+
+    pre_override_candidate = (
+      CC.latActive and
+      not CS.out.steeringPressed and
+      raw_ratio > PRE_OVERRIDE_RAW_MIN_RATIO and
+      torque_ratio > PRE_OVERRIDE_FILTERED_MIN_RATIO and
+      predicted_ratio > PRE_OVERRIDE_START_RATIO and
+      torque_rate > torque_threshold * PRE_OVERRIDE_MIN_RATE_RATIO
+    )
+    self.pre_override_frames = self.pre_override_frames + 1 if pre_override_candidate else 0
+    pre_override_yield = 0.0
+    if self.pre_override_frames >= PRE_OVERRIDE_CONFIRM_FRAMES:
+      pre_override_yield = float(np.interp(
+        predicted_ratio,
+        [PRE_OVERRIDE_START_RATIO, PRE_OVERRIDE_FULL_RATIO],
+        [0.0, 1.0],
+      ))
+
+    recovery_allowed = False
+    torque_delta = 0.0
+    if CS.out.steeringPressed:
+      self.override_latched = True
+      self.override_release_frames = 0
+      torque_delta = -20.0
+    elif pre_override_yield > 0.0:
+      torque_delta = PRE_OVERRIDE_MAX_TORQUE_DELTA * pre_override_yield
+    elif self.lkas_max_torque >= self.angle_max_torque:
+      torque_delta = 0.0
+    elif self.override_latched:
+      self.override_release_frames = self.override_release_frames + 1 if torque_ratio < 0.6 else 0
+      if self.override_release_frames >= int(0.2 / DT_CTRL):
+        self.override_latched = False
+        self.override_release_frames = 0
+        recovery_allowed = True
+    else:
+      recovery_allowed = True
+
+    if recovery_allowed:
+      y_std_1s = 0.2
+      model_v2 = getattr(CS, "model_v2", None)
+      if model_v2 is not None and hasattr(model_v2, "position") and len(model_v2.position.yStd) > 10:
+        val = float(model_v2.position.yStd[10])
+        if np.isfinite(val) and val >= 0.0:
+          y_std_1s = val
+      recovery_time = float(np.interp(y_std_1s, [0.1, 0.2, 0.3, 0.4], [0.5, 0.8, 1.5, 3.0]))
+      recovery_time = max(recovery_time, float(np.interp(self.repeated_override_count, [0, 1, 2, 3], [0.1, 1.0, 2.0, 3.0])))
+      base_rate_up = (self.angle_max_torque - self.params.ANGLE_MIN_TORQUE) * DT_CTRL / recovery_time
+      torque_delta = base_rate_up * float(np.interp(torque_ratio, [0.6, 0.8], [1.0, 0.0]))
+
+    self.lkas_max_torque = float(np.clip(self.lkas_max_torque + torque_delta, self.params.ANGLE_MIN_TORQUE, self.angle_max_torque))
+
+    if not CS.out.steeringPressed and self.recovering_from_override and self.lkas_max_torque >= self.angle_max_torque:
+      self.recovering_from_override = False
+      self.full_recovery_frames = 1
+    elif not CS.out.steeringPressed and self.full_recovery_frames > 0:
+      self.full_recovery_frames += 1
+      if self.full_recovery_frames >= int(5.0 / DT_CTRL):
+        self.full_recovery_frames = 0
+        self.repeated_override_count = 0
+
+    if not CC.latActive:
+      self.lkas_max_torque = 0.0
+      self.recovering_from_override = False
+      self.full_recovery_frames = 0
+      self.repeated_override_count = 0
+      self.override_latched = False
+      self.override_release_frames = 0
+      self.driver_torque_filtered = 0.0
+      self.driver_torque_filtered_prev = 0.0
+      self.pre_override_frames = 0
+
+    self.steering_pressed_prev = bool(CS.out.steeringPressed) if CC.latActive else False
+    return int(round(self.lkas_max_torque)) if CC.latActive else 0
+
   def update(self, CC, CS, now_nanos):
+    if hasattr(CC, "as_reader"):
+      CC = CC.as_reader()
+    angle_control = bool(self.CP.flags & HyundaiFlags.ANGLE_CONTROL)
+    camera_scc_canfd = bool((self.CP.flags & HyundaiFlags.CANFD) and (self.CP.flags & HyundaiFlags.CANFD_CAMERA_SCC))
+
+    if not self.steering_template_ready and camera_scc_canfd:
+      template = CS.lfa_alt_raw if angle_control else CS.lfa_raw
+      self.steering_template_ready = template is not None
+      if not self.steering_template_ready and CC.latActive:
+        CC = CC.as_builder()
+        CC.latActive = False
+        CC = CC.as_reader()
+
     actuators = CC.actuators
     hud_control = CC.hudControl
 
@@ -71,10 +272,28 @@ class CarController(CarControllerBase):
                                                                        self.angle_limit_counter, MAX_ANGLE_FRAMES,
                                                                        MAX_ANGLE_CONSECUTIVE_FRAMES)
 
+    apply_angle = apply_steer_angle_limits_physics(
+      actuators.steeringAngleDeg,
+      self.apply_angle_last,
+      CS.out.vEgoRaw,
+      CS.out.steeringAngleDeg,
+      CC.latActive,
+      self.CP.wheelbase,
+      self.CP.steerRatio,
+      self.params.ANGLE_LIMITS.STEER_ANGLE_MAX,
+      getattr(CS, "model_v2", None),
+    )
+
+    if angle_control:
+      apply_steer_req = bool(CC.latActive)
+
+    steering_authority = self._update_angle_authority(CC, CS) if angle_control else 0
+
     if not CC.latActive:
       apply_torque = 0
 
     self.apply_torque_last = apply_torque
+    self.apply_angle_last = apply_angle
 
     accel = float(np.clip(actuators.accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX))
     stopping = actuators.longControlState == LongCtrlState.stopping
@@ -94,8 +313,8 @@ class CarController(CarControllerBase):
     self.cancel_counter = self.cancel_counter + 1 if CC.cruiseControl.cancel else 0
 
     if self.CP.flags & HyundaiFlags.CANFD:
-      can_sends.extend(self.create_canfd_msgs(apply_steer_req, apply_torque, set_speed_in_units, accel,
-                                              stopping, hud_control, CS, CC))
+      can_sends.extend(self.create_canfd_msgs(apply_steer_req, apply_torque, apply_angle, steering_authority,
+                                              angle_control, set_speed_in_units, accel, stopping, hud_control, CS, CC))
     else:
       torque_fault = CC.latActive and not apply_steer_req
       can_sends.extend(self.create_can_msgs(apply_steer_req, apply_torque, torque_fault, set_speed_in_units, accel,
@@ -103,7 +322,8 @@ class CarController(CarControllerBase):
 
     new_actuators = actuators.as_builder()
     new_actuators.torque = apply_torque / self.params.STEER_MAX
-    new_actuators.torqueOutputCan = apply_torque
+    new_actuators.torqueOutputCan = float(steering_authority if angle_control else apply_torque)
+    new_actuators.steeringAngleDeg = float(apply_angle)
     new_actuators.accel = accel
 
     self.frame += 1
@@ -167,38 +387,74 @@ class CarController(CarControllerBase):
 
     return can_sends
 
-  def create_canfd_msgs(self, apply_steer_req, apply_torque, set_speed_in_units, accel, stopping, hud_control, CS, CC):
+  def create_canfd_msgs(self, apply_steer_req, apply_torque, apply_angle, steering_authority, angle_control,
+                        set_speed_in_units, accel, stopping, hud_control, CS, CC):
     can_sends = []
 
-    lka_steering = self.CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG
+    camera_scc = bool(self.CP.flags & HyundaiFlags.CANFD_CAMERA_SCC)
+    lka_steering = bool(self.CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG)
     lka_steering_long = lka_steering and self.CP.openpilotLongitudinalControl
 
-    can_sends.extend(hyundaicanfd.create_steering_messages(self.packer, self.CP, self.CAN, CC.enabled, apply_steer_req, apply_torque))
+    if camera_scc:
+      can_sends.extend(hyundaicanfd.create_steering_messages_camera_scc(
+        self.frame, self.packer, self.CP, self.CAN, CC, apply_steer_req, apply_torque,
+        CS, apply_angle, steering_authority, angle_control,
+      ))
+    else:
+      can_sends.extend(hyundaicanfd.create_steering_messages(
+        self.packer, self.CP, self.CAN, CC.enabled, apply_steer_req, apply_torque,
+        apply_angle, steering_authority, angle_control,
+      ))
 
-    if self.frame % 5 == 0 and lka_steering:
-      can_sends.append(hyundaicanfd.create_suppress_lfa(self.packer, self.CAN, CS.lfa_block_msg,
-                                                        self.CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG_ALT))
+    if self.frame % 5 == 0 and lka_steering and not camera_scc:
+      msg = hyundaicanfd.create_suppress_lfa(self.packer, self.CAN, CS.lfa_block_msg,
+                                             self.CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG_ALT)
+      if msg is not None:
+        can_sends.append(msg)
 
-    if self.frame % 5 == 0 and (not lka_steering or lka_steering_long):
-      can_sends.append(hyundaicanfd.create_lfahda_cluster(self.packer, self.CAN, CC.enabled))
+    if self.frame % 5 == 0 and (not lka_steering or lka_steering_long or camera_scc):
+      msg = hyundaicanfd.create_lfahda_cluster(self.packer, self.CAN, CC.longActive if camera_scc else CC.enabled,
+                                               CS=CS, lat_active=CC.latActive)
+      if msg is not None:
+        can_sends.append(msg)
 
-    if lka_steering and self.CP.flags & HyundaiFlags.CANFD_ENABLE_BLINKERS:
+    if lka_steering and (self.CP.flags & HyundaiFlags.CANFD_ENABLE_BLINKERS) and not camera_scc:
       can_sends.extend(hyundaicanfd.create_spas_messages(self.packer, self.CAN, CC.leftBlinker, CC.rightBlinker))
 
     if self.CP.openpilotLongitudinalControl:
-      if lka_steering:
-        can_sends.extend(hyundaicanfd.create_adrv_messages(self.packer, self.CAN, self.frame))
+      if camera_scc:
+        _, _, left_lane_warning, right_lane_warning = process_hud_alert(CC.enabled, self.car_fingerprint, hud_control)
+        can_sends.extend(hyundaicanfd.create_ccnc_messages(
+          self.CP, self.packer, self.CAN, self.frame, CC, CS, hud_control,
+          left_lane_warning, right_lane_warning, stopping,
+        ))
+      elif lka_steering:
+        can_sends.extend(hyundaicanfd.create_adrv_messages(self.packer, self.CAN, self.frame, CP=self.CP))
       else:
-        can_sends.extend(hyundaicanfd.create_fca_warning_light(self.packer, self.CAN, self.frame))
+        can_sends.extend(hyundaicanfd.create_fca_warning_light(self.packer, self.CAN, self.frame, CP=self.CP))
+
       if self.frame % 2 == 0:
-        can_sends.append(hyundaicanfd.create_acc_control(self.packer, self.CAN, CC.enabled, self.accel_last, accel, stopping, CC.cruiseControl.override,
-                                                         set_speed_in_units, hud_control))
+        if camera_scc:
+          msg, self.accel_value_last = hyundaicanfd.create_acc_control_scc2(
+            self.packer, self.CAN, CC.enabled, self.accel_value_last, accel, stopping,
+            CC.cruiseControl.override, set_speed_in_units, hud_control, CS,
+          )
+          if msg is not None:
+            can_sends.append(msg)
+          can_sends.extend(hyundaicanfd.create_tcs_messages(self.packer, self.CAN, CS))
+        else:
+          can_sends.append(hyundaicanfd.create_acc_control(
+            self.packer, self.CAN, CC.enabled, self.accel_last, accel, stopping,
+            CC.cruiseControl.override, set_speed_in_units, hud_control,
+          ))
         self.accel_last = accel
     else:
       if (self.frame - self.last_button_frame) * DT_CTRL > 0.25:
         if CC.cruiseControl.cancel:
           if self.CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS:
-            can_sends.append(hyundaicanfd.create_acc_cancel(self.packer, self.CP, self.CAN, CS.cruise_info))
+            msg = hyundaicanfd.create_acc_cancel(self.packer, self.CP, self.CAN, CS.cruise_info, raw_dat=CS.cruise_info_raw)
+            if msg is not None:
+              can_sends.append(msg)
             self.last_button_frame = self.frame
           elif self.cancel_counter > CANCEL_BUTTON_DELAY_FRAMES:
             for _ in range(20):

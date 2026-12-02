@@ -326,7 +326,14 @@ static void generic_rx_checks(void) {
     safety.brake_pressed_prev = false;
     safety.regen_braking_prev = false;
     safety.steering_disengage_prev = false;
-    if (!safety.safety_rx_checks_invalid) {
+    bool all_rx_valid = !safety.safety_rx_checks_invalid;
+    for (int i = 0; i < safety_setup.current_safety_config.rx_checks_len; i++) {
+      if (safety.rx_status[i].msg_seen && !is_msg_valid(i)) {
+        all_rx_valid = false;
+        break;
+      }
+    }
+    if (all_rx_valid) {
       enter_controls();
     }
     return;

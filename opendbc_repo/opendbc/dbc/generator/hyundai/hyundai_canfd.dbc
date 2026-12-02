@@ -39,9 +39,11 @@ BO_ 96 ESP_STATUS: 32 XXX
  SG_ CHECKSUM : 0|16@1+ (1,0) [0|65535] "" XXX
  SG_ COUNTER : 16|8@1+ (1,0) [0|255] "" XXX
  SG_ TRACTION_AND_STABILITY_CONTROL : 42|3@1+ (1,0) [0|63] "" XXX
- SG_ BRAKE_PRESSURE : 128|10@1+ (1,0) [0|65535] "" XXX
+ SG_ BRAKE_PRESSURE : 128|11@1+ (1,0) [0|2047] "" XXX
  SG_ BRAKE_PRESSED : 148|1@1+ (1,0) [0|3] "" XXX
- SG_ AUTO_HOLD : 192|1@0+ (1,0) [0|1] "" XXX
+ SG_ AVH_Sta : 192|2@1+ (1,0) [0|3] "" XXX
+ SG_ AVH_I_LAMP : 218|2@1+ (1,0) [0|3] "" XXX
+ SG_ AVH_LAMP : 220|3@1+ (1,0) [0|7] "" XXX
 
 BO_ 928 TPMS: 16 XXX
  SG_ PRESSURE_FL : 39|8@0+ (1,0) [0|255] "" XXX
@@ -139,6 +141,10 @@ BO_ 261 ACCELERATOR_ALT: 32 XXX
  SG_ CHECKSUM : 0|16@1+ (1,0) [0|65535] "" XXX
  SG_ COUNTER : 16|8@1+ (1,0) [0|255] "" XXX
  SG_ ACCELERATOR_PEDAL : 103|10@1+ (0.25,0) [0|1022] "" XXX
+
+BO_ 267 CRUISE_BUTTONS_ALT2: 16 XXX
+ SG_ CRUISE_BUTTONS : 83|4@0+ (1,0) [0|15] "" XXX
+ SG_ LFA_BTN : 87|1@0+ (1,0) [0|1] "" XXX
 
 BO_ 272 LKAS_ALT: 32 XXX
  SG_ CHECKSUM : 0|16@1+ (1,0) [0|65535] "" XXX
@@ -369,12 +375,15 @@ BO_ 373 TCS: 24 XXX
  SG_ EQUIP_MAYBE : 64|1@0+ (1,0) [0|1] "" XXX
  SG_ ACCEnable : 67|2@0+ (1,0) [0|3] "" XXX
  SG_ ACC_REQ : 68|1@0+ (1,0) [0|1] "" XXX
- SG_ NEW_SIGNAL_5 : 72|1@0+ (1,0) [0|1] "" XXX
- SG_ NEW_SIGNAL_2 : 74|1@0+ (1,0) [0|1] "" XXX
- SG_ NEW_SIGNAL_3 : 76|1@0+ (1,0) [0|1] "" XXX
+ SG_ ESC_StdStillVal : 72|2@1+ (1,0) [0|3] "" XXX
+ SG_ BrakeLight : 74|2@1+ (1,0) [0|3] "" XXX
+ SG_ ESC_DclEnblReq : 76|2@1+ (1,0) [0|3] "" XXX
  SG_ NEW_SIGNAL_1 : 80|1@0+ (1,0) [0|1] "" XXX
  SG_ DriverBraking : 81|1@0+ (1,0) [0|1] "" XXX
+ SG_ NEW_SIGNAL_20 : 82|1@0+ (1,0) [0|1] "" XXX
+ SG_ NEW_SIGNAL_11 : 83|1@0+ (1,0) [0|1] "" XXX
  SG_ DriverBrakingLowSens : 84|1@1+ (1,0) [0|1] "" XXX
+ SG_ ESC_PrkBrkActvSta : 86|2@1+ (1,0) [0|3] "" XXX
  SG_ AEB_EQUIP_MAYBE : 96|1@0+ (1,0) [0|1] "" XXX
  SG_ NEW_SIGNAL_6 : 128|4@1+ (1,0) [0|15] "" XXX
  SG_ NEW_SIGNAL_7 : 135|2@0+ (1,0) [0|3] "" XXX
@@ -384,36 +393,31 @@ BO_ 416 SCC_CONTROL: 32 ADRV
  SG_ CHECKSUM : 0|16@1+ (1,0) [0|65535] "" XXX
  SG_ COUNTER : 16|8@1+ (1,0) [0|255] "" XXX
  SG_ ACC_ObjDist : 24|11@1+ (0.1,0) [0|204.7] "m" XXX
- SG_ ACC_ObjRelSpd : 35|9@1+ (0.1,-16.4) [-16.4|34.7] "m/s" XXX
- SG_ SET_ME_3 : 45|2@0+ (1,0) [0|3] "" XXX
- SG_ ObjValid : 46|1@0+ (1,0) [0|3] "" XXX
- SG_ SET_ME_TMP_64 : 55|8@0+ (1,0) [0|63] "" XXX
+ SG_ ACC_ObjRelSpd : 35|12@1+ (0.1,-170) [-170|239.5] "m/s" XXX
+ SG_ ACC_ObjLatPos : 47|9@1- (0.1,-20) [-45.6|25.5] "m" XXX
  SG_ ZEROS_7 : 63|8@0+ (1,0) [0|255] "" XXX
- SG_ NEW_SIGNAL_1 : 64|2@1+ (1,0) [0|3] "" XXX
+ SG_ SysFailState : 64|2@1+ (1,0) [0|3] "" XXX
  SG_ MainMode_ACC : 66|1@1+ (1,0) [0|1] "" XXX
  SG_ ACCMode : 68|3@1+ (1,0) [0|7] "" XXX
- SG_ ZEROS_9 : 71|5@1+ (1,0) [0|15] "" XXX
- SG_ CRUISE_STANDSTILL : 76|1@1+ (1,0) [0|1] "" XXX
- SG_ ZEROS_5 : 77|11@1+ (1,0) [0|2047] "" XXX
- SG_ DISTANCE_SETTING : 88|3@1+ (1,0) [0|3] "" XXX
- SG_ ZEROS_8 : 95|5@0+ (1,0) [0|31] "" XXX
+ SG_ TakeOverReq : 73|2@0+ (1,0) [0|3] "" XXX
+ SG_ InfoDisplay : 74|3@1+ (1,0) [0|7] "" XXX
+ SG_ DriverAlert : 77|2@1+ (1,0) [0|3] "" XXX
+ SG_ ObjDistLevel : 80|8@1+ (1,0) [0|255] "" XXX
+ SG_ DISTANCE_SETTING : 88|4@1+ (1,0) [0|15] "" XXX
  SG_ VSetDis : 103|8@0+ (1,0) [0|255] "km/h or mph" XXX
- SG_ NEW_SIGNAL_6 : 104|1@0+ (1,0) [0|1] "" XXX
- SG_ SET_ME_2 : 105|3@1+ (1,0) [0|7] "" XXX
- SG_ SCC_ObjSta : 108|3@1+ (1,0) [0|7] ""  CLU,CGW
- SG_ ZEROS_10 : 111|2@0+ (1,0) [0|3] "" XXX
- SG_ ZEROS_6 : 119|16@0+ (1,0) [0|65535] "" XXX
+ SG_ NSCCOper : 104|2@1+ (1,0) [0|3] "" XXX
+ SG_ NSCCOnOff : 106|2@1+ (1,0) [0|3] "" XXX
+ SG_ SCC_ObjSta : 108|3@1+ (1,0) [0|7] "" CLU,CGW
+ SG_ DriveMode : 112|3@1+ (1,0) [0|7] "" XXX
  SG_ aReqValue : 128|11@1+ (0.01,-10.23) [-10.23|10.24] "m/s^2" XXX
  SG_ aReqRaw : 140|11@1+ (0.01,-10.23) [-10.23|10.24] "m/s^2" XXX
- SG_ JerkUpperLimit : 158|7@0+ (0.1,0) [0|0] "" XXX
+ SG_ JerkUpperLimit : 158|7@0+ (0.1,0) [0|12.7] "m/s^3" XXX
  SG_ JerkLowerLimit : 166|7@0+ (0.1,0) [0|12.7] "m/s^3" XXX
- SG_ NEW_SIGNAL_2 : 168|2@1+ (1,0) [0|3] "" XXX
- SG_ NEW_SIGNAL_8 : 170|4@1+ (1,0) [0|15] "" XXX
- SG_ OBJ_STATUS : 176|3@1+ (1,0) [0|7] "" XXX
- SG_ ZEROS_4 : 183|4@0+ (1,0) [0|63] "" XXX
- SG_ StopReq : 184|1@0+ (1,0) [0|1] "" XXX
- SG_ ZEROS_3 : 191|7@0+ (1,0) [0|127] "" XXX
- SG_ NEW_SIGNAL_15 : 192|11@1+ (0.1,0) [0|204.7] "m" XXX
+ SG_ AccelLimitBandUpper : 173|6@0+ (0.02,0) [0|1.26] "" XXX
+ SG_ AccelLimitBandLower : 181|6@0+ (0.02,0) [0|1.26] "" XXX
+ SG_ StopReq : 185|2@0+ (1,0) [0|3] "" XXX
+ SG_ CRUSE_INFO_SET_2 : 189|2@0+ (1,0) [0|3] "" XXX
+ SG_ TARGET_DISTANCE : 192|11@1+ (0.1,0) [0|204.7] "m" XXX
  SG_ ZEROS_2 : 207|5@0+ (1,0) [0|63] "" XXX
  SG_ ZEROS : 215|48@0+ (1,0) [0|281474976710655] "" XXX
 
@@ -435,7 +439,7 @@ BO_ 426 CRUISE_BUTTONS_ALT: 16 XXX
  SG_ NEW_SIGNAL_6 : 47|1@1+ (1,0) [0|1] "" XXX
  SG_ BYTE6 : 48|8@1+ (1,0) [0|255] "" XXX
  SG_ BYTE7 : 56|8@1+ (1,0) [0|255] "" XXX
- SG_ BYTE8 : 64|8@1+ (1,0) [0|255] "" XXX
+ SG_ CLU_SPEED : 64|8@1+ (1,0) [0|255] "" XXX
  SG_ BYTE9 : 72|8@1+ (1,0) [0|255] "" XXX
  SG_ BYTE10 : 80|8@1+ (1,0) [0|255] "" XXX
  SG_ BYTE11 : 88|8@1+ (1,0) [0|255] "" XXX
@@ -509,13 +513,17 @@ BO_ 474 ADRV_0x1da: 32 ADRV
 BO_ 480 LFAHDA_CLUSTER: 16 ADRV
  SG_ CHECKSUM : 0|16@1+ (1,0) [0|65535] "" XXX
  SG_ COUNTER : 16|8@1+ (1,0) [0|255] "" XXX
- SG_ NEW_SIGNAL_4 : 24|1@0+ (1,0) [0|1] "" XXX
- SG_ NEW_SIGNAL_5 : 25|1@0+ (1,0) [0|1] "" XXX
- SG_ NEW_SIGNAL_2 : 30|1@0+ (1,0) [0|1] "" XXX
- SG_ HDA_ICON : 31|1@1+ (1,0) [0|1] "" XXX
- SG_ NEW_SIGNAL_1 : 32|3@1+ (1,0) [0|7] "" XXX
- SG_ LFA_ICON : 47|2@1+ (1,0) [0|3] "" XXX
- SG_ NEW_SIGNAL_3 : 49|1@0+ (1,0) [0|1] "" XXX
+ SG_ HDA_OptUsmSta : 24|3@1+ (1,0) [0|7] "" CGW
+ SG_ LFA_OptUsmSta : 27|3@1+ (1,0) [0|7] "" CGW
+ SG_ HDA_CntrlModSta : 30|2@1+ (1,0) [0|3] "" CGW
+ SG_ HDA_InfoPUDis : 32|3@1+ (1,0) [0|7] "" CGW
+ SG_ HDA_AutoSetSpdSta : 35|2@1+ (1,0) [0|3] "" CGW
+ SG_ HDA_AutoSetSpdUpdtSta : 37|2@1+ (1,0) [0|3] "" CGW
+ SG_ HDA_AutoSetSpdVal : 39|8@1+ (1,0) [0|255] "km/h" CGW
+ SG_ HDA_LFA_SymSta : 47|2@1+ (1,0) [0|3] "" CGW
+ SG_ HDA_LFA_WrnSnd : 49|2@1+ (1,0) [0|3] "" Dummy
+ SG_ HDA_InfoPUDis1 : 51|3@1+ (1,0) [0|7] "" CLU,CGW
+ SG_ HDA_TDMRMDclReq : 54|2@1+ (1,0) [0|3] "" Dummy
 
 BO_ 485 BLINDSPOTS_FRONT_CORNER_1: 16 XXX
  SG_ CHECKSUM : 0|16@1+ (1,0) [0|65535] "" XXX
@@ -533,28 +541,34 @@ BO_ 485 BLINDSPOTS_FRONT_CORNER_1: 16 XXX
 BO_ 490 ADRV_0x1ea: 32 ADRV
  SG_ CHECKSUM : 0|16@1+ (1,0) [0|65535] "" XXX
  SG_ COUNTER : 16|8@1+ (1,0) [0|255] "" XXX
- SG_ SET_ME_1C : 31|8@0+ (1,0) [0|255] "" XXX
- SG_ NEW_SIGNAL_1 : 32|2@1+ (1,0) [0|3] "" XXX
- SG_ NEW_SIGNAL_2 : 47|2@0+ (1,0) [0|3] "" XXX
- SG_ NEW_SIGNAL_3 : 55|8@0+ (1,0) [0|255] "" XXX
- SG_ NEW_SIGNAL_4 : 64|6@1+ (1,0) [0|31] "" XXX
- SG_ NEW_SIGNAL_5 : 72|2@1+ (1,0) [0|3] "" XXX
- SG_ NEW_SIGNAL_6 : 75|5@1+ (1,0) [0|31] "" XXX
- SG_ NEW_SIGNAL_7 : 80|5@1+ (1,0) [0|31] "" XXX
- SG_ NEW_SIGNAL_8 : 88|7@1+ (1,0) [0|127] "" XXX
- SG_ NEW_SIGNAL_9 : 96|1@0+ (1,0) [0|1] "" XXX
+ SG_ NEW_SIGNAL_4 : 25|2@0+ (1,0) [0|3] "" XXX
+ SG_ NEW_SIGNAL_3 : 26|1@0+ (1,0) [0|1] "" XXX
+ SG_ NEW_SIGNAL_2 : 27|1@0+ (1,0) [0|1] "" XXX
+ SG_ NEW_SIGNAL_1 : 28|1@0+ (1,0) [0|1] "" XXX
+ SG_ LEFT_BLINK_HOLD : 29|1@0+ (1,0) [0|1] "" XXX
+ SG_ RIGHT_BLINK_HOLD : 30|1@0+ (1,0) [0|1] "" XXX
+ SG_ NEW_SIGNAL_5 : 31|1@0+ (1,0) [0|1] "" XXX
+ SG_ HDA_MODE2 : 32|3@1+ (1,0) [0|7] "" XXX
+ SG_ LANE_LEFT : 36|2@0+ (1,0) [0|3] "" XXX
+ SG_ NEW_SIGNAL_6 : 39|3@0+ (1,0) [0|7] "" XXX
+ SG_ LANE_RIGHT : 41|2@0+ (1,0) [0|3] "" XXX
+ SG_ LANE_CHANGING : 45|3@0+ (1,0) [0|7] "" XXX
+ SG_ LF_DETECT_DISTANCE : 46|11@1+ (0.1,0) [0|204.7] "m" XXX
+ SG_ LF_DETECT_LATERAL : 70|7@0+ (0.1,0) [0|12.7] "m" XXX
+ SG_ LF_DETECT : 74|3@0+ (1,0) [0|7] "" XXX
+ SG_ RF_DETECT_DISTANCE : 75|11@1+ (0.1,0) [0|204.7] "m" XXX
+ SG_ RF_DETECT_LATERAL : 94|7@0+ (0.1,0) [0|12.7] "m" XXX
+ SG_ RF_DETECT : 98|3@0+ (1,0) [0|7] "" XXX
  SG_ SET_ME_FF : 120|8@1+ (1,0) [0|255] "" XXX
- SG_ NEW_SIGNAL_10 : 143|5@0+ (1,0) [0|31] "" XXX
- SG_ NEW_SIGNAL_11 : 144|3@1+ (1,0) [0|7] "" XXX
- SG_ NEW_SIGNAL_12 : 152|6@1+ (1,0) [0|63] "" XXX
- SG_ NEW_SIGNAL_13 : 160|1@0+ (1,0) [0|1] "" XXX
- SG_ NEW_SIGNAL_14 : 163|5@1+ (1,0) [0|31] "" XXX
- SG_ NEW_SIGNAL_16 : 168|3@1+ (1,0) [0|7] "" XXX
- SG_ NEW_SIGNAL_15 : 175|4@0+ (1,0) [0|63] "" XXX
- SG_ NEW_SIGNAL_17 : 176|2@1+ (1,0) [0|3] "" XXX
- SG_ NEW_SIGNAL_18 : 184|1@0+ (1,0) [0|1] "" XXX
- SG_ NEW_SIGNAL_19 : 208|3@1+ (1,0) [0|7] "" XXX
- SG_ NEW_SIGNAL_20 : 212|1@0+ (1,0) [0|1] "" XXX
+ SG_ LR_DETECT_DISTANCE : 139|8@1+ (0.1,0) [0|25.5] "m" XXX
+ SG_ LR_DETECT_LATERAL : 152|6@1+ (0.1,0) [0|6.3] "m" XXX
+ SG_ LR_DETECT : 162|3@0+ (1,0) [0|7] "" XXX
+ SG_ RR_DETECT_DISTANCE : 163|8@1+ (0.1,0) [0|25.5] "m" XXX
+ SG_ RR_DETECT_LATERAL : 172|6@1+ (0.1,0) [0|6.3] "m" XXX
+ SG_ RR_DETECT : 186|3@0+ (1,0) [0|7] "" XXX
+ SG_ AUTOLANECHANGE_MSG : 207|4@0+ (1,0) [0|15] "" XXX
+ SG_ LANELINE_CURVATURE : 208|4@1+ (1,0) [0|15] "" XXX
+ SG_ LANELINE_CURVATURE_DIRECTION : 212|1@0+ (1,0) [0|1] "" XXX
  SG_ SET_ME_TMP_F : 232|5@1+ (1,0) [0|31] "" XXX
  SG_ SET_ME_TMP_F_2 : 240|5@1+ (1,0) [0|31] "" XXX
 
@@ -597,7 +611,44 @@ BO_ 512 ADRV_0x200: 8 ADRV
  SG_ CHECKSUM : 0|16@1+ (1,0) [0|65535] "" XXX
  SG_ COUNTER : 16|8@1+ (1,0) [0|255] "" XXX
  SG_ SET_ME_E1 : 24|8@1+ (1,0) [0|255] "" XXX
- SG_ SET_ME_3A : 32|8@1+ (1,0) [0|255] "" XXX
+ SG_ TauGapSet : 32|3@1+ (1,0) [0|7] "" XXX
+ SG_ NEW_SIGNAL_2 : 35|2@1+ (1,0) [0|3] "" XXX
+ SG_ NEW_SIGNAL_1 : 39|3@0+ (1,0) [0|7] "" XXX
+ SG_ TauGapSet_ : 42|3@0+ (1,0) [0|31] "" XXX
+ SG_ NEW_SIGNAL_3 : 47|5@0+ (1,0) [0|31] "" XXX
+
+BO_ 147 CANFD_NAVI_PROFILE_093: 24 XXX
+ SG_ PROLONG_VALUE : 64|32@1+ (1,0) [0|4294967295] "" XXX
+ SG_ PROLONG_OFFSET : 96|13@1+ (1,0) [0|8191] "m" XXX
+ SG_ PROLONG_CYCLIC_COUNTER : 109|2@1+ (1,0) [0|3] "" XXX
+ SG_ PROLONG_UPDATE : 111|1@1+ (1,0) [0|1] "" XXX
+ SG_ PROLONG_PATH_INDEX : 112|6@1+ (1,0) [0|63] "" XXX
+ SG_ PROLONG_PROFILE_TYPE : 118|5@1+ (1,0) [0|31] "" XXX
+
+BO_ 868 CANFD_HDA_INFO_364: 16 XXX
+ SG_ LinkClass : 64|3@1+ (1,0) [0|7] "" XXX
+ SG_ Frwinfo : 67|3@1+ (1,0) [0|7] "" XXX
+ SG_ SpeedUnit : 70|2@1+ (1,0) [0|3] "" XXX
+ SG_ SPEED_LIMIT : 79|8@0+ (1,0) [0|255] "km/h" XXX
+ SG_ CountryCode : 80|10@1+ (1,0) [0|1023] "" XXX
+ SG_ MapSource : 91|3@1+ (1,0) [0|7] "" XXX
+ SG_ TollExist : 94|2@1+ (1,0) [0|3] "" XXX
+ SG_ TunnelExist : 102|2@1+ (1,0) [0|3] "" XXX
+
+BO_ 896 CANFD_NAVI_STATUS_380: 24 XXX
+ SG_ CAMERA_STATUS : 24|8@1+ (1,0) [0|255] "" XXX
+ SG_ SECTION_ALERT : 84|1@1+ (1,0) [0|1] "" XXX
+ SG_ SPEED_LIMIT : 96|8@1+ (1,0) [0|255] "km/h" XXX
+
+BO_ 1209 NEW_MSG_4B9: 8 XXX
+ SG_ BYTE_1 : 7|8@0+ (1,0) [0|255] "" XXX
+ SG_ BYTE_2 : 15|8@0+ (1,0) [0|255] "" XXX
+ SG_ BYTE_3 : 23|8@0+ (1,0) [0|255] "" XXX
+ SG_ BYTE_4 : 31|8@0+ (1,0) [0|255] "" XXX
+ SG_ BYTE_5 : 39|8@0+ (1,0) [0|255] "" XXX
+ SG_ BYTE_6 : 47|8@0+ (1,0) [0|255] "" XXX
+ SG_ BYTE_7 : 55|8@0+ (1,0) [0|255] "" XXX
+ SG_ BYTE_8 : 63|8@0+ (1,0) [0|255] "" XXX
 
 BO_ 593 RADAR_0x251: 16 FRONT_RADAR
  SG_ CHECKSUM : 0|16@1+ (1,0) [0|65535] "" XXX
@@ -707,6 +758,16 @@ BO_ 961 BLINKER_STALKS: 8 XXX
  SG_ HIGHBEAM_BACKWARD : 26|1@0+ (1,0) [0|1] "" XXX
  SG_ LEFT_BLINKER : 30|1@0+ (1,0) [0|1] "" XXX
  SG_ RIGHT_BLINKER : 32|1@0+ (1,0) [0|1] "" XXX
+
+BO_ 995 BLINKERS_ALT: 16 XXX
+ SG_ LEFT_BLINKER : 74|1@0+ (1,0) [0|1] "" XXX
+ SG_ RIGHT_BLINKER : 76|1@0+ (1,0) [0|1] "" XXX
+ SG_ LEFT_LAMP_ALT : 89|1@0+ (1,0) [0|1] "" XXX
+ SG_ LEFT_LAMP : 90|1@0+ (1,0) [0|1] "" XXX
+ SG_ RIGHT_LAMP_ALT : 91|1@0+ (1,0) [0|1] "" XXX
+ SG_ RIGHT_LAMP : 92|1@0+ (1,0) [0|1] "" XXX
+ SG_ NEW_SIGNAL_2 : 95|1@0+ (1,0) [0|1] "" XXX
+ SG_ BLINKER_ACTIVE : 97|1@0+ (1,0) [0|1] "" XXX
 
 BO_ 1041 DOORS_SEATBELTS: 8 XXX
  SG_ CHECKSUM_MAYBE : 7|8@0+ (1,0) [0|65535] "" XXX

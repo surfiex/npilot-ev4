@@ -42,6 +42,7 @@ void set_safety_mode(uint16_t mode, uint16_t param) {
     assert_fatal(err == 0, "Error: Failed setting SILENT mode. Hanging\n");
   }
   mpu_safety_close();
+  canfd_hyundai_fwd_reset();
   safety_tx_blocked = 0;
   safety_rx_invalid = 0;
 

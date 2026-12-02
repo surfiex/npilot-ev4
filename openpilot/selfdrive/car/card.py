@@ -177,6 +177,8 @@ class Car:
     RD: structs.RadarDataT | None = self.RI.update(can_list)
 
     self.sm.update(0)
+    self.CI.CS.radar_state = self.sm['radarState'] if self.sm.seen['radarState'] else None
+    self.CI.CS.model_v2 = self.sm['modelV2'] if self.sm.seen['modelV2'] else None
 
     can_rcv_valid = len(can_strs) > 0
 

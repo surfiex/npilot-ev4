@@ -3,6 +3,7 @@
 
 #include "board/drivers/drivers.h"
 #include "opendbc/safety/ignition.h"
+#include "board/canfd_hyundai_fwd.h"
 
 uint32_t safety_tx_blocked = 0;
 uint32_t safety_rx_invalid = 0;
@@ -165,6 +166,11 @@ void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook) {
     mpu_safety_open();
     tx_allowed = safety_tx_hook(to_push) != 0;
     mpu_safety_close();
+    #ifndef PANDA_BODY
+    if (tx_allowed && canfd_hyundai_fwd_on_tx(to_push)) {
+      return;
+    }
+    #endif
   }
   if (tx_allowed) {
     if (bus_number < PANDA_CAN_CNT) {

@@ -4,7 +4,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.disable_ecu import disable_ecu
 from opendbc.car.hyundai.carcontroller import CarController
 from opendbc.car.hyundai.carstate import BUTTONS_DICT, CarState
-from opendbc.car.hyundai.hyundaicanfd import CanBus
+from opendbc.car.hyundai.hyundaicanfd import CanBus, hkg_can_fd_checksum, pack_from_rx_template
 from opendbc.car.hyundai.radar_interface import RADAR_START_ADDR, RadarInterface
 from opendbc.car.hyundai.values import (
   CAMERA_SCC_CAR,
@@ -49,32 +49,45 @@ class CarInterface(CarInterfaceBase):
     canfd_hda2 = False if docs else params.get_bool('CanFdHda2')
     cruise_state_control = False if docs else params.get_bool('CruiseStateControl')
 
-    ret.sccBus = 2 if (candidate in CAMERA_SCC_CAR or scc_on_bus2) else 0
+    ret.sccBus = 2 if (candidate in CAMERA_SCC_CAR or bool(ret.flags & HyundaiFlags.CANFD_CAMERA_SCC) or scc_on_bus2) else 0
 
     if ret.flags & HyundaiFlags.CANFD:
-      cam_can = CanBus(None, fingerprint).CAM
-      lka_steering = 0x50 in fingerprint[cam_can] or 0x110 in fingerprint[cam_can] or canfd_hda2
-      CAN = CanBus(None, fingerprint, lka_steering)
+      base_bus = CanBus(None, fingerprint)
+      camera_scc_canfd = bool(ret.flags & HyundaiFlags.CANFD_CAMERA_SCC) or scc_on_bus2 or (
+        0x1a0 in fingerprint[base_bus.CAM] and not (ret.flags & HyundaiFlags.CANFD_RADAR_SCC) and
+        any(a in fingerprint[base_bus.offset] for a in (0x35, 0x100, 0x105, 0xea))
+      )
+      if camera_scc_canfd:
+        ret.flags |= HyundaiFlags.CANFD_CAMERA_SCC.value
+        ret.sccBus = 2
 
-      ret.alphaLongitudinalAvailable = not (ret.flags & HyundaiFlags.CANFD_NO_RADAR_DISABLE)
-      if lka_steering and Ecu.adas not in [fw.ecu for fw in car_fw] and not canfd_hda2:
+      lka_bus = (1 + base_bus.offset) if camera_scc_canfd else base_bus.CAM
+      lka_steering = 0x50 in fingerprint[lka_bus] or 0x110 in fingerprint[lka_bus] or canfd_hda2
+      CAN = CanBus(None, fingerprint, lka_steering, camera_scc=camera_scc_canfd)
+
+      ret.alphaLongitudinalAvailable = not (ret.flags & HyundaiFlags.CANFD_NO_RADAR_DISABLE) or camera_scc_canfd
+      if lka_steering and not camera_scc_canfd and Ecu.adas not in [fw.ecu for fw in car_fw] and not canfd_hda2:
         ret.alphaLongitudinalAvailable = False
 
-      if 0x1ba in fingerprint[CAN.ECAN]:
+      if 0x1ba in fingerprint[CAN.ECAN] or 0x1ba in fingerprint[CAN.CAM]:
         ret.flags |= HyundaiFlags.HAS_BSM.value
 
-      if 0xFA in fingerprint[CAN.ECAN]:
+      if 0xFA in fingerprint[CAN.ECAN] or 0x105 in fingerprint[CAN.ECAN]:
         ret.flags |= HyundaiFlags.HYBRID.value
+
+      if candidate != CAR.HYUNDAI_TUCSON_4TH_GEN and 0xCB in fingerprint[CAN.CAM]:
+        ret.flags |= HyundaiFlags.ANGLE_CONTROL.value
 
       if lka_steering:
         ret.flags |= HyundaiFlags.CANFD_LKA_STEER_MSG.value
-        if 0x110 in fingerprint[CAN.CAM]:
+        if 0x110 in fingerprint[lka_bus]:
           ret.flags |= HyundaiFlags.CANFD_LKA_STEER_MSG_ALT.value
       else:
-        if 0x1cf not in fingerprint[CAN.ECAN]:
-          ret.flags |= HyundaiFlags.CANFD_ALT_BUTTONS.value
-        if not ret.flags & HyundaiFlags.CANFD_RADAR_SCC:
+        if not (ret.flags & HyundaiFlags.CANFD_RADAR_SCC):
           ret.flags |= HyundaiFlags.CANFD_CAMERA_SCC.value
+
+      if 0x1cf not in fingerprint[CAN.ECAN]:
+        ret.flags |= HyundaiFlags.CANFD_ALT_BUTTONS.value
 
       if 0x130 not in fingerprint[CAN.ECAN]:
         if 0x40 not in fingerprint[CAN.ECAN]:
@@ -100,6 +113,8 @@ class CarInterface(CarInterfaceBase):
         ret.exFlags |= HyundaiExFlags.AUTOHOLD.value
       if 0x3a0 in fingerprint[CAN.ECAN]:
         ret.exFlags |= HyundaiExFlags.TPMS.value
+      if 0x364 in fingerprint[CAN.ECAN]:
+        ret.exFlags |= HyundaiExFlags.NAVI.value
 
     else:
       ret.alphaLongitudinalAvailable = not (ret.flags & HyundaiFlags.UNSUPPORTED_LONGITUDINAL)
@@ -138,9 +153,14 @@ class CarInterface(CarInterfaceBase):
         ret.safetyConfigs[0].safetyParam |= HyundaiSafetyFlags.CAMERA_SCC.value
 
     ret.centerToFront = ret.wheelbase * 0.4
-    ret.steerActuatorDelay = 0.2
-    ret.steerLimitTimer = 2.0
-    CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
+    if ret.flags & HyundaiFlags.ANGLE_CONTROL:
+      ret.steerControlType = structs.CarParams.SteerControlType.angle
+      ret.steerActuatorDelay = 0.1
+      ret.steerLimitTimer = 0.4
+    else:
+      ret.steerActuatorDelay = 0.2
+      ret.steerLimitTimer = 2.0
+      CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
 
     if ret.flags & HyundaiFlags.ALT_LIMITS:
       ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.ALT_LIMITS.value
@@ -156,7 +176,7 @@ class CarInterface(CarInterfaceBase):
     elif not ret.openpilotLongitudinalControl and not (ret.flags & HyundaiFlags.CANFD):
       ret.radarUnavailable = False
 
-    if ret.openpilotLongitudinalControl and ret.sccBus == 0 and not cruise_state_control:
+    if ret.openpilotLongitudinalControl and (ret.sccBus == 0 or bool(ret.flags & HyundaiFlags.CANFD)) and not cruise_state_control:
       ret.pcmCruise = False
     else:
       ret.pcmCruise = True
@@ -226,14 +246,22 @@ class CarInterface(CarInterfaceBase):
       "SET_ME_1": 1,
       "CRUISE_BUTTONS": button,
     }
-    bus = self.CC.CAN.ECAN if self.CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG else self.CC.CAN.CAM
+    bus = self.CC.CAN.ECAN if (self.CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG and not (self.CP.flags & HyundaiFlags.CANFD_CAMERA_SCC)) else self.CC.CAN.CAM
     return self.CC.packer.make_can_msg("CRUISE_BUTTONS", bus, values)
 
   def create_buttons_can_fd_alt(self, button):
+    if self.CS.cruise_buttons_alt2 is not None:
+      if button not in (Buttons.NONE, Buttons.SET_DECEL):
+        return None
+      addr, data, bus = self.CC.packer.make_can_msg(
+        "CRUISE_BUTTONS_ALT2", self.CC.CAN.CAM,
+        {"LFA_BTN": 0, "CRUISE_BUTTONS": button},
+      )
+      data = bytearray(data)
+      data[:2] = hkg_can_fd_checksum(addr, None, data).to_bytes(2, "little")
+      return addr, bytes(data), bus
+
     if self.CS.canfd_buttons is None:
       return None
-    values = copy.copy(self.CS.canfd_buttons)
-    values["CRUISE_BUTTONS"] = button
-    values["COUNTER"] = (values["COUNTER"] + 1) % 256
-    bus = self.CC.CAN.ECAN if self.CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG else self.CC.CAN.CAM
-    return self.CC.packer.make_can_msg("CRUISE_BUTTONS_ALT", bus, values)
+    bus = self.CC.CAN.ECAN if (self.CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG and not (self.CP.flags & HyundaiFlags.CANFD_CAMERA_SCC)) else self.CC.CAN.CAM
+    return pack_from_rx_template(self.CC.packer, "CRUISE_BUTTONS_ALT", bus, self.CS.canfd_buttons_raw, {"CRUISE_BUTTONS": button})

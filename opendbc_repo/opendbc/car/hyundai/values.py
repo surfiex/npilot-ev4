@@ -4,6 +4,7 @@ from enum import IntFlag
 
 from opendbc.car import Bus, CarSpecs, DbcDict, PlatformConfig, Platforms, uds
 from opendbc.car.common.conversions import Conversions as CV
+from opendbc.car.lateral import AngleSteeringLimits
 from opendbc.car.structs import CarParams
 from opendbc.car.docs_definitions import CarHarness, CarDocs, CarParts
 from opendbc.car.fw_query_definitions import FwQueryConfig, Request, p16
@@ -23,6 +24,14 @@ class CarControllerParams:
     self.STEER_DRIVER_FACTOR = 1
     self.STEER_THRESHOLD = 150
     self.STEER_STEP = 1  # 100 Hz
+
+    self.ANGLE_MIN_TORQUE = 50
+    self.ANGLE_MAX_TORQUE = 250
+    self.ANGLE_LIMITS: AngleSteeringLimits = AngleSteeringLimits(
+      360,  # deg
+      ([0., 5., 25.], [2.5, 1.5, 0.2]),
+      ([0., 5., 25.], [5.0, 2.0, 0.3]),
+    )
 
     if CP.flags & HyundaiFlags.CANFD:
       self.STEER_MAX = 270
@@ -156,6 +165,7 @@ class HyundaiFlags(IntFlag):
   ALT_LIMITS_2 = 2 ** 26
 
   HAS_BSM = 2 ** 27  # blind spot monitoring
+  ANGLE_CONTROL = 2 ** 28
 
 
 @dataclass
@@ -555,7 +565,7 @@ class CAR(Platforms):
   KIA_EV4 = HyundaiCanFDPlatformConfig(
     [HyundaiCarDocs("Kia EV4 2025", "All", car_parts=CarParts.common([CarHarness.hyundai_q]))],
     CarSpecs(wheelbase=2.83, steerRatio=14.5, tireStiffnessFactor=0.65),
-    flags=HyundaiFlags.EV,
+    flags=HyundaiFlags.EV | HyundaiFlags.CANFD_CAMERA_SCC | HyundaiFlags.ANGLE_CONTROL,
   )
   KIA_EV6 = HyundaiCanFDPlatformConfig(
     [
@@ -714,6 +724,7 @@ class Buttons:
   SET_DECEL = 2
   GAP_DIST = 3
   CANCEL = 4  # on newer models, this is a pause/resume button
+  LFA_BUTTON = 5
 
 
 def get_platform_codes(fw_versions: list[bytes]) -> set[tuple[bytes, bytes | None]]:

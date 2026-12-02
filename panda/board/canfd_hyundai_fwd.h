@@ -1,0 +1,343 @@
+#ifndef BOARD_CANFD_HYUNDAI_FWD_H
+#define BOARD_CANFD_HYUNDAI_FWD_H
+
+#ifndef PANDA_BODY
+
+// RX-paced CAN-FD packet replacement for Hyundai/Kia Camera-SCC (SCC2) harnesses.
+// Invoked ONLY after safety_tx_hook() has validated the packet on both safety copies.
+// Keeps buffers outside the 2 KB MPU safety_start region while preserving stock
+// rolling counters and recomputing Hyundai CAN-FD CRC-16 checksums on forwarding.
+
+#define CANFD_HYUNDAI_CLUSTER_MAX_AGE_US 150000U
+#define CANFD_HYUNDAI_BFWD_MAX_QUEUE 6U
+#define CANFD_HYUNDAI_BFWD_START_COUNT 2U
+#define CANFD_HYUNDAI_BFWD_REUSE_MAX 2U
+
+typedef struct {
+  uint32_t addr;
+  uint8_t len;
+  bool valid;
+  uint32_t updated_us;
+  uint8_t data[32];
+} CanfdHyundaiClusterSlot;
+
+typedef struct {
+  uint32_t addr;
+  uint8_t dst_bus;
+  bool started;
+  uint8_t head;
+  uint8_t tail;
+  uint8_t count;
+  uint8_t reuse_left;
+  bool has_last_pkt;
+  CANPacket_t last_pkt;
+  CANPacket_t q[CANFD_HYUNDAI_BFWD_MAX_QUEUE];
+} CanfdHyundaiBufferedFwd;
+
+typedef struct {
+  uint32_t addr;
+  uint8_t bus;
+  uint32_t timeout_us;
+  uint32_t last_tx_us;
+  uint32_t last_tx_tick;
+  bool active;
+} CanfdHyundaiTxBlock;
+
+static uint8_t canfd_hyundai_alt2_req = 0U;
+static bool canfd_hyundai_alt2_blocked = false;
+static bool canfd_hyundai_alt2_driver_pressed = false;
+static uint32_t canfd_hyundai_alt2_req_us = 0U;
+static uint32_t canfd_hyundai_alt2_press_us = 0U;
+
+static CanfdHyundaiClusterSlot canfd_hyundai_cluster[] = {
+  {.addr = 0x161U, .len = 32U},
+  {.addr = 0x162U, .len = 32U},
+  {.addr = 0x1E0U, .len = 16U},
+  {.addr = 0x1EAU, .len = 32U},
+  {.addr = 0x200U, .len = 8U},
+};
+
+static CanfdHyundaiBufferedFwd canfd_hyundai_bfwd[] = {
+  {.addr = 0x1A0U, .dst_bus = 0U},  // SCC_CONTROL (CAM -> ECAN)
+  {.addr = 0x12AU, .dst_bus = 0U},  // LFA (CAM -> ECAN)
+  {.addr = 0x0CBU, .dst_bus = 0U},  // LFA_ALT (CAM -> ECAN)
+  {.addr = 0x0EAU, .dst_bus = 2U},  // MDPS (ECAN -> CAM)
+  {.addr = 0x1AAU, .dst_bus = 2U},  // CRUISE_BUTTONS_ALT (ECAN -> CAM)
+  {.addr = 0x175U, .dst_bus = 2U},  // TCS (ECAN -> CAM)
+};
+
+static CanfdHyundaiTxBlock canfd_hyundai_tx_blocks[] = {
+  {.addr = 0x160U, .bus = 0U, .timeout_us = 40000U},
+  {.addr = 0x1CFU, .bus = 2U, .timeout_us = 40000U},
+  {.addr = 0x4B9U, .bus = 2U, .timeout_us = 120000U},
+};
+
+static bool canfd_hyundai_camera_scc_active(void) {
+  return (safety_setup.current_safety_mode == SAFETY_HYUNDAI_CANFD) &&
+         safety_setup.hyundai_camera_scc &&
+         safety_setup.hyundai_longitudinal &&
+         !safety.relay_malfunction;
+}
+
+static void canfd_hyundai_update_crc(CANPacket_t *pkt) {
+  pkt->data[0] = 0U;
+  pkt->data[1] = 0U;
+  uint32_t crc = hyundai_common_canfd_compute_checksum(pkt);
+  pkt->data[0] = (uint8_t)(crc & 0xFFU);
+  pkt->data[1] = (uint8_t)((crc >> 8U) & 0xFFU);
+}
+
+static void canfd_hyundai_set_counter_and_crc(CANPacket_t *pkt, uint8_t counter) {
+  if (GET_LEN(pkt) == 8U) {
+    pkt->data[1] = (uint8_t)((pkt->data[1] & 0x0FU) | ((counter & 0x0FU) << 4U));
+  } else {
+    pkt->data[2] = counter;
+  }
+  canfd_hyundai_update_crc(pkt);
+}
+
+static void canfd_hyundai_copy_pkt(CANPacket_t *dst, const CANPacket_t *src) {
+  dst->fd = src->fd;
+  dst->returned = 0U;
+  dst->rejected = 0U;
+  dst->extended = src->extended;
+  dst->addr = src->addr;
+  dst->bus = src->bus;
+  dst->data_len_code = src->data_len_code;
+  uint32_t len = GET_LEN(src);
+  for (uint32_t i = 0U; i < len; i++) {
+    dst->data[i] = src->data[i];
+  }
+}
+
+static void canfd_hyundai_fwd_reset(void) {
+  ENTER_CRITICAL();
+  canfd_hyundai_alt2_req = 0U;
+  canfd_hyundai_alt2_blocked = false;
+  canfd_hyundai_alt2_driver_pressed = false;
+  canfd_hyundai_alt2_req_us = 0U;
+  canfd_hyundai_alt2_press_us = 0U;
+
+  for (uint32_t i = 0U; i < (sizeof(canfd_hyundai_cluster) / sizeof(canfd_hyundai_cluster[0])); i++) {
+    canfd_hyundai_cluster[i].valid = false;
+    canfd_hyundai_cluster[i].updated_us = 0U;
+  }
+
+  for (uint32_t i = 0U; i < (sizeof(canfd_hyundai_bfwd) / sizeof(canfd_hyundai_bfwd[0])); i++) {
+    canfd_hyundai_bfwd[i].started = false;
+    canfd_hyundai_bfwd[i].head = 0U;
+    canfd_hyundai_bfwd[i].tail = 0U;
+    canfd_hyundai_bfwd[i].count = 0U;
+    canfd_hyundai_bfwd[i].reuse_left = 0U;
+    canfd_hyundai_bfwd[i].has_last_pkt = false;
+  }
+
+  for (uint32_t i = 0U; i < (sizeof(canfd_hyundai_tx_blocks) / sizeof(canfd_hyundai_tx_blocks[0])); i++) {
+    canfd_hyundai_tx_blocks[i].active = false;
+    canfd_hyundai_tx_blocks[i].last_tx_us = 0U;
+    canfd_hyundai_tx_blocks[i].last_tx_tick = 0U;
+  }
+  EXIT_CRITICAL();
+}
+
+static bool canfd_hyundai_fwd_on_tx(const CANPacket_t *pkt) {
+  if (!canfd_hyundai_camera_scc_active()) {
+    return false;
+  }
+
+  const uint32_t addr = pkt->addr;
+  const uint8_t bus = pkt->bus;
+  const uint32_t now = microsecond_timer_get();
+
+  // 1. 0x10B button request on CAM bus: store overlay intent, never emit sparse frame directly
+  if ((addr == 0x10BU) && (bus == 2U) && (GET_LEN(pkt) == 16U)) {
+    uint8_t buttons = pkt->data[10];
+    ENTER_CRITICAL();
+    if (buttons == 0U) {
+      canfd_hyundai_alt2_req = 0U;
+      canfd_hyundai_alt2_blocked = canfd_hyundai_alt2_driver_pressed;
+    } else if (!canfd_hyundai_alt2_blocked) {
+      if (canfd_hyundai_alt2_req == 0U) {
+        canfd_hyundai_alt2_press_us = now;
+      } else if ((buttons != canfd_hyundai_alt2_req) ||
+                 ((now - canfd_hyundai_alt2_req_us) >= 120000U) ||
+                 ((now - canfd_hyundai_alt2_press_us) >= 200000U)) {
+        canfd_hyundai_alt2_blocked = true;
+      } else {
+      }
+      canfd_hyundai_alt2_req = buttons;
+      canfd_hyundai_alt2_req_us = now;
+    } else {
+    }
+    EXIT_CRITICAL();
+    return true;
+  }
+
+  // 2. Latest-value cluster storage (0x161, 0x162, 0x1E0, 0x1EA, 0x200 on ECAN bus 0)
+  if (bus == 0U) {
+    for (uint32_t i = 0U; i < (sizeof(canfd_hyundai_cluster) / sizeof(canfd_hyundai_cluster[0])); i++) {
+      CanfdHyundaiClusterSlot *st = &canfd_hyundai_cluster[i];
+      if (st->addr == addr) {
+        if ((GET_LEN(pkt) == st->len) && (pkt->extended == 0U) &&
+            (hyundai_canfd_get_checksum(pkt) == hyundai_common_canfd_compute_checksum(pkt))) {
+          ENTER_CRITICAL();
+          for (uint32_t b = 0U; b < st->len; b++) {
+            st->data[b] = pkt->data[b];
+          }
+          st->updated_us = now;
+          st->valid = true;
+          EXIT_CRITICAL();
+          return true;
+        }
+        return false;
+      }
+    }
+  }
+
+  // 3. RX-paced control FIFOs (0x1A0, 0x12A, 0xCB -> bus 0; 0xEA, 0x1AA, 0x175 -> bus 2)
+  for (uint32_t i = 0U; i < (sizeof(canfd_hyundai_bfwd) / sizeof(canfd_hyundai_bfwd[0])); i++) {
+    CanfdHyundaiBufferedFwd *bfwd = &canfd_hyundai_bfwd[i];
+    if ((bfwd->addr == addr) && (bfwd->dst_bus == bus)) {
+      ENTER_CRITICAL();
+      if (bfwd->count >= CANFD_HYUNDAI_BFWD_MAX_QUEUE) {
+        bfwd->head = (uint8_t)((bfwd->head + 1U) % CANFD_HYUNDAI_BFWD_MAX_QUEUE);
+        bfwd->count -= 1U;
+      }
+      canfd_hyundai_copy_pkt(&bfwd->q[bfwd->tail], pkt);
+      bfwd->tail = (uint8_t)((bfwd->tail + 1U) % CANFD_HYUNDAI_BFWD_MAX_QUEUE);
+      bfwd->count += 1U;
+      if (bfwd->count >= CANFD_HYUNDAI_BFWD_START_COUNT) {
+        bfwd->started = true;
+      }
+      EXIT_CRITICAL();
+      return true;
+    }
+  }
+
+  // 4. Direct TX messages: record timestamp to suppress opposite-direction forwarding while active
+  for (uint32_t i = 0U; i < (sizeof(canfd_hyundai_tx_blocks) / sizeof(canfd_hyundai_tx_blocks[0])); i++) {
+    CanfdHyundaiTxBlock *blk = &canfd_hyundai_tx_blocks[i];
+    if ((blk->addr == addr) && (blk->bus == bus)) {
+      ENTER_CRITICAL();
+      blk->active = true;
+      blk->last_tx_us = now;
+      blk->last_tx_tick = safety.safety_mode_cnt;
+      EXIT_CRITICAL();
+      break;
+    }
+  }
+
+  return false;
+}
+
+static int canfd_hyundai_fwd_on_rx(CANPacket_t *to_send, int bus_fwd_num) {
+  if ((bus_fwd_num < 0) || !canfd_hyundai_camera_scc_active()) {
+    return bus_fwd_num;
+  }
+
+  const uint8_t src_bus = to_send->bus;
+  const uint32_t addr = to_send->addr;
+  const uint32_t now = microsecond_timer_get();
+
+  // 1. Overlay fresh ALT2 button request onto 0 -> 2 0x10B frames (physical driver press always wins)
+  if ((addr == 0x10BU) && (src_bus == 0U) && (GET_LEN(to_send) == 16U)) {
+    bool valid_crc = hyundai_canfd_get_checksum(to_send) == hyundai_common_canfd_compute_checksum(to_send);
+    canfd_hyundai_alt2_driver_pressed = (to_send->data[10] & 0x8FU) != 0U;
+    if (canfd_hyundai_alt2_driver_pressed || !valid_crc) {
+      canfd_hyundai_alt2_blocked = true;
+    } else if ((canfd_hyundai_alt2_req != 0U) && !canfd_hyundai_alt2_blocked) {
+      if (((now - canfd_hyundai_alt2_req_us) >= 120000U) || ((now - canfd_hyundai_alt2_press_us) >= 200000U)) {
+        canfd_hyundai_alt2_blocked = true;
+      } else {
+        to_send->data[10] = (uint8_t)((to_send->data[10] & 0x70U) | canfd_hyundai_alt2_req);
+        canfd_hyundai_update_crc(to_send);
+      }
+    } else {
+    }
+    return bus_fwd_num;
+  }
+
+  // 2. Replace 2 -> 0 cluster messages using latest host payload while preserving stock counter at byte 2
+  if ((src_bus == 2U) && (bus_fwd_num == 0)) {
+    for (uint32_t i = 0U; i < (sizeof(canfd_hyundai_cluster) / sizeof(canfd_hyundai_cluster[0])); i++) {
+      CanfdHyundaiClusterSlot *st = &canfd_hyundai_cluster[i];
+      if (st->addr == addr) {
+        ENTER_CRITICAL();
+        if (st->valid) {
+          bool stock_ok = (GET_LEN(to_send) == st->len) && (to_send->extended == 0U) &&
+                          (hyundai_canfd_get_checksum(to_send) == hyundai_common_canfd_compute_checksum(to_send));
+          if (((now - st->updated_us) >= CANFD_HYUNDAI_CLUSTER_MAX_AGE_US) || !stock_ok) {
+            st->valid = false;
+          } else {
+            uint8_t stock_counter = to_send->data[2];
+            for (uint32_t b = 0U; b < st->len; b++) {
+              to_send->data[b] = st->data[b];
+            }
+            to_send->data[2] = stock_counter;
+            canfd_hyundai_update_crc(to_send);
+          }
+        }
+        EXIT_CRITICAL();
+        return 0;
+      }
+    }
+  }
+
+  // 3. Pop RX-paced control FIFO and preserve stock rolling counter
+  for (uint32_t i = 0U; i < (sizeof(canfd_hyundai_bfwd) / sizeof(canfd_hyundai_bfwd[0])); i++) {
+    CanfdHyundaiBufferedFwd *bfwd = &canfd_hyundai_bfwd[i];
+    if ((bfwd->addr == addr) && ((int)bfwd->dst_bus == bus_fwd_num)) {
+      CANPacket_t buffered_pkt;
+      bool use_buffered = false;
+      ENTER_CRITICAL();
+      if (bfwd->started && (bfwd->count > 0U)) {
+        canfd_hyundai_copy_pkt(&buffered_pkt, &bfwd->q[bfwd->head]);
+        bfwd->head = (uint8_t)((bfwd->head + 1U) % CANFD_HYUNDAI_BFWD_MAX_QUEUE);
+        bfwd->count -= 1U;
+        canfd_hyundai_copy_pkt(&bfwd->last_pkt, &buffered_pkt);
+        bfwd->has_last_pkt = true;
+        bfwd->reuse_left = CANFD_HYUNDAI_BFWD_REUSE_MAX;
+        if (bfwd->count == 0U) {
+          bfwd->started = false;
+        }
+        use_buffered = true;
+      } else if (bfwd->has_last_pkt && (bfwd->reuse_left > 0U)) {
+        canfd_hyundai_copy_pkt(&buffered_pkt, &bfwd->last_pkt);
+        bfwd->reuse_left -= 1U;
+        use_buffered = true;
+      } else {
+      }
+      EXIT_CRITICAL();
+
+      if (use_buffered) {
+        uint8_t stock_counter = hyundai_canfd_get_counter(to_send);
+        canfd_hyundai_copy_pkt(to_send, &buffered_pkt);
+        canfd_hyundai_set_counter_and_crc(to_send, stock_counter);
+      }
+      return bus_fwd_num;
+    }
+  }
+
+  // 4. Block raw passthrough for direct-TX messages while host TX is active (and 0 -> 2 0x4B9)
+  if ((src_bus == 0U) && (addr == 0x4B9U)) {
+    return -1;
+  }
+  for (uint32_t i = 0U; i < (sizeof(canfd_hyundai_tx_blocks) / sizeof(canfd_hyundai_tx_blocks[0])); i++) {
+    CanfdHyundaiTxBlock *blk = &canfd_hyundai_tx_blocks[i];
+    if ((blk->addr == addr) && ((int)blk->bus == bus_fwd_num)) {
+      if (blk->active && (((safety.safety_mode_cnt - blk->last_tx_tick) > 2U) ||
+                          ((now - blk->last_tx_us) >= blk->timeout_us))) {
+        blk->active = false;
+      }
+      if (blk->active) {
+        return -1;
+      }
+    }
+  }
+
+  return bus_fwd_num;
+}
+
+#endif  // PANDA_BODY
+
+#endif  // BOARD_CANFD_HYUNDAI_FWD_H

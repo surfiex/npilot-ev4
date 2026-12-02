@@ -24,10 +24,29 @@
 #define HYUNDAI_CANFD_SCC_CONTROL_COMMON_TX_MSGS(e_can, longitudinal) \
   {0x1A0, (e_can), 32, .check_relay = (longitudinal)},  /* SCC_CONTROL */ \
 
+// Camera-SCC harness (SCC2, e.g. Kia EV4 / ccNC): ECAN is always bus 0, CAM is bus 2.
+// Replacement frames are RX-paced in panda/board/canfd_hyundai_fwd.h so startup passthrough stays intact.
+#define HYUNDAI_CANFD_CAMERA_SCC_LONG_TX_MSGS \
+  {0xCB,  0, 24, .check_relay = false},  /* LFA_ALT (angle control) */ \
+  {0x12A, 0, 16, .check_relay = false},  /* LFA */                     \
+  {0x1A0, 0, 32, .check_relay = false},  /* SCC_CONTROL */             \
+  {0x160, 0, 16, .check_relay = false},  /* ADRV_0x160 */              \
+  {0x161, 0, 32, .check_relay = false},  /* CCNC_0x161 */              \
+  {0x162, 0, 32, .check_relay = false},  /* CCNC_0x162 */              \
+  {0x1E0, 0, 16, .check_relay = false},  /* LFAHDA_CLUSTER */          \
+  {0x1EA, 0, 32, .check_relay = false},  /* ADRV_0x1ea */              \
+  {0x200, 0,  8, .check_relay = false},  /* ADRV_0x200 */              \
+  {0xEA,  2, 24, .check_relay = false},  /* MDPS -> CAM */             \
+  {0x175, 2, 24, .check_relay = false},  /* TCS -> CAM */              \
+  {0x10B, 2, 16, .check_relay = false},  /* CRUISE_BUTTONS_ALT2 */     \
+  {0x1AA, 2, 16, .check_relay = false},  /* CRUISE_BUTTONS_ALT */      \
+  {0x1CF, 2,  8, .check_relay = false},  /* CRUISE_BUTTONS */          \
+  {0x4B9, 2,  8, .check_relay = false},  /* NEW_MSG_4B9 */             \
+
 // *** Addresses checked in rx hook ***
 // EV, ICE, HYBRID: ACCELERATOR (0x35), ACCELERATOR_BRAKE_ALT (0x100), ACCELERATOR_ALT (0x105)
 #define HYUNDAI_CANFD_COMMON_RX_CHECKS(pt_bus)                                                                          \
-  {.msg = {{0x35, (pt_bus), 32, 100U, .max_counter = 0xffU, .ignore_quality_flag = true},                  \
+  {.msg = {{0x35, (pt_bus), 32, 50U, .ignore_counter = true, .ignore_quality_flag = true},                   \
            {0x100, (pt_bus), 32, 100U, .max_counter = 0xffU, .ignore_quality_flag = true},                 \
            {0x105, (pt_bus), 32, 100U, .max_counter = 0xffU, .ignore_quality_flag = true}}},               \
   {.msg = {{0x175, (pt_bus), 24, 50U, .max_counter = 0xffU, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
@@ -66,13 +85,17 @@ static uint32_t hyundai_canfd_get_checksum(const CANPacket_t *msg) {
 }
 
 static void hyundai_canfd_rx_hook(const CANPacket_t *msg) {
-  const unsigned pt_bus = safety_setup.hyundai_canfd_lka_steer_msg ? 1U : 0U;
+  // On Camera-SCC (SCC2) harnesses, powertrain/ECAN is always on bus 0 even if HDA2 flags are set.
+  const unsigned int pt_bus = (safety_setup.hyundai_canfd_lka_steer_msg && !safety_setup.hyundai_camera_scc) ? 1U : 0U;
   const unsigned int scc_bus = safety_setup.hyundai_camera_scc ? 2U : pt_bus;
 
-  // driver torque
+  // driver torque & steering angle
   if (msg_matches(msg, 0xeaU, pt_bus)) {
     int torque_driver_new = from_offset(GET_BYTES_LE(msg, 10, 2) & 0x1FFFU, 4095);
     update_sample(&safety.torque_driver, torque_driver_new);
+
+    int angle_meas_new = to_signed(GET_BYTES_LE(msg, 16, 2), 16);
+    update_sample(&safety.angle_meas, angle_meas_new);
   }
 
   // cruise buttons
@@ -87,6 +110,14 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *msg) {
       cruise_button = (msg->data[4] >> 4) & 0x7U;
       main_button = GET_BIT(msg, 34U);
     }
+    hyundai_common_cruise_buttons_check(cruise_button, main_button);
+  }
+  // ALT2 physical cruise buttons (0x10B on ECAN, e.g. Kia EV4)
+  if (safety_setup.hyundai_canfd_alt_buttons && msg_matches(msg, 0x10bU, pt_bus) &&
+      (GET_LEN(msg) == 16U) && (hyundai_canfd_get_checksum(msg) == hyundai_common_canfd_compute_checksum(msg))) {
+    uint8_t raw_btn = msg->data[10] & 0xFU;
+    bool main_button = (raw_btn == 8U);
+    uint8_t cruise_button = (raw_btn < 5U) ? raw_btn : 0U;
     hyundai_common_cruise_buttons_check(cruise_button, main_button);
   }
 
@@ -106,14 +137,15 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *msg) {
     safety.brake_pressed = GET_BIT(msg, 81U);
   }
 
-  // vehicle moving
+  // vehicle moving & speed
   if (msg_matches(msg, 0xa0U, pt_bus)) {
     uint32_t fl = (GET_BYTES_LE(msg, 8, 2)) & 0x3FFFU;
     uint32_t fr = (GET_BYTES_LE(msg, 10, 2)) & 0x3FFFU;
     uint32_t rl = (GET_BYTES_LE(msg, 12, 2)) & 0x3FFFU;
     uint32_t rr = (GET_BYTES_LE(msg, 14, 2)) & 0x3FFFU;
     safety.vehicle_moving = (fl > HYUNDAI_STANDSTILL_THRSLD) || (fr > HYUNDAI_STANDSTILL_THRSLD) ||
-                     (rl > HYUNDAI_STANDSTILL_THRSLD) || (rr > HYUNDAI_STANDSTILL_THRSLD);
+                            (rl > HYUNDAI_STANDSTILL_THRSLD) || (rr > HYUNDAI_STANDSTILL_THRSLD);
+    UPDATE_VEHICLE_SPEED((float)(fl + fr + rl + rr) * 0.25f * 0.03125f * KPH_TO_MS);
   }
 
   // cruise state
@@ -145,13 +177,60 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
 
   bool tx = true;
 
-  // steering
-  const unsigned int steer_addr = (safety_setup.hyundai_canfd_lka_steer_msg && !safety_setup.hyundai_longitudinal) ? hyundai_canfd_get_lka_addr() : 0x12aU;
+  // LFA_ALT (0xCB): angle-based steering command on Camera-SCC CAN-FD cars (e.g. Kia EV4)
+  if (msg->addr == 0xcbU) {
+    const int HYUNDAI_CANFD_MAX_ANGLE_CAN = 3600;  // 360.0 deg in 0.1 deg units
+    const uint8_t HYUNDAI_CANFD_MAX_ANGLE_TORQUE = 250U;  // 250 * 0.004 = 1.000 gain
+    uint8_t angle_active = (msg->data[3] >> 4U) & 0x3U;
+    int desired_angle = to_signed(GET_BYTES_LE(msg, 4, 2) & 0x3FFFU, 14);
+    uint8_t angle_max_torque = msg->data[6];
+    bool steer_enabled = (angle_active == 2U);
+
+    if (!safety_setup.hyundai_camera_scc || (angle_max_torque > HYUNDAI_CANFD_MAX_ANGLE_TORQUE)) {
+      tx = false;
+    }
+    if (steer_enabled) {
+      if (!safety.controls_allowed || safety_max_limit_check(desired_angle, HYUNDAI_CANFD_MAX_ANGLE_CAN, -HYUNDAI_CANFD_MAX_ANGLE_CAN)) {
+        tx = false;
+      }
+    } else {
+      if (angle_max_torque != 0U) {
+        tx = false;
+      }
+    }
+  }
+
+  // steering (torque)
+  const unsigned int steer_addr = (safety_setup.hyundai_canfd_lka_steer_msg && !safety_setup.hyundai_longitudinal && !safety_setup.hyundai_camera_scc) ?
+                                  hyundai_canfd_get_lka_addr() : 0x12aU;
   if (msg->addr == steer_addr) {
     int desired_torque = from_offset((GET_BYTES_LE(msg, 5, 2) >> 1U) & 0x7FFU, 1024);
     bool steer_req = GET_BIT(msg, 52U);
 
+    // Angle-control Camera-SCC cars send LFA with ActToiSta=0 and raw StrTqReqVal=0 (-1024 sentinel).
+    if (safety_setup.hyundai_camera_scc && !steer_req && (desired_torque == -1024)) {
+      desired_torque = 0;
+    }
+
     if (steer_torque_cmd_checks(desired_torque, steer_req, HYUNDAI_CANFD_STEERING_LIMITS)) {
+      tx = false;
+    }
+  }
+
+  // ALT2 button overlay intent (0x10B on bus 2): only release (0), SET (2), MAIN (8), or LFA (0x80) allowed
+  if (msg->addr == 0x10bU) {
+    uint8_t buttons = msg->data[10];
+    bool valid_btn = (buttons == 0U) || (buttons == 2U) || (buttons == 8U) || (buttons == 0x80U);
+    bool valid_crc = hyundai_canfd_get_checksum(msg) == hyundai_common_canfd_compute_checksum(msg);
+    if (!safety_setup.hyundai_camera_scc || !safety_setup.hyundai_longitudinal || (msg->bus != 2U) || !valid_btn || !valid_crc) {
+      tx = false;
+    }
+  }
+
+  // Camera-SCC cluster and camera-bus forwarded templates must carry a valid Hyundai CAN-FD CRC-16
+  if (safety_setup.hyundai_camera_scc &&
+      ((msg->addr == 0x161U) || (msg->addr == 0x162U) || (msg->addr == 0xeaU) || (msg->addr == 0x175U))) {
+    if (hyundai_canfd_get_checksum(msg) != hyundai_common_canfd_compute_checksum(msg)) {
       tx = false;
     }
   }
@@ -246,7 +325,10 @@ static safety_config hyundai_canfd_init(uint16_t param) {
     {0x7D0, 0, 8, .check_relay = false},  // tester present for radar ECU disable
   };
 
-  // ADRV_0x160 is checked for relay malfunction
+  static const CanMsg HYUNDAI_CANFD_CAMERA_SCC_TX_MSGS[] = {
+    HYUNDAI_CANFD_CAMERA_SCC_LONG_TX_MSGS
+  };
+
 #define HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_TX_MSGS(longitudinal) \
     HYUNDAI_CANFD_CRUISE_BUTTON_TX_MSGS(2) \
     HYUNDAI_CANFD_LFA_STEERING_COMMON_TX_MSGS(0) \
@@ -260,14 +342,29 @@ static safety_config hyundai_canfd_init(uint16_t param) {
 
   safety_config ret;
   if (safety_setup.hyundai_longitudinal) {
-    if (safety_setup.hyundai_canfd_lka_steer_msg) {
+    if (safety_setup.hyundai_camera_scc) {
+      // Camera-SCC (SCC2) longitudinal: ECAN is always on bus 0, even if HDA2 flags are present.
+      static const RxCheck hyundai_canfd_camera_scc_long_rx_checks[] = {
+        HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(0)
+      };
+      static const RxCheck hyundai_canfd_camera_scc_alt_buttons_long_rx_checks[] = {
+        HYUNDAI_CANFD_ALT_BUTTONS_RX_CHECKS(0)
+      };
+
+      if (safety_setup.hyundai_canfd_alt_buttons) {
+        SET_RX_CHECKS(hyundai_canfd_camera_scc_alt_buttons_long_rx_checks, ret);
+      } else {
+        SET_RX_CHECKS(hyundai_canfd_camera_scc_long_rx_checks, ret);
+      }
+      SET_TX_MSGS(HYUNDAI_CANFD_CAMERA_SCC_TX_MSGS, ret);
+    } else if (safety_setup.hyundai_canfd_lka_steer_msg) {
       static const RxCheck hyundai_canfd_lka_steer_msg_long_rx_checks[] = {
         HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(1)
       };
 
       ret = BUILD_SAFETY_CFG(hyundai_canfd_lka_steer_msg_long_rx_checks, HYUNDAI_CANFD_LKA_STEER_MSG_LONG_TX_MSGS);
     } else {
-      // Longitudinal checks for LFA steering
+      // Longitudinal checks for LFA steering (Radar SCC)
       static const RxCheck hyundai_canfd_long_rx_checks[] = {
         HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(0)
       };
@@ -276,27 +373,17 @@ static safety_config hyundai_canfd_init(uint16_t param) {
         HYUNDAI_CANFD_ALT_BUTTONS_RX_CHECKS(0)
       };
 
-      static const CanMsg hyundai_canfd_lfa_steering_camera_scc_tx_msgs[] = {
-        HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_TX_MSGS(true)
-      };
-
       if (safety_setup.hyundai_canfd_alt_buttons) {
         SET_RX_CHECKS(hyundai_canfd_alt_buttons_long_rx_checks, ret);
       } else {
         SET_RX_CHECKS(hyundai_canfd_long_rx_checks, ret);
       }
-
-      if (safety_setup.hyundai_camera_scc) {
-        SET_TX_MSGS(hyundai_canfd_lfa_steering_camera_scc_tx_msgs, ret);
-      } else {
-        SET_TX_MSGS(HYUNDAI_CANFD_LFA_STEERING_LONG_TX_MSGS, ret);
-      }
+      SET_TX_MSGS(HYUNDAI_CANFD_LFA_STEERING_LONG_TX_MSGS, ret);
     }
   } else {
-    if (safety_setup.hyundai_canfd_lka_steer_msg) {
+    if (safety_setup.hyundai_canfd_lka_steer_msg && !safety_setup.hyundai_camera_scc) {
       // *** LKA steering checks ***
       // E-CAN is on bus 1, SCC messages are sent on cars with ADRV ECU.
-      // Does not use the alt buttons message
       static const RxCheck hyundai_canfd_lka_steer_msg_rx_checks[] = {
         HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(1)
         HYUNDAI_CANFD_SCC_ADDR_CHECK(1)
@@ -328,9 +415,7 @@ static safety_config hyundai_canfd_init(uint16_t param) {
         SET_RX_CHECKS(hyundai_canfd_radar_scc_rx_checks, ret);
       }
     } else {
-      // *** LFA steering checks ***
-      // Camera sends SCC messages on LFA steering cars.
-      // Both button messages exist on some platforms, so we ensure we track the correct one using flag
+      // *** Camera-SCC non-longitudinal checks ***
       static const RxCheck hyundai_canfd_rx_checks[] = {
         HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(0)
         HYUNDAI_CANFD_SCC_ADDR_CHECK(2)

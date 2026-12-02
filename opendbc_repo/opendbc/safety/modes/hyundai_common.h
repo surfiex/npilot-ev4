@@ -101,11 +101,15 @@ static uint32_t hyundai_common_canfd_compute_checksum(const CANPacket_t *msg) {
   crc = (crc << 8U) ^ hyundai_canfd_crc_lut[((uint32_t)crc >> 8U) ^ ((address >> 0U) & 0xFFU)];
   crc = (crc << 8U) ^ hyundai_canfd_crc_lut[((uint32_t)crc >> 8U) ^ ((address >> 8U) & 0xFFU)];
 
-  if (len == 24U) {
+  if (len == 8U) {
+    crc ^= 0x5f29U;
+  } else if (len == 16U) {
+    crc ^= 0x041dU;
+  } else if (len == 24U) {
     crc ^= 0x819dU;
-  }
-  if (len == 32U) {
+  } else if (len == 32U) {
     crc ^= 0x9f5bU;
+  } else {
   }
 
   return crc;
