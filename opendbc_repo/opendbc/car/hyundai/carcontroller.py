@@ -10,6 +10,7 @@ from opendbc.car.lateral import apply_driver_steer_torque_limits, common_fault_a
 from openpilot.common.params import Params
 from openpilot.selfdrive.controls.neokii.cruise_state_manager import CruiseStateManager, is_radar_disabler
 from openpilot.selfdrive.controls.neokii.navi_controller import SpeedLimiter
+from openpilot.selfdrive.controls.ntune import ntune_common_get
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 LongCtrlState = structs.CarControl.Actuators.LongControlState
@@ -64,7 +65,8 @@ def apply_steer_angle_limits_physics(desired_sw_deg: float,
                                      wheelbase_m: float,
                                      steer_ratio: float,
                                      steer_sw_max_deg: float,
-                                     model_v2=None) -> float:
+                                     model_v2=None,
+                                     angle_rate_scale: float = 1.0) -> float:
   max_lat_accel = 8.5   # m/s^2
   max_lat_jerk = 4.0    # m/s^3
   y_std_1s = 0.1
@@ -96,6 +98,8 @@ def apply_steer_angle_limits_physics(desired_sw_deg: float,
 
   if abs(target_sw - last_sw_deg) > 20.0:
     max_sw_rate_deg_per_tick = min(max_sw_rate_deg_per_tick, 1.0)
+
+  max_sw_rate_deg_per_tick *= float(np.clip(angle_rate_scale, 0.5, 1.5))
 
   unwinding_large_angle = abs(last_sw_deg) >= MAX_ANGLE and last_sw_deg * (target_sw - last_sw_deg) < 0.0
   if unwinding_large_angle:
@@ -192,6 +196,9 @@ class CarController(CarControllerBase):
         [0.0, 1.0],
       ))
 
+    angle_min_torque = float(np.clip(ntune_common_get('angleMinTorque'), 0.0, 80.0))
+    angle_max_torque = float(np.clip(ntune_common_get('angleMaxTorque'), max(150.0, angle_min_torque), float(self.params.ANGLE_MAX_TORQUE)))
+
     recovery_allowed = False
     torque_delta = 0.0
     if CS.out.steeringPressed:
@@ -200,7 +207,7 @@ class CarController(CarControllerBase):
       torque_delta = -20.0
     elif pre_override_yield > 0.0:
       torque_delta = PRE_OVERRIDE_MAX_TORQUE_DELTA * pre_override_yield
-    elif self.lkas_max_torque >= self.angle_max_torque:
+    elif self.lkas_max_torque >= angle_max_torque:
       torque_delta = 0.0
     elif self.override_latched:
       self.override_release_frames = self.override_release_frames + 1 if torque_ratio < 0.6 else 0
@@ -220,12 +227,12 @@ class CarController(CarControllerBase):
           y_std_1s = val
       recovery_time = float(np.interp(y_std_1s, [0.1, 0.2, 0.3, 0.4], [0.5, 0.8, 1.5, 3.0]))
       recovery_time = max(recovery_time, float(np.interp(self.repeated_override_count, [0, 1, 2, 3], [0.1, 1.0, 2.0, 3.0])))
-      base_rate_up = (self.angle_max_torque - self.params.ANGLE_MIN_TORQUE) * DT_CTRL / recovery_time
+      base_rate_up = (angle_max_torque - angle_min_torque) * DT_CTRL / recovery_time
       torque_delta = base_rate_up * float(np.interp(torque_ratio, [0.6, 0.8], [1.0, 0.0]))
 
-    self.lkas_max_torque = float(np.clip(self.lkas_max_torque + torque_delta, self.params.ANGLE_MIN_TORQUE, self.angle_max_torque))
+    self.lkas_max_torque = float(np.clip(self.lkas_max_torque + torque_delta, angle_min_torque, angle_max_torque))
 
-    if not CS.out.steeringPressed and self.recovering_from_override and self.lkas_max_torque >= self.angle_max_torque:
+    if not CS.out.steeringPressed and self.recovering_from_override and self.lkas_max_torque >= angle_max_torque:
       self.recovering_from_override = False
       self.full_recovery_frames = 1
     elif not CS.out.steeringPressed and self.full_recovery_frames > 0:
@@ -282,6 +289,7 @@ class CarController(CarControllerBase):
       self.CP.steerRatio,
       self.params.ANGLE_LIMITS.STEER_ANGLE_MAX,
       getattr(CS, "model_v2", None),
+      angle_rate_scale=float(ntune_common_get('angleRateScale')),
     )
 
     if angle_control:

@@ -394,6 +394,7 @@ class LongitudinalMpc:
       t_follow = float(np.interp(float(cruise_gap), CRUISE_GAP_BP, CRUISE_GAP_V))
     else:
       t_follow = get_T_FOLLOW(personality)
+    t_follow = float(np.clip(t_follow * float(ntune_scc_get('followDistanceFactor')), 0.8, 3.0))
 
     stop_distance = ntune_scc_get('stopDistance')
     comfort_brake = ntune_scc_get('comportBrake')

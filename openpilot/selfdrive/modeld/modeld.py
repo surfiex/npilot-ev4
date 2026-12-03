@@ -45,7 +45,7 @@ from openpilot.selfdrive.modeld.camera_sync import FrameMeta, receive_camera_pai
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
 from openpilot.selfdrive.modeld.helpers import MODELS_DIR, chestnut_present, chestnut_compiled, modeld_pkl_path, load_oob, wait_for_chestnut
-from openpilot.selfdrive.controls.ntune import ntune_scc_get
+from openpilot.selfdrive.controls.ntune import ntune_common_get, ntune_scc_get
 
 SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
 
@@ -339,7 +339,8 @@ def main(demo=False):
 
   # TODO this needs more thought, use .2s extra for now to estimate other delays
   # TODO Move smooth seconds to action function
-  long_delay = ntune_scc_get('longActuatorDelay') + LONG_SMOOTH_SECONDS
+  long_delay = float(ntune_scc_get('longActuatorDelay')) + LONG_SMOOTH_SECONDS
+  prev_yaw_trim_deg = None
   prev_action = log.ModelDataV2.Action()
 
   DH = DesireHelper()
@@ -352,13 +353,17 @@ def main(demo=False):
     buf_main, meta_main, buf_extra, meta_extra = pair
 
     sm.update(0)
+    long_delay = float(ntune_scc_get('longActuatorDelay')) + LONG_SMOOTH_SECONDS
+    yaw_trim_deg = float(ntune_common_get('cameraYawTrimDeg'))
     desire = DH.desire
     is_rhd = sm["driverMonitoringState"].isRHD
     frame_id = sm["narrowRoadCameraState"].frameId
     v_ego = max(sm["carState"].vEgo, 0.)
     lat_delay = sm["lateralDelay"].lateralDelay + LAT_SMOOTH_SECONDS
-    if sm.updated["extrinsicsCalibration"] and sm.seen['narrowRoadCameraState'] and sm.seen['deviceState']:
+    if (sm.updated["extrinsicsCalibration"] or yaw_trim_deg != prev_yaw_trim_deg) and sm.seen['extrinsicsCalibration'] and sm.seen['narrowRoadCameraState'] and sm.seen['deviceState']:
+      prev_yaw_trim_deg = yaw_trim_deg
       device_from_calib_euler = np.array(sm["extrinsicsCalibration"].rpyCalib, dtype=np.float32)
+      device_from_calib_euler[2] += math.radians(yaw_trim_deg)
       dc = DEVICE_CAMERAS[(str(sm['deviceState'].deviceType), str(sm['narrowRoadCameraState'].sensor))]
       main_intrinsics = dc.wide_road.intrinsics if main_wide_camera else dc.narrow_road.intrinsics
       model_transform_main = get_warp_matrix(device_from_calib_euler, main_intrinsics, False).astype(np.float32)

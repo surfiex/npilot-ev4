@@ -63,7 +63,7 @@ class LongControl:
       if output_accel > self.CP.stopAccel:
         output_accel = min(output_accel, 0.0)
         m_accel = -0.6
-        stopping_decel_rate = 0.8
+        stopping_decel_rate = float(ntune_scc_get('stoppingDecelRate'))
         d_accel = np.interp(output_accel,
                             [m_accel - 0.5, m_accel, m_accel + 0.5],
                             [stopping_decel_rate, 0.05, stopping_decel_rate])

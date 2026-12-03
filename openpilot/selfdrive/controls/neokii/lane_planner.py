@@ -43,6 +43,7 @@ class LanePlanner:
     self.frame = 0
 
   def parse_model(self, md):
+    self.camera_offset = float(ntune_common_get('cameraOffset'))
     lane_lines = md.laneLines
     if len(lane_lines) == 4 and len(lane_lines[0].t) == TRAJECTORY_SIZE:
       self.ll_t = (np.array(lane_lines[1].t) + np.array(lane_lines[2].t)) / 2

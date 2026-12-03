@@ -1,5 +1,5 @@
 import random
-import numpy as np
+import time
 
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai.values import Buttons
@@ -20,19 +20,12 @@ from openpilot.selfdrive.controls.neokii.cruise_state_manager import (
   V_CRUISE_MIN_CRUISE_STATE,
   CruiseStateManager,
 )
+from openpilot.selfdrive.controls.neokii.curve_speed import NO_LIMIT_KPH, VisionCurveSpeed, curve_speed
 from openpilot.selfdrive.controls.neokii.navi_controller import SpeedLimiter
 from openpilot.selfdrive.controls.ntune import ntune_scc_get
-from openpilot.selfdrive.modeld.constants import ModelConstants
 
-TRAJECTORY_SIZE = 33
 SYNC_MARGIN = 3.
 CREEP_SPEED = 2.3
-
-CURVE_MIN_LOOKAHEAD_T = 1.0
-CURVE_MAX_LOOKAHEAD_T = 5.0
-
-CURVE_VALID_IDXS = [i for i, t in enumerate(ModelConstants.T_IDXS) if CURVE_MIN_LOOKAHEAD_T <= t <= CURVE_MAX_LOOKAHEAD_T]
-MIN_CURVE_SPEED = 32. * CV.KPH_TO_MS
 
 EventName = log.OnroadEvent.EventName
 ButtonType = car.CarState.ButtonEvent.Type
@@ -72,7 +65,8 @@ class SpeedController:
     self.active_cam = False
 
     self.max_speed_clu = 0.
-    self.curve_speed_ms = 0.
+    self.curve_speed_ms = 255.
+    self.vision_curve_speed = VisionCurveSpeed()
 
     self.cruise_speed_kph = float(V_CRUISE_UNSET)
     self.real_set_speed_kph = float(V_CRUISE_UNSET)
@@ -122,7 +116,8 @@ class SpeedController:
     self.target_speed = 0.
 
     self.max_speed_clu = 0.
-    self.curve_speed_ms = 0.
+    self.curve_speed_ms = 255.
+    self.vision_curve_speed = VisionCurveSpeed()
 
     self.slowing_down = False
     self.slowing_down_alert = False
@@ -140,8 +135,9 @@ class SpeedController:
       SpeedLimiter.instance().get_max_speed(clu_speed, self.is_metric)
 
     curv_limit = 0
-    self._cal_curve_speed(sm, CS.vEgo, sm.frame)
-    if self.slow_on_curves and self.curve_speed_ms >= MIN_CURVE_SPEED:
+    self._cal_curve_speed(sm, CS)
+    min_curve_ms = float(ntune_scc_get('curveMinSpeedKph')) * CV.KPH_TO_MS
+    if self.slow_on_curves and min_curve_ms <= self.curve_speed_ms < 250.0:
       max_speed_clu = min(v_cruise_kph * CV.KPH_TO_MS, self.curve_speed_ms) * self.speed_conv_to_clu
       curv_limit = int(max_speed_clu)
     else:
@@ -198,32 +194,33 @@ class SpeedController:
             return max(target_speed, self.min_set_speed_clu)
     return 0
 
-  def _cal_curve_speed(self, sm, v_ego, frame):
-    if frame % 20 == 0:
-      md = sm['modelV2']
-      if len(md.position.x) == TRAJECTORY_SIZE and len(md.position.y) == TRAJECTORY_SIZE:
-        x = np.asarray(md.position.x, dtype=np.float64)
-        y = np.asarray(md.position.y, dtype=np.float64)
-        if np.all(np.diff(x) > 1e-3):
-          dy = np.gradient(y, x)
-          d2y = np.gradient(dy, x)
-          curv = d2y / (1 + dy ** 2) ** 1.5
+  def _cal_curve_speed(self, sm, CS):
+    factor = float(ntune_scc_get('curveSpeedFactor'))
+    min_kph = float(ntune_scc_get('curveMinSpeedKph'))
+    if not self.slow_on_curves or factor <= 0.05:
+      self.vision_curve_speed = VisionCurveSpeed()
+      self.curve_speed_ms = 255.0
+      return
 
-          if CURVE_VALID_IDXS:
-            curv = curv[CURVE_VALID_IDXS[0]:CURVE_VALID_IDXS[-1] + 1]
+    model_ok = bool(sm.alive.get('modelV2', False) and sm.valid.get('modelV2', False))
+    if model_ok:
+      res = curve_speed(
+        sm['modelV2'],
+        CS.vEgo,
+        sensitivity=factor,
+        lower_limit_kph=min_kph,
+        speed_ratio=CS.exState.vCluRatio,
+        a_ego=CS.aEgo,
+      )
+    else:
+      res = None
 
-          a_y_max = 2.975 - v_ego * 0.0375
-          v_curvature = np.sqrt(max(a_y_max, 0.5) / np.clip(np.abs(curv), 1e-4, None))
-          model_speed = float(np.mean(v_curvature)) * 0.8
-
-          if model_speed < v_ego and not np.isnan(model_speed):
-            self.curve_speed_ms = float(max(model_speed, MIN_CURVE_SPEED))
-          else:
-            self.curve_speed_ms = 255.
-        else:
-          self.curve_speed_ms = 255.
-      else:
-        self.curve_speed_ms = 255.
+    model_time = sm.logMonoTime['modelV2'] if model_ok else None
+    limit_kph = abs(self.vision_curve_speed.update(res, time.monotonic(), model_time=model_time))
+    if limit_kph < NO_LIMIT_KPH - 0.5:
+      self.curve_speed_ms = float(max(limit_kph, min_kph) * CV.KPH_TO_MS)
+    else:
+      self.curve_speed_ms = 255.0
 
   def _cal_target_speed(self, CS, clu_speed, v_cruise_kph, cruise_btn_pressed):
     override_speed = -1
@@ -252,8 +249,8 @@ class SpeedController:
     if not self.long_control or self.max_speed_clu <= 0:
       self.max_speed_clu = max_speed
     else:
-      kp = 0.01
       error = max_speed - self.max_speed_clu
+      kp = 0.05 if (limited_curv and error < 0) else (0.015 if limited_curv else 0.01)
       self.max_speed_clu = self.max_speed_clu + error * kp
 
   def _get_button(self, current_set_speed):
