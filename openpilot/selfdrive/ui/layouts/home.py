@@ -1,6 +1,7 @@
 import time
 import raylib_nb as rl
 from enum import IntEnum
+from openpilot.common.api import is_comma_api_enabled
 from openpilot.common.params import Params
 from openpilot.selfdrive.ui.widgets.offroad_alerts import UpdateAlert, OffroadAlert
 from openpilot.selfdrive.ui.widgets.prime import PrimeWidget
@@ -207,7 +208,7 @@ class HomeLayout(Widget):
     self._prev_update_available = update_available
     self._prev_alerts_present = alerts_present
 
-    notifications = self.params.get("Notifications")
+    notifications = self.params.get("Notifications") if is_comma_api_enabled() else None
     self._notification_image = notifications[0]["image"] if notifications else None
 
   def _get_version_text(self) -> str:

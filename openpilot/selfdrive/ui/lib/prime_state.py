@@ -4,7 +4,7 @@ import requests
 import threading
 import time
 
-from openpilot.common.api import api_get
+from openpilot.common.api import api_get, is_comma_api_enabled
 from openpilot.common.params import Params
 from openpilot.common.realtime import drop_realtime
 from openpilot.common.swaglog import cloudlog
@@ -36,7 +36,7 @@ class PrimeState:
   def __init__(self):
     self._params = Params()
     self._lock = threading.Lock()
-    self._session = requests.Session()  # reuse session to reduce SSL handshake overhead
+    self._session = requests.Session() if is_comma_api_enabled() else None  # reuse session to reduce SSL handshake overhead
     self.prime_type: PrimeType = self._load_initial_state()
     self._prime_trial_available = False
     pairing_provider = os.getenv("PAIRING_PROVIDER") or self._params.get("PairingProvider")
@@ -44,7 +44,11 @@ class PrimeState:
     self._pairing_email: str | None = self._params.get("PairingEmail")
     self._commacare = False
 
-    set_offroad_alert("Offroad_Pairing", self.prime_type <= PrimeType.UNPAIRED)
+    if is_comma_api_enabled():
+      set_offroad_alert("Offroad_Pairing", self.prime_type <= PrimeType.UNPAIRED)
+    else:
+      set_offroad_alert("Offroad_Pairing", False)
+      set_offroad_alert("Offroad_UploadsIgnored", False)
 
     self._running = False
     self._thread = None
@@ -59,6 +63,8 @@ class PrimeState:
     return PrimeType.UNKNOWN
 
   def _fetch_prime_status(self) -> None:
+    if not is_comma_api_enabled() or self._session is None:
+      return
     dongle_id = self._params.get("DongleId")
     if not dongle_id or dongle_id == UNREGISTERED_DONGLE_ID:
       return
@@ -85,6 +91,8 @@ class PrimeState:
       cloudlog.error(f"Failed to fetch prime status: {e}")
 
   def _fetch_pairing_provider(self) -> None:
+    if not is_comma_api_enabled() or self._session is None:
+      return
     dongle_id = self._params.get("DongleId")
     if not dongle_id or dongle_id == UNREGISTERED_DONGLE_ID:
       return
@@ -158,6 +166,8 @@ class PrimeState:
         time.sleep(self.SLEEP_INTERVAL)
 
   def start(self) -> None:
+    if not is_comma_api_enabled():
+      return
     if self._thread and self._thread.is_alive():
       return
     self._running = True

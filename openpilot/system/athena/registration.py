@@ -6,7 +6,7 @@ from typing import cast
 from pathlib import Path
 
 from datetime import datetime, timedelta, UTC
-from openpilot.common.api import api_get, get_key_pair
+from openpilot.common.api import api_get, get_key_pair, is_comma_api_enabled
 from openpilot.common.params import Params
 from openpilot.common.spinner import Spinner
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
@@ -46,6 +46,9 @@ def register(show_spinner=False) -> str | None:
   if not public_key:
     dongle_id = UNREGISTERED_DONGLE_ID
     cloudlog.warning("missing public key")
+  elif dongle_id is None and not is_comma_api_enabled():
+    dongle_id = UNREGISTERED_DONGLE_ID
+    cloudlog.info("Skipping comma.ai device registration (offline policy)")
   elif dongle_id is None:
     if show_spinner:
       spinner = Spinner()
@@ -98,7 +101,7 @@ def register(show_spinner=False) -> str | None:
 
   if dongle_id:
     params.put("DongleId", dongle_id, block=True)
-    set_offroad_alert("Offroad_UnregisteredHardware", (dongle_id == UNREGISTERED_DONGLE_ID) and not PC)
+    set_offroad_alert("Offroad_UnregisteredHardware", is_comma_api_enabled() and (dongle_id == UNREGISTERED_DONGLE_ID) and not PC)
   return dongle_id
 
 

@@ -3,7 +3,7 @@ import threading
 import time
 import raylib_nb as rl
 
-from openpilot.common.api import api_get
+from openpilot.common.api import api_get, is_comma_api_enabled
 from openpilot.common.params import Params
 from openpilot.common.realtime import drop_realtime
 from openpilot.common.swaglog import cloudlog
@@ -36,12 +36,17 @@ class FirehoseLayoutBase(Widget):
   def __init__(self):
     super().__init__()
     self._params = Params()
-    self._session = requests.Session()  # reuse session to reduce SSL handshake overhead
-    self._segment_count = self._get_segment_count()
+    self._session = None
+    self._segment_count = 0
+    self._running = False
+    self._update_thread = None
 
-    self._running = True
-    self._update_thread = threading.Thread(target=self._update_loop, daemon=True)
-    self._update_thread.start()
+    if is_comma_api_enabled():
+      self._session = requests.Session()  # reuse session to reduce SSL handshake overhead
+      self._segment_count = self._get_segment_count()
+      self._running = True
+      self._update_thread = threading.Thread(target=self._update_loop, daemon=True)
+      self._update_thread.start()
 
   def __del__(self):
     self._running = False
@@ -63,16 +68,22 @@ class FirehoseLayoutBase(Widget):
 
   @staticmethod
   def _is_active() -> bool:
+    if not is_comma_api_enabled():
+      return False
     # connected to an unmetered network
     return not ui_state.sm["deviceState"].networkMetered and ui_state.sm["deviceState"].networkType != 0
 
   def _get_status(self) -> tuple[str, rl.Color]:
+    if not is_comma_api_enabled():
+      return tr("DISABLED: comma.ai uploads blocked"), self.GRAY
     if self._is_active():
       return tr("ACTIVE"), self.GREEN
     else:
       return tr("INACTIVE: connect to an unmetered network"), self.RED
 
   def _fetch_firehose_stats(self):
+    if not is_comma_api_enabled() or self._session is None:
+      return
     try:
       dongle_id = self._params.get("DongleId")
       if not dongle_id or dongle_id == UNREGISTERED_DONGLE_ID:
@@ -135,17 +146,28 @@ class FirehoseLayout(NavScroller, FirehoseLayoutBase):
     self._segments_card = SegmentCountCard()
     self._segments_card.set_visible(lambda: self._segment_count > 0)
 
-    self._scroller.add_widgets([
-      self._status_card,
-      self._segments_card,
-      *[GreyBigButton("", tr(text)) for text in CARDS],
-    ])
+    if is_comma_api_enabled():
+      self._scroller.add_widgets([
+        self._status_card,
+        self._segments_card,
+        *[GreyBigButton("", tr(text)) for text in CARDS],
+      ])
+    else:
+      self._scroller.add_widgets([
+        self._status_card,
+        GreyBigButton("업로드 차단됨", "nPilot에서 comma.ai 서버 통신 및 주행 데이터 업로드를 차단했습니다."),
+      ])
 
   def _update_state(self):
     super()._update_state()
 
-    self._status_card.active = self._is_active()
-    status_text = tr("active") if self._status_card.active else tr("connect to an\nunmetered network")
+    if not is_comma_api_enabled():
+      self._status_card.active = False
+      self._segment_count = 0
+      status_text = tr("disabled")
+    else:
+      self._status_card.active = self._is_active()
+      status_text = tr("active") if self._status_card.active else tr("connect to an\nunmetered network")
     if self._status_card.get_value() != status_text:
       self._status_card.set_value(status_text)
 

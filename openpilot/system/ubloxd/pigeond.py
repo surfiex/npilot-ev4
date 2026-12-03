@@ -9,7 +9,7 @@ import urllib.parse
 from datetime import datetime, UTC
 
 from openpilot.cereal import log, messaging
-from openpilot.common.api import Api
+from openpilot.common.api import Api, is_comma_api_enabled
 from openpilot.common.time_helpers import system_time_valid
 from openpilot.common.params import Params
 from openpilot.common.serial import Serial
@@ -52,12 +52,12 @@ def get_assistnow_messages() -> list[bytes]:
       'gnss': 'gps,glo',
       'datatype': 'eph,alm,aux',
     }, safe=':,'), timeout=5)
-  elif dongle_id := params.get('DongleId'):
+  elif is_comma_api_enabled() and (dongle_id := params.get('DongleId')):
     cloudlog.warning("Downloading AssistNow data from comma's AGPS proxy")
     api = Api(dongle_id)
     r = api.get(f"v1/{dongle_id}/assist", access_token=api.get_token(), timeout=5)
   else:
-    raise RuntimeError("Neither AssistNowToken nor DongleId is configured")
+    raise RuntimeError("AssistNow disabled (comma.ai AGPS proxy blocked)")
 
   r.raise_for_status()
   dat = r.content
@@ -303,7 +303,10 @@ def run_receiving(duration: int = 0):
         except Exception:
           cloudlog.warning("failed to get AssistNow messages")
       time.sleep(10.)
-  threading.Thread(target=download_assistnow, daemon=True).start()
+  if is_comma_api_enabled() or bool(Params().get('AssistNowToken')):
+    threading.Thread(target=download_assistnow, daemon=True).start()
+  else:
+    cloudlog.info("Skipping comma.ai AssistNow AGPS proxy (offline policy)")
 
   while (duration == 0) or (time.monotonic() - start_time < duration):
     if assist_messages is not None and not assist_attempted:

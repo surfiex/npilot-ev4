@@ -4,7 +4,7 @@ import threading
 import time
 import requests
 
-from openpilot.common.api import api_get
+from openpilot.common.api import api_get, is_comma_api_enabled
 from openpilot.common.hardware import PC
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
@@ -24,9 +24,9 @@ class Notifications:
 
   def __init__(self):
     self._params = Params()
-    self._session = requests.Session()
+    self._session = requests.Session() if is_comma_api_enabled() else None
     self._lock = threading.Lock()
-    self._notifications: list[dict] = self._params.get("Notifications") or []
+    self._notifications: list[dict] = (self._params.get("Notifications") or []) if is_comma_api_enabled() else []
 
     self._thread = None
 
@@ -44,6 +44,8 @@ class Notifications:
     return path
 
   def _fetch_notifications(self) -> None:
+    if not is_comma_api_enabled() or self._session is None:
+      return
     dongle_id = self._params.get("DongleId")
     if not dongle_id or dongle_id == UNREGISTERED_DONGLE_ID:
       return
@@ -86,6 +88,8 @@ class Notifications:
         time.sleep(self.SLEEP_INTERVAL)
 
   def start(self) -> None:
+    if not is_comma_api_enabled():
+      return
     if self._thread and self._thread.is_alive():
       return
     self._thread = threading.Thread(target=self._worker_thread, daemon=True)

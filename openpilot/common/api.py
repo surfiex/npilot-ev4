@@ -7,6 +7,10 @@ from openpilot.common.version import get_version
 
 API_HOST = os.getenv('API_HOST', 'https://api.commadotai.com')
 
+
+def is_comma_api_enabled() -> bool:
+  return os.getenv('ALLOW_COMMA_API', '0') == '1'
+
 # name: jwt signature algorithm
 KEYS = {"id_rsa": "RS256",
         "id_ecdsa": "ES256"}
@@ -45,6 +49,9 @@ class Api:
 
 
 def api_get(endpoint, method='GET', timeout=None, access_token=None, session=None, **params):
+  if not is_comma_api_enabled():
+    raise ConnectionError("comma.ai API disabled by nPilot offline policy (set ALLOW_COMMA_API=1 to enable)")
+
   headers = {}
   if access_token is not None:
     headers['Authorization'] = "JWT " + access_token
