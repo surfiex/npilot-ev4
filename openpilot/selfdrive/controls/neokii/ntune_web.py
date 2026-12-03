@@ -25,6 +25,7 @@ from openpilot.selfdrive.controls.neokii.drive_summary import (
   read_summary,
   validate_summary_name,
 )
+from openpilot.selfdrive.controls.neokii.turzx_hud import TurzxHudController
 from openpilot.selfdrive.controls.ntune import (
   NTUNE_GROUPS,
   NTUNE_SCHEMA,
@@ -331,6 +332,22 @@ def _safe_git_env() -> dict[str, str]:
   return env
 
 
+def _git_base_cmd(repo_path: str) -> list[str]:
+  return [
+    "git",
+    "-C",
+    repo_path,
+    "-c",
+    "filter.lfs.process=",
+    "-c",
+    "filter.lfs.smudge=",
+    "-c",
+    "filter.lfs.clean=",
+    "-c",
+    "filter.lfs.required=false",
+  ]
+
+
 def _load_hkg_cars(params: Any) -> list[str]:
   global _CAR_OPTIONS_CACHE
   if _CAR_OPTIONS_CACHE is not None:
@@ -439,15 +456,16 @@ def _get_git_info(repo_path: str) -> dict[str, Any]:
   if not repo_path or not os.path.isdir(repo_path):
     return info
   env = _safe_git_env()
+  git_cmd = _git_base_cmd(repo_path)
   try:
     b = subprocess.run(
-      ["git", "-C", repo_path, "rev-parse", "--abbrev-ref", "HEAD"],
+      git_cmd + ["rev-parse", "--abbrev-ref", "HEAD"],
       capture_output=True, text=True, timeout=5, env=env,
     )
     if b.returncode == 0:
       info["branch"] = b.stdout.strip()
     c = subprocess.run(
-      ["git", "-C", repo_path, "log", "-1", "--format=%h%n%cs%n%s"],
+      git_cmd + ["log", "-1", "--format=%h%n%cs%n%s"],
       capture_output=True, text=True, timeout=5, env=env,
     )
     if c.returncode == 0:
@@ -459,7 +477,7 @@ def _get_git_info(repo_path: str) -> dict[str, Any]:
       if len(lines) >= 3:
         info["subject"] = lines[2].strip()
     s = subprocess.run(
-      ["git", "-C", repo_path, "status", "--porcelain"],
+      git_cmd + ["status", "--porcelain"],
       capture_output=True, text=True, timeout=5, env=env,
     )
     if s.returncode == 0:
@@ -555,9 +573,10 @@ def _truncate_output(text: str) -> str:
 
 def _run_git_check(repo_path: str) -> tuple[int, dict[str, Any]]:
   env = _safe_git_env()
+  git_cmd = _git_base_cmd(repo_path)
   try:
     b_res = subprocess.run(
-      ["git", "-C", repo_path, "rev-parse", "--abbrev-ref", "HEAD"],
+      git_cmd + ["rev-parse", "--abbrev-ref", "HEAD"],
       capture_output=True, text=True, timeout=5, env=env,
     )
     if b_res.returncode != 0:
@@ -565,7 +584,7 @@ def _run_git_check(repo_path: str) -> tuple[int, dict[str, Any]]:
     branch = _validate_branch_name(b_res.stdout)
 
     f_res = subprocess.run(
-      ["git", "-C", repo_path, "fetch", "--no-tags", "origin", branch],
+      git_cmd + ["fetch", "--no-tags", "origin", branch],
       capture_output=True, text=True, timeout=30, env=env,
     )
     fetch_out = _truncate_output(((f_res.stdout or "") + "\n" + (f_res.stderr or "")).strip())
@@ -579,13 +598,13 @@ def _run_git_check(repo_path: str) -> tuple[int, dict[str, Any]]:
       }
 
     cnt_res = subprocess.run(
-      ["git", "-C", repo_path, "rev-list", "--count", f"HEAD..origin/{branch}"],
+      git_cmd + ["rev-list", "--count", f"HEAD..origin/{branch}"],
       capture_output=True, text=True, timeout=5, env=env,
     )
     behind = int(cnt_res.stdout.strip()) if cnt_res.returncode == 0 and cnt_res.stdout.strip().isdigit() else 0
 
     log_res = subprocess.run(
-      ["git", "-C", repo_path, "log", "--oneline", "-n", "10", f"HEAD..origin/{branch}"],
+      git_cmd + ["log", "--oneline", "-n", "10", f"HEAD..origin/{branch}"],
       capture_output=True, text=True, timeout=5, env=env,
     )
     commits = [line.strip() for line in log_res.stdout.splitlines() if line.strip()] if log_res.returncode == 0 else []
@@ -609,9 +628,10 @@ def _run_git_check(repo_path: str) -> tuple[int, dict[str, Any]]:
 
 def _run_git_pull(repo_path: str) -> tuple[int, dict[str, Any]]:
   env = _safe_git_env()
+  git_cmd = _git_base_cmd(repo_path)
   try:
     b_res = subprocess.run(
-      ["git", "-C", repo_path, "rev-parse", "--abbrev-ref", "HEAD"],
+      git_cmd + ["rev-parse", "--abbrev-ref", "HEAD"],
       capture_output=True, text=True, timeout=5, env=env,
     )
     if b_res.returncode != 0:
@@ -619,19 +639,19 @@ def _run_git_pull(repo_path: str) -> tuple[int, dict[str, Any]]:
     branch = _validate_branch_name(b_res.stdout)
 
     before_res = subprocess.run(
-      ["git", "-C", repo_path, "rev-parse", "--short", "HEAD"],
+      git_cmd + ["rev-parse", "--short", "HEAD"],
       capture_output=True, text=True, timeout=5, env=env,
     )
     before = before_res.stdout.strip() if before_res.returncode == 0 else ""
 
     p_res = subprocess.run(
-      ["git", "-C", repo_path, "pull", "--ff-only", "origin", branch],
+      git_cmd + ["pull", "--ff-only", "origin", branch],
       capture_output=True, text=True, timeout=45, env=env,
     )
     out = _truncate_output(((p_res.stdout or "") + "\n" + (p_res.stderr or "")).strip())
 
     after_res = subprocess.run(
-      ["git", "-C", repo_path, "rev-parse", "--short", "HEAD"],
+      git_cmd + ["rev-parse", "--short", "HEAD"],
       capture_output=True, text=True, timeout=5, env=env,
     )
     after = after_res.stdout.strip() if after_res.returncode == 0 else before
@@ -802,6 +822,14 @@ input[type=range]{flex:1;height:44px;accent-color:var(--accent);cursor:pointer;}
 .diag-list{display:flex;flex-direction:column;gap:6px;margin-top:10px;}
 .diag-item{padding:8px 11px;border-radius:9px;background:var(--warn-soft);border:1px solid var(--warn-border);color:#92400e;font-size:12.5px;font-weight:600;}
 .diag-ok{padding:8px 11px;border-radius:9px;background:var(--ok-soft);border:1px solid var(--ok-border);color:var(--ok);font-size:12.5px;font-weight:600;}
+.hud-preview-box{margin-top:10px;background:#090c10;border-radius:12px;padding:8px;border:2px solid #334155;}
+.hud-preview-img{display:block;width:100%;aspect-ratio:1920/462;border-radius:8px;object-fit:contain;background:#0b101a;}
+.page-cards{display:grid;grid-template-columns:1fr;gap:8px;margin-top:10px;}
+@media (min-width:640px){.page-cards{grid-template-columns:repeat(3,minmax(0,1fr));}}
+.page-btn{padding:12px;border-radius:11px;border:1px solid var(--border-strong);background:var(--surface2);text-align:left;cursor:pointer;color:var(--text);}
+.page-btn.active{background:var(--accent);border-color:var(--accent);color:#fff;}
+.page-btn .pt{font-weight:800;font-size:14px;}
+.page-btn .ps{font-size:11.5px;opacity:.85;margin-top:3px;}
 input[type=text],select,textarea{width:100%;background:var(--surface2);color:var(--text);border:1px solid var(--border-strong);border-radius:10px;padding:10px 12px;font-size:14px;font-family:inherit;}
 textarea{min-height:170px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;}
 select{min-height:44px;font-weight:600;}
@@ -839,6 +867,7 @@ const TABS = [
   {id:"scc_v3", label:"종방향 (SCC)"},
   {id:"common", label:"공통·조향"},
   {id:"report", label:"주행 리포트"},
+  {id:"hud", label:"외부 HUD"},
   {id:"settings", label:"주행·nPilot 설정"},
   {id:"device", label:"장치·업데이트"},
   {id:"lat_extra", label:"토크/INDI"},
@@ -854,6 +883,9 @@ let reportData = null;
 let selectedReportName = "";
 let selectedReport = null;
 let reportLoading = false;
+let hudData = null;
+let hudAutoPreview = false;
+let hudPreviewTs = Date.now();
 const timers = {};
 
 function escHtml(s){
@@ -910,12 +942,35 @@ async function loadState(notify){
     renderTabs();
     if(activeTab === "report"){
       await loadReports();
+    }else if(activeTab === "hud"){
+      await loadHud();
     }else{
       renderBody();
     }
     if(notify) showToast("최신 상태를 불러왔습니다", "ok");
   }catch(e){
     showToast("불러오기 실패: " + e.message, "err");
+  }
+}
+
+async function loadHud(){
+  try{
+    hudData = await api("/api/hud");
+    hudPreviewTs = Date.now();
+    renderBody();
+  }catch(e){
+    showToast("외부 HUD 상태 조회 실패: " + e.message, "err");
+  }
+}
+
+async function saveHud(updates, msg){
+  try{
+    hudData = await api("/api/hud", updates);
+    hudPreviewTs = Date.now();
+    renderBody();
+    if(msg) showToast(msg, "ok");
+  }catch(e){
+    showToast("HUD 설정 저장 실패: " + e.message, "err");
   }
 }
 
@@ -1011,9 +1066,15 @@ function renderTabs(){
     b.textContent = t.label;
     b.onclick = () => {
       activeTab = t.id;
+      if(activeTab !== "hud" && timers._hudAuto){
+        clearInterval(timers._hudAuto);
+        timers._hudAuto = null;
+      }
       renderTabs();
       if(t.id === "report"){
         loadReports();
+      }else if(t.id === "hud"){
+        loadHud();
       }else{
         renderBody();
       }
@@ -1651,6 +1712,156 @@ function renderReportTab(root){
   root.appendChild(grid);
 }
 
+function renderHudTab(root){
+  const grid = document.createElement("div");
+  grid.className = "grid";
+  if(!hudData || !hudData.config){
+    const c = document.createElement("div");
+    c.className = "card span-2";
+    c.textContent = "외부 HUD 정보를 불러오는 중...";
+    grid.appendChild(c);
+    root.appendChild(grid);
+    return;
+  }
+
+  const cfg = hudData.config;
+  const st = hudData.status || {};
+  const connText = st.connected
+    ? (escHtml(st.product || "TURZX 9.2") + " 연결됨 · 렌더 " + (st.render_ms || 0) + "ms · USB " + (st.usb_ms || 0) + "ms · " + (st.frames_sent || 0) + " 프레임")
+    : "TURZX USB 미연결 (연결 전에도 아래 실시간 미리보기로 1~3페이지 확인 가능)";
+
+  const headCard = document.createElement("div");
+  headCard.className = "card span-2";
+  headCard.innerHTML = `<div class="switch-row">
+    <div>
+      <div class="card-title">TURZX 9.2" 외부 USB HUD (1920 × 462)</div>
+      <div class="card-key">${connText}</div>
+      <div class="card-desc">초경량 2.5D 벡터 렌더러 · 리틀 코어 고정 · OFF/미연결 시 CPU 0% · 오프로드 30초 후 자동 절전</div>
+    </div>
+    <button class="toggle ${cfg.enabled ? "on" : ""}" id="hud-enable-btn" aria-label="외부 HUD 활성화"></button>
+  </div>${st.last_error ? '<div class="banner warn" style="margin-top:10px">' + escHtml(st.last_error) + "</div>" : ""}`;
+  headCard.querySelector("#hud-enable-btn").onclick = () => saveHud({enabled: !cfg.enabled}, !cfg.enabled ? "외부 HUD가 켜졌습니다" : "외부 HUD가 꺼졌습니다");
+  grid.appendChild(headCard);
+
+  const pageCard = document.createElement("div");
+  pageCard.className = "card span-2";
+  const pages = [
+    {id:1, title:"1 · 주행 HUD", sub:"속도 · 크루즈/커브 · 2.5D 경로 · 선행차 · TPMS"},
+    {id:2, title:"2 · 파라미터 매칭", sub:"설정값 vs 실제움직임 · 개입토크 · 10초 파형"},
+    {id:3, title:"3 · 주행 리포트", sub:"속도대별 진동/편향 · 실시간 AI 튜닝 힌트"},
+  ];
+  pageCard.innerHTML = `<div class="card-title">화면 페이지 즉시 전환</div>
+    <div class="card-desc">TURZX 9.2" 디스플레이에 표시할 페이지를 실시간으로 전환합니다.</div>
+    <div class="page-cards" id="hud-pages"></div>`;
+  const pBox = pageCard.querySelector("#hud-pages");
+  pages.forEach(p => {
+    const b = document.createElement("button");
+    b.className = "page-btn" + (Number(cfg.page) === p.id ? " active" : "");
+    b.innerHTML = `<div class="pt">${p.title}</div><div class="ps">${p.sub}</div>`;
+    b.onclick = () => saveHud({page: p.id}, p.title + " 화면으로 전환됨");
+    pBox.appendChild(b);
+  });
+  grid.appendChild(pageCard);
+
+  const prevCard = document.createElement("div");
+  prevCard.className = "card span-2";
+  prevCard.innerHTML = `<div class="card-head">
+      <div><div class="card-title">실시간 HUD 화면 미리보기</div><div class="card-desc">현재 선택된 페이지(${cfg.page}페이지)와 테마가 실제 1920 × 462 해상도로 생성됩니다.</div></div>
+      <div class="row-btns" style="margin-top:0">
+        <button class="btn" id="btn-hud-ref">미리보기 갱신</button>
+        <button class="btn ${hudAutoPreview ? "primary" : ""}" id="btn-hud-auto">${hudAutoPreview ? "자동갱신 ON (2초)" : "자동갱신 OFF"}</button>
+      </div>
+    </div>
+    <div class="hud-preview-box"><img class="hud-preview-img" id="hud-prev-img" src="/api/hud/preview.jpg?t=${hudPreviewTs}" alt="TURZX HUD 미리보기"></div>`;
+  prevCard.querySelector("#btn-hud-ref").onclick = () => {
+    hudPreviewTs = Date.now();
+    prevCard.querySelector("#hud-prev-img").src = "/api/hud/preview.jpg?t=" + hudPreviewTs;
+  };
+  prevCard.querySelector("#btn-hud-auto").onclick = () => {
+    hudAutoPreview = !hudAutoPreview;
+    if(timers._hudAuto){ clearInterval(timers._hudAuto); timers._hudAuto = null; }
+    if(hudAutoPreview){
+      timers._hudAuto = setInterval(() => {
+        if(activeTab !== "hud"){ clearInterval(timers._hudAuto); timers._hudAuto = null; return; }
+        const im = document.getElementById("hud-prev-img");
+        if(im) im.src = "/api/hud/preview.jpg?t=" + Date.now();
+      }, 2000);
+    }
+    renderBody();
+  };
+  grid.appendChild(prevCard);
+
+  const dispCard = document.createElement("div");
+  dispCard.className = "card";
+  dispCard.innerHTML = `<div class="card-title">화면 테마 · 밝기 · FPS</div>
+    <div class="card-desc">자동 테마는 주간(07~19시) 화이트 · 야간 다크로 자동 전환됩니다.</div>
+    <div class="choices" id="hud-themes"></div>
+    <div class="choices" id="hud-fps" style="margin-top:8px"></div>
+    <div class="card-head" style="margin-top:12px">
+      <div class="card-desc" style="margin-top:0;font-weight:700">화면 밝기</div>
+      <span class="val-badge" id="hud-br-badge">${cfg.brightness}%</span>
+    </div>
+    <div class="slider-row" style="margin-top:6px">
+      <button class="step-btn" data-d="-10">−</button>
+      <input type="range" id="hud-br-range" min="10" max="100" step="5" value="${cfg.brightness}">
+      <button class="step-btn" data-d="10">+</button>
+    </div>`;
+  const tBox = dispCard.querySelector("#hud-themes");
+  [["dark", "다크 테마"], ["light", "화이트 (주간)"], ["auto", "주·야간 자동"]].forEach(([tid, tlbl]) => {
+    const b = document.createElement("button");
+    b.className = "choice-btn" + (cfg.theme === tid ? " active" : "");
+    b.textContent = tlbl;
+    b.onclick = () => saveHud({theme: tid}, "테마: " + tlbl);
+    tBox.appendChild(b);
+  });
+  const fBox = dispCard.querySelector("#hud-fps");
+  [10, 15, 20].forEach(fv => {
+    const b = document.createElement("button");
+    b.className = "choice-btn" + (Number(cfg.fps) === fv ? " active" : "");
+    b.textContent = fv + " FPS" + (fv === 15 ? " (권장)" : "");
+    b.onclick = () => saveHud({fps: fv}, "주사율 " + fv + " FPS 적용");
+    fBox.appendChild(b);
+  });
+  const brRange = dispCard.querySelector("#hud-br-range");
+  const brBadge = dispCard.querySelector("#hud-br-badge");
+  const applyBr = (nv) => {
+    const c = Math.max(10, Math.min(100, Math.round(Number(nv) / 5) * 5));
+    brRange.value = c;
+    brBadge.textContent = c + "%";
+    clearTimeout(timers._hudBr);
+    timers._hudBr = setTimeout(() => saveHud({brightness: c}, "밝기 " + c + "% 적용"), 160);
+  };
+  brRange.oninput = (e) => applyBr(e.target.value);
+  dispCard.querySelectorAll(".step-btn").forEach(b => {
+    b.onclick = () => applyBr(Number(brRange.value) + Number(b.dataset.d));
+  });
+  grid.appendChild(dispCard);
+
+  const optCard = document.createElement("div");
+  optCard.className = "card";
+  optCard.innerHTML = `<div class="card-title">편의 및 안전 오버레이</div>
+    <div style="display:flex;flex-direction:column;gap:14px;margin-top:12px">
+      <div class="switch-row">
+        <div><div class="card-title" style="font-size:14px">180° 화면 상하 반전</div><div class="card-desc">USB-C 케이블 방향이 반대일 때 화면을 뒤집습니다</div></div>
+        <button class="toggle ${cfg.rotate_180 ? "on" : ""}" id="hud-rot-btn"></button>
+      </div>
+      <div class="switch-row">
+        <div><div class="card-title" style="font-size:14px">기어 P 주차 시 주행 요약 자동 표시</div><div class="card-desc">P단 전환 또는 시동 OFF 직후 30초간 이번 주행 요약을 표시</div></div>
+        <button class="toggle ${cfg.auto_park_summary ? "on" : ""}" id="hud-park-btn"></button>
+      </div>
+      <div class="switch-row">
+        <div><div class="card-title" style="font-size:14px">전 페이지 공통 안전 경고 바</div><div class="card-desc">2·3페이지에서도 단속카메라·전방충돌·TPMS 저압을 상단에 고정 표시</div></div>
+        <button class="toggle ${cfg.safety_overlay ? "on" : ""}" id="hud-safe-btn"></button>
+      </div>
+    </div>`;
+  optCard.querySelector("#hud-rot-btn").onclick = () => saveHud({rotate_180: !cfg.rotate_180}, "화면 회전 설정 변경됨");
+  optCard.querySelector("#hud-park-btn").onclick = () => saveHud({auto_park_summary: !cfg.auto_park_summary}, "P단 주행요약 설정 변경됨");
+  optCard.querySelector("#hud-safe-btn").onclick = () => saveHud({safety_overlay: !cfg.safety_overlay}, "안전 경고 오버레이 설정 변경됨");
+  grid.appendChild(optCard);
+
+  root.appendChild(grid);
+}
+
 function renderBody(){
   const root = document.getElementById("app");
   root.innerHTML = "";
@@ -1661,6 +1872,8 @@ function renderBody(){
     renderGroupGrid(root, "common", "공통 · 조향 설정 (EV4 적용)");
   }else if(activeTab === "report"){
     renderReportTab(root);
+  }else if(activeTab === "hud"){
+    renderHudTab(root);
   }else if(activeTab === "settings"){
     renderSettingsTab(root);
   }else if(activeTab === "device"){
@@ -1715,10 +1928,16 @@ class NTuneWebServer(ThreadingHTTPServer):
       repo_path=self.repo_path,
       git_info_fn=_get_git_info,
     )
+    self.hud_controller = TurzxHudController(
+      conf_path=self.conf_path,
+      params=self.params,
+      summary_collector=self.summary_collector,
+    )
     super().__init__(server_address, RequestHandlerClass)
     self.bind_port = int(self.server_address[1])
     if start_collector:
       self.summary_collector.start()
+      self.hud_controller.start()
 
 
 class _RequestTooLargeError(ValueError):
@@ -1819,6 +2038,19 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       name = (query.get("name") or [""])[0]
       self._handle_drive_summary_item(name)
       return
+    if path == "/api/hud":
+      self._send_json(
+        200,
+        {
+          "ok": True,
+          "config": self.server.hud_controller.get_config(),
+          "status": self.server.hud_controller.get_status(),
+        },
+      )
+      return
+    if path == "/api/hud/preview.jpg":
+      self._handle_hud_preview()
+      return
     self._send_json(404, {"ok": False, "error": "Not found"})
 
   def do_POST(self) -> None:
@@ -1853,6 +2085,9 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
     if path == "/api/drive_summary/delete":
       self._handle_drive_summary_delete(body)
       return
+    if path == "/api/hud":
+      self._handle_hud_update(body)
+      return
     self._send_json(404, {"ok": False, "error": "Not found"})
 
   def _handle_ntune_update(self, body: dict[str, Any]) -> None:
@@ -1863,10 +2098,14 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       return
     try:
       with self.server.write_lock:
+        before = ntune_read_group(group, self.server.conf_path)
         updated = ntune_write_group(group, values, self.server.conf_path)
     except ValueError as exc:
       self._send_json(400, {"ok": False, "error": str(exc)})
       return
+    for key in values:
+      if key in updated and key in before:
+        self.server.hud_controller.notify_param_change(group, key, before[key], updated[key])
     self._send_json(200, {"ok": True, "group": group, "values": updated})
 
   def _handle_ntune_reset(self, body: dict[str, Any]) -> None:
@@ -2062,6 +2301,27 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       return
     self._send_json(200, {"ok": True, "deleted": valid})
 
+  def _handle_hud_update(self, body: dict[str, Any]) -> None:
+    try:
+      with self.server.write_lock:
+        cfg = self.server.hud_controller.update_config(body)
+        status = self.server.hud_controller.get_status()
+    except ValueError as exc:
+      self._send_json(400, {"ok": False, "error": str(exc)})
+      return
+    self._send_json(200, {"ok": True, "config": cfg, "status": status})
+
+  def _handle_hud_preview(self) -> None:
+    try:
+      jpg = self.server.hud_controller.get_preview_jpeg(force=True)
+    except Exception as exc:
+      self._send_json(500, {"ok": False, "error": str(exc)})
+      return
+    self.send_response(200)
+    self._send_common_headers("image/jpeg", len(jpg))
+    self.end_headers()
+    self.wfile.write(jpg)
+
 
 def create_server(
   host: str = DEFAULT_HOST,
@@ -2103,6 +2363,7 @@ def main() -> None:
   try:
     server.serve_forever(poll_interval=0.5)
   finally:
+    server.hud_controller.stop()
     server.summary_collector.stop()
     server.server_close()
 
