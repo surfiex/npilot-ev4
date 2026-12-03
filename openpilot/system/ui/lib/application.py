@@ -2,6 +2,7 @@ import atexit
 import math
 import os
 import queue
+import struct
 import time
 import signal
 import sys
@@ -116,6 +117,58 @@ class TextAlignmentVertical(IntEnum):
 
 def _contains_hangul(text: str) -> bool:
   return any('\uac00' <= ch <= '\ud7a3' or '\u3130' <= ch <= '\u318f' for ch in text)
+
+
+def _read_ttf_codepoints(path: Path) -> set[int]:
+  """Parse TTF/OTF cmap (formats 4 and 12) to enumerate supported codepoints."""
+  cps: set[int] = set()
+  try:
+    data = path.read_bytes()
+    if len(data) < 12:
+      return cps
+    num_tables = struct.unpack_from(">H", data, 4)[0]
+    cmap_off = None
+    for i in range(num_tables):
+      off = 12 + i * 16
+      if off + 16 > len(data):
+        break
+      tag, _, tbl_off, _ = struct.unpack_from(">4sIII", data, off)
+      if tag == b"cmap":
+        cmap_off = tbl_off
+        break
+    if cmap_off is None or cmap_off + 4 > len(data):
+      return cps
+    num_sub = struct.unpack_from(">H", data, cmap_off + 2)[0]
+    for i in range(num_sub):
+      sub_hdr = cmap_off + 4 + i * 8
+      if sub_hdr + 8 > len(data):
+        break
+      _, _, sub_off = struct.unpack_from(">HHI", data, sub_hdr)
+      so = cmap_off + sub_off
+      if so + 2 > len(data):
+        continue
+      fmt = struct.unpack_from(">H", data, so)[0]
+      if fmt == 4 and so + 8 <= len(data):
+        seg_cnt = struct.unpack_from(">H", data, so + 6)[0] // 2
+        starts_off = so + 16 + seg_cnt * 2
+        if starts_off + seg_cnt * 2 > len(data):
+          continue
+        ends = struct.unpack_from(f">{seg_cnt}H", data, so + 14)
+        starts = struct.unpack_from(f">{seg_cnt}H", data, starts_off)
+        for s, e in zip(starts, ends, strict=True):
+          if s != 0xFFFF:
+            cps.update(range(s, e + 1))
+      elif fmt == 12 and so + 16 <= len(data):
+        ngrp = struct.unpack_from(">I", data, so + 12)[0]
+        if so + 16 + ngrp * 12 > len(data):
+          continue
+        for g in range(ngrp):
+          s, e, _ = struct.unpack_from(">III", data, so + 16 + g * 12)
+          if s < 0x110000:
+            cps.update(range(s, min(e + 1, 0x110000)))
+  except Exception:
+    pass
+  return cps
 
 
 def font_fallback(font: rl.Font, text: str = "") -> rl.Font:
@@ -699,19 +752,34 @@ class GuiApplication:
 
   def korean_font(self, extra_text: str = "") -> rl.Font:
     kr_chars: set[str] | None = getattr(self, "_kr_font_chars", None)
+    avail_cps: set[int] | None = getattr(self, "_kr_font_available_cps", None)
     need_reload = kr_chars is None or "ko" not in self._fallback_fonts
     if kr_chars is None:
       kr_chars = set(map(chr, range(32, 127))) | set(EXTRA_FONT_CHARS) | set(KOREAN_UI_CORE_CHARS)
       kr_po = TRANSLATIONS_DIR.joinpath("app_ko.po")
       if kr_po.is_file():
         kr_chars.update(kr_po.read_text(encoding="utf-8"))
+      with as_file(FONT_DIR) as fspath:
+        font_file = fspath / NOTO_FONTS["ko"]
+        if font_file.exists():
+          avail_cps = _read_ttf_codepoints(font_file)
+          kr_chars.update(chr(cp) for cp in avail_cps if 0x20 <= cp <= 0xFFFF)
+        else:
+          avail_cps = set()
+      self._kr_font_available_cps = avail_cps
       self._kr_font_chars = kr_chars
-    if extra_text and not set(extra_text).issubset(kr_chars):
-      kr_chars.update(extra_text)
-      need_reload = True
+    if extra_text:
+      missing = set(extra_text) - kr_chars
+      if avail_cps:
+        missing = {ch for ch in missing if ord(ch) in avail_cps}
+      if missing:
+        kr_chars.update(missing)
+        need_reload = True
     if need_reload:
       if "ko" in self._fallback_fonts:
         rl.unload_font(self._fallback_fonts["ko"])
+        from openpilot.system.ui.lib.text_measure import clear_text_measure_cache
+        clear_text_measure_cache()
       codepoints = sorted(map(ord, kr_chars))
       with as_file(FONT_DIR) as fspath:
         font_file = fspath / NOTO_FONTS["ko"]

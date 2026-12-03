@@ -18,7 +18,7 @@ import openpilot.cereal.messaging as messaging
 from openpilot.common.constants import CV
 from openpilot.common.numpy_fast import clip, interp, mean
 from openpilot.common.params import Params
-from openpilot.common.realtime import Ratekeeper
+from openpilot.common.realtime import Ratekeeper, set_core_affinity
 
 try:
   import fcntl
@@ -227,13 +227,6 @@ class NaviServer:
         data, self.remote_addr = sock.recvfrom(2048)
         json_obj = json.loads(data.decode())
 
-        if 'cmd' in json_obj:
-          try:
-            os.system(json_obj['cmd'])
-            ret = False
-          except Exception:
-            pass
-
         if 'request_gps' in json_obj:
           try:
             if json_obj['request_gps'] == 1:
@@ -247,15 +240,6 @@ class NaviServer:
         if 'echo' in json_obj:
           try:
             echo = json.dumps(json_obj["echo"])
-            sock.sendto(echo.encode(), (self.remote_addr[0], Port.BROADCAST_PORT))
-            ret = False
-          except Exception:
-            pass
-
-        if 'echo_cmd' in json_obj:
-          try:
-            result = subprocess.run(json_obj['echo_cmd'], shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            echo = json.dumps({"echo_cmd": json_obj['echo_cmd'], "result": result.stdout})
             sock.sendto(echo.encode(), (self.remote_addr[0], Port.BROADCAST_PORT))
             ret = False
           except Exception:
@@ -429,6 +413,11 @@ def publish_thread(server):
 
 
 def main():
+  try:
+    set_core_affinity([0, 1, 2, 3])
+  except Exception:
+    pass
+
   server = NaviServer()
 
   navi_gps = Thread(target=navi_gps_thread, daemon=True)

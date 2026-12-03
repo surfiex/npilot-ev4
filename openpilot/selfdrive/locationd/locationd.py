@@ -31,6 +31,8 @@ POSENET_STD_HIST_HALF = 20
 CAM_ODO_POSE_DELAY = 0.1 # dependent on the vision model context frames and temporal frequency (current model is 5 fps with 2 context frames)
 CAM_ODO_ROT_STD_MULT = 10
 CAM_ODO_TRANS_STD_MULT = 4
+LOW_SPEED_GYRO_CAMODO_VEGO = 5.0
+LOW_SPEED_CAMODO_YAWRATE_STD_FLOOR = 0.02
 
 
 def calculate_invalid_input_decay(invalid_limit, recovery_time, frequency):
@@ -133,7 +135,10 @@ class LocationEstimator:
 
       gyro_bias = self.kf.x[States.GYRO_BIAS]
       gyro_camodo_yawrate_err = np.abs((meas[2] - gyro_bias[2]) - self.camodo_yawrate_distribution[0])
-      gyro_camodo_yawrate_err_threshold = YAWRATE_CROSS_ERR_CHECK_FACTOR * self.camodo_yawrate_distribution[1]
+      camodo_yawrate_std = self.camodo_yawrate_distribution[1]
+      if self.car_speed < LOW_SPEED_GYRO_CAMODO_VEGO:
+        camodo_yawrate_std = max(camodo_yawrate_std, LOW_SPEED_CAMODO_YAWRATE_STD_FLOOR)
+      gyro_camodo_yawrate_err_threshold = YAWRATE_CROSS_ERR_CHECK_FACTOR * camodo_yawrate_std
       gyro_valid = gyro_camodo_yawrate_err < gyro_camodo_yawrate_err_threshold
 
       if np.linalg.norm(meas) >= ROTATION_SANITY_CHECK or not gyro_valid:

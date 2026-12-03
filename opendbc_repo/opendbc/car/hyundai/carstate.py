@@ -15,6 +15,25 @@ ButtonType = structs.CarState.ButtonEvent.Type
 PREV_BUTTON_SAMPLES = 8
 CLUSTER_SAMPLE_RATE = 20  # frames
 STANDSTILL_THRESHOLD = 12 * 0.03125
+CANFD_AVH_LAMP_ACTIVE = 2
+CANFD_AVH_RELEASE_GRACE_FRAMES = 50
+
+
+def update_canfd_auto_hold_interlock_state(avh_state: int, avh_lamp: int, oem_hold_latched: bool,
+                                           release_grace_frames: int) -> tuple[bool, int]:
+  """Track OEM AutoHold without confusing SCC-induced hydraulic holds."""
+  if avh_lamp == CANFD_AVH_LAMP_ACTIVE:
+    oem_hold_latched = True
+    release_grace_frames = CANFD_AVH_RELEASE_GRACE_FRAMES
+  elif oem_hold_latched and avh_state == 2:
+    release_grace_frames = CANFD_AVH_RELEASE_GRACE_FRAMES
+  elif oem_hold_latched:
+    release_grace_frames = max(0, release_grace_frames - 1)
+    if release_grace_frames == 0:
+      oem_hold_latched = False
+  else:
+    release_grace_frames = 0
+  return oem_hold_latched, release_grace_frames
 
 # Cancel button can sometimes be ACC pause/resume button, main button can also enable on some cars
 ENABLE_BUTTONS = (Buttons.RES_ACCEL, Buttons.SET_DECEL, Buttons.CANCEL)
@@ -122,6 +141,11 @@ class CarState(CarStateBase):
     self.ACCMode = 0
     self.main_enabled = bool(CP.openpilotLongitudinalControl and (CP.flags & HyundaiFlags.CANFD))
     self.canfd_scc_hold = False
+    self.canfd_avh_hold_latched = False
+    self.canfd_avh_release_grace = 0
+    self.canfd_steer_rate_angle: float | None = None
+    self.canfd_steer_rate_stamp: int = 0
+    self.canfd_steer_rate_sign: float = 0.0
     self.radar_state = None
     self.model_v2 = None
 
@@ -363,7 +387,18 @@ class CarState(CarStateBase):
     if clu_speed > 0 or ret.standstill:
       ret.vEgoCluster = clu_speed * CV.KPH_TO_MS
 
-    ret.steeringRateDeg = cp.vl["STEERING_SENSORS"]["STEERING_RATE"]
+    steer_sensors_ts = max(cp.ts_nanos.get("STEERING_SENSORS", {}).values(), default=0)
+    steer_angle_raw = float(cp.vl["STEERING_SENSORS"]["STEERING_ANGLE"])
+    if steer_sensors_ts > self.canfd_steer_rate_stamp:
+      if self.canfd_steer_rate_angle is not None and 0 < (steer_sensors_ts - self.canfd_steer_rate_stamp) <= 150_000_000:
+        delta = steer_angle_raw - self.canfd_steer_rate_angle
+        if abs(delta) > 1e-3:
+          self.canfd_steer_rate_sign = math.copysign(1.0, delta)
+      else:
+        self.canfd_steer_rate_sign = 0.0
+      self.canfd_steer_rate_angle = steer_angle_raw
+      self.canfd_steer_rate_stamp = steer_sensors_ts
+    ret.steeringRateDeg = float(cp.vl["STEERING_SENSORS"]["STEERING_RATE"]) * self.canfd_steer_rate_sign
     if self.CP.flags & HyundaiFlags.ANGLE_CONTROL:
       ret.steeringAngleDeg = cp.vl["MDPS"]["MDPS_EstStrAnglVal"]
     else:
@@ -414,10 +449,13 @@ class CarState(CarStateBase):
     if 0x60 in cp.dat:
       avh_sta = int(cp.vl["ESP_STATUS"]["AVH_Sta"])
       avh_lamp = int(cp.vl["ESP_STATUS"]["AVH_LAMP"])
-      self.canfd_scc_hold = (avh_sta == 1)
-      ret.brakeHoldActive = (avh_sta == 2 and avh_lamp == 2)
+      self.canfd_avh_hold_latched, self.canfd_avh_release_grace = update_canfd_auto_hold_interlock_state(
+        avh_sta, avh_lamp, self.canfd_avh_hold_latched, self.canfd_avh_release_grace
+      )
+      self.canfd_scc_hold = (avh_sta == 1 and not self.canfd_avh_hold_latched)
+      ret.brakeHoldActive = self.canfd_avh_hold_latched
       if self.CP.exFlags & HyundaiExFlags.AUTOHOLD:
-        ret.exState.autoHold = 1 if (avh_sta == 2 or avh_lamp == 2) else 0
+        ret.exState.autoHold = 1 if self.canfd_avh_hold_latched else 0
 
     if self.CP.flags & HyundaiFlags.CANFD_CAMERA_SCC and self.scc_control is not None:
       self.MainMode_ACC = self.scc_control["MainMode_ACC"] == 1
@@ -492,11 +530,10 @@ class CarState(CarStateBase):
     btn_addr = 0x1AA if (self.CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS) else 0x1CF
     self.canfd_buttons_raw = cp.dat.get(btn_addr)
 
-    if self.lfa_btn != self.lda_button and self.lda_button:
+    lfa_pressed = (self.lfa_btn != self.lda_button and bool(self.lda_button))
+    if lfa_pressed:
       self.lfa_enabled = not self.lfa_enabled
     self.lfa_btn = self.lda_button
-    if not ret.cruiseState.enabled and self.lfa_enabled:
-      ret.cruiseState.available = True
 
     if (self.CP.exFlags & HyundaiExFlags.TPMS) and 0x3A0 in cp.dat:
       tpms = ret.exState.tpms
@@ -514,7 +551,10 @@ class CarState(CarStateBase):
       ret.exState.navSpeedLimit = spd if 0 < spd < 255 else 0
 
     if self.CP.openpilotLongitudinalControl and CruiseStateManager.instance().cruise_state_control:
-      CruiseStateManager.instance().update(ret, self.main_buttons, self.cruise_buttons, BUTTONS_DICT, -1)
+      CruiseStateManager.instance().update(ret, self.main_buttons, self.cruise_buttons, BUTTONS_DICT, -1, lfa_toggle=lfa_pressed)
+      self.lfa_enabled = bool(ret.cruiseState.available)
+    elif not ret.cruiseState.enabled and self.lfa_enabled:
+      ret.cruiseState.available = True
 
     return ret
 

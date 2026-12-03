@@ -4,6 +4,15 @@ DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null && pwd )"
 
 source "$DIR/launch_env.sh"
 
+# Avoid detached `git gc --auto` / maintenance repacks spiking >1 GiB RAM on comma 4
+export GIT_CONFIG_COUNT=3
+export GIT_CONFIG_KEY_0="gc.auto"
+export GIT_CONFIG_VALUE_0="0"
+export GIT_CONFIG_KEY_1="gc.autoDetach"
+export GIT_CONFIG_VALUE_1="false"
+export GIT_CONFIG_KEY_2="maintenance.auto"
+export GIT_CONFIG_VALUE_2="false"
+
 function agnos_init {
   # TODO: move this to agnos
   sudo rm -f /data/etc/NetworkManager/system-connections/*.nmmeta
@@ -96,11 +105,18 @@ function launch {
 
   # start manager
   cd openpilot/system/manager
+  if [ -f /AGNOS ]; then
+    python3 "$DIR/openpilot/common/build_time.py" || true
+  fi
   if [ ! -f "$DIR/prebuilt" ]; then
     ./build.py
   fi
   python3 "$DIR/opendbc/car/hyundai/values.py" > /data/params/d/SupportedCars 2>/dev/null || true
-  ./manager.py
+  if [ -f /AGNOS ] && command -v taskset >/dev/null 2>&1; then
+    taskset -c 0-5 ./manager.py
+  else
+    ./manager.py
+  fi
   if [ -d /data/media/0 ]; then
     mkdir -p /data/media/0/npilot_errors || true
     tmux capture-pane -pq -S-1000 > "/data/media/0/npilot_errors/console_$(date +%Y%m%d_%H%M%S)_exit.log" 2>/dev/null || true

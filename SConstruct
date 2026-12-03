@@ -241,13 +241,28 @@ CacheDir(cache_dir)
 Clean(["."], cache_dir)
 
 def prune_cache_dir(target=None, source=None, env=None):
-  cache_files = sorted((os.path.join(root, f) for root, _, files in os.walk(cache_dir) for f in files), key=os.path.getmtime)
-  cache_size = sum(os.path.getsize(f) for f in cache_files)
-  for f in cache_files:
-    if cache_size < cache_size_limit:
-      break
-    cache_size -= os.path.getsize(f)
-    os.unlink(f)
+  from pathlib import Path
+  from openpilot.common.scons_cache_lock import acquire_cache_lock
+
+  cache_path = Path(cache_dir)
+  if not cache_path.is_dir():
+    return
+  try:
+    with acquire_cache_lock(cache_path):
+      cache_files = [
+        str(f) for d in cache_path.iterdir()
+        if d.is_dir() and len(d.name) == 2
+        for f in d.iterdir() if f.is_file()
+      ]
+      cache_files.sort(key=os.path.getmtime)
+      cache_size = sum(os.path.getsize(f) for f in cache_files)
+      for f in cache_files:
+        if cache_size < cache_size_limit:
+          break
+        cache_size -= os.path.getsize(f)
+        os.unlink(f)
+  except (OSError, RuntimeError):
+    pass
 
 # ********** start building stuff **********
 
@@ -300,7 +315,8 @@ if GetOption('extras') and arch != "comma_arm64":
   ])
 
 
-env.CompilationDatabase('compile_commands.json')
+if not GetOption('clean'):
+  env.CompilationDatabase('compile_commands.json')
 
 # progress output
 def get_scons_nodes(nodes):

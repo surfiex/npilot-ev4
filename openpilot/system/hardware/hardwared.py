@@ -12,6 +12,7 @@ from collections import OrderedDict, namedtuple
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log
 from openpilot.cereal.services import SERVICE_LIST
+from openpilot.common.api import is_comma_api_enabled
 from openpilot.common.utils import strip_deprecated_keys
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.params import Params
@@ -377,9 +378,8 @@ def hardware_thread(end_event, hw_queue) -> None:
 
     # *** registration check ***
     if not PC:
-      # we enforce this for our software, but you are welcome
-      # to make a different decision in your software
-      startup_conditions["registered_device"] = params.get("DongleId") != UNREGISTERED_DONGLE_ID
+      # Allow offline operation without comma.ai registration when comma API is disabled
+      startup_conditions["registered_device"] = (not is_comma_api_enabled()) or (params.get("DongleId") != UNREGISTERED_DONGLE_ID)
 
     # Handle offroad/onroad transition
     should_start = all(onroad_conditions.values())

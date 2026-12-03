@@ -9,7 +9,7 @@ from openpilot.system.loggerd.uploader import listdir_by_creation
 from openpilot.system.loggerd.xattr_cache import getxattr
 
 MIN_BYTES = 5 * 1024 * 1024 * 1024
-MIN_PERCENT = 10
+MIN_PERCENT = 20
 
 DELETE_LAST = ['boot', 'crash']
 
@@ -59,7 +59,10 @@ def deleter_step() -> tuple[bool, str | None]:
   for delete_dir in sorted(dirs, key=lambda d: (d in DELETE_LAST, d in preserved_dirs)):
     delete_path = os.path.join(Paths.log_root(), delete_dir)
 
-    if any(name.endswith(".lock") for name in os.listdir(delete_path)):
+    try:
+      if any(name.endswith(".lock") for name in os.listdir(delete_path)):
+        continue
+    except FileNotFoundError:
       continue
 
     try:

@@ -1,3 +1,4 @@
+import faulthandler
 import importlib
 import os
 import signal
@@ -18,6 +19,8 @@ from openpilot.common.swaglog import cloudlog
 
 def launcher(proc: str, name: str) -> None:
   try:
+    faulthandler.enable(all_threads=True)
+
     # import the process
     mod = importlib.import_module(proc)
 
@@ -61,10 +64,30 @@ class ManagerProcess(ABC):
   enabled = True
   name = ""
   shutting_down = False
+  restart_if_crash = False
+  _started_ts = 0.0
+  _restart_backoff = 1.0
+  _next_restart_ts = 0.0
 
   @abstractmethod
   def start(self) -> None:
     pass
+
+  def reap_if_dead(self) -> None:
+    if self.proc is None or self.proc.is_alive():
+      return
+    if self.shutting_down:
+      self.stop(retry=False, block=True)
+      return
+    if not self.restart_if_crash:
+      return
+    self.proc.join()
+    exitcode = self.proc.exitcode
+    alive_s = max(0.0, time.monotonic() - self._started_ts) if self._started_ts > 0.0 else 0.0
+    self._restart_backoff = 1.0 if alive_s >= 30.0 else min(self._restart_backoff * 2.0, 30.0)
+    self._next_restart_ts = time.monotonic() + self._restart_backoff
+    cloudlog.warning(f"{self.name} exited unexpectedly (code={exitcode}); restarting in {self._restart_backoff:.1f}s")
+    self.proc = None
 
   def stop(self, retry: bool = True, block: bool = True, sig: signal.Signals | None = None) -> int | None:
     if self.proc is None:
@@ -95,6 +118,8 @@ class ManagerProcess(ABC):
     if self.proc.exitcode is not None:
       self.shutting_down = False
       self.proc = None
+      self._next_restart_ts = 0.0
+      self._restart_backoff = 1.0
 
     return ret
 
@@ -127,12 +152,13 @@ class ManagerProcess(ABC):
 class NativeProcess(ManagerProcess):
   launcher: Callable[..., None]
 
-  def __init__(self, name, cwd, cmdline, should_run, enabled=True):
+  def __init__(self, name, cwd, cmdline, should_run, enabled=True, restart_if_crash=False):
     self.name = name
     self.cwd = cwd
     self.cmdline = cmdline
     self.should_run = should_run
     self.enabled = enabled
+    self.restart_if_crash = restart_if_crash
     self.launcher = nativelauncher
 
   def start(self) -> None:
@@ -142,22 +168,26 @@ class NativeProcess(ManagerProcess):
 
     if self.proc is not None:
       return
+    if self.restart_if_crash and time.monotonic() < self._next_restart_ts:
+      return
 
     cwd = os.path.join(BASEDIR, self.cwd)
     cloudlog.info(f"starting process {self.name}")
     self.proc = Process(name=self.name, target=self.launcher, args=(self.cmdline, cwd, self.name))
     self.proc.start()
+    self._started_ts = time.monotonic()
     self.shutting_down = False
 
 
 class PythonProcess(ManagerProcess):
   launcher: Callable[..., None]
 
-  def __init__(self, name, module, should_run, enabled=True):
+  def __init__(self, name, module, should_run, enabled=True, restart_if_crash=False):
     self.name = name
     self.module = module
     self.should_run = should_run
     self.enabled = enabled
+    self.restart_if_crash = restart_if_crash
     self.launcher = launcher
 
   def start(self) -> None:
@@ -167,10 +197,13 @@ class PythonProcess(ManagerProcess):
 
     if self.proc is not None:
       return
+    if self.restart_if_crash and time.monotonic() < self._next_restart_ts:
+      return
 
     cloudlog.info(f"starting python {self.module}")
     self.proc = Process(name=self.name, target=self.launcher, args=(self.module, self.name))
     self.proc.start()
+    self._started_ts = time.monotonic()
     self.shutting_down = False
 
 
@@ -221,6 +254,7 @@ def ensure_running(procs: ValuesView[ManagerProcess], started: bool, params: Par
 
   running = []
   for p in procs:
+    p.reap_if_dead()
     if p.enabled and p.name not in not_run and p.should_run(started, params, CP):
       running.append(p)
     else:

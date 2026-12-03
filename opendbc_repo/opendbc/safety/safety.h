@@ -189,7 +189,11 @@ static bool rx_msg_safety_check(const CANPacket_t *msg,
 static bool rx_hook_copy(const CANPacket_t *msg) {
   bool valid = rx_msg_safety_check(msg, &safety_setup.current_safety_config, safety_setup.current_hooks);
   bool whitelisted = get_addr_check_index(msg, safety_setup.current_safety_config.rx_checks, safety_setup.current_safety_config.rx_checks_len) != -1;
-  if (valid && whitelisted) {
+  const unsigned int pt_bus = (safety_setup.hyundai_canfd_lka_steer_msg && !safety_setup.hyundai_camera_scc) ? 1U : 0U;
+  bool optional_hyundai_alt2 = (safety_setup.current_safety_mode == SAFETY_HYUNDAI_CANFD) &&
+                               safety_setup.hyundai_canfd_alt_buttons &&
+                               (msg->addr == 0x10bU) && (msg->bus == pt_bus);
+  if (valid && (whitelisted || optional_hyundai_alt2)) {
     safety_setup.current_hooks->rx(msg);
   }
 

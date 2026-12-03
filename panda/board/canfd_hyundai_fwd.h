@@ -242,17 +242,24 @@ static int canfd_hyundai_fwd_on_rx(CANPacket_t *to_send, int bus_fwd_num) {
   // 1. Overlay fresh ALT2 button request onto 0 -> 2 0x10B frames (physical driver press always wins)
   if ((addr == 0x10BU) && (src_bus == 0U) && (GET_LEN(to_send) == 16U)) {
     bool valid_crc = hyundai_canfd_get_checksum(to_send) == hyundai_common_canfd_compute_checksum(to_send);
-    canfd_hyundai_alt2_driver_pressed = (to_send->data[10] & 0x8FU) != 0U;
+    bool driver_pressed = (to_send->data[10] & 0x8FU) != 0U;
+    uint8_t req_to_apply = 0U;
+    ENTER_CRITICAL();
+    canfd_hyundai_alt2_driver_pressed = driver_pressed;
     if (canfd_hyundai_alt2_driver_pressed || !valid_crc) {
       canfd_hyundai_alt2_blocked = true;
     } else if ((canfd_hyundai_alt2_req != 0U) && !canfd_hyundai_alt2_blocked) {
       if (((now - canfd_hyundai_alt2_req_us) >= 120000U) || ((now - canfd_hyundai_alt2_press_us) >= 200000U)) {
         canfd_hyundai_alt2_blocked = true;
       } else {
-        to_send->data[10] = (uint8_t)((to_send->data[10] & 0x70U) | canfd_hyundai_alt2_req);
-        canfd_hyundai_update_crc(to_send);
+        req_to_apply = canfd_hyundai_alt2_req;
       }
     } else {
+    }
+    EXIT_CRITICAL();
+    if (req_to_apply != 0U) {
+      to_send->data[10] = (uint8_t)((to_send->data[10] & 0x70U) | req_to_apply);
+      canfd_hyundai_update_crc(to_send);
     }
     return bus_fwd_num;
   }
@@ -325,11 +332,15 @@ static int canfd_hyundai_fwd_on_rx(CANPacket_t *to_send, int bus_fwd_num) {
   for (uint32_t i = 0U; i < (sizeof(canfd_hyundai_tx_blocks) / sizeof(canfd_hyundai_tx_blocks[0])); i++) {
     CanfdHyundaiTxBlock *blk = &canfd_hyundai_tx_blocks[i];
     if ((blk->addr == addr) && ((int)blk->bus == bus_fwd_num)) {
+      bool blocked = false;
+      ENTER_CRITICAL();
       if (blk->active && (((safety.safety_mode_cnt - blk->last_tx_tick) > 2U) ||
                           ((now - blk->last_tx_us) >= blk->timeout_us))) {
         blk->active = false;
       }
-      if (blk->active) {
+      blocked = blk->active;
+      EXIT_CRITICAL();
+      if (blocked) {
         return -1;
       }
     }

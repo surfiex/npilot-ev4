@@ -76,10 +76,14 @@ class CruiseStateManager:
   def is_set_speed_spam_allowed(self, CP):
     return self.is_resume_spam_allowed(CP)
 
-  def update(self, CS, main_buttons, cruise_buttons, buttons_dict, available=-1, cruise_state_control=True):
-    if available >= 0:
+  def update(self, CS, main_buttons, cruise_buttons, buttons_dict, available=-1, cruise_state_control=True,
+             lfa_toggle=False):
+    if CS.gearShifter in (car.CarState.GearShifter.park, car.CarState.GearShifter.reverse):
+      self.available = False
+      self.enabled = False
+    elif available >= 0:
       self.available = bool(available)
-    elif main_buttons[-1] != self.prev_main_buttons and main_buttons[-1]:
+    elif (main_buttons[-1] != self.prev_main_buttons and main_buttons[-1]) or lfa_toggle:
       self.available = not self.available
 
     self.prev_main_buttons = main_buttons[-1]

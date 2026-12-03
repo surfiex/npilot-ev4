@@ -8,6 +8,14 @@ from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigMultiToggle
 from openpilot.selfdrive.ui.ui_state import ui_state
 
 LANE_MODE_OPTIONS = ["신형 E2E (인공지능)", "구형 차선인식"]
+OFFROAD_POWER_OPTIONS: list[tuple[str, int]] = [
+  ("30분", 30),
+  ("1시간", 60),
+  ("3시간", 180),
+  ("6시간", 360),
+  ("12시간", 720),
+  ("30시간", 1800),
+]
 
 
 def load_hkg_cars_by_brand() -> dict[str, list[str]]:
@@ -74,6 +82,34 @@ class LaneModeToggleMici(BigMultiToggle):
     use_ll = self._params.get_bool("UseLanelines")
     ui_state.use_lanelines = use_ll
     self.set_value(LANE_MODE_OPTIONS[1 if use_ll else 0])
+
+
+class OffroadPowerOffToggleMici(BigMultiToggle):
+  """Multi-state toggle bound to INT param MaxTimeOffroadMin."""
+
+  def __init__(self):
+    super().__init__(
+      "오프로드 자동종료",
+      [label for label, _ in OFFROAD_POWER_OPTIONS],
+      select_callback=self._on_select,
+      description="시동을 끈 뒤 설정한 시간이 지나면 12V 보조배터리 보호를 위해 콤마4를 자동 종료합니다.",
+    )
+    self._params = Params()
+    self._label_to_min = dict(OFFROAD_POWER_OPTIONS)
+    self.refresh()
+
+  def _on_select(self, value: str):
+    mins = self._label_to_min.get(value, 180)
+    self._params.put("MaxTimeOffroadMin", int(mins), block=True)
+
+  def refresh(self):
+    try:
+      raw = self._params.get("MaxTimeOffroadMin", return_default=True)
+      cur_min = int(raw) if raw is not None else 180
+    except Exception:
+      cur_min = 180
+    nearest_label = min(OFFROAD_POWER_OPTIONS, key=lambda item: abs(item[1] - cur_min))[0]
+    self.set_value(nearest_label)
 
 
 class CarModelSelectMici(NavScroller):
@@ -221,6 +257,8 @@ class NPilotLayoutMici(NavScroller):
       description="기어를 후진(R)에 넣으면 실내/후방 시야 확인용 카메라 화면으로 전환합니다.",
     )
 
+    self._offroad_power_toggle = OffroadPowerOffToggleMici()
+
     self._scroller.add_widgets([
       self._car_select_btn,
       self._hud_toggle,
@@ -233,6 +271,7 @@ class NPilotLayoutMici(NavScroller):
       self._scc_bus2_toggle,
       self._ldws_toggle,
       self._reverse_cam_toggle,
+      self._offroad_power_toggle,
     ])
 
     self._bool_toggles = (
@@ -263,5 +302,6 @@ class NPilotLayoutMici(NavScroller):
       cur_car = cur_car.decode("utf-8", errors="ignore")
     self._car_select_btn.set_value(_short_car_label(cur_car.strip()))
     self._lane_mode_toggle.refresh()
+    self._offroad_power_toggle.refresh()
     for key, toggle in self._bool_toggles:
       toggle.set_checked(self._params.get_bool(key))

@@ -19,7 +19,8 @@ def set_time(new_time):
 
   cloudlog.debug(f"Setting time to {new_time}")
   try:
-    subprocess.run(f"TZ=UTC date -s '{new_time}'", shell=True, check=True)
+    epoch = int(new_time.replace(tzinfo=datetime.UTC).timestamp())
+    subprocess.run(["sudo", "date", "-u", "-s", f"@{epoch}"], check=True)
   except subprocess.CalledProcessError:
     cloudlog.exception("timed.failed_setting_time")
 

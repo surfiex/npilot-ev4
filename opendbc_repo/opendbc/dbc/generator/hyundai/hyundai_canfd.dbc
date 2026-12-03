@@ -371,6 +371,7 @@ BO_ 373 TCS: 24 XXX
  SG_ COUNTER : 16|8@1+ (1,0) [0|255] "" XXX
  SG_ NEW_SIGNAL_4 : 24|7@1+ (1,0) [0|127] "" XXX
  SG_ aBasis : 32|11@1+ (0.01,-10.23) [0|7] "m/s^2" XXX
+ SG_ NEW_SIGNAL_1 : 47|5@0+ (1,0) [0|31] "" XXX
  SG_ ACCEL_REF_ACC : 48|11@1- (1,0) [0|1023] "" XXX
  SG_ EQUIP_MAYBE : 64|1@0+ (1,0) [0|1] "" XXX
  SG_ ACCEnable : 67|2@0+ (1,0) [0|3] "" XXX
@@ -378,7 +379,7 @@ BO_ 373 TCS: 24 XXX
  SG_ ESC_StdStillVal : 72|2@1+ (1,0) [0|3] "" XXX
  SG_ BrakeLight : 74|2@1+ (1,0) [0|3] "" XXX
  SG_ ESC_DclEnblReq : 76|2@1+ (1,0) [0|3] "" XXX
- SG_ NEW_SIGNAL_1 : 80|1@0+ (1,0) [0|1] "" XXX
+ SG_ NEW_SIGNAL_21 : 80|1@0+ (1,0) [0|1] "" XXX
  SG_ DriverBraking : 81|1@0+ (1,0) [0|1] "" XXX
  SG_ NEW_SIGNAL_20 : 82|1@0+ (1,0) [0|1] "" XXX
  SG_ NEW_SIGNAL_11 : 83|1@0+ (1,0) [0|1] "" XXX
