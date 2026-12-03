@@ -126,6 +126,7 @@ procs = [
 
   # neokii
   PythonProcess("navi_controller", "openpilot.selfdrive.controls.neokii.navi_controller", always_run, restart_if_crash=True),
+  PythonProcess("ntune_web", "openpilot.selfdrive.controls.neokii.ntune_web", always_run, restart_if_crash=True),
 ]
 
 managed_processes = {p.name: p for p in procs}

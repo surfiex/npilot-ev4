@@ -1,6 +1,9 @@
-import os
 import json
+import math
+import os
 import signal
+import tempfile
+import time
 import weakref
 from enum import Enum
 
@@ -24,11 +27,138 @@ class GroupType:
   SCC = "scc_v3"
 
 
+NTUNE_GROUPS: list[dict[str, str]] = [
+  {
+    "id": GroupType.SCC,
+    "title": "종방향 (SCC)",
+    "subtitle": "EV4 적용 · 정차 거리, 가감속 부드러움 및 반응 지연",
+  },
+  {
+    "id": GroupType.COMMON,
+    "title": "공통·조향",
+    "subtitle": "EV4 적용 · 실시간 조향비 학습 및 경로 추종 배율",
+  },
+  {
+    "id": GroupType.TORQUE,
+    "title": "토크 조향",
+    "subtitle": "토크 제어 차량 전용 (EV4는 각도제어 차량)",
+  },
+  {
+    "id": GroupType.INDI,
+    "title": "INDI 조향",
+    "subtitle": "INDI 제어 차량 전용 (EV4는 각도제어 차량)",
+  },
+]
+
+NTUNE_SCHEMA: dict[str, list[dict]] = {
+  GroupType.SCC: [
+    {"key": "stopDistance", "label": "정차 거리", "min": 4.0, "max": 7.0, "default": 5.0, "step": 0.1, "unit": "m", "kind": "float",
+     "desc": "전방 차량 정차 시 유지할 목표 거리"},
+    {"key": "comportBrake", "label": "감속 부드러움", "min": 2.3, "max": 2.7, "default": 2.6, "step": 0.05, "unit": "m/s²", "kind": "float",
+     "desc": "높을수록 여유롭게 감속, 낮을수록 단단하게 감속"},
+    {"key": "accelTargetFactor", "label": "가속 반응 배율", "min": 0.7, "max": 1.5, "default": 1.0, "step": 0.02, "unit": "x", "kind": "float",
+     "desc": "종방향 가속 목표 배율 (1.0 = 기본)"},
+    {"key": "decelTargetFactor", "label": "감속 반응 배율", "min": 0.7, "max": 1.5, "default": 1.0, "step": 0.02, "unit": "x", "kind": "float",
+     "desc": "종방향 감속 목표 배율 (1.0 = 기본)"},
+    {"key": "longActuatorDelay", "label": "가감속 응답 지연", "min": 0.1, "max": 1.0, "default": 0.5, "step": 0.05, "unit": "s", "kind": "float",
+     "desc": "차량 종방향 액추에이터 예측 지연 시간"},
+  ],
+  GroupType.COMMON: [
+    {"key": "useLiveSteerRatio", "label": "실시간 조향비 학습", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
+     "desc": "ON: 주행 중 자동 학습 조향비 사용 / OFF: 아래 수동 조향비 사용"},
+    {"key": "steerRatio", "label": "수동 조향비", "min": 10.0, "max": 20.0, "default": 16.5, "step": 0.1, "unit": "", "kind": "float",
+     "desc": "실시간 조향비 학습 OFF 시 적용되는 조향비"},
+    {"key": "pathFactor", "label": "경로 조향 강도", "min": 0.9, "max": 1.1, "default": 0.95, "step": 0.01, "unit": "x", "kind": "float",
+     "desc": "목표 곡률 및 경로 추종 배율 (기본 0.95)"},
+  ],
+  GroupType.TORQUE: [
+    {"key": "useSteeringAngle", "label": "조향각 피드백 사용", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
+     "desc": "토크 제어 시 조향각 피드백 활성화"},
+    {"key": "latAccelFactor", "label": "횡가속 계수 (latAccelFactor)", "min": 0.5, "max": 4.5, "default": 2.7, "step": 0.05, "unit": "", "kind": "float",
+     "desc": "토크 컨트롤러 횡가속 게인"},
+    {"key": "friction", "label": "조향 마찰 보정 (friction)", "min": 0.0, "max": 0.2, "default": 0.08, "step": 0.005, "unit": "", "kind": "float",
+     "desc": "토크 컨트롤러 마찰 보상 계수"},
+    {"key": "angle_deadzone_v2", "label": "조향각 데드존", "min": 0.0, "max": 2.0, "default": 0.0, "step": 0.1, "unit": "°", "kind": "float",
+     "desc": "미세 조향 흔들림 억제 데드존"},
+  ],
+  GroupType.INDI: [
+    {"key": "actuatorEffectiveness", "label": "액추에이터 효율 (G)", "min": 0.5, "max": 3.0, "default": 1.8, "step": 0.05, "unit": "", "kind": "float",
+     "desc": "INDI 액추에이터 효율"},
+    {"key": "timeConstant", "label": "시정수 (RC)", "min": 0.5, "max": 3.0, "default": 1.4, "step": 0.05, "unit": "s", "kind": "float",
+     "desc": "INDI 응답 시정수"},
+    {"key": "innerLoopGain", "label": "내부 루프 게인", "min": 1.0, "max": 5.0, "default": 3.3, "step": 0.1, "unit": "", "kind": "float",
+     "desc": "INDI innerLoopGain"},
+    {"key": "outerLoopGain", "label": "외부 루프 게인", "min": 1.0, "max": 5.0, "default": 2.8, "step": 0.1, "unit": "", "kind": "float",
+     "desc": "INDI outerLoopGain"},
+  ],
+}
+
+_SCHEMA_BY_GROUP: dict[str, dict[str, dict]] = {
+  group: {item["key"]: item for item in items}
+  for group, items in NTUNE_SCHEMA.items()
+}
+
+
 CONF_PATH = os.environ.get('NTUNE_CONF_PATH', '/data/ntune/')
 CONF_LAT_INDI_FILE = os.path.join(CONF_PATH, GroupType.INDI + '.json')
 CONF_LAT_TORQUE_FILE = os.path.join(CONF_PATH, GroupType.TORQUE + '.json')
 
 ntunes = {}
+_watch_fds: dict[str, int] = {}
+
+
+def _file_stat(path: str) -> tuple[int, int, int] | None:
+  try:
+    st = os.stat(path)
+    return (st.st_mtime_ns, st.st_ino, st.st_size)
+  except OSError:
+    return None
+
+
+def _atomic_write_json(path: str, conf: dict) -> None:
+  parent = os.path.dirname(os.path.abspath(path))
+  os.makedirs(parent, exist_ok=True)
+  tmp_path: str | None = None
+  try:
+    with tempfile.NamedTemporaryFile(
+      mode='w',
+      dir=parent,
+      prefix='.ntune_',
+      suffix='.tmp',
+      delete=False,
+      encoding='utf-8',
+    ) as f:
+      tmp_path = f.name
+      json.dump(conf, f, indent=2, sort_keys=False)
+      f.flush()
+      os.fsync(f.fileno())
+    os.chmod(tmp_path, 0o666)
+    os.replace(tmp_path, path)
+    tmp_path = None
+  finally:
+    if tmp_path is not None and os.path.exists(tmp_path):
+      try:
+        os.unlink(tmp_path)
+      except OSError:
+        pass
+
+
+def _ensure_dir_watch(conf_dir: str) -> None:
+  if fcntl is None or not hasattr(signal, 'SIGIO'):
+    return
+  norm_dir = os.path.abspath(conf_dir)
+  if norm_dir in _watch_fds:
+    return
+  try:
+    signal.signal(signal.SIGIO, file_watch_handler)
+    signal.siginterrupt(signal.SIGIO, False)
+    fd = os.open(norm_dir, os.O_RDONLY)
+    mask = fcntl.DN_MODIFY | fcntl.DN_CREATE | getattr(fcntl, 'DN_RENAME', 0) | fcntl.DN_MULTISHOT
+    fcntl.fcntl(fd, fcntl.F_SETSIG, 0)
+    fcntl.fcntl(fd, fcntl.F_NOTIFY, mask)
+    _watch_fds[norm_dir] = fd
+  except Exception:
+    pass
 
 
 def file_watch_handler(signum, frame):
@@ -38,15 +168,96 @@ def file_watch_handler(signum, frame):
       ntune.handle()
 
 
+def _group_file_path(group: str, conf_path: str | None = None) -> str:
+  if group not in NTUNE_SCHEMA:
+    raise ValueError(f"Unknown nTune group: {group}")
+  base = conf_path if conf_path is not None else CONF_PATH
+  return os.path.join(base, f"{group}.json")
+
+
+def _normalize_schema_value(spec: dict, raw) -> float:
+  if isinstance(raw, bool):
+    val = 1.0 if raw else 0.0
+  elif isinstance(raw, (int, float)):
+    val = float(raw)
+  else:
+    raise ValueError(f"Invalid value type for {spec['key']}: {raw!r}")
+  if not math.isfinite(val):
+    raise ValueError(f"Non-finite value for {spec['key']}: {raw!r}")
+  val = max(float(spec["min"]), min(float(spec["max"]), val))
+  if spec.get("kind") == "bool":
+    val = 1.0 if val >= 0.5 else 0.0
+  else:
+    val = round(val, 6)
+  return val
+
+
+def ntune_defaults(group: str) -> dict[str, float]:
+  if group not in NTUNE_SCHEMA:
+    raise ValueError(f"Unknown nTune group: {group}")
+  return {spec["key"]: float(spec["default"]) for spec in NTUNE_SCHEMA[group]}
+
+
+def ntune_read_group(group: str, conf_path: str | None = None) -> dict[str, float]:
+  path = _group_file_path(group, conf_path)
+  defaults = ntune_defaults(group)
+  data: dict = {}
+  try:
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+      with open(path, 'r', encoding='utf-8') as f:
+        loaded = json.load(f)
+      if isinstance(loaded, dict):
+        data = loaded
+  except Exception:
+    data = {}
+
+  out: dict[str, float] = {}
+  for spec in NTUNE_SCHEMA[group]:
+    key = spec["key"]
+    if key in data:
+      try:
+        out[key] = _normalize_schema_value(spec, data[key])
+      except ValueError:
+        out[key] = defaults[key]
+    else:
+      out[key] = defaults[key]
+  return out
+
+
+def ntune_write_group(group: str, updates: dict, conf_path: str | None = None) -> dict[str, float]:
+  if not isinstance(updates, dict):
+    raise ValueError("updates must be a mapping")
+  spec_map = _SCHEMA_BY_GROUP.get(group)
+  if spec_map is None:
+    raise ValueError(f"Unknown nTune group: {group}")
+
+  current = ntune_read_group(group, conf_path)
+  for key, raw_val in updates.items():
+    if key not in spec_map:
+      raise ValueError(f"Unknown key '{key}' in group '{group}'")
+    current[key] = _normalize_schema_value(spec_map[key], raw_val)
+
+  path = _group_file_path(group, conf_path)
+  _atomic_write_json(path, current)
+  return current
+
+
+def ntune_reset_group(group: str, conf_path: str | None = None) -> dict[str, float]:
+  defaults = ntune_defaults(group)
+  path = _group_file_path(group, conf_path)
+  _atomic_write_json(path, defaults)
+  return defaults
+
+
 class nTune:
   def get_ctrl(self):
     return self.ctrl() if self.ctrl is not None else None
 
   def __del__(self):
-    if getattr(self, 'group', None) is None and getattr(self, 'key', None) in ntunes:
+    if getattr(self, 'group', None) == GroupType.NONE and getattr(self, 'key', None) in ntunes:
       ntunes[self.key] = None
 
-  def __init__(self, CP=None, ctrl=None, group=None):
+  def __init__(self, CP=None, ctrl=None, group=None, conf_path: str | None = None):
     self.invalidated = False
     self.CP = CP
     self.ctrl = weakref.ref(ctrl) if ctrl is not None else None
@@ -56,18 +267,21 @@ class nTune:
     self.key = str(self)
     self.disable_lateral_live_tuning = False
     self._last_mtime = 0.0
+    self._last_stat: tuple[int, int, int] | None = None
+    self._last_poll_ts = time.monotonic()
 
+    base_conf = conf_path if conf_path is not None else CONF_PATH
     if "LatControlTorque" in str(type(ctrl)):
       self.type = LatType.TORQUE
-      self.file = CONF_LAT_TORQUE_FILE
+      self.file = os.path.join(base_conf, GroupType.TORQUE + '.json') if conf_path is not None else CONF_LAT_TORQUE_FILE
     elif "LatControlINDI" in str(type(ctrl)):
       self.type = LatType.INDI
-      self.file = CONF_LAT_INDI_FILE
+      self.file = os.path.join(base_conf, GroupType.INDI + '.json') if conf_path is not None else CONF_LAT_INDI_FILE
     else:
-      self.file = os.path.join(CONF_PATH, f"{self.group}.json")
+      self.file = os.path.join(base_conf, f"{self.group}.json")
 
     try:
-      os.makedirs(CONF_PATH, exist_ok=True)
+      os.makedirs(os.path.dirname(os.path.abspath(self.file)), exist_ok=True)
     except OSError:
       pass
 
@@ -76,39 +290,37 @@ class nTune:
     if self.group == GroupType.NONE:
       ntunes[self.key] = self
 
-    if fcntl is not None and hasattr(signal, 'SIGIO'):
-      try:
-        signal.signal(signal.SIGIO, file_watch_handler)
-        signal.siginterrupt(signal.SIGIO, False)
-        fd = os.open(CONF_PATH, os.O_RDONLY)
-        fcntl.fcntl(fd, fcntl.F_SETSIG, 0)
-        fcntl.fcntl(fd, fcntl.F_NOTIFY, fcntl.DN_MODIFY | fcntl.DN_CREATE | fcntl.DN_MULTISHOT)
-      except Exception:
-        pass
+    _ensure_dir_watch(os.path.dirname(os.path.abspath(self.file)))
 
   def handle(self):
     try:
-      if os.path.exists(self.file) and os.path.getsize(self.file) > 0:
-        with open(self.file, 'r') as f:
-          self.config = json.load(f)
+      stat_sig = _file_stat(self.file)
+      if stat_sig is None or stat_sig[2] == 0:
+        return
+      if stat_sig == self._last_stat:
+        return
 
-        if self.checkValid():
-          self.write_config(self.config)
+      with open(self.file, 'r', encoding='utf-8') as f:
+        loaded = json.load(f)
+      if not isinstance(loaded, dict):
+        return
+      self.config = loaded
 
-        self._last_mtime = os.path.getmtime(self.file)
-        self.invalidated = True
+      if self.checkValid():
+        self.write_config(self.config)
+      else:
+        self._last_stat = _file_stat(self.file)
+
+      self._last_mtime = os.path.getmtime(self.file)
+      self.invalidated = True
     except Exception:
       pass
 
   def check(self):
-    if fcntl is None:
-      try:
-        if os.path.exists(self.file):
-          mtime = os.path.getmtime(self.file)
-          if mtime > self._last_mtime:
-            self.handle()
-      except Exception:
-        pass
+    now = time.monotonic()
+    if fcntl is None or (now - self._last_poll_ts) >= 1.0:
+      self._last_poll_ts = now
+      self.handle()
     if self.invalidated:
       self.invalidated = False
       self.update()
@@ -117,11 +329,16 @@ class nTune:
     success = False
     try:
       if os.path.exists(self.file) and os.path.getsize(self.file) > 0:
-        with open(self.file, 'r') as f:
-          self.config = json.load(f)
+        with open(self.file, 'r', encoding='utf-8') as f:
+          loaded = json.load(f)
+        if not isinstance(loaded, dict):
+          raise ValueError("Invalid JSON object")
+        self.config = loaded
 
         if self.checkValid():
           self.write_config(self.config)
+        else:
+          self._last_stat = _file_stat(self.file)
 
         self._last_mtime = os.path.getmtime(self.file)
         self.update()
@@ -133,10 +350,14 @@ class nTune:
       try:
         self.write_default()
         if os.path.exists(self.file):
-          with open(self.file, 'r') as f:
-            self.config = json.load(f)
+          with open(self.file, 'r', encoding='utf-8') as f:
+            loaded = json.load(f)
+          if isinstance(loaded, dict):
+            self.config = loaded
           if self.checkValid():
             self.write_config(self.config)
+          else:
+            self._last_stat = _file_stat(self.file)
           self._last_mtime = os.path.getmtime(self.file)
         self.update()
       except Exception:
@@ -148,12 +369,31 @@ class nTune:
     if key not in self.config:
       self.config[key] = default_
       updated = True
-    elif min_ > self.config[key]:
-      self.config[key] = min_
-      updated = True
-    elif max_ < self.config[key]:
-      self.config[key] = max_
-      updated = True
+    else:
+      raw = self.config[key]
+      if isinstance(raw, bool):
+        val = 1.0 if raw else 0.0
+        self.config[key] = val
+        updated = True
+      elif isinstance(raw, (int, float)) and math.isfinite(float(raw)):
+        val = float(raw)
+      else:
+        self.config[key] = default_
+        return True
+
+      if min_ > val:
+        self.config[key] = min_
+        updated = True
+      elif max_ < val:
+        self.config[key] = max_
+        updated = True
+    return updated
+
+  def _checkValidGroup(self, group: str) -> bool:
+    updated = False
+    for spec in NTUNE_SCHEMA[group]:
+      if self.checkValue(spec["key"], spec["min"], spec["max"], spec["default"]):
+        updated = True
     return updated
 
   def checkValid(self):
@@ -176,52 +416,16 @@ class nTune:
       self.updateTorque()
 
   def checkValidCommon(self):
-    updated = False
-    if self.checkValue("useLiveSteerRatio", 0., 1., 1.):
-      updated = True
-    if self.checkValue("steerRatio", 10.0, 20.0, 16.5):
-      updated = True
-    if self.checkValue("pathFactor", 0.9, 1.1, 0.95):
-      updated = True
-    return updated
+    return self._checkValidGroup(GroupType.COMMON)
 
   def checkValidIndi(self):
-    updated = False
-    if self.checkValue("actuatorEffectiveness", 0.5, 3.0, 1.8):
-      updated = True
-    if self.checkValue("timeConstant", 0.5, 3.0, 1.4):
-      updated = True
-    if self.checkValue("innerLoopGain", 1.0, 5.0, 3.3):
-      updated = True
-    if self.checkValue("outerLoopGain", 1.0, 5.0, 2.8):
-      updated = True
-    return updated
+    return self._checkValidGroup(GroupType.INDI)
 
   def checkValidTorque(self):
-    updated = False
-    if self.checkValue("useSteeringAngle", 0., 1., 1.):
-      updated = True
-    if self.checkValue("latAccelFactor", 0.5, 4.5, 2.7):
-      updated = True
-    if self.checkValue("friction", 0.0, 0.2, 0.08):
-      updated = True
-    if self.checkValue("angle_deadzone_v2", 0.0, 2.0, 0.0):
-      updated = True
-    return updated
+    return self._checkValidGroup(GroupType.TORQUE)
 
   def checkValidSCC(self):
-    updated = False
-    if self.checkValue("longActuatorDelay", 0.1, 1.0, 0.5):
-      updated = True
-    if self.checkValue("accelTargetFactor", 0.7, 1.5, 1.0):
-      updated = True
-    if self.checkValue("decelTargetFactor", 0.7, 1.5, 1.0):
-      updated = True
-    if self.checkValue("comportBrake", 2.3, 2.7, 2.6):
-      updated = True
-    if self.checkValue("stopDistance", 4., 7., 5.0):
-      updated = True
-    return updated
+    return self._checkValidGroup(GroupType.SCC)
 
   def updateIndi(self):
     indi = self.get_ctrl()
@@ -268,10 +472,8 @@ class nTune:
 
   def write_config(self, conf):
     try:
-      os.makedirs(CONF_PATH, exist_ok=True)
-      with open(self.file, 'w') as f:
-        json.dump(conf, f, indent=2, sort_keys=False)
-      os.chmod(self.file, 0o666)
+      _atomic_write_json(self.file, conf)
+      self._last_stat = _file_stat(self.file)
     except Exception:
       pass
 

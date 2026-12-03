@@ -1,6 +1,7 @@
 import json
 from collections.abc import Callable
 from openpilot.common.params import Params
+from openpilot.selfdrive.controls.neokii.ntune_web import get_web_url
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.widgets.scroller import NavScroller
 from openpilot.selfdrive.ui.layouts.settings.common import restart_needed_callback
@@ -259,6 +260,12 @@ class NPilotLayoutMici(NavScroller):
 
     self._offroad_power_toggle = OffroadPowerOffToggleMici()
 
+    self._tuning_web_btn = BigButton(
+      "실시간 튜닝 웹",
+      get_web_url(),
+      description="같은 Wi-Fi 또는 핫스팟에 연결된 스마트폰 브라우저에서 위 주소로 접속하면 주행 파라미터를 실시간으로 조절할 수 있습니다.",
+    )
+
     self._scroller.add_widgets([
       self._car_select_btn,
       self._hud_toggle,
@@ -272,6 +279,7 @@ class NPilotLayoutMici(NavScroller):
       self._ldws_toggle,
       self._reverse_cam_toggle,
       self._offroad_power_toggle,
+      self._tuning_web_btn,
     ])
 
     self._bool_toggles = (
@@ -303,5 +311,6 @@ class NPilotLayoutMici(NavScroller):
     self._car_select_btn.set_value(_short_car_label(cur_car.strip()))
     self._lane_mode_toggle.refresh()
     self._offroad_power_toggle.refresh()
+    self._tuning_web_btn.set_value(get_web_url())
     for key, toggle in self._bool_toggles:
       toggle.set_checked(self._params.get_bool(key))
