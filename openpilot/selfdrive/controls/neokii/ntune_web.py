@@ -689,7 +689,7 @@ def _build_state_payload(server: "NTuneWebServer") -> dict[str, Any]:
   }
 
 
-_HTML_PAGE = """<!DOCTYPE html>
+_HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="ko">
 <head>
 <meta charset="utf-8">
