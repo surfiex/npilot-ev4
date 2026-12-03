@@ -63,9 +63,10 @@ class LongControl:
       if output_accel > self.CP.stopAccel:
         output_accel = min(output_accel, 0.0)
         m_accel = -0.6
+        stopping_decel_rate = 0.8
         d_accel = np.interp(output_accel,
                             [m_accel - 0.5, m_accel, m_accel + 0.5],
-                            [self.CP.stoppingDecelRate, 0.05, self.CP.stoppingDecelRate])
+                            [stopping_decel_rate, 0.05, stopping_decel_rate])
         output_accel -= d_accel * DT_CTRL
       self.reset()
 

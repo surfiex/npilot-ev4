@@ -61,35 +61,36 @@ class CarInterface(CarInterfaceBase):
         ret.flags |= HyundaiFlags.CANFD_CAMERA_SCC.value
         ret.sccBus = 2
 
+      is_ev4 = candidate == CAR.KIA_EV4
       lka_bus = (1 + base_bus.offset) if camera_scc_canfd else base_bus.CAM
-      lka_steering = 0x50 in fingerprint[lka_bus] or 0x110 in fingerprint[lka_bus] or canfd_hda2
+      lka_steering = 0x50 in fingerprint[lka_bus] or 0x110 in fingerprint[lka_bus] or canfd_hda2 or is_ev4
       CAN = CanBus(None, fingerprint, lka_steering, camera_scc=camera_scc_canfd)
 
       ret.alphaLongitudinalAvailable = not (ret.flags & HyundaiFlags.CANFD_NO_RADAR_DISABLE) or camera_scc_canfd
       if lka_steering and not camera_scc_canfd and Ecu.adas not in [fw.ecu for fw in car_fw] and not canfd_hda2:
         ret.alphaLongitudinalAvailable = False
 
-      if 0x1ba in fingerprint[CAN.ECAN] or 0x1ba in fingerprint[CAN.CAM]:
+      if is_ev4 or 0x1ba in fingerprint[CAN.ECAN] or 0x1ba in fingerprint[CAN.CAM]:
         ret.flags |= HyundaiFlags.HAS_BSM.value
 
       if 0xFA in fingerprint[CAN.ECAN] or 0x105 in fingerprint[CAN.ECAN]:
         ret.flags |= HyundaiFlags.HYBRID.value
 
-      if candidate != CAR.HYUNDAI_TUCSON_4TH_GEN and 0xCB in fingerprint[CAN.CAM]:
+      if candidate != CAR.HYUNDAI_TUCSON_4TH_GEN and (is_ev4 or 0xCB in fingerprint[CAN.CAM]):
         ret.flags |= HyundaiFlags.ANGLE_CONTROL.value
 
       if lka_steering:
         ret.flags |= HyundaiFlags.CANFD_LKA_STEER_MSG.value
-        if 0x110 in fingerprint[lka_bus]:
+        if is_ev4 or 0x110 in fingerprint[lka_bus]:
           ret.flags |= HyundaiFlags.CANFD_LKA_STEER_MSG_ALT.value
       else:
         if not (ret.flags & HyundaiFlags.CANFD_RADAR_SCC):
           ret.flags |= HyundaiFlags.CANFD_CAMERA_SCC.value
 
-      if 0x1cf not in fingerprint[CAN.ECAN]:
+      if is_ev4 or 0x1cf not in fingerprint[CAN.ECAN]:
         ret.flags |= HyundaiFlags.CANFD_ALT_BUTTONS.value
 
-      if 0x130 not in fingerprint[CAN.ECAN]:
+      if not is_ev4 and 0x130 not in fingerprint[CAN.ECAN]:
         if 0x40 not in fingerprint[CAN.ECAN]:
           ret.flags |= HyundaiFlags.CANFD_ALT_GEARS_2.value
         else:
@@ -109,11 +110,11 @@ class CarInterface(CarInterfaceBase):
       if ret.flags & HyundaiFlags.CANFD_CAMERA_SCC:
         ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.CAMERA_SCC.value
 
-      if 0x60 in fingerprint[CAN.ECAN]:
+      if is_ev4 or 0x60 in fingerprint[CAN.ECAN]:
         ret.exFlags |= HyundaiExFlags.AUTOHOLD.value
-      if 0x3a0 in fingerprint[CAN.ECAN]:
+      if is_ev4 or 0x3a0 in fingerprint[CAN.ECAN]:
         ret.exFlags |= HyundaiExFlags.TPMS.value
-      if 0x364 in fingerprint[CAN.ECAN]:
+      if is_ev4 or 0x364 in fingerprint[CAN.ECAN]:
         ret.exFlags |= HyundaiExFlags.NAVI.value
 
     else:
