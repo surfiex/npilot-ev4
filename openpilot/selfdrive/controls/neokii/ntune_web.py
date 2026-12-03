@@ -11,12 +11,20 @@ import struct
 import subprocess
 import threading
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
 from openpilot.common.realtime import set_core_affinity
 from openpilot.common.swaglog import cloudlog
+from openpilot.selfdrive.controls.neokii.drive_summary import (
+  DriveSummaryCollector,
+  delete_summary,
+  get_summary_dir,
+  list_summaries,
+  read_summary,
+  validate_summary_name,
+)
 from openpilot.selfdrive.controls.ntune import (
   NTUNE_GROUPS,
   NTUNE_SCHEMA,
@@ -778,6 +786,22 @@ input[type=range]{flex:1;height:44px;accent-color:var(--accent);cursor:pointer;}
 .stat-sub{font-size:11.5px;color:var(--text-sub);margin-top:2px;}
 .row-btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;}
 .log-box{margin-top:10px;background:#0f172a;color:#e2e8f0;border-radius:10px;padding:11px 12px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;max-height:200px;overflow:auto;white-space:pre-wrap;word-break:break-all;}
+.kpi-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:10px;}
+@media (min-width:640px){.kpi-grid{grid-template-columns:repeat(3,minmax(0,1fr));}}
+.trip-list{display:flex;flex-direction:column;gap:8px;margin-top:10px;max-height:260px;overflow:auto;}
+.trip-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:11px;border:1px solid var(--border);background:var(--surface2);cursor:pointer;}
+.trip-row.active{border-color:var(--accent);background:var(--accent-soft);}
+.trip-main{min-width:0;flex:1;}
+.trip-title{font-weight:700;font-size:13.5px;color:var(--text);}
+.trip-sub{font-size:12px;color:var(--text-sub);margin-top:2px;}
+.tbl-wrap{overflow-x:auto;margin-top:10px;}
+.tbl{width:100%;border-collapse:collapse;font-size:12.5px;}
+.tbl th,.tbl td{padding:7px 8px;border-bottom:1px solid var(--border);text-align:right;white-space:nowrap;}
+.tbl th:first-child,.tbl td:first-child{text-align:left;font-weight:700;}
+.tbl th{color:var(--muted);font-weight:700;font-size:11.5px;}
+.diag-list{display:flex;flex-direction:column;gap:6px;margin-top:10px;}
+.diag-item{padding:8px 11px;border-radius:9px;background:var(--warn-soft);border:1px solid var(--warn-border);color:#92400e;font-size:12.5px;font-weight:600;}
+.diag-ok{padding:8px 11px;border-radius:9px;background:var(--ok-soft);border:1px solid var(--ok-border);color:var(--ok);font-size:12.5px;font-weight:600;}
 input[type=text],select,textarea{width:100%;background:var(--surface2);color:var(--text);border:1px solid var(--border-strong);border-radius:10px;padding:10px 12px;font-size:14px;font-family:inherit;}
 textarea{min-height:170px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;}
 select{min-height:44px;font-weight:600;}
@@ -814,6 +838,7 @@ select{min-height:44px;font-weight:600;}
 const TABS = [
   {id:"scc_v3", label:"종방향 (SCC)"},
   {id:"common", label:"공통·조향"},
+  {id:"report", label:"주행 리포트"},
   {id:"settings", label:"주행·nPilot 설정"},
   {id:"device", label:"장치·업데이트"},
   {id:"lat_extra", label:"토크/INDI"},
@@ -825,7 +850,27 @@ let gitLog = "";
 let gitBehind = 0;
 let gitBusy = false;
 let carQuery = "";
+let reportData = null;
+let selectedReportName = "";
+let selectedReport = null;
+let reportLoading = false;
 const timers = {};
+
+function escHtml(s){
+  return String(s == null ? "" : s).replace(/[&<>"']/g, c => (
+    {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]
+  ));
+}
+
+function fmtDur(sec){
+  const s = Math.max(0, Math.round(Number(sec || 0)));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  if(h > 0) return h + "시간 " + m + "분";
+  if(m > 0) return m + "분 " + r + "초";
+  return r + "초";
+}
 
 function showToast(msg, kind){
   const el = document.getElementById("toast");
@@ -863,10 +908,86 @@ async function loadState(notify){
     state = await api("/api/state");
     renderHeader();
     renderTabs();
-    renderBody();
+    if(activeTab === "report"){
+      await loadReports();
+    }else{
+      renderBody();
+    }
     if(notify) showToast("최신 상태를 불러왔습니다", "ok");
   }catch(e){
     showToast("불러오기 실패: " + e.message, "err");
+  }
+}
+
+async function loadReports(preferName){
+  reportLoading = true;
+  renderBody();
+  try{
+    reportData = await api("/api/drive_summary");
+    const list = reportData.summaries || [];
+    const targetName = preferName || selectedReportName;
+    if(targetName === "__live__" && reportData.live){
+      selectedReportName = "__live__";
+      selectedReport = reportData.live;
+    }else if(targetName && list.some(x => x.name === targetName)){
+      selectedReportName = targetName;
+      selectedReport = await api("/api/drive_summary/item?name=" + encodeURIComponent(targetName));
+    }else if(list.length > 0){
+      selectedReportName = list[0].name;
+      selectedReport = await api("/api/drive_summary/item?name=" + encodeURIComponent(list[0].name));
+    }else if(reportData.live){
+      selectedReportName = "__live__";
+      selectedReport = reportData.live;
+    }else{
+      selectedReportName = "";
+      selectedReport = null;
+    }
+  }catch(e){
+    showToast("주행 리포트 조회 실패: " + e.message, "err");
+  }finally{
+    reportLoading = false;
+    renderBody();
+  }
+}
+
+async function selectReport(name){
+  if(name === "__live__" && reportData && reportData.live){
+    selectedReportName = "__live__";
+    selectedReport = reportData.live;
+    renderBody();
+    return;
+  }
+  try{
+    selectedReportName = name;
+    selectedReport = await api("/api/drive_summary/item?name=" + encodeURIComponent(name));
+    renderBody();
+  }catch(e){
+    showToast("리포트 열기 실패: " + e.message, "err");
+  }
+}
+
+async function takeSnapshot(){
+  try{
+    const r = await api("/api/drive_summary/snapshot", {});
+    showToast("현재 주행 스냅샷 저장됨 (" + r.name + ")", "ok");
+    await loadReports(r.name);
+  }catch(e){
+    showToast("스냅샷 저장 실패: " + e.message, "err");
+  }
+}
+
+async function deleteReport(name){
+  if(!confirm("선택한 주행 리포트(" + name + ")를 삭제할까요?")) return;
+  try{
+    await api("/api/drive_summary/delete", {name});
+    if(selectedReportName === name){
+      selectedReportName = "";
+      selectedReport = null;
+    }
+    showToast("삭제되었습니다", "ok");
+    await loadReports();
+  }catch(e){
+    showToast("삭제 실패: " + e.message, "err");
   }
 }
 
@@ -888,7 +1009,15 @@ function renderTabs(){
     const b = document.createElement("button");
     b.className = "nav-btn" + (t.id === activeTab ? " active" : "");
     b.textContent = t.label;
-    b.onclick = () => { activeTab = t.id; renderTabs(); renderBody(); };
+    b.onclick = () => {
+      activeTab = t.id;
+      renderTabs();
+      if(t.id === "report"){
+        loadReports();
+      }else{
+        renderBody();
+      }
+    };
     root.appendChild(b);
   });
 }
@@ -1345,6 +1474,183 @@ function renderBackupTab(root){
   root.appendChild(grid);
 }
 
+function renderReportTab(root){
+  const grid = document.createElement("div");
+  grid.className = "grid";
+
+  const topCard = document.createElement("div");
+  topCard.className = "card span-2";
+  const liveActive = Boolean(reportData && reportData.live_active && reportData.live);
+  const summaries = (reportData && reportData.summaries) || [];
+  topCard.innerHTML = `
+    <div class="card-head">
+      <div>
+        <div class="card-title">초경량 주행 요약 (AI 튜닝 리포트)</div>
+        <div class="card-desc">시동을 끄면(Offroad 전환 시) 3~8 KB 요약 JSON으로 자동 저장되며, 최근 20회 주행만 유지됩니다.</div>
+      </div>
+      <div class="row-btns" style="margin-top:0">
+        ${liveActive ? '<button class="btn primary" id="btn-rep-live">실시간 보기</button><button class="btn ok" id="btn-rep-snap">지금 스냅샷 저장</button>' : ""}
+        <button class="btn" id="btn-rep-reload">${reportLoading ? "불러오는 중..." : "목록 새로고침"}</button>
+      </div>
+    </div>`;
+  topCard.querySelector("#btn-rep-reload").onclick = () => loadReports();
+  if(liveActive){
+    topCard.querySelector("#btn-rep-live").onclick = () => selectReport("__live__");
+    topCard.querySelector("#btn-rep-snap").onclick = () => takeSnapshot();
+  }
+  grid.appendChild(topCard);
+
+  const listCard = document.createElement("div");
+  listCard.className = "card span-2";
+  listCard.innerHTML = `<div class="card-head"><div class="card-title">저장된 주행 기록 (${summaries.length}/20)</div></div><div class="trip-list" id="trip-list"></div>`;
+  const listEl = listCard.querySelector("#trip-list");
+  if(!summaries.length && !liveActive){
+    listEl.innerHTML = '<div class="banner">아직 저장된 주행 요약이 없습니다. 15초 이상 주행 후 시동을 끄면 자동으로 생성됩니다.</div>';
+  }else{
+    if(liveActive && reportData.live){
+      const lm = reportData.live.meta || {};
+      const row = document.createElement("div");
+      row.className = "trip-row" + (selectedReportName === "__live__" ? " active" : "");
+      row.innerHTML = `<div class="trip-main">
+        <div class="trip-title">[실시간 기록 중] ${escHtml(lm.car || "차량 확인 중")}</div>
+        <div class="trip-sub">${escHtml(fmtDur(lm.duration_s))} · ${Number(lm.distance_km || 0).toFixed(2)} km · 인게이지 ${Math.round((lm.engaged_ratio || 0) * 100)}%</div>
+      </div>`;
+      row.onclick = () => selectReport("__live__");
+      listEl.appendChild(row);
+    }
+    summaries.forEach(item => {
+      const row = document.createElement("div");
+      row.className = "trip-row" + (selectedReportName === item.name ? " active" : "");
+      const kb = ((item.size_bytes || 0) / 1024).toFixed(1);
+      row.innerHTML = `<div class="trip-main">
+        <div class="trip-title">${escHtml((item.started_at || item.name).replace("T", " "))} · ${escHtml(item.car || "미지정")}</div>
+        <div class="trip-sub">${escHtml(fmtDur(item.duration_s))} · ${Number(item.distance_km || 0).toFixed(2)} km · 인게이지 ${Math.round((item.engaged_ratio || 0) * 100)}% · 정차 ${item.stops || 0}회 · 오류 ${item.faults || 0}건 (${kb} KB)</div>
+      </div>
+      <button class="btn danger" style="min-height:34px;padding:4px 10px;font-size:12px;">삭제</button>`;
+      row.querySelector(".trip-main").onclick = () => selectReport(item.name);
+      row.querySelector("button").onclick = (ev) => { ev.stopPropagation(); deleteReport(item.name); };
+      listEl.appendChild(row);
+    });
+  }
+  grid.appendChild(listCard);
+
+  if(selectedReport){
+    const rep = selectedReport;
+    const m = rep.meta || {};
+    const lat = rep.lateral || {};
+    const lon = rep.longitudinal || {};
+    const stopsInfo = lon.stops || {};
+    const hw = rep.hardware || {};
+    const diags = rep.diagnostics || [];
+
+    const kpiCard = document.createElement("div");
+    kpiCard.className = "card span-2";
+    kpiCard.innerHTML = `<div class="card-head">
+        <div>
+          <div class="card-title">${rep.live ? "실시간 주행 요약" : "선택된 주행 요약"} (${escHtml(rep.id || "")})</div>
+          <div class="card-desc">${escHtml(rep.started_at || "")} · ${escHtml(m.car || "-")} · Git ${escHtml(m.git_commit || "-")} · 제어 ${escHtml(m.lat_mode || "-")}</div>
+        </div>
+      </div>
+      <div class="kpi-grid">
+        <div class="stat-box"><div class="stat-k">주행 시간 / 거리</div><div class="stat-v">${escHtml(fmtDur(m.duration_s))} · ${Number(m.distance_km || 0).toFixed(2)} km</div><div class="stat-sub">최고속도 ${Number(m.max_speed_kph || 0).toFixed(0)} km/h</div></div>
+        <div class="stat-box"><div class="stat-k">인게이지 비율</div><div class="stat-v">${Math.round((m.engaged_ratio || 0) * 100)}%</div><div class="stat-sub">조향 ${Math.round((m.lat_active_ratio || 0) * 100)}% · 가감속 ${Math.round((m.long_active_ratio || 0) * 100)}%</div></div>
+        <div class="stat-box"><div class="stat-k">정차 횟수 / 거리</div><div class="stat-v">${stopsInfo.count || 0}회 (선행차 ${stopsInfo.lead_stops || 0}회)</div><div class="stat-sub">평균 정차거리 ${stopsInfo.avg_stop_dist_m != null ? stopsInfo.avg_stop_dist_m + " m" : "-"} · 최대저크 ${stopsInfo.max_pre_stop_jerk || 0}</div></div>
+        <div class="stat-box"><div class="stat-k">운전자 개입</div><div class="stat-v">핸들 ${lat.driver_steer_overrides || 0} · 브레이크 ${lon.driver_brake_interventions || 0}</div><div class="stat-sub">가속페달 개입 ${lon.driver_gas_interventions || 0}회</div></div>
+        <div class="stat-box"><div class="stat-k">경고 · 조향 오류</div><div class="stat-v">${m.fault_count || 0}건</div><div class="stat-sub">일시 ${(lat.steer_fault_temp || 0)} · 영구 ${(lat.steer_fault_perm || 0)}</div></div>
+        <div class="stat-box"><div class="stat-k">하드웨어 상태</div><div class="stat-v">최고 ${hw.max_temp_c || 0}°C</div><div class="stat-sub">평균 CPU ${hw.avg_cpu_pct || 0}% · 메모리 ${hw.max_mem_pct || 0}%</div></div>
+      </div>`;
+    grid.appendChild(kpiCard);
+
+    const diagCard = document.createElement("div");
+    diagCard.className = "card span-2";
+    diagCard.innerHTML = `<div class="card-title">자동 진단 힌트</div><div class="diag-list">${
+      diags.length
+        ? diags.map(d => '<div class="diag-item">' + escHtml(d) + "</div>").join("")
+        : '<div class="diag-ok">특이 진동·편향·급감속 이상 징후가 감지되지 않았습니다.</div>'
+    }</div>`;
+    grid.appendChild(diagCard);
+
+    const bands = lat.bands || {};
+    const bandDefs = [
+      ["low_0_30", "저속 (0~30 km/h)"],
+      ["mid_30_60", "중속 (30~60 km/h)"],
+      ["high_60_plus", "고속 (60+ km/h)"],
+    ];
+    const latCard = document.createElement("div");
+    latCard.className = "card";
+    latCard.innerHTML = `<div class="card-title">속도대별 조향 · 횡방향 성능</div>
+      <div class="card-desc">직진 편향: ${lat.straight_bias_deg || 0}° · 학습 조향비: ${lat.live_steer_ratio != null ? lat.live_steer_ratio : "-"} · 최대토크: ${lat.max_torque_output_can || 0}</div>
+      <div class="tbl-wrap"><table class="tbl"><thead><tr><th>구간</th><th>시간</th><th>각도오차 RMS</th><th>편향</th><th>진동/분</th><th>포화율</th></tr></thead><tbody>${
+        bandDefs.map(([k, lbl]) => {
+          const b = bands[k] || {};
+          return "<tr><td>" + lbl + "</td><td>" + (b.time_s || 0) + "s</td><td>" + (b.angle_err_rms_deg || 0) + "°</td><td>" + (b.angle_err_mean_deg || 0) + "°</td><td>" + (b.osc_per_min || 0) + "</td><td>" + (b.saturated_pct || 0) + "%</td></tr>";
+        }).join("")
+      }</tbody></table></div>`;
+    grid.appendChild(latCard);
+
+    const lonCard = document.createElement("div");
+    lonCard.className = "card";
+    lonCard.innerHTML = `<div class="card-title">종방향 · 커브 · 정차 상세</div>
+      <div class="tbl-wrap"><table class="tbl"><tbody>
+        <tr><td>가감속 추종 오차 (RMS)</td><td>${lon.accel_err_rms || 0} m/s² (최대가속 ${lon.max_accel_ms2 || 0} / 최대감속 ${lon.max_decel_ms2 || 0})</td></tr>
+        <tr><td>급감속 / 저크 스파이크</td><td>급감속 ${lon.hard_brake_count || 0}회 · 저크 ${lon.jerk_spike_count || 0}회 (최대 ${lon.max_abs_jerk_ms3 || 0} m/s³)</td></tr>
+        <tr><td>선행차 레이더 매칭률</td><td>${Math.round((lon.lead_radar_ratio || 0) * 100)}% (평균 차간시간 ${lon.lead_time_gap_avg_s != null ? lon.lead_time_gap_avg_s + " s" : "-"} · ${lon.lead_distance_bars_last != null ? lon.lead_distance_bars_last + "단" : "-"})</td></tr>
+        <tr><td>커브 / 카메라 감속 시간</td><td>커브 ${lon.curve_limit_active_s || 0}s${lon.curve_min_target_kph != null ? " (최저 " + lon.curve_min_target_kph + " km/h)" : ""} · 카메라 ${lon.navi_cam_limit_s || 0}s</td></tr>
+        <tr><td>정차 거리 / 직전 저크</td><td>최소 ${stopsInfo.min_stop_dist_m != null ? stopsInfo.min_stop_dist_m + " m" : "-"} · 평균 저크 ${stopsInfo.avg_pre_stop_jerk || 0} m/s³</td></tr>
+      </tbody></table></div>`;
+    grid.appendChild(lonCard);
+
+    const evList = rep.events || [];
+    const stList = rep.stops || [];
+    if(evList.length || stList.length){
+      const tlCard = document.createElement("div");
+      tlCard.className = "card span-2";
+      const stopHtml = stList.length ? `<div class="card-desc" style="font-weight:700;margin-top:6px;">정차 기록 (${stList.length}건)</div><div class="tbl-wrap"><table class="tbl"><thead><tr><th>시각(s)</th><th>선행차</th><th>정차거리</th><th>직전저크</th><th>최대감속</th><th>오토홀드</th></tr></thead><tbody>${
+        stList.slice(0, 10).map(s => "<tr><td>" + s.t_s + "s</td><td>" + (s.lead ? "있음" : "없음") + "</td><td>" + (s.stop_dist_m != null ? s.stop_dist_m + " m" : "-") + "</td><td>" + s.pre_stop_max_jerk + "</td><td>" + s.pre_stop_min_accel + "</td><td>" + (s.auto_hold ? "ON" : "OFF") + "</td></tr>").join("")
+      }</tbody></table></div>` : "";
+      const evHtml = evList.length ? `<div class="card-desc" style="font-weight:700;margin-top:10px;">경고 · 해제 · 개입 이벤트 (${evList.length}건)</div><div class="tbl-wrap"><table class="tbl"><thead><tr><th>시각(s)</th><th>이벤트</th><th>속도</th><th>브레이크</th><th>오토홀드</th></tr></thead><tbody>${
+        evList.slice(0, 12).map(ev => "<tr><td>" + ev.t_s + "s</td><td>" + escHtml(ev.event) + "</td><td>" + ev.v_kph + " km/h</td><td>" + (ev.brake ? "ON" : "-") + "</td><td>" + (ev.auto_hold ? "ON" : "-") + "</td></tr>").join("")
+      }</tbody></table></div>` : "";
+      tlCard.innerHTML = `<div class="card-title">정차 및 주요 이벤트 타임라인</div>` + stopHtml + evHtml;
+      grid.appendChild(tlCard);
+    }
+
+    const repJson = JSON.stringify(rep, null, 2);
+    const jsonCard = document.createElement("div");
+    jsonCard.className = "card span-2";
+    jsonCard.innerHTML = `<div class="card-title">AGY / AI 튜닝용 초경량 JSON (${(repJson.length / 1024).toFixed(1)} KB)</div>
+      <div class="card-desc">이 JSON을 복사해 AGY에 붙여넣거나 <code>/api/drive_summary/latest</code> 엔드포인트로 바로 분석·튜닝할 수 있습니다.</div>
+      <div style="margin-top:10px"><textarea id="rep-json-txt" readonly></textarea></div>
+      <div class="row-btns">
+        <button class="btn primary" id="btn-rep-copy">AI 튜닝용 JSON 복사</button>
+        <button class="btn" id="btn-rep-dl">JSON 파일 다운로드</button>
+      </div>`;
+    jsonCard.querySelector("#rep-json-txt").value = repJson;
+    jsonCard.querySelector("#btn-rep-copy").onclick = async () => {
+      const txt = jsonCard.querySelector("#rep-json-txt");
+      try{
+        await navigator.clipboard.writeText(txt.value);
+        showToast("주행 요약 JSON이 복사되었습니다", "ok");
+      }catch(_){
+        txt.select();
+        document.execCommand("copy");
+        showToast("복사되었습니다", "ok");
+      }
+    };
+    jsonCard.querySelector("#btn-rep-dl").onclick = () => {
+      const blob = new Blob([repJson], {type:"application/json"});
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = rep.filename || "drive_summary.json";
+      a.click();
+      URL.revokeObjectURL(a.href);
+    };
+    grid.appendChild(jsonCard);
+  }
+
+  root.appendChild(grid);
+}
+
 function renderBody(){
   const root = document.getElementById("app");
   root.innerHTML = "";
@@ -1353,6 +1659,8 @@ function renderBody(){
     renderGroupGrid(root, "scc_v3", "종방향 가감속 · 정차 거리 (EV4 적용)");
   }else if(activeTab === "common"){
     renderGroupGrid(root, "common", "공통 · 조향 설정 (EV4 적용)");
+  }else if(activeTab === "report"){
+    renderReportTab(root);
   }else if(activeTab === "settings"){
     renderSettingsTab(root);
   }else if(activeTab === "device"){
@@ -1393,14 +1701,24 @@ class NTuneWebServer(ThreadingHTTPServer):
     conf_path: str | None = None,
     params: Any | None = None,
     repo_path: str | None = None,
+    start_collector: bool = False,
   ):
     self.conf_path = conf_path
     self.params = params if params is not None else Params()
     self.repo_path = repo_path if repo_path is not None else BASEDIR
     self.write_lock = threading.Lock()
     self.action_lock = threading.Lock()
+    self.summary_dir = get_summary_dir(self.conf_path)
+    self.summary_collector = DriveSummaryCollector(
+      conf_path=self.conf_path,
+      params=self.params,
+      repo_path=self.repo_path,
+      git_info_fn=_get_git_info,
+    )
     super().__init__(server_address, RequestHandlerClass)
     self.bind_port = int(self.server_address[1])
+    if start_collector:
+      self.summary_collector.start()
 
 
 class _RequestTooLargeError(ValueError):
@@ -1472,7 +1790,9 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
     self.end_headers()
 
   def do_GET(self) -> None:
-    path = urlparse(self.path).path
+    parsed = urlparse(self.path)
+    path = parsed.path
+    query = parse_qs(parsed.query)
     if path in ("/", "/index.html"):
       self._send_html(200, _HTML_PAGE)
       return
@@ -1486,6 +1806,18 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       return
     if path == "/api/state":
       self._send_json(200, _build_state_payload(self.server))
+      return
+    if path == "/api/drive_summary":
+      live = self.server.summary_collector.get_live_summary()
+      summaries = list_summaries(self.server.summary_dir)
+      self._send_json(200, {"ok": True, "live_active": live is not None, "live": live, "summaries": summaries})
+      return
+    if path == "/api/drive_summary/latest":
+      self._handle_drive_summary_latest()
+      return
+    if path == "/api/drive_summary/item":
+      name = (query.get("name") or [""])[0]
+      self._handle_drive_summary_item(name)
       return
     self._send_json(404, {"ok": False, "error": "Not found"})
 
@@ -1514,6 +1846,12 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       return
     if path == "/api/action":
       self._handle_device_action(body)
+      return
+    if path == "/api/drive_summary/snapshot":
+      self._handle_drive_summary_snapshot()
+      return
+    if path == "/api/drive_summary/delete":
+      self._handle_drive_summary_delete(body)
       return
     self._send_json(404, {"ok": False, "error": "Not found"})
 
@@ -1671,6 +2009,59 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
 
     self._send_json(status, payload)
 
+  def _handle_drive_summary_latest(self) -> None:
+    summaries = list_summaries(self.server.summary_dir)
+    if summaries:
+      try:
+        data = read_summary(self.server.summary_dir, summaries[0]["name"])
+        self._send_json(200, data)
+        return
+      except Exception as exc:
+        self._send_json(500, {"ok": False, "error": str(exc)})
+        return
+    live = self.server.summary_collector.get_live_summary()
+    if live is not None:
+      self._send_json(200, live)
+      return
+    self._send_json(404, {"ok": False, "error": "저장된 주행 리포트가 아직 없습니다."})
+
+  def _handle_drive_summary_item(self, name: str) -> None:
+    try:
+      valid = validate_summary_name(name)
+      data = read_summary(self.server.summary_dir, valid)
+    except ValueError as exc:
+      self._send_json(400, {"ok": False, "error": str(exc)})
+      return
+    except FileNotFoundError:
+      self._send_json(404, {"ok": False, "error": "Summary not found"})
+      return
+    except Exception as exc:
+      self._send_json(500, {"ok": False, "error": str(exc)})
+      return
+    self._send_json(200, data)
+
+  def _handle_drive_summary_snapshot(self) -> None:
+    snap = self.server.summary_collector.save_current_snapshot()
+    if snap is None:
+      self._send_json(409, {"ok": False, "error": "현재 기록 중인 주행 세션이 없습니다."})
+      return
+    name, summary = snap
+    self._send_json(200, {"ok": True, "name": name, "summary": summary})
+
+  def _handle_drive_summary_delete(self, body: dict[str, Any]) -> None:
+    name = body.get("name")
+    try:
+      valid = validate_summary_name(name)
+    except ValueError as exc:
+      self._send_json(400, {"ok": False, "error": str(exc)})
+      return
+    with self.server.write_lock:
+      removed = delete_summary(self.server.summary_dir, valid)
+    if not removed:
+      self._send_json(404, {"ok": False, "error": "Summary not found"})
+      return
+    self._send_json(200, {"ok": True, "deleted": valid})
+
 
 def create_server(
   host: str = DEFAULT_HOST,
@@ -1679,6 +2070,7 @@ def create_server(
   conf_path: str | None = None,
   params: Any | None = None,
   repo_path: str | None = None,
+  start_collector: bool = False,
 ) -> NTuneWebServer:
   return NTuneWebServer(
     (host, port),
@@ -1686,6 +2078,7 @@ def create_server(
     conf_path=conf_path,
     params=params,
     repo_path=repo_path,
+    start_collector=start_collector,
   )
 
 
@@ -1695,7 +2088,7 @@ def main() -> None:
   except Exception:
     pass
 
-  server = create_server(DEFAULT_HOST, DEFAULT_PORT)
+  server = create_server(DEFAULT_HOST, DEFAULT_PORT, start_collector=True)
   stop_once = threading.Event()
 
   def _handle_sig(_signum: int, _frame: Any) -> None:
@@ -1710,6 +2103,7 @@ def main() -> None:
   try:
     server.serve_forever(poll_interval=0.5)
   finally:
+    server.summary_collector.stop()
     server.server_close()
 
 
