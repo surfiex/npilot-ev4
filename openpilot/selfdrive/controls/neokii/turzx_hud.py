@@ -60,6 +60,12 @@ except Exception:
     return None
 
 try:
+  from openpilot.selfdrive.controls.neokii.ev4_adas_navi import read_ev4_adas_navi_shm
+except Exception:
+  def read_ev4_adas_navi_shm(*_args: Any, **_kwargs: Any) -> dict[str, Any] | None:  # type: ignore[misc]
+    return None
+
+try:
   from openpilot.selfdrive.controls.neokii.turzx_usb import TurzxUsbDevice, encode_portrait_jpeg
 except Exception:
   class TurzxUsbDevice:  # type: ignore[no-redef]
@@ -96,7 +102,6 @@ HUD_CONFIG_DEFAULTS: dict[str, Any] = {
   "fps": 15,
   "rotate_180": False,
   "auto_park_summary": True,
-  "safety_overlay": True,
 }
 
 HUD_SERVICES = [
@@ -194,8 +199,8 @@ def normalize_hud_config(raw: dict[str, Any], base: dict[str, Any] | None = None
       page = int(raw["page"])
     except (TypeError, ValueError) as exc:
       raise ValueError("Invalid page number") from exc
-    if page not in (1, 2, 3, 4, 5):
-      raise ValueError("page must be 1, 2, 3, 4, or 5")
+    if page not in (1, 2, 3, 4, 5, 6):
+      raise ValueError("page must be 1, 2, 3, 4, 5, or 6")
     out["page"] = page
   if "theme" in raw:
     theme = str(raw["theme"]).strip().lower()
@@ -224,8 +229,6 @@ def normalize_hud_config(raw: dict[str, Any], base: dict[str, Any] | None = None
     out["rotate_180"] = _parse_bool(raw["rotate_180"])
   if "auto_park_summary" in raw:
     out["auto_park_summary"] = _parse_bool(raw["auto_park_summary"])
-  if "safety_overlay" in raw:
-    out["safety_overlay"] = _parse_bool(raw["safety_overlay"])
   return out
 
 
@@ -498,7 +501,9 @@ class Ev4BatteryMonitor:
   def reset_trip(self) -> None:
     if self.decoder is None:
       return
-    self.decoder.start_soc_pct = self.decoder.soc_pct
+    self.decoder.soc_pct = None
+    self.decoder.soc_source = None
+    self.decoder.start_soc_pct = None
     self.decoder.peak_discharge_kw = None
     self.decoder.peak_regen_kw = None
     self.decoder.kwh_discharged = 0.0
@@ -696,6 +701,26 @@ class HudTelemetryState:
     self.trace_batt_kw: deque[float] = deque(maxlen=300)
     self.aux_12v: float | None = None
 
+    # EV4 Rear Corner Long-Range (25~88m) + Stock ADASIS + 0x2A3 TBT
+    self.left_far_rear: bool = False
+    self.right_far_rear: bool = False
+    self.left_rear_dist_m: float = 0.0
+    self.right_rear_dist_m: float = 0.0
+    self.adasis_available: bool = False
+    self.adasis_speed_limit_kph: int = 0
+    self.adasis_cam_kph: int = 0
+    self.adasis_cam_dist_m: int = 0
+    self.adasis_bump_dist_m: int = 0
+    self.adasis_section_kph: int = 0
+    self.adasis_section_dist_m: int = 0
+    self.adasis_curve_kph: float = 0.0
+    self.adasis_curve_is_ramp: bool = False
+    self.adasis_frw_info: int = 0
+    self.tbt_active: bool = False
+    self.tbt_label: str = ""
+    self.tbt_dir: str = "none"
+    self.tbt_mode: str = ""
+
     # 10s rolling buffers (sampled ~10 Hz -> 100 pts)
     self.trace_des_angle: deque[float] = deque(maxlen=100)
     self.trace_act_angle: deque[float] = deque(maxlen=100)
@@ -719,6 +744,54 @@ class HudTelemetryState:
     self._prev_a_ego: float | None = None
     self._prev_ts_mono = 0.0
     self._prev_standstill = False
+
+  def apply_ev4_adas_navi(self, data: dict[str, Any] | None) -> None:
+    if not isinstance(data, dict):
+      self.left_far_rear = False
+      self.right_far_rear = False
+      self.left_rear_dist_m = 0.0
+      self.right_rear_dist_m = 0.0
+      self.adasis_available = False
+      self.adasis_speed_limit_kph = 0
+      self.adasis_cam_kph = 0
+      self.adasis_cam_dist_m = 0
+      self.adasis_bump_dist_m = 0
+      self.adasis_section_kph = 0
+      self.adasis_section_dist_m = 0
+      self.adasis_curve_kph = 0.0
+      self.adasis_curve_is_ramp = False
+      self.adasis_frw_info = 0
+      self.tbt_active = False
+      self.tbt_label = ""
+      self.tbt_dir = "none"
+      self.tbt_mode = ""
+      return
+
+    rr = data.get("rear_radar") if isinstance(data.get("rear_radar"), dict) else {}
+    left_rr = rr.get("left") if isinstance(rr.get("left"), dict) else {}
+    right_rr = rr.get("right") if isinstance(rr.get("right"), dict) else {}
+    self.left_far_rear = bool(left_rr.get("far_approach", False))
+    self.right_far_rear = bool(right_rr.get("far_approach", False))
+    self.left_rear_dist_m = _finite(left_rr.get("dist_m", 0.0), 0.0)
+    self.right_rear_dist_m = _finite(right_rr.get("dist_m", 0.0), 0.0)
+
+    ad = data.get("adasis") if isinstance(data.get("adasis"), dict) else {}
+    self.adasis_available = bool(ad.get("available", False))
+    self.adasis_speed_limit_kph = max(0, int(_finite(ad.get("speed_limit_kph", 0), 0)))
+    self.adasis_cam_kph = max(0, int(_finite(ad.get("cam_speed_kph", 0), 0)))
+    self.adasis_cam_dist_m = max(0, int(round(_finite(ad.get("cam_dist_m", 0.0), 0.0))))
+    self.adasis_bump_dist_m = max(0, int(round(_finite(ad.get("bump_dist_m", 0.0), 0.0))))
+    self.adasis_section_kph = max(0, int(_finite(ad.get("section_speed_kph", 0), 0)))
+    self.adasis_section_dist_m = max(0, int(round(_finite(ad.get("section_dist_m", 0.0), 0.0))))
+    self.adasis_curve_kph = max(0.0, _finite(ad.get("curve_preview_kph", 0.0), 0.0))
+    self.adasis_curve_is_ramp = bool(ad.get("curve_is_ramp", False))
+    self.adasis_frw_info = max(0, int(_finite(ad.get("frw_info", 0), 0)))
+
+    tbt = data.get("tbt") if isinstance(data.get("tbt"), dict) else {}
+    self.tbt_active = bool(tbt.get("active", False))
+    self.tbt_label = str(tbt.get("label") or "")
+    self.tbt_dir = str(tbt.get("direction") or "none")
+    self.tbt_mode = str(tbt.get("mode") or "")
     self._pre_stop_max_jerk = 0.0
     self._last_trace_mono = 0.0
 
@@ -1029,26 +1102,6 @@ class HudTelemetryState:
       return 0.0
     return round(sum(self.trace_straight_err) / len(self.trace_straight_err), 2)
 
-  def has_safety_alert(self) -> tuple[str, str, int] | None:
-    if self.fcw:
-      return ("critical", "전방 충돌 주의! 감속 준비", 0)
-    if self.steer_fault:
-      return ("critical", "조향 제어 일시 해제 — 직접 조향하세요", 0)
-    if self.tpms_enabled:
-      for lbl, p in (("앞좌", self.tpms_fl), ("앞우", self.tpms_fr), ("뒤좌", self.tpms_rl), ("뒤우", self.tpms_rr)):
-        if 0.0 < p < 31.0:
-          return ("warn", f"타이어 공기압 저압 ({lbl} {p:.0f} PSI)", 0)
-    if self.cam_limit_kph > 0 and self.cam_dist_m > 0:
-      dist_s = f"{self.cam_dist_m}m" if self.cam_dist_m < 1000 else f"{self.cam_dist_m / 1000.0:.1f}km"
-      cam_lbl = _camera_type_title(self.cam_type, False, self.cam_rear_passed)
-      curve_txt = f" · 커브 목표 {self.curve_kph:.0f} km/h" if self.curve_kph > 0 else ""
-      return ("cam", f"{cam_lbl} {self.cam_limit_kph} km/h · {dist_s} 남음{curve_txt}", self.cam_limit_kph)
-    if self.section_limit_kph > 0 and self.section_dist_m > 0:
-      dist_s = f"{self.section_dist_m}m" if self.section_dist_m < 1000 else f"{self.section_dist_m / 1000.0:.1f}km"
-      avg_txt = f" · 평균 {self.section_avg_kph} km/h" if self.section_avg_kph > 0 else ""
-      return ("cam", f"구간단속 {self.section_limit_kph} km/h{avg_txt} · 잔여 {dist_s}", self.section_limit_kph)
-    return None
-
 
 _REAR_CAMERA_TYPES = frozenset({75, 76, 86, 87, 88, 89})
 
@@ -1113,6 +1166,7 @@ class TurzxHudRenderer:
     self._fonts: dict[tuple[str, int], ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
     self._bg_cache: dict[tuple[str, str], Image.Image] = {}
     self._sprite_cache: dict[tuple[Any, ...], Image.Image] = {}
+    self._p6_frame_cache: tuple[Any, Image.Image] | None = None
     self._preview_buf = BytesIO()
 
   def _discover_fonts(self) -> dict[str, str | None]:
@@ -1499,7 +1553,7 @@ class TurzxHudRenderer:
     rim_col = (210, 226, 246, 215) if theme == "dark" else (92, 108, 132, 220)
     d.line(body_pts + [body_pts[0]], fill=rim_col, width=S + 1)
 
-    return im.resize((160, 316), Image.Resampling.LANCZOS)
+    return im.resize((124, 244), Image.Resampling.LANCZOS)
 
   def _make_wheel_sprite(self, state: str, theme: str) -> Image.Image:
     # state: "ok", "low", "off" -> 52x80 RGBA with soft glow halo
@@ -1536,7 +1590,7 @@ class TurzxHudRenderer:
     d.rounded_rectangle(
       (18 * S, 18 * S, 34 * S, 62 * S), radius=6 * S, fill=fill_c, outline=rim_c, width=S
     )
-    return im.resize((52, 80), Image.Resampling.LANCZOS)
+    return im.resize((42, 64), Image.Resampling.LANCZOS)
 
   def _make_radar_waves_sprite(self, theme: str) -> Image.Image:
     # 2x supersampled glowing concentric stop-distance arcs -> 240x88 RGBA
@@ -2098,14 +2152,6 @@ class TurzxHudRenderer:
     d.text((cx, cy), text, **kwargs)
     return rw
 
-  def _draw_page_dots(self, d: ImageDraw.ImageDraw, cx: int, cy: int, active_page: int, pal: dict[str, str], total: int = 4) -> None:
-    half = (total - 1) / 2.0
-    for idx in range(total):
-      dx = int(round(cx + (idx - half) * 18))
-      active = (idx + 1) == active_page
-      r = 5 if active else 3
-      d.ellipse((dx - r, cy - r, dx + r, cy + r), fill=pal["accent"] if active else pal["border"])
-
   def _draw_center_zero_bar(
     self,
     d: ImageDraw.ImageDraw,
@@ -2170,7 +2216,7 @@ class TurzxHudRenderer:
   def _build_p1_base(self, pal: dict[str, str], theme: str) -> Image.Image:
     im = self._make_p1_backdrop(theme, pal)
     ev4_top = self._sprite(("ev4_top", theme), lambda: self._make_ev4_topdown_sprite(theme))
-    im.paste(ev4_top, (1566 - ev4_top.width // 2, 214 - ev4_top.height // 2), ev4_top)
+    im.paste(ev4_top, (1562 - ev4_top.width // 2, 158 - ev4_top.height // 2), ev4_top)
     return im
 
   def _build_p2_steer_base(self, pal: dict[str, str], theme: str, *, compact: bool = False) -> Image.Image:
@@ -2182,7 +2228,7 @@ class TurzxHudRenderer:
       d.rounded_rectangle(box, radius=16, fill=pal["card"], outline=pal["border"], width=2)
 
     # Left panel: Dedicated Lateral / Steering Tuning
-    self._text(d, (32, top + (10 if compact else 14)), "조향 튜닝 (횡방향)", fill=pal["text"], size=26 if compact else 29, bold=True)
+    self._text(d, (32, top + (8 if compact else 12)), "조향 튜닝 (횡방향)", fill=pal["text"], size=28 if compact else 31, bold=True)
     y_des = top + (48 if compact else 60)
     y_act = top + (98 if compact else 118)
     y_drv = top + (152 if compact else 178)
@@ -2193,27 +2239,27 @@ class TurzxHudRenderer:
     drv_off = 32 if compact else 36
     drv_h = 22 if compact else 24
     chip_h = 84 if compact else 92
-    lbl_sz = 19 if compact else 21
+    lbl_sz = 21 if compact else 24
 
     for sy, slbl in ((y_des, "목표 조향각 (desired)"), (y_act, "실제 조향각 (actual)"), (y_out, "조향 출력 / 최대 권한")):
-      self._text(d, (32, sy), slbl, fill=pal["sub"], size=lbl_sz, bold=True)
+      self._text(d, (32, sy - 2), slbl, fill=pal["sub"], size=lbl_sz, bold=True)
       d.rounded_rectangle((32, sy + bar_off, 828, sy + bar_off + bar_h), radius=bar_h // 2, fill=pal["track"])
-    self._text(d, (32, y_drv), "운전자 개입 토크 (직접 조향 여유)", fill=pal["sub"], size=lbl_sz, bold=True)
+    self._text(d, (32, y_drv - 2), "운전자 개입 토크 (직접 조향 여유)", fill=pal["sub"], size=lbl_sz, bold=True)
     d.rounded_rectangle((32, y_drv + drv_off, 828, y_drv + drv_off + drv_h), radius=drv_h // 2, fill=pal["track"])
 
     for idx, klbl in enumerate(("반응속도", "경로강도", "학습 조향비", "직진 보정")):
       cx = 32 + idx * 201
       d.rounded_rectangle((cx, y_chip, cx + 193, y_chip + chip_h), radius=12, fill=pal["card2"], outline=pal["border"], width=1)
-      self._text(d, (cx + 96, y_chip + (20 if compact else 22)), klbl, fill=pal["sub"], size=16 if compact else 18, bold=True, anchor="mm")
+      self._text(d, (cx + 96, y_chip + (20 if compact else 22)), klbl, fill=pal["sub"], size=18 if compact else 20, bold=True, anchor="mm")
 
     # Right panel: Giant Full-Height 10s Steering Waveform
-    self._text(d, (880, top + (10 if compact else 14)), "조향 추종 파형 (10초)", fill=pal["text"], size=25 if compact else 28, bold=True)
+    self._text(d, (880, top + (8 if compact else 12)), "조향 추종 파형 (10초)", fill=pal["text"], size=27 if compact else 30, bold=True)
     c_y0 = top + (50 if compact else 60)
     c_y1 = bot - 66
     d.rounded_rectangle((880, c_y0, 1886, c_y1), radius=14, fill=pal["card2"], outline=pal["border"], width=1)
     for k in (0.24, 0.54, 0.84):
       gy = int(c_y0 + (c_y1 - c_y0) * k)
-      d.line((942, gy, 1872, gy), fill=pal["sub"] if k == 0.54 else pal["border"], width=2 if k == 0.54 else 1)
+      d.line((948, gy, 1872, gy), fill=pal["sub"] if k == 0.54 else pal["border"], width=2 if k == 0.54 else 1)
     d.rounded_rectangle((880, bot - 54, 1886, bot - 10), radius=11, fill=pal["card2"], outline=pal["border"], width=1)
     return im
 
@@ -2226,7 +2272,7 @@ class TurzxHudRenderer:
       d.rounded_rectangle(box, radius=16, fill=pal["card"], outline=pal["border"], width=2)
 
     # Left panel: Dedicated Longitudinal (SCC) Settings vs Actual
-    self._text(d, (32, top + (10 if compact else 14)), "가감속 튜닝 (SCC)", fill=pal["text"], size=26 if compact else 29, bold=True)
+    self._text(d, (32, top + (8 if compact else 12)), "가감속 튜닝 (SCC)", fill=pal["text"], size=28 if compact else 31, bold=True)
     scc_labels = ("정차 거리", "차간 거리", "정차 감속률", "커브 감속", "응답지연 / 제동")
     row_y0 = top + (50 if compact else 60)
     row_step = 56 if compact else 65
@@ -2234,16 +2280,16 @@ class TurzxHudRenderer:
     for idx, slbl in enumerate(scc_labels):
       ry = row_y0 + idx * row_step
       d.rounded_rectangle((32, ry, 868, ry + row_h), radius=12, fill=pal["card2"], outline=pal["border"], width=1)
-      self._text(d, (48, ry + row_h // 2), slbl, fill=pal["sub"], size=19 if compact else 21, bold=True, anchor="lm")
+      self._text(d, (48, ry + row_h // 2), slbl, fill=pal["sub"], size=21 if compact else 24, bold=True, anchor="lm")
 
     # Right panel: Giant Full-Height 10s Accel/Decel Waveform
-    self._text(d, (920, top + (10 if compact else 14)), "가감속 파형 (10초)", fill=pal["text"], size=25 if compact else 28, bold=True)
+    self._text(d, (920, top + (8 if compact else 12)), "가감속 파형 (10초)", fill=pal["text"], size=27 if compact else 30, bold=True)
     c_y0 = top + (50 if compact else 60)
     c_y1 = bot - 66
     d.rounded_rectangle((920, c_y0, 1886, c_y1), radius=14, fill=pal["card2"], outline=pal["border"], width=1)
     for k in (0.24, 0.54, 0.84):
       gy = int(c_y0 + (c_y1 - c_y0) * k)
-      d.line((986, gy, 1872, gy), fill=pal["sub"] if k == 0.54 else pal["border"], width=2 if k == 0.54 else 1)
+      d.line((992, gy, 1872, gy), fill=pal["sub"] if k == 0.54 else pal["border"], width=2 if k == 0.54 else 1)
     d.rounded_rectangle((920, bot - 54, 1886, bot - 10), radius=11, fill=pal["card2"], outline=pal["border"], width=1)
     return im
 
@@ -2255,7 +2301,7 @@ class TurzxHudRenderer:
     for box in ((14, top, 574, bot), (588, top, 1274, bot), (1288, top, 1906, bot)):
       d.rounded_rectangle(box, radius=16, fill=pal["card"], outline=pal["border"], width=2)
 
-    self._text(d, (32, top + 12), "주행 리포트", fill=pal["text"], size=24 if compact else 26, bold=True)
+    self._text(d, (32, top + 10), "주행 리포트", fill=pal["text"], size=26 if compact else 28, bold=True)
     kpi_y0 = top + (74 if compact else 82)
     kpi_h = 144 if compact else 166
     kpi_gap = 12 if compact else 16
@@ -2263,23 +2309,23 @@ class TurzxHudRenderer:
       kx = 30 + (idx % 2) * 268
       ky = kpi_y0 + (idx // 2) * (kpi_h + kpi_gap)
       d.rounded_rectangle((kx, ky, kx + 256, ky + kpi_h), radius=12, fill=pal["card2"], outline=pal["border"], width=1)
-      self._text(d, (kx + 16, ky + 14), klbl, fill=pal["sub"], size=17 if compact else 18, bold=True)
+      self._text(d, (kx + 16, ky + 12), klbl, fill=pal["sub"], size=19 if compact else 21, bold=True)
 
-    self._text(d, (606, top + 12), "속도대별 조향 품질 & 종방향", fill=pal["text"], size=23 if compact else 25, bold=True)
+    self._text(d, (606, top + 10), "속도대별 조향 품질 & 종방향", fill=pal["text"], size=25 if compact else 27, bold=True)
     hdr_y = top + (58 if compact else 64)
-    self._text(d, (620, hdr_y), "구간", fill=pal["muted"], size=16, bold=True, anchor="lm")
-    self._text(d, (780, hdr_y), "시간", fill=pal["muted"], size=16, bold=True, anchor="lm")
-    self._text(d, (926, hdr_y), "각도오차", fill=pal["muted"], size=16, bold=True, anchor="mm")
-    self._text(d, (1046, hdr_y), "직진편향", fill=pal["muted"], size=16, bold=True, anchor="mm")
-    self._text(d, (1182, hdr_y), "진동/분", fill=pal["muted"], size=16, bold=True, anchor="mm")
+    self._text(d, (620, hdr_y), "구간", fill=pal["muted"], size=18, bold=True, anchor="lm")
+    self._text(d, (774, hdr_y), "시간", fill=pal["muted"], size=18, bold=True, anchor="lm")
+    self._text(d, (926, hdr_y), "각도오차", fill=pal["muted"], size=18, bold=True, anchor="mm")
+    self._text(d, (1046, hdr_y), "직진편향", fill=pal["muted"], size=18, bold=True, anchor="mm")
+    self._text(d, (1182, hdr_y), "진동/분", fill=pal["muted"], size=18, bold=True, anchor="mm")
     d.line((606, hdr_y + 18, 1256, hdr_y + 18), fill=pal["border"], width=1)
 
     hw_y0 = bot - (86 if compact else 92)
     d.rounded_rectangle((606, hw_y0, 1256, bot - 12), radius=11, fill=pal["card2"], outline=pal["border"], width=1)
 
-    self._text(d, (1306, top + 12), "AI 튜닝 진단 힌트", fill=pal["text"], size=23 if compact else 25, bold=True)
+    self._text(d, (1306, top + 10), "AI 튜닝 진단 힌트", fill=pal["text"], size=25 if compact else 27, bold=True)
     d.rounded_rectangle((1304, bot - 54, 1890, bot - 12), radius=10, fill=pal["accent_soft"], outline=pal["accent"], width=1)
-    self._text(d, (1320, bot - 33), "시동 OFF 시 3.5KB 요약 JSON 자동 저장", fill=pal["accent"], size=17, bold=True, anchor="lm")
+    self._text(d, (1320, bot - 33), "시동 OFF 시 3.5KB 요약 JSON 자동 저장", fill=pal["accent"], size=19, bold=True, anchor="lm")
     return im
 
   def _build_p5_battery_base(self, pal: dict[str, str], theme: str, *, compact: bool = False) -> Image.Image:
@@ -2291,18 +2337,18 @@ class TurzxHudRenderer:
       d.rounded_rectangle(box, radius=16, fill=pal["card"], outline=pal["border"], width=2)
 
     # Left panel: EV4 HV SOC, voltage/current, efficiency, temps & 12V
-    self._text(d, (32, top + 12), "EV4 고전압 배터리", fill=pal["text"], size=24 if compact else 26, bold=True)
-    tile_y0 = top + (192 if compact else 224)
+    self._text(d, (32, top + 8), "EV4 고전압 배터리", fill=pal["text"], size=27 if compact else 30, bold=True)
+    tile_y0 = top + (194 if compact else 224)
     tile_h = (bot - 14 - tile_y0 - 12) // 2
     tile_w = 274
     for idx, tlbl in enumerate(("팩 전압 · 전류", "예상 전비 · 주행", "모듈 온도", "12V 보조배터리")):
       tx = 32 + (idx % 2) * (tile_w + 16)
       ty = tile_y0 + (idx // 2) * (tile_h + 12)
       d.rounded_rectangle((tx, ty, tx + tile_w, ty + tile_h), radius=12, fill=pal["card2"], outline=pal["border"], width=1)
-      self._text(d, (tx + 14, ty + 12), tlbl, fill=pal["muted"], size=14 if compact else 15, bold=True)
+      self._text(d, (tx + 14, ty + 8), tlbl, fill=pal["muted"], size=16 if compact else 18, bold=True)
 
     # Middle panel: Live power kW & 30s waveform
-    self._text(d, (650, top + 12), "실시간 입출력 전력 (kW)", fill=pal["text"], size=24 if compact else 26, bold=True)
+    self._text(d, (650, top + 8), "실시간 입출력 전력 (kW)", fill=pal["text"], size=27 if compact else 30, bold=True)
     c_y0 = top + (98 if compact else 112)
     c_y1 = bot - 58
     d.rounded_rectangle((650, c_y0, 1340, c_y1), radius=14, fill=pal["card2"], outline=pal["border"], width=1)
@@ -2312,9 +2358,125 @@ class TurzxHudRenderer:
     d.rounded_rectangle((650, bot - 48, 1340, bot - 12), radius=10, fill=pal["card2"], outline=pal["border"], width=1)
 
     # Right panel: 93-cell voltage balance & delta mV
-    self._text(d, (1394, top + 12), "셀 전압 밸런스 (93S)", fill=pal["text"], size=23 if compact else 25, bold=True)
+    self._text(d, (1394, top + 8), "셀 전압 밸런스 (93S)", fill=pal["text"], size=26 if compact else 28, bold=True)
     d.rounded_rectangle((1394, top + (116 if compact else 128), 1886, bot - 58), radius=14, fill=pal["card2"], outline=pal["border"], width=1)
     d.rounded_rectangle((1394, bot - 48, 1886, bot - 12), radius=10, fill=pal["card2"], outline=pal["border"], width=1)
+    return im
+
+  def _build_p6_cells_base(
+    self,
+    pal: dict[str, str],
+    theme: str,
+    *,
+    compact: bool = False,
+    grid_mode: str = "52",
+  ) -> Image.Image:
+    im = self._make_panel_backdrop(theme)
+    d = ImageDraw.Draw(im)
+    top = 60 if compact else 10
+    bot = 454
+    for box in ((14, top, 446, bot), (460, top, 1906, bot)):
+      d.rounded_rectangle(box, radius=16, fill=pal["card"], outline=pal["border"], width=2)
+
+    # Left panel: Diagnostic Summary & 4-Module Bank Table
+    self._text(d, (30, top + (7 if compact else 9)), "EV4 셀 상세 진단", fill=pal["text"], size=26 if compact else 29, bold=True)
+
+    kpi_y0 = top + (60 if compact else 68)
+    kpi_h = 68 if compact else 82
+    kpi_w = 128
+    for idx, klbl in enumerate(("최고 MAX", "최저 MIN", "편차 ΔV")):
+      kx = 30 + idx * (kpi_w + 8)
+      d.rounded_rectangle((kx, kpi_y0, kx + kpi_w, kpi_y0 + kpi_h), radius=11, fill=pal["card2"], outline=pal["border"], width=1)
+      self._text(d, (kx + kpi_w // 2, kpi_y0 + (12 if compact else 14)), klbl, fill=pal["muted"], size=15 if compact else 16, bold=True, anchor="mm")
+
+    tbl_y0 = kpi_y0 + kpi_h + (8 if compact else 10)
+    tbl_y1 = bot - (48 if compact else 52)
+    d.rounded_rectangle((30, tbl_y0, 430, tbl_y1), radius=12, fill=pal["card2"], outline=pal["border"], width=1)
+    hdr_y = tbl_y0 + (15 if compact else 17)
+    self._text(d, (42, hdr_y), "모듈", fill=pal["muted"], size=15, bold=True, anchor="lm")
+    self._text(d, (106, hdr_y), "셀 구간", fill=pal["muted"], size=15, bold=True, anchor="lm")
+    self._text(d, (238, hdr_y), "평균", fill=pal["muted"], size=15, bold=True, anchor="mm")
+    self._text(d, (324, hdr_y), "편차", fill=pal["muted"], size=15, bold=True, anchor="mm")
+    self._text(d, (418, hdr_y), "온도", fill=pal["muted"], size=15, bold=True, anchor="rm")
+    d.line((38, tbl_y0 + (28 if compact else 32), 422, tbl_y0 + (28 if compact else 32)), fill=pal["border"], width=1)
+
+    d.rounded_rectangle((30, bot - (42 if compact else 44), 430, bot - 10), radius=10, fill=pal["card2"], outline=pal["border"], width=1)
+
+    # Right panel: Title + color legend (right-aligned)
+    r_title = (
+      "개별 셀 전압 매트릭스 · 4모듈 52셀 (V · 평균대비 mV)"
+      if grid_mode != "93"
+      else f"개별 셀 전압 매트릭스 · {EV4_CELL_COUNT}S 전체 (V · 평균대비 mV)"
+    )
+    self._text(d, (478, top + (8 if compact else 9)), r_title, fill=pal["text"], size=24 if compact else 27, bold=True)
+
+    leg_y = top + (24 if compact else 26)
+    legends = (
+      ("주의 >20mV", pal["red"]),
+      ("최저", pal["amber"]),
+      ("정상", pal["green"]),
+      ("최고", pal["accent"]),
+    )
+    lx = 1888
+    for ltxt, lcol in legends:
+      fo_l, _ = self._smart_font(ltxt, 18, bold=True)
+      tw = d.textbbox((0, 0), ltxt, font=fo_l)[2]
+      self._text(d, (lx, leg_y), ltxt, fill=pal["sub"], size=18, bold=True, anchor="rm")
+      dx = lx - tw - 10
+      d.ellipse((dx - 5, leg_y - 5, dx + 5, leg_y + 5), fill=lcol)
+      lx = dx - 22
+
+    # Pre-bake neutral cell card frames, #ID labels, and level-bar tracks once per theme/mode
+    if grid_mode == "52":
+      passive_banks = (("M1", 0, 13), ("M2", 26, 39), ("M3", 52, 65), ("M4", 78, 91))
+      grid_x0 = 532
+      grid_y0 = top + (48 if compact else 54)
+      grid_y1 = bot - 12
+      gap_x = 6
+      gap_y = 6 if compact else 8
+      cw = 99
+      ch = (grid_y1 - grid_y0 - 3 * gap_y) // 4
+      id_sz = 14 if compact else 16
+      bar_h = 5 if compact else 6
+      fo_id = self._font(id_sz, bold=True, kind="mono")
+      for r_idx, (b_name, s_i, e_i) in enumerate(passive_banks):
+        ry0 = grid_y0 + r_idx * (ch + gap_y)
+        ry1 = ry0 + ch
+        d.rounded_rectangle((474, ry0, 524, ry1), radius=10, fill=pal["card2"], outline=pal["border"], width=1)
+        self._text(d, (499, ry0 + int(ch * 0.35)), b_name, fill=pal["accent"], size=20 if compact else 22, bold=True, anchor="mm")
+        self._text(d, (499, ry0 + int(ch * 0.70)), f"{s_i + 1:02d}-{e_i:02d}", fill=pal["muted"], size=13 if compact else 14, bold=True, anchor="mm", prefer_mono=True)
+        by1 = ry1 - (7 if compact else 8)
+        by0 = by1 - bar_h
+        for c_idx in range(13):
+          cell_i = s_i + c_idx
+          cx0 = grid_x0 + c_idx * (cw + gap_x)
+          cx1 = cx0 + cw
+          d.rounded_rectangle((cx0, ry0, cx1, ry1), radius=10, fill=pal["card2"], outline=pal["border"], width=1)
+          d.text((cx0 + 6, ry0 + (12 if compact else 14)), f"#{cell_i + 1:02d}", fill=pal["sub"], font=fo_id, anchor="lm")
+          d.rounded_rectangle((cx0 + 8, by0, cx1 - 8, by1), radius=bar_h // 2, fill=pal["track"])
+    elif grid_mode == "93":
+      cols, rows = 16, 6
+      grid_x0 = 481
+      grid_y0 = top + (46 if compact else 52)
+      grid_y1 = bot - 12
+      gap_x = 5
+      gap_y = 4 if compact else 5
+      cw = 83
+      ch = (grid_y1 - grid_y0 - (rows - 1) * gap_y) // rows
+      id_sz = 12 if compact else 13
+      bar_h = 4
+      fo_id = self._font(id_sz, bold=True, kind="mono")
+      for cell_i in range(EV4_CELL_COUNT):
+        r_idx, c_idx = divmod(cell_i, cols)
+        cx0 = grid_x0 + c_idx * (cw + gap_x)
+        ry0 = grid_y0 + r_idx * (ch + gap_y)
+        cx1 = cx0 + cw
+        ry1 = ry0 + ch
+        by1 = ry1 - 4
+        by0 = by1 - bar_h
+        d.rounded_rectangle((cx0, ry0, cx1, ry1), radius=7, fill=pal["card2"], outline=pal["border"], width=1)
+        d.text((cx0 + 5, ry0 + (9 if compact else 10)), f"#{cell_i + 1:02d}", fill=pal["sub"], font=fo_id, anchor="lm")
+        d.rounded_rectangle((cx0 + 6, by0, cx1 - 6, by1), radius=2, fill=pal["track"])
     return im
 
   def _build_park_base(self, pal: dict[str, str], theme: str) -> Image.Image:
@@ -2325,8 +2487,8 @@ class TurzxHudRenderer:
 
     d = ImageDraw.Draw(im)
     d.line((184, 102, 184, 360), fill=pal["border"], width=2)
-    self._text(d, (208, 134), "주행 요약", fill=pal["text"], size=34, bold=True)
-    self._text(d, (210, 184), "TRIP SUMMARY", fill=pal["sub"], size=17, bold=True)
+    self._text(d, (208, 128), "주행 요약", fill=pal["text"], size=38, bold=True)
+    self._text(d, (210, 182), "TRIP SUMMARY", fill=pal["sub"], size=19, bold=True)
 
     for idx, (lbl, en_lbl) in enumerate((
       ("주행 시간", "TIME"),
@@ -2337,40 +2499,19 @@ class TurzxHudRenderer:
       tx = 406 + idx * 182
       d.rounded_rectangle((tx, 98, tx + 168, 364), radius=18, fill=pal["card"], outline=pal["border"], width=2)
       d.line((tx + 20, 100, tx + 148, 100), fill=pal["card_hi"], width=2)
-      self._text(d, (tx + 84, 136), en_lbl, fill=pal["muted"], size=13, bold=True, anchor="mm")
-      self._text(d, (tx + 84, 160), lbl, fill=pal["sub"], size=15, bold=True, anchor="mm")
+      self._text(d, (tx + 84, 134), en_lbl, fill=pal["muted"], size=15, bold=True, anchor="mm")
+      self._text(d, (tx + 84, 160), lbl, fill=pal["sub"], size=18, bold=True, anchor="mm")
 
     # Hero EV4 Battery Usage Card (x: 1134 .. 1546)
     d.rounded_rectangle((1134, 98, 1546, 364), radius=18, fill=pal["card"], outline=pal["border"], width=2)
     d.line((1158, 100, 1522, 100), fill=pal["card_hi"], width=2)
-    self._text(d, (1160, 128), "EV4 BATTERY", fill=pal["muted"], size=13, bold=True, anchor="lm")
-    self._text(d, (1160, 152), "배터리 사용 요약", fill=pal["sub"], size=16, bold=True, anchor="lm")
+    self._text(d, (1160, 126), "EV4 BATTERY", fill=pal["muted"], size=15, bold=True, anchor="lm")
+    self._text(d, (1160, 152), "배터리 사용 요약", fill=pal["sub"], size=19, bold=True, anchor="lm")
 
     # Right Health Summary Card (x: 1560 .. 1892)
     d.rounded_rectangle((1560, 98, 1892, 364), radius=18, fill=pal["card"], outline=pal["border"], width=2)
     d.line((1584, 100, 1868, 100), fill=pal["card_hi"], width=2)
     return im
-
-  # ------------------------------------------------------------------
-  # Sticky Top Safety Overlay (Pages 2 & 3)
-  # ------------------------------------------------------------------
-  def _draw_safety_overlay(self, im: Image.Image, alert: tuple[str, str, int], pal: dict[str, str], theme: str) -> None:
-    d = ImageDraw.Draw(im)
-    level, msg, cam_lim = alert
-    is_crit = level == "critical"
-    bg = pal["red_soft"] if is_crit else pal["amber_soft"]
-    bd = pal["red"] if is_crit else pal["amber"]
-    fg = "#FEE2E2" if (is_crit and theme == "dark") else ("#FEF3C7" if theme == "dark" else pal["text"])
-    d.rounded_rectangle((18, 10, HUD_W - 18, 54), radius=12, fill=bg, outline=bd, width=2)
-    badge_txt = "안전 경고" if is_crit else "공통 안전 오버레이"
-    badge_fg = "#FFFFFF" if is_crit else ("#0B101A" if theme == "dark" else "#FFFFFF")
-    tx = 30 + self._pill(d, 30, 17, badge_txt, bd, badge_fg, None, size=14, pad_x=12, pad_y=4, min_h=30) + 12
-    if cam_lim > 0:
-      d.ellipse((tx, 15, tx + 34, 49), fill="#FFFFFF", outline=pal["red"], width=4)
-      self._text(d, (tx + 17, 32), str(cam_lim), fill="#0F172A", size=14, bold=True, anchor="mm")
-      tx += 46
-    self._text(d, (tx, 32), msg, fill=fg, size=19, bold=True, anchor="lm")
-    self._text(d, (HUD_W - 34, 32), "(Page 2·3·4·5 상단 고정)", fill=bd, size=14, anchor="rm")
 
   # ------------------------------------------------------------------
   # Main render entrypoint
@@ -2391,31 +2532,16 @@ class TurzxHudRenderer:
       return self._render_park_summary(st, pal, theme, summary_data)
 
     page = int(config.get("page", 1))
-    safety_alert = st.has_safety_alert() if bool(config.get("safety_overlay", True)) else None
-
     if page == 2:
-      im = self._render_page2_steer(st, pal, theme, ntune_all or {}, compact=safety_alert is not None)
-      if safety_alert is not None:
-        self._draw_safety_overlay(im, safety_alert, pal, theme)
-      return im
-
+      return self._render_page2_steer(st, pal, theme, ntune_all or {})
     if page == 3:
-      im = self._render_page3_accel(st, pal, theme, ntune_all or {}, compact=safety_alert is not None)
-      if safety_alert is not None:
-        self._draw_safety_overlay(im, safety_alert, pal, theme)
-      return im
-
+      return self._render_page3_accel(st, pal, theme, ntune_all or {})
     if page == 4:
-      im = self._render_page4_report(st, pal, theme, summary_data, compact=safety_alert is not None)
-      if safety_alert is not None:
-        self._draw_safety_overlay(im, safety_alert, pal, theme)
-      return im
-
+      return self._render_page4_report(st, pal, theme, summary_data)
     if page == 5:
-      im = self._render_page5_battery(st, pal, theme, compact=safety_alert is not None)
-      if safety_alert is not None:
-        self._draw_safety_overlay(im, safety_alert, pal, theme)
-      return im
+      return self._render_page5_battery(st, pal, theme)
+    if page == 6:
+      return self._render_page6_cells(st, pal, theme)
 
     return self._render_page1(st, pal, theme)
 
@@ -2426,8 +2552,31 @@ class TurzxHudRenderer:
     im = self._cached_base("p1", theme, self._build_p1_base)
 
     # Top ambient amber glow strip when point camera or section camera is active
-    has_point_cam = st.cam_limit_kph > 0 and st.cam_dist_m > 0
-    has_section_cam = st.section_limit_kph > 0 and st.section_dist_m > 0
+    use_adasis_backup = (st.navi_active == 0 and st.adasis_available)
+    eff_cam_kph = st.cam_limit_kph
+    eff_cam_dist = st.cam_dist_m
+    eff_cam_type = st.cam_type
+    eff_sec_kph = st.section_limit_kph
+    eff_sec_dist = st.section_dist_m
+    eff_road_lim = st.road_limit_kph
+    if use_adasis_backup:
+      if not (eff_cam_kph > 0 and eff_cam_dist > 0):
+        if st.adasis_cam_kph > 0 and st.adasis_cam_dist_m > 0:
+          eff_cam_kph = st.adasis_cam_kph
+          eff_cam_dist = st.adasis_cam_dist_m
+          eff_cam_type = 1
+        elif st.adasis_bump_dist_m > 0:
+          eff_cam_kph = 30
+          eff_cam_dist = st.adasis_bump_dist_m
+          eff_cam_type = 22
+      if not (eff_sec_kph > 0 and eff_sec_dist > 0) and st.adasis_section_kph > 0 and st.adasis_section_dist_m > 0:
+        eff_sec_kph = st.adasis_section_kph
+        eff_sec_dist = st.adasis_section_dist_m
+      if eff_road_lim <= 0 and st.adasis_speed_limit_kph > 0:
+        eff_road_lim = st.adasis_speed_limit_kph
+
+    has_point_cam = eff_cam_kph > 0 and eff_cam_dist > 0
+    has_section_cam = eff_sec_kph > 0 and eff_sec_dist > 0
     if has_point_cam or has_section_cam:
       glow = self._sprite(("top_amber_glow",), self._make_top_amber_glow)
       im.paste(glow, (0, 0), glow)
@@ -2446,16 +2595,21 @@ class TurzxHudRenderer:
       nda_bg = "#6366F1" if theme == "dark" else "#4F46E5"
       nda_fg = "#FFFFFF"
       nda_bd = None
+    elif use_adasis_backup:
+      nda_txt = "ADASIS"
+      nda_bg = "#0284C7" if theme == "dark" else "#0369A1"
+      nda_fg = "#FFFFFF"
+      nda_bd = None
     else:
       nda_txt = "NDA OFF"
       nda_bg = pal["card2"]
       nda_fg = pal["muted"]
       nda_bd = pal["border"]
-    x += self._pill(d, x, 34, nda_txt, nda_bg, nda_fg, nda_bd, size=19, pad_x=16, pad_y=7, radius=12, min_h=40) + 10
+    x += self._pill(d, x, 26, nda_txt, nda_bg, nda_fg, nda_bd, size=24, pad_x=15, pad_y=7, radius=12, min_h=48) + 10
 
     e2e_bg = pal["green"] if theme == "dark" else "#059669"
     e2e_fg = "#062117" if theme == "dark" else "#FFFFFF"
-    x += self._pill(d, x, 34, "E2E" if st.is_e2e else "차선인식", e2e_bg, e2e_fg, None, size=19, pad_x=16, pad_y=7, radius=12, min_h=40) + 10
+    x += self._pill(d, x, 26, "E2E" if st.is_e2e else "차선인식", e2e_bg, e2e_fg, None, size=24, pad_x=15, pad_y=7, radius=12, min_h=48) + 10
 
     is_scc2 = int(st.scc_bus) == 2
     scc_txt = "SCC2" if is_scc2 else (f"SCC{int(st.scc_bus)}" if int(st.scc_bus) >= 0 else "SCC-")
@@ -2463,103 +2617,115 @@ class TurzxHudRenderer:
       scc_bg, scc_fg, scc_bd = pal["amber_soft"], pal["amber"], pal["amber"]
     else:
       scc_bg, scc_fg, scc_bd = pal["accent_soft"], pal["accent"], pal["accent"]
-    x += self._pill(d, x, 34, scc_txt, scc_bg, scc_fg, scc_bd, size=19, pad_x=16, pad_y=7, radius=12, border_w=2, min_h=40) + 14
+    x += self._pill(d, x, 26, scc_txt, scc_bg, scc_fg, scc_bd, size=24, pad_x=15, pad_y=7, radius=12, border_w=2, min_h=48) + 14
 
     gear_str = st.gear or "-"
     if theme == "light":
       g_bg = "#0F172A" if gear_str == "D" else ("#D97706" if gear_str == "P" else "#475569")
-      self._pill(d, x, 34, gear_str, g_bg, "#FFFFFF", None, size=22, pad_x=18, pad_y=7, radius=12, min_h=40)
+      self._pill(d, x, 26, gear_str, g_bg, "#FFFFFF", None, size=27, pad_x=18, pad_y=7, radius=12, min_h=48)
     else:
       g_col = pal["green"] if gear_str == "D" else (pal["amber"] if gear_str == "P" else pal["text"])
-      self._text(d, (x + 14, 54), gear_str, fill=g_col, size=36, bold=True, anchor="mm")
+      self._text(d, (x + 18, 50), gear_str, fill=g_col, size=46, bold=True, anchor="mm")
 
     # Hero speed readout
     spd_int = max(0, int(round(st.v_kph)))
     is_stop_hold = st.standstill and st.auto_hold
-    self._text(d, (254, 178), f"{spd_int}", fill=pal["text"], size=134, bold=True, anchor="rm")
-    self._text(d, (254, 258), "km/h", fill=pal["sub"], size=22, bold=False, anchor="rm")
+    self._text(d, (260, 176), f"{spd_int}", fill=pal["text"], size=158, bold=True, anchor="rm")
+    self._text(d, (260, 272), "km/h", fill=pal["sub"], size=29, bold=True, anchor="rm")
 
     if is_stop_hold:
       # Auto-hold stop mode: glowing emerald AUTO HOLD capsule cleanly alongside/under speed
       self._pill(
-        d, 286, 158, "AUTO HOLD",
+        d, 282, 150, "AUTO HOLD",
         pal["green_soft"], pal["green"], pal["green"],
-        size=20, pad_x=22, pad_y=9, border_w=2, min_h=46,
+        size=25, pad_x=22, pad_y=9, border_w=2, min_h=54,
       )
       set_txt = f"SET {int(round(st.set_kph))}" if st.set_kph > 0 else "대기 중"
-      self._text(d, (292, 226), f"출발 시 자동 재개 · {set_txt}", fill=pal["sub"], size=15, bold=False)
+      self._text(d, (286, 228), f"출발 시 자동 재개 · {set_txt}", fill=pal["sub"], size=20, bold=True)
     else:
       # SET & CURVE stacked sleek capsules
-      cx0, cw = 288, 212
+      cx0, cw = 282, 232
       set_border = pal["green"] if st.enabled else pal["border"]
       set_bg = pal["green_soft"] if (st.enabled and theme == "dark") else (pal["card"] if theme == "light" else pal["card2"])
-      d.rounded_rectangle((cx0, 126, cx0 + cw, 184), radius=24, fill=set_bg, outline=set_border, width=2)
-      self._text(d, (cx0 + 22, 155), "SET", fill=pal["green"] if st.enabled else pal["muted"], size=20, bold=True, anchor="lm")
+      d.rounded_rectangle((cx0, 118, cx0 + cw, 184), radius=24, fill=set_bg, outline=set_border, width=2)
+      self._text(d, (cx0 + 20, 151), "SET", fill=pal["green"] if st.enabled else pal["muted"], size=25, bold=True, anchor="lm")
       set_val = f"{int(round(st.set_kph))}" if st.set_kph > 0 else "--"
-      self._text(d, (cx0 + cw - 24, 155), set_val, fill=pal["text"], size=32, bold=True, anchor="rm")
+      self._text(d, (cx0 + cw - 20, 151), set_val, fill=pal["text"], size=42, bold=True, anchor="rm")
 
-      crv_on = st.curve_kph > 0
+      disp_crv_kph = st.curve_kph if st.curve_kph > 0 else (st.adasis_curve_kph if st.adasis_curve_kph > 0 else 0.0)
+      crv_on = disp_crv_kph > 0
+      crv_lbl = "RAMP" if (st.curve_kph <= 0 and st.adasis_curve_kph > 0 and st.adasis_curve_is_ramp) else "CURVE"
       crv_border = pal["accent"] if crv_on else pal["border"]
       crv_bg = pal["accent_soft"] if crv_on else (pal["card2"] if theme == "dark" else "#F1F5F9")
-      d.rounded_rectangle((cx0, 198, cx0 + cw, 256), radius=24, fill=crv_bg, outline=crv_border, width=2 if crv_on else 1)
-      self._text(d, (cx0 + 22, 227), "CURVE", fill=pal["accent"] if crv_on else pal["muted"], size=18, bold=True, anchor="lm")
-      crv_val = f"{int(round(st.curve_kph))}" if crv_on else "--"
-      self._text(d, (cx0 + cw - 24, 227), crv_val, fill=pal["text"] if crv_on else pal["muted"], size=30, bold=True, anchor="rm")
+      d.rounded_rectangle((cx0, 198, cx0 + cw, 264), radius=24, fill=crv_bg, outline=crv_border, width=2 if crv_on else 1)
+      self._text(d, (cx0 + 20, 231), crv_lbl, fill=pal["accent"] if crv_on else pal["muted"], size=23, bold=True, anchor="lm")
+      crv_val = f"{int(round(disp_crv_kph))}" if crv_on else "--"
+      self._text(d, (cx0 + cw - 20, 231), crv_val, fill=pal["text"] if crv_on else pal["muted"], size=40, bold=True, anchor="rm")
 
     # Bottom-left: Point Speed Camera OR Section Speed Camera (구간단속) OR Road / Status Info
     if has_point_cam:
-      sign = self._sprite(("cam_sign", int(st.cam_limit_kph)), lambda: self._make_speed_cam_sign(int(st.cam_limit_kph), 76))
-      im.paste(sign, (44, 344), sign)
-      dist_txt = _fmt_cam_dist(int(st.cam_dist_m))
-      cam_lbl = _camera_type_title(st.cam_type, False, st.cam_rear_passed)
-      arrow_x = 152
-      ac = pal["red"] if (st.cam_type in _REAR_CAMERA_TYPES and st.cam_rear_passed) else pal["amber"]
-      d.line((arrow_x, 404, arrow_x + 20, 384), fill=ac, width=4)
-      d.line((arrow_x + 7, 384, arrow_x + 20, 384), fill=ac, width=4)
-      d.line((arrow_x + 20, 384, arrow_x + 20, 397), fill=ac, width=4)
-      self._text(d, (arrow_x + 32, 394), dist_txt, fill=ac, size=40, bold=True, anchor="lm")
+      sign = self._sprite(("cam_sign", int(eff_cam_kph), 84), lambda: self._make_speed_cam_sign(int(eff_cam_kph), 84))
+      im.paste(sign, (36, 336), sign)
+      dist_txt = _fmt_cam_dist(int(eff_cam_dist))
+      cam_lbl = _camera_type_title(eff_cam_type, False, st.cam_rear_passed)
+      arrow_x = 150
+      ac = pal["red"] if (eff_cam_type in _REAR_CAMERA_TYPES and st.cam_rear_passed) else pal["amber"]
+      d.line((arrow_x, 412, arrow_x + 22, 390), fill=ac, width=5)
+      d.line((arrow_x + 8, 390, arrow_x + 22, 390), fill=ac, width=5)
+      d.line((arrow_x + 22, 390, arrow_x + 22, 404), fill=ac, width=5)
+      self._text(d, (arrow_x + 34, 402), dist_txt, fill=ac, size=50, bold=True, anchor="lm")
       lbl_x = arrow_x
-      if st.cam_type == 4 or st.cam_type in _REAR_CAMERA_TYPES:
-        pw = self._pill(d, lbl_x, 340, cam_lbl, pal["red_soft"] if st.cam_rear_passed else pal["amber_soft"], ac, ac, size=14, pad_x=10, pad_y=2, radius=8, min_h=26)
+      if eff_cam_type == 4 or eff_cam_type in _REAR_CAMERA_TYPES:
+        pw = self._pill(d, lbl_x, 332, cam_lbl, pal["red_soft"] if st.cam_rear_passed else pal["amber_soft"], ac, ac, size=20, pad_x=11, pad_y=3, radius=8, min_h=34)
         lbl_x += pw + 10
       else:
-        self._text(d, (lbl_x, 354), cam_lbl, fill=pal["sub"], size=15, bold=True, anchor="lm")
-        lbl_x += 126
+        self._text(d, (lbl_x, 350), cam_lbl, fill=pal["sub"], size=21, bold=True, anchor="lm")
+        lbl_x += 164
       if has_section_cam and st.section_avg_kph > 0:
-        avg_c = pal["red"] if st.section_avg_kph > st.section_limit_kph + 5 else (pal["amber"] if st.section_avg_kph > st.section_limit_kph else pal["green"])
-        self._text(d, (lbl_x, 354), f"구간 평균 {st.section_avg_kph}", fill=avg_c, size=15, bold=True, anchor="lm")
+        avg_c = pal["red"] if st.section_avg_kph > eff_sec_kph + 5 else (pal["amber"] if st.section_avg_kph > eff_sec_kph else pal["green"])
+        self._text(d, (lbl_x, 350), f"구간 평균 {st.section_avg_kph}", fill=avg_c, size=21, bold=True, anchor="lm")
     elif has_section_cam:
-      sign = self._sprite(("cam_sign", int(st.section_limit_kph)), lambda: self._make_speed_cam_sign(int(st.section_limit_kph), 76))
-      im.paste(sign, (44, 344), sign)
-      sx = 152
-      pw = self._pill(d, sx, 340, "구간단속", pal["red_soft"] if theme == "dark" else "#FEE2E2", pal["red"], pal["red"], size=15, pad_x=11, pad_y=3, radius=8, min_h=28)
+      sign = self._sprite(("cam_sign", int(eff_sec_kph), 84), lambda: self._make_speed_cam_sign(int(eff_sec_kph), 84))
+      im.paste(sign, (36, 336), sign)
+      sx = 150
+      pw = self._pill(d, sx, 332, "구간단속", pal["red_soft"] if theme == "dark" else "#FEE2E2", pal["red"], pal["red"], size=20, pad_x=12, pad_y=3, radius=8, min_h=34)
       if st.section_avg_kph > 0:
-        over = st.section_avg_kph - st.section_limit_kph
+        over = st.section_avg_kph - eff_sec_kph
         avg_c = pal["red"] if over > 5 else (pal["amber"] if over > 0 else pal["green"])
-        self._text(d, (sx + pw + 12, 354), f"평균 {st.section_avg_kph} km/h", fill=avg_c, size=18, bold=True, anchor="lm")
-      dist_txt = _fmt_cam_dist(int(st.section_dist_m))
-      self._text(d, (sx, 398), dist_txt, fill=pal["amber"], size=38, bold=True, anchor="lm")
+        self._text(d, (sx + pw + 12, 349), f"평균 {st.section_avg_kph} km/h", fill=avg_c, size=24, bold=True, anchor="lm")
+      dist_txt = _fmt_cam_dist(int(eff_sec_dist))
+      self._text(d, (sx, 404), dist_txt, fill=pal["amber"], size=50, bold=True, anchor="lm")
       t_str = _fmt_sec_time(int(st.section_left_s))
       if t_str:
-        fo_d, _ = self._smart_font(dist_txt, 38, bold=True)
+        fo_d, _ = self._smart_font(dist_txt, 50, bold=True)
         dw = d.textbbox((0, 0), dist_txt, font=fo_d)[2]
-        self._text(d, (sx + dw + 14, 401), f"· {t_str}", fill=pal["sub"], size=20, bold=True, anchor="lm")
-    elif st.cam_limit_kph > 0:
-      sign = self._sprite(("cam_sign", int(st.cam_limit_kph)), lambda: self._make_speed_cam_sign(int(st.cam_limit_kph), 76))
-      im.paste(sign, (44, 344), sign)
-      self._text(d, (152, 360), "도로 제한속도", fill=pal["muted"], size=15, bold=True, anchor="lm")
-      self._text(d, (152, 394), f"{st.cam_limit_kph} km/h", fill=pal["amber"], size=30, bold=True, anchor="lm")
+        self._text(d, (sx + dw + 14, 408), f"· {t_str}", fill=pal["sub"], size=26, bold=True, anchor="lm")
+    elif eff_cam_kph > 0:
+      sign = self._sprite(("cam_sign", int(eff_cam_kph), 84), lambda: self._make_speed_cam_sign(int(eff_cam_kph), 84))
+      im.paste(sign, (36, 336), sign)
+      self._text(d, (150, 354), "도로 제한속도", fill=pal["muted"], size=21, bold=True, anchor="lm")
+      self._text(d, (150, 398), f"{eff_cam_kph} km/h", fill=pal["amber"], size=38, bold=True, anchor="lm")
     else:
-      if st.road_limit_kph > 0:
-        d.ellipse((44, 352, 102, 410), fill="#FFFFFF", outline=pal["red"], width=6)
-        self._text(d, (73, 381), str(st.road_limit_kph), fill="#0F172A", size=24, bold=True, anchor="mm")
-        tx = 120
+      if eff_road_lim > 0:
+        d.ellipse((38, 344, 108, 414), fill="#FFFFFF", outline=pal["red"], width=6)
+        self._text(d, (73, 379), str(eff_road_lim), fill="#0F172A", size=31, bold=True, anchor="mm")
+        tx = 124
       else:
-        tx = 44
-      rd_title = "현재 도로" if st.road_name else "주행 상태"
-      rd_txt = st.road_name[:18] if st.road_name else ("오토홀드 정차 중" if is_stop_hold else ("오토파일럿 활성" if st.enabled else "주행 보조 대기"))
-      self._text(d, (tx, 360), rd_title, fill=pal["muted"], size=14, bold=True, anchor="lm")
-      self._text(d, (tx, 392), rd_txt, fill=pal["green"] if (is_stop_hold or st.enabled) else pal["sub"], size=22, bold=True, anchor="lm")
+        tx = 40
+      rd_title = "현재 도로" if st.road_name else ("순정 지도 제한" if (use_adasis_backup and eff_road_lim > 0) else "주행 상태")
+      rd_txt = st.road_name[:14] if st.road_name else ("오토홀드 정차 중" if is_stop_hold else ("오토파일럿 활성" if st.enabled else "주행 보조 대기"))
+      self._text(d, (tx, 354), rd_title, fill=pal["muted"], size=20, bold=True, anchor="lm")
+      self._text(d, (tx, 396), rd_txt, fill=pal["green"] if (is_stop_hold or st.enabled) else pal["sub"], size=30, bold=True, anchor="lm")
+
+    # 0x2A3 Stock Navi / CarPlay TBT Pill (upper-left of center road zone, clear of traffic signal)
+    if st.tbt_active and st.tbt_label:
+      tbt_arrows = {
+        "left": "←", "right": "→", "fork_left": "↖", "fork_right": "↗",
+        "uturn": "↺", "toll": "TG", "straight": "↑", "dest": "★",
+      }
+      tbt_ico = tbt_arrows.get(st.tbt_dir, "→")
+      tbt_txt = f"{tbt_ico} {st.tbt_label}"
+      self._pill(d, 554, 26, tbt_txt, pal["accent_soft"], pal["accent"], pal["accent"], size=22, pad_x=14, pad_y=6, radius=12, border_w=2, min_h=44)
 
     # --- CENTER ZONE (x: 540 ~ 1380): Overhead Traffic Signal, 2.5D Road, Path, Vehicles ---
     cx_mid = 960.0
@@ -2569,15 +2735,15 @@ class TurzxHudRenderer:
     ts_visible = st.ts_distance > 0 and (st.ts_red or st.ts_left or st.ts_green)
     if ts_visible:
       # Overhead C-ITS Traffic Light Capsule floating cleanly in sky above road
-      ts_x0, ts_y0, ts_x1, ts_y1 = 806, 22, 1114, 74
+      ts_x0, ts_y0, ts_x1, ts_y1 = 780, 18, 1140, 78
       ts_bg = "#0E1729" if theme == "dark" else "#0F172A"
       ts_bd = "#293C5E" if theme == "dark" else "#334155"
-      d.rounded_rectangle((ts_x0, ts_y0, ts_x1, ts_y1), radius=26, fill=ts_bg, outline=ts_bd, width=2)
+      d.rounded_rectangle((ts_x0, ts_y0, ts_x1, ts_y1), radius=30, fill=ts_bg, outline=ts_bd, width=2)
       ts_cy = (ts_y0 + ts_y1) // 2
-      for l_kind, l_on, l_cx in (("red", st.ts_red, 838), ("left", st.ts_left, 882), ("green", st.ts_green, 926)):
+      for l_kind, l_on, l_cx in (("red", st.ts_red, 816), ("left", st.ts_left, 860), ("green", st.ts_green, 904)):
         lspr = self._sprite(("ts_lamp", l_kind, l_on), lambda k=l_kind, o=l_on: self._make_ts_lamp_sprite(k, o))
         im.paste(lspr, (l_cx - lspr.width // 2, ts_cy - lspr.height // 2), lspr)
-      d.line((958, ts_y0 + 12, 958, ts_y1 - 12), fill="#334155", width=2)
+      d.line((938, ts_y0 + 12, 938, ts_y1 - 12), fill="#334155", width=2)
 
       rem_s = max(
         st.ts_green_s if st.ts_green else 0,
@@ -2587,11 +2753,11 @@ class TurzxHudRenderer:
       red_only = st.ts_red and not st.ts_green and not st.ts_left
       if rem_s > 0:
         t_col = "#FF5A6E" if red_only else "#22E89B"
-        self._text(d, (974, ts_cy), f"{rem_s}s", fill=t_col, size=25, bold=True, anchor="lm")
-        self._text(d, (1096, ts_cy), f"{st.ts_distance}m", fill="#CBD5E1", size=17, bold=False, anchor="rm")
+        self._text(d, (956, ts_cy), f"{rem_s}s", fill=t_col, size=32, bold=True, anchor="lm")
+        self._text(d, (1120, ts_cy), f"{st.ts_distance}m", fill="#CBD5E1", size=24, bold=True, anchor="rm")
       else:
         t_col = "#FF5A6E" if red_only else "#22E89B"
-        self._text(d, (1034, ts_cy), f"{st.ts_distance}m", fill=t_col, size=23, bold=True, anchor="mm")
+        self._text(d, (1038, ts_cy), f"{st.ts_distance}m", fill=t_col, size=30, bold=True, anchor="mm")
 
     c_val = st.desired_curvature if abs(st.desired_curvature) > 1e-5 else st.curvature
     curve_shift = max(-200.0, min(200.0, -c_val * 6200.0))
@@ -2714,7 +2880,7 @@ class TurzxHudRenderer:
         sh_c = max(38, int(sv_base.height * sw_c / sv_base.width))
         sv_spr = self._sprite(
           ("side_car_sc", theme, alert_lvl, sw_c),
-          lambda b=sv_base, w=sw_c, h=sh_c: b.resize((w, h), Image.Resampling.BILINEAR),
+          lambda b=sv_base, w=sw_c, h=sh_c: b.resize((w, h), Image.Resampling.LANCZOS),
         )
         sx_c = _lane_x(side * adj_lane_mid_offset, sv_tire_y - sh_c * 0.28)
         if 545.0 <= sx_c <= 1375.0:
@@ -2722,7 +2888,7 @@ class TurzxHudRenderer:
           im.paste(sv_spr, (int(round(sx_c - sw_c / 2.0)), car_y0), sv_spr)
           if d_sv >= 3.0 and car_y0 > 100:
             lbl_c = (pal["red"] if alert_lvl == "red" else pal["amber"]) if alert_lvl != "normal" else ("#94A3B8" if theme == "dark" else "#475569")
-            self._text(d, (sx_c, car_y0 - 4), f"{d_sv:.0f}m", fill=lbl_c, size=14, bold=True, anchor="mb", prefer_mono=True)
+            self._text(d, (sx_c, car_y0 - 4), f"{d_sv:.0f}m", fill=lbl_c, size=20, bold=True, anchor="mb", prefer_mono=True)
 
       # Option 1 (BSD/BCW): Glowing corner radar arcs + blindspot car if corner radar has no close track (x <= 0)
       ex_ref = _road_center_x(ego_tire_y)
@@ -2734,17 +2900,32 @@ class TurzxHudRenderer:
           sv_base = self._sprite(("side_car", theme, b_lvl), lambda al=b_lvl: self._make_side_car_sprite(theme, alert=al))
           sw_b = 120
           sh_b = int(sv_base.height * sw_b / sv_base.width)
-          sv_spr = self._sprite(("side_car_sc", theme, b_lvl, sw_b), lambda b=sv_base, w=sw_b, h=sh_b: b.resize((w, h), Image.Resampling.BILINEAR))
+          sv_spr = self._sprite(("side_car_sc", theme, b_lvl, sw_b), lambda b=sv_base, w=sw_b, h=sh_b: b.resize((w, h), Image.Resampling.LANCZOS))
           bsd_tire_y = 372.0
           sx_b = _lane_x(side * adj_lane_mid_offset, bsd_tire_y - sh_b * 0.28)
           car_y0 = int(round(bsd_tire_y - sh_b * 0.86))
           im.paste(sv_spr, (int(round(sx_b - sw_b / 2.0)), car_y0), sv_spr)
-          self._text(d, (sx_b, car_y0 - 4), "사각지대", fill=pal["red"] if b_blk else pal["amber"], size=14, bold=True, anchor="mb")
+          self._text(d, (sx_b, car_y0 - 4), "사각지대", fill=pal["red"] if b_blk else pal["amber"], size=20, bold=True, anchor="mb")
 
         wave_spr = self._sprite(("bsd_wave", side, b_lvl, theme), lambda s=side, lv=b_lvl: self._make_bsd_wave_sprite(s, lv, theme))
         wx_b = int(round(ex_ref + side * 100 - wave_spr.width / 2.0))
         wy_b = int(round(344 - wave_spr.height / 2.0))
         im.paste(wave_spr, (wx_b, wy_b), wave_spr)
+
+      # Far-Rear Approaching Vehicle Early Warning (25~88m saturation on 0x1EA/0x162, excluding receding cars)
+      for side, far_on, b_on, b_blk in (
+        (-1, st.left_far_rear, st.left_blindspot, st.left_blinker),
+        (1, st.right_far_rear, st.right_blindspot, st.right_blinker),
+      ):
+        if not far_on or b_on:
+          continue
+        f_txt = "◀ 후방접근 25m+" if side < 0 else "후방접근 25m+ ▶"
+        f_col = pal["red"] if b_blk else pal["amber"]
+        f_bg = pal["red_soft"] if b_blk else pal["amber_soft"]
+        fo_f, _ = self._smart_font(f_txt, 18, bold=True)
+        fw = d.textbbox((0, 0), f_txt, font=fo_f)[2] + 24
+        fx0 = 562 if side < 0 else (1358 - fw)
+        self._pill(d, fx0, 326, f_txt, f_bg, f_col, f_col, size=18, pad_x=12, pad_y=4, radius=10, border_w=2, min_h=36)
 
     if is_stop_hold and st.lead_present:
       # Auto-Hold Stop View: Ego EV4 + Lead car dead-center in lane + glowing concentric radar arcs
@@ -2755,7 +2936,7 @@ class TurzxHudRenderer:
       lw = int(round((lane_w_lead * 0.68) / 4.0) * 4)
       lw = max(84, min(124, lw))
       lh = int(lead_spr.height * lw / lead_spr.width)
-      lead_scaled = self._sprite(("lead_scaled", theme, True, lw), lambda: lead_spr.resize((lw, lh), Image.Resampling.BILINEAR))
+      lead_scaled = self._sprite(("lead_scaled", theme, True, lw), lambda: lead_spr.resize((lw, lh), Image.Resampling.LANCZOS))
       lx = _road_center_x(lead_tire_y)
       im.paste(lead_scaled, (int(round(lx - lw / 2.0)), int(round(lead_tire_y - lh * 0.857))), lead_scaled)
 
@@ -2768,14 +2949,14 @@ class TurzxHudRenderer:
       ego_spr = self._sprite(("ev4_rear", theme, True), lambda: self._make_ev4_rear_sprite(theme, braking=True))
       ew = 148
       eh = int(ego_spr.height * ew / ego_spr.width)
-      ego_scaled = self._sprite(("ev4_rear_sc", theme, True, ew), lambda: ego_spr.resize((ew, eh), Image.Resampling.BILINEAR))
+      ego_scaled = self._sprite(("ev4_rear_sc", theme, True, ew), lambda: ego_spr.resize((ew, eh), Image.Resampling.LANCZOS))
       ex = _road_center_x(ego_tire_y)
       im.paste(ego_scaled, (int(round(ex - ew / 2.0)), int(round(ego_tire_y - eh * 0.881))), ego_scaled)
 
       # Vibrant STOP 5.0m callout pill beside ego/lead gap
-      sx, sy = int(round(wx_mid + 114)), 250
-      self._pill(d, sx, sy, f"STOP  {st.lead_d_rel:.1f}m", pal["green"], "#041F15" if theme == "dark" else "#FFFFFF", None, size=21, pad_x=18, pad_y=8, radius=14, min_h=46)
-      d.polygon([(sx - 10, sy + 23), (sx + 2, sy + 15), (sx + 2, sy + 31)], fill=pal["green"])
+      sx, sy = int(round(wx_mid + 114)), 248
+      self._pill(d, sx, sy, f"STOP  {st.lead_d_rel:.1f}m", pal["green"], "#041F15" if theme == "dark" else "#FFFFFF", None, size=25, pad_x=18, pad_y=8, radius=14, min_h=50)
+      d.polygon([(sx - 10, sy + 25), (sx + 2, sy + 17), (sx + 2, sy + 33)], fill=pal["green"])
     else:
       # Dynamic Driving View: Smooth 30-slice Gradient Curved Path Ribbon (locked to _road_center_x)
       if st.steer_pressed:
@@ -2844,7 +3025,7 @@ class TurzxHudRenderer:
         scale_h = max(44, int(lead_base.height * scale_w / lead_base.width))
         lead_spr = self._sprite(
           ("lead_scaled", theme, braking, scale_w),
-          lambda: lead_base.resize((scale_w, scale_h), Image.Resampling.BILINEAR),
+          lambda: lead_base.resize((scale_w, scale_h), Image.Resampling.LANCZOS),
         )
         # Anchor horizontal center at the rear bumper/body visual midpoint so left & right lane gaps match!
         lx = _road_center_x(lead_tire_y - scale_h * 0.28)
@@ -2855,11 +3036,11 @@ class TurzxHudRenderer:
         if st.standstill:
           b_txt = f"정차  {st.lead_d_rel:.1f}m"
           b_bg, b_fg = pal["green"], ("#041E14" if theme == "dark" else "#FFFFFF")
-          fo_b, _ = self._smart_font(b_txt, 19, bold=True)
-          bw = (d.textbbox((0, 0), b_txt, font=fo_b)[2]) + 32
+          fo_b, _ = self._smart_font(b_txt, 26, bold=True)
+          bw = (d.textbbox((0, 0), b_txt, font=fo_b)[2]) + 36
           bx = int(max(570, min(1350 - bw, lx - bw // 2)))
-          by_box = max(80 if ts_visible else 24, car_top - 46)
-          self._pill(d, bx, by_box, b_txt, b_bg, b_fg, None, size=19, pad_x=16, pad_y=6, radius=14, min_h=38)
+          by_box = max(82 if ts_visible else 24, car_top - 54)
+          self._pill(d, bx, by_box, b_txt, b_bg, b_fg, None, size=26, pad_x=18, pad_y=6, radius=15, min_h=46)
         else:
           b_txt = f"{st.lead_d_rel:.0f}m · {st.lead_v_kph:.0f}"
           if dist < 10.0 and st.v_kph > 25.0:
@@ -2868,66 +3049,66 @@ class TurzxHudRenderer:
             b_bg, b_fg = pal["accent"], "#041924"
           else:
             b_bg, b_fg = "#0F172A", "#FFFFFF"
-          fo_b, _ = self._smart_font(b_txt, 19, bold=True)
+          fo_b, _ = self._smart_font(b_txt, 26, bold=True)
           tw_main = d.textbbox((0, 0), b_txt, font=fo_b)[2]
-          tag_w = 26
-          bw = 10 + tag_w + 10 + tw_main + 16
+          tag_w = 32
+          bw = 10 + tag_w + 10 + tw_main + 18
           bx = int(max(570, min(1350 - bw, lx - bw // 2)))
-          by_box = max(80 if ts_visible else 24, car_top - 46)
-          d.rounded_rectangle((bx, by_box, bx + bw, by_box + 38), radius=14, fill=b_bg)
+          by_box = max(82 if ts_visible else 24, car_top - 54)
+          d.rounded_rectangle((bx, by_box, bx + bw, by_box + 46), radius=15, fill=b_bg)
           # Crisp R (Radar) / V (Vision) mini sensor chip inside bubble
           rv_ch = "R" if st.lead_radar else "V"
           rv_bg = ("#062636" if theme == "dark" else "#10B981") if st.lead_radar else ("#3B1F5E" if theme == "dark" else "#7C3AED")
           rv_fg = ("#38E8FF" if theme == "dark" else "#FFFFFF") if st.lead_radar else "#E9D5FF"
-          d.rounded_rectangle((bx + 8, by_box + 6, bx + 8 + tag_w, by_box + 32), radius=8, fill=rv_bg)
-          self._text(d, (bx + 8 + tag_w // 2, by_box + 19), rv_ch, fill=rv_fg, size=15, bold=True, anchor="mm")
-          self._text(d, (bx + 8 + tag_w + 10, by_box + 19), b_txt, fill=b_fg, size=19, bold=True, anchor="lm")
+          d.rounded_rectangle((bx + 8, by_box + 6, bx + 8 + tag_w, by_box + 40), radius=9, fill=rv_bg)
+          self._text(d, (bx + 8 + tag_w // 2, by_box + 23), rv_ch, fill=rv_fg, size=20, bold=True, anchor="mm")
+          self._text(d, (bx + 8 + tag_w + 10, by_box + 23), b_txt, fill=b_fg, size=26, bold=True, anchor="lm")
         px_tip = int(max(bx + 18, min(bx + bw - 18, lx)))
-        d.polygon([(px_tip - 8, by_box + 37), (px_tip + 8, by_box + 37), (px_tip, by_box + 46)], fill=b_bg)
+        d.polygon([(px_tip - 8, by_box + 45), (px_tip + 8, by_box + 45), (px_tip, by_box + 54)], fill=b_bg)
 
       # Foreground Ego Vehicle: My Kia EV4 Fastback (locked dead-center at _road_center_x(ego_tire_y)!)
       ego_braking = bool(st.brake_pressed or st.standstill or st.a_ego < -0.55)
       ego_base = self._sprite(("ev4_rear", theme, ego_braking), lambda: self._make_ev4_rear_sprite(theme, braking=ego_braking))
       ew = 144
       eh = int(ego_base.height * ew / ego_base.width)
-      ego_spr = self._sprite(("ev4_rear_sc", theme, ego_braking, ew), lambda: ego_base.resize((ew, eh), Image.Resampling.BILINEAR))
+      ego_spr = self._sprite(("ev4_rear_sc", theme, ego_braking, ew), lambda: ego_base.resize((ew, eh), Image.Resampling.LANCZOS))
       ex = _road_center_x(ego_tire_y)
       im.paste(ego_spr, (int(round(ex - ew / 2.0)), int(round(ego_tire_y - eh * 0.881))), ego_spr)
 
     # Bottom Center Floating Telemetry Dock (GAP bars + Rotating Steering Wheel + Angle)
-    dock_x0, dock_y0, dock_x1, dock_y1 = 682, 396, 1238, 446
-    d.rounded_rectangle((dock_x0, dock_y0, dock_x1, dock_y1), radius=25, fill=pal["dock"], outline=pal["dock_border"], width=2)
+    dock_x0, dock_y0, dock_x1, dock_y1 = 646, 390, 1274, 448
+    d.rounded_rectangle((dock_x0, dock_y0, dock_x1, dock_y1), radius=29, fill=pal["dock"], outline=pal["dock_border"], width=2)
     dock_cy = (dock_y0 + dock_y1) // 2
 
-    self._text(d, (dock_x0 + 26, dock_cy), f"GAP {st.gap_bars}", fill=pal["text"], size=20, bold=True, anchor="lm")
+    self._text(d, (dock_x0 + 24, dock_cy), f"GAP {st.gap_bars}", fill=pal["text"], size=27, bold=True, anchor="lm")
     for b_idx in range(4):
-      bx = dock_x0 + 114 + b_idx * 40
+      bx = dock_x0 + 136 + b_idx * 40
       on_b = b_idx < st.gap_bars
       bar_c = pal["accent"] if on_b else pal["track"]
-      d.rounded_rectangle((bx, dock_cy - 8, bx + 32, dock_cy + 8), radius=5, fill=bar_c)
+      d.rounded_rectangle((bx, dock_cy - 9, bx + 32, dock_cy + 9), radius=5, fill=bar_c)
 
     # Divider
-    d.line((984, dock_y0 + 11, 984, dock_y1 - 11), fill=pal["border"], width=2)
+    d.line((972, dock_y0 + 11, 972, dock_y1 - 11), fill=pal["border"], width=2)
 
     # Steering wheel icon (rotated by live steering angle) + angle value
     steer_col = pal["amber"] if st.steer_pressed else (pal["green"] if st.lat_active else pal["muted"])
     wheel_ic = self._sprite(("steer_icon", steer_col), lambda: self._make_steer_icon(steer_col))
     rot_deg = max(-90.0, min(90.0, st.act_angle_deg))
     if abs(rot_deg) > 1.5:
-      wheel_ic = wheel_ic.rotate(rot_deg, resample=Image.Resampling.BILINEAR)
-    im.paste(wheel_ic, (1008, dock_cy - wheel_ic.height // 2), wheel_ic)
+      wheel_ic = wheel_ic.rotate(rot_deg, resample=Image.Resampling.BICUBIC)
+    im.paste(wheel_ic, (992, dock_cy - wheel_ic.height // 2), wheel_ic)
     steer_lbl = f"{st.act_angle_deg:+.1f}°"
-    self._text(d, (1054, dock_cy), steer_lbl, fill=steer_col if st.steer_pressed else pal["text"], size=23, bold=True, anchor="lm")
+    self._text(d, (1038, dock_cy), steer_lbl, fill=steer_col if st.steer_pressed else pal["text"], size=30, bold=True, anchor="lm")
     if st.steer_pressed:
-      self._pill(d, 1152, dock_cy - 13, "개입", pal["amber_soft"], pal["amber"], pal["amber"], size=13, pad_x=9, pad_y=2, min_h=26)
+      self._pill(d, 1180, dock_cy - 16, "개입", pal["amber_soft"], pal["amber"], pal["amber"], size=19, pad_x=11, pad_y=2, min_h=32)
 
-    # --- RIGHT ZONE (x: 1380 ~ 1920): EV4 Top-Down TPMS + Control Stack + Footer ---
-    car_cx, car_cy = 1566, 214
+    # --- RIGHT ZONE (x: 1380 ~ 1920): Compact EV4 Top-Down TPMS + Control Stack + Clean Lower Info ---
+    car_cx, car_cy = 1562, 158
     wheels = (
-      (car_cx - 60, car_cy - 84, car_cx - 96, st.tpms_fl, "rm"),
-      (car_cx + 60, car_cy - 84, car_cx + 96, st.tpms_fr, "lm"),
-      (car_cx - 60, car_cy + 62, car_cx - 96, st.tpms_rl, "rm"),
-      (car_cx + 60, car_cy + 62, car_cx + 96, st.tpms_rr, "lm"),
+      (car_cx - 47, car_cy - 64, car_cx - 76, st.tpms_fl, "rm"),
+      (car_cx + 47, car_cy - 64, car_cx + 76, st.tpms_fr, "lm"),
+      (car_cx - 47, car_cy + 48, car_cx - 76, st.tpms_rl, "rm"),
+      (car_cx + 47, car_cy + 48, car_cx + 76, st.tpms_rr, "lm"),
     )
     for wx, wy, tx, psi, anc in wheels:
       low = st.tpms_enabled and 0.0 < psi < 31.0
@@ -2936,29 +3117,29 @@ class TurzxHudRenderer:
       im.paste(wspr, (wx - wspr.width // 2, wy - wspr.height // 2), wspr)
       psi_str = f"{psi:.0f}" if (st.tpms_enabled and psi > 0.0) else "--"
       p_col = pal["red"] if low else pal["text"]
-      self._text(d, (tx, wy - 10), psi_str, fill=p_col, size=32, bold=True, anchor=anc)
-      self._text(d, (tx, wy + 18), "PSI", fill=pal["red"] if low else pal["muted"], size=13, bold=True, anchor=anc)
+      self._text(d, (tx, wy - 12), psi_str, fill=p_col, size=42, bold=True, anchor=anc)
+      self._text(d, (tx, wy + 22), "PSI", fill=pal["red"] if low else pal["muted"], size=18, bold=True, anchor=anc)
 
-    # Compact BSD rear-corner radar arcs beside top-down EV4 when blindspot is active
+    # Compact BSD rear-corner radar arcs beside top-down EV4 (completely above y=280!)
     for side, b_on, b_blk in ((-1, st.left_blindspot, st.left_blinker), (1, st.right_blindspot, st.right_blinker)):
       if not b_on:
         continue
       b_lvl = "red" if b_blk else "amber"
       mini_wave = self._sprite(
-        ("bsd_wave_mini", side, b_lvl, theme),
-        lambda s=side, lv=b_lvl: self._make_bsd_wave_sprite(s, lv, theme).resize((54, 60), Image.Resampling.BILINEAR),
+        ("bsd_wave_mini_sm", side, b_lvl, theme),
+        lambda s=side, lv=b_lvl: self._make_bsd_wave_sprite(s, lv, theme).resize((44, 50), Image.Resampling.LANCZOS),
       )
-      im.paste(mini_wave, (car_cx + side * 76 - mini_wave.width // 2, car_cy + 124 - mini_wave.height // 2), mini_wave)
+      im.paste(mini_wave, (car_cx + side * 62 - mini_wave.width // 2, car_cy + 96 - mini_wave.height // 2), mini_wave)
 
-    # Vertical automotive control status tiles on far right
-    tx0, tw, th = 1784, 104, 72
+    # Vertical automotive control status tiles on far right (y: 30 .. 274)
+    tx0, tw, th = 1766, 128, 76
     tiles = (
       ("LAT", "ON" if st.lat_active else "OFF", st.lat_active, pal["green"]),
       ("LONG", "ON" if st.long_active else "OFF", st.long_active, pal["green"]),
       ("AUTO", "HOLD", st.auto_hold, pal["accent"]),
     )
     for idx, (t1, t2, active, act_col) in enumerate(tiles):
-      ty = 56 + idx * 88
+      ty = 30 + idx * 84
       if active:
         t_bg = act_col
         t_fg = "#041B14" if theme == "dark" else "#FFFFFF"
@@ -2968,51 +3149,50 @@ class TurzxHudRenderer:
         t_fg = pal["muted"]
         t_bd = pal["border"]
       d.rounded_rectangle((tx0, ty, tx0 + tw, ty + th), radius=14, fill=t_bg, outline=t_bd, width=1 if t_bd else 0)
-      self._text(d, (tx0 + tw // 2, ty + 24), t1, fill=t_fg, size=18, bold=True, anchor="mm")
-      self._text(d, (tx0 + tw // 2, ty + 49), t2, fill=t_fg, size=18, bold=True, anchor="mm")
+      self._text(d, (tx0 + tw // 2, ty + 24), t1, fill=t_fg, size=24, bold=True, anchor="mm")
+      self._text(d, (tx0 + tw // 2, ty + 53), t2, fill=t_fg, size=24, bold=True, anchor="mm")
 
-    # Compact EV4 HV Battery Status Row (between AUTO HOLD tile and IP footer, right-aligned to x=1890)
+    # Spacious EV4 HV Battery Status Row (y=324 — 44px below car & BSD arcs, zero overlap!)
     if st.batt_soc_pct is not None:
       soc = max(0.0, min(100.0, float(st.batt_soc_pct)))
       b_col = pal["red"] if soc <= 15.0 else (pal["amber"] if soc < 30.0 else pal["green"])
-      by_b = 338
-      rx_cur = 1890
+      by_b = 324
+      rx_cur = 1894
       if st.batt_dte_km is not None and st.batt_dte_km > 0:
         dte_str = f"{int(st.batt_dte_km)}km"
-        fo_dte, _ = self._smart_font(dte_str, 18, bold=True)
+        fo_dte, _ = self._smart_font(dte_str, 26, bold=True)
         w_dte = d.textbbox((0, 0), dte_str, font=fo_dte)[2]
-        self._text(d, (rx_cur, by_b + 1), dte_str, fill=pal["sub"], size=18, bold=True, anchor="rm")
-        rx_cur -= w_dte + 10
+        self._text(d, (rx_cur, by_b + 1), dte_str, fill=pal["sub"], size=26, bold=True, anchor="rm")
+        rx_cur -= w_dte + 12
       soc_str = f"{soc:.0f}%"
-      fo_soc, _ = self._smart_font(soc_str, 24, bold=True)
+      fo_soc, _ = self._smart_font(soc_str, 34, bold=True)
       w_soc = d.textbbox((0, 0), soc_str, font=fo_soc)[2]
-      self._text(d, (rx_cur, by_b), soc_str, fill=b_col, size=24, bold=True, anchor="rm")
-      rx_cur -= w_soc + 10
-      # Crisp vector battery glyph (32x16 + 3px terminal nub)
-      bx1 = rx_cur - 3
-      bx0 = bx1 - 30
-      d.rounded_rectangle((bx0, by_b - 8, bx1, by_b + 8), radius=4, fill=pal["card2"], outline=b_col, width=2)
-      d.rounded_rectangle((bx1, by_b - 4, bx1 + 4, by_b + 4), radius=1, fill=b_col)
-      fill_w = max(2, int(round(24.0 * soc / 100.0)))
-      d.rounded_rectangle((bx0 + 3, by_b - 5, bx0 + 3 + fill_w, by_b + 5), radius=2, fill=b_col)
+      self._text(d, (rx_cur, by_b), soc_str, fill=b_col, size=34, bold=True, anchor="rm")
+      rx_cur -= w_soc + 12
+      # Crisp vector battery glyph (40x20 + 4px terminal nub)
+      bx1 = rx_cur - 4
+      bx0 = bx1 - 40
+      d.rounded_rectangle((bx0, by_b - 10, bx1, by_b + 10), radius=4, fill=pal["card2"], outline=b_col, width=2)
+      d.rounded_rectangle((bx1, by_b - 5, bx1 + 4, by_b + 5), radius=1, fill=b_col)
+      fill_w = max(2, int(round(32.0 * soc / 100.0)))
+      d.rounded_rectangle((bx0 + 4, by_b - 6, bx0 + 4 + fill_w, by_b + 6), radius=2, fill=b_col)
       if st.batt_power_kw is not None:
         kw = float(st.batt_power_kw)
         kw_txt = f"{kw:+.1f}kW"
         kw_col = pal["green"] if kw < -0.5 else (pal["amber"] if kw >= 40.0 else pal["accent"])
         kw_bg = pal["green_soft"] if kw < -0.5 else (pal["amber_soft"] if kw >= 40.0 else pal["accent_soft"])
-        fo_kw, _ = self._smart_font(kw_txt, 15, bold=True)
-        w_kw = d.textbbox((0, 0), kw_txt, font=fo_kw)[2] + 18
-        self._pill(d, bx0 - w_kw - 10, by_b - 13, kw_txt, kw_bg, kw_col, kw_col, size=15, pad_x=9, pad_y=2, min_h=26)
+        fo_kw, _ = self._smart_font(kw_txt, 21, bold=True)
+        w_kw = d.textbbox((0, 0), kw_txt, font=fo_kw)[2] + 22
+        self._pill(d, bx0 - w_kw - 12, by_b - 18, kw_txt, kw_bg, kw_col, kw_col, size=21, pad_x=11, pad_y=3, min_h=36)
 
     # Bottom-right system metadata (Comma 4 IP + Temp/12V/Car) + page dots
     ip_txt = st.device_ip if (st.device_ip and st.device_ip != "127.0.0.1") else "Wi-Fi 미연결"
     ip_col = pal["accent"] if (st.device_ip and st.device_ip != "127.0.0.1") else pal["muted"]
-    self._text(d, (1890, 384), f"IP {ip_txt}", fill=ip_col, size=19, bold=True, anchor="rm", prefer_mono=True)
+    self._text(d, (1894, 374), f"IP {ip_txt}", fill=ip_col, size=25, bold=True, anchor="rm", prefer_mono=True)
     temp_col = pal["red"] if st.max_temp_c >= 85 else (pal["amber"] if st.max_temp_c >= 75 else pal["sub"])
     car_short = st.car_name.replace("KIA ", "").replace("HYUNDAI ", "")[:10] or "EV4"
     v12_seg = f" · {st.aux_12v:.1f}V" if (st.aux_12v is not None and st.aux_12v > 5.0) else ""
-    self._text(d, (1890, 419), f"{st.max_temp_c:.0f}°C{v12_seg} · {car_short}", fill=temp_col, size=19, bold=True, anchor="rm")
-    self._draw_page_dots(d, 1566, 416, 1, pal, total=5)
+    self._text(d, (1894, 418), f"{st.max_temp_c:.0f}°C{v12_seg} · {car_short}", fill=temp_col, size=25, bold=True, anchor="rm")
     return im
 
   # ------------------------------------------------------------------
@@ -3042,7 +3222,7 @@ class TurzxHudRenderer:
     drv_off = 32 if compact else 36
     drv_h = 22 if compact else 24
     chip_h = 84 if compact else 92
-    val_sz = 23 if compact else 27
+    val_sz = 25 if compact else 30
 
     common = ntune_all.get("common", {})
     min_tq = float(common.get("angleMinTorque", 50.0))
@@ -3060,15 +3240,15 @@ class TurzxHudRenderer:
     # Left panel dynamic values
     err_bad = abs(err_show) > 2.0
     err_txt = f"오차 {err_show:+.1f}°"
-    er_sz = 20 if compact else 22
+    er_sz = 22 if compact else 24
     fo_er, _ = self._smart_font(err_txt, er_sz, bold=True)
     er_w = d.textbbox((0, 0), err_txt, font=fo_er)[2] + 30
     self._pill(
-      d, 828 - er_w, top + (8 if compact else 10), err_txt,
+      d, 828 - er_w, top + (7 if compact else 9), err_txt,
       pal["amber_soft"] if err_bad else pal["green_soft"],
       pal["amber"] if err_bad else pal["green"],
       pal["amber"] if err_bad else pal["green"],
-      size=er_sz, pad_x=15, pad_y=4, min_h=36 if compact else 40,
+      size=er_sz, pad_x=15, pad_y=4, min_h=38 if compact else 42,
     )
 
     self._draw_center_zero_bar(
@@ -3082,10 +3262,10 @@ class TurzxHudRenderer:
 
     margin = min_tq - drv_tq_show
     hold_tag = f"개입 홀드 ({drv_tq_show:.0f})" if holding else (f"여유 +{margin:.0f} · 3초 홀드" if margin >= 0 else f"개입 초과 {margin:.0f}")
-    ht_sz = 18 if compact else 20
+    ht_sz = 20 if compact else 22
     fo_ht, _ = self._smart_font(hold_tag, ht_sz, bold=True)
     ht_w = d.textbbox((0, 0), hold_tag, font=fo_ht)[2] + 28
-    self._pill(d, 828 - ht_w, y_drv - 4, hold_tag, pal["amber_soft"], pal["amber"], pal["amber"], size=ht_sz, pad_x=14, pad_y=3, min_h=32 if compact else 35)
+    self._pill(d, 828 - ht_w, y_drv - 5, hold_tag, pal["amber_soft"], pal["amber"], pal["amber"], size=ht_sz, pad_x=14, pad_y=3, min_h=34 if compact else 37)
 
     gx, gy, gw, gh = 32, y_drv + drv_off, 796, drv_h
     tq_scale = max(80.0, min_tq * 1.6)
@@ -3093,10 +3273,10 @@ class TurzxHudRenderer:
     d.rounded_rectangle((gx, gy, gx + fill_w, gy + gh), radius=gh // 2, fill=pal["amber"] if drv_tq_show >= min_tq else pal["accent"])
     thresh_x = gx + max(12, min(gw - 12, int(gw * (min_tq / tq_scale))))
     d.line((thresh_x, gy - 6, thresh_x, gy + gh + 6), fill=pal["amber"], width=4)
-    sub_tq_sz = 18 if compact else 20
-    self._text(d, (gx, gy + gh + 5), f"현재 {drv_tq_show:.0f}", fill=pal["text"], size=sub_tq_sz, bold=True)
-    self._text(d, (max(gx + 130, min(gx + gw - 140, thresh_x)), gy + gh + 5), f"임계 MIN {min_tq:.0f}", fill=pal["amber"], size=sub_tq_sz, bold=True, anchor="ma")
-    self._text(d, (gx + gw, gy + gh + 6), f"MAX {tq_scale:.0f}", fill=pal["muted"], size=16 if compact else 18, bold=True, anchor="ra")
+    sub_tq_sz = 20 if compact else 23
+    self._text(d, (gx, gy + gh + 4), f"현재 {drv_tq_show:.0f}", fill=pal["text"], size=sub_tq_sz, bold=True)
+    self._text(d, (max(gx + 130, min(gx + gw - 140, thresh_x)), gy + gh + 4), f"임계 MIN {min_tq:.0f}", fill=pal["amber"], size=sub_tq_sz, bold=True, anchor="ma")
+    self._text(d, (gx + gw, gy + gh + 5), f"MAX {tq_scale:.0f}", fill=pal["muted"], size=18 if compact else 20, bold=True, anchor="ra")
 
     self._bar(
       d, 32, y_out, 796, f"{st.torque_output_can:.0f} / {max_tq:.0f}", st.torque_output_can / max_tq, pal["green"], pal["text"],
@@ -3105,11 +3285,11 @@ class TurzxHudRenderer:
 
     for idx, val_s in enumerate((f"{rate_scale:.2f}x", f"{path_factor:.2f}x", f"{live_sr:.1f}", f"{yaw_trim:+.1f}°")):
       cx = 32 + idx * 201
-      self._text(d, (cx + 96, y_chip + chip_h - (26 if compact else 30)), val_s, fill=pal["text"], size=24 if compact else 27, bold=True, anchor="mm", prefer_mono=True)
+      self._text(d, (cx + 96, y_chip + chip_h - (26 if compact else 30)), val_s, fill=pal["text"], size=26 if compact else 30, bold=True, anchor="mm", prefer_mono=True)
 
     # Right panel header badges
-    b_sz = 19 if compact else 21
-    b_h = 36 if compact else 40
+    b_sz = 20 if compact else 23
+    b_h = 38 if compact else 42
     pills_r = [
       (f"편향 {st.straight_bias_deg():+.2f}°", pal["card2"], pal["sub"], pal["border"]),
       (f"진동 {st.osc_per_min():.0f}회/분", pal["accent_soft"], pal["accent"], pal["accent"]),
@@ -3120,7 +3300,7 @@ class TurzxHudRenderer:
       fo_p, _ = self._smart_font(ptxt, b_sz, bold=True)
       pw = d.textbbox((0, 0), ptxt, font=fo_p)[2] + 28
       rx_cur -= pw
-      self._pill(d, rx_cur, top + (8 if compact else 10), ptxt, pbg, pfg, pbd, size=b_sz, pad_x=14, pad_y=4, min_h=b_h)
+      self._pill(d, rx_cur, top + (7 if compact else 9), ptxt, pbg, pfg, pbd, size=b_sz, pad_x=14, pad_y=4, min_h=b_h)
       rx_cur -= 10
 
     # Giant Full-Height Steering Waveform
@@ -3141,10 +3321,9 @@ class TurzxHudRenderer:
       foot_txt = st.recent_change_text.replace("최근 웹 변경: ", "웹 변경: ").replace(" (즉시 반영)", "")
       foot_col = pal["accent"]
     else:
-      foot_txt = f"2/5 · 조향(횡방향) 튜닝 · EV4 {st.max_temp_c:.0f}°C · 웹 제어 센터 동기화"
+      foot_txt = f"2/6 · 조향(횡방향) 튜닝 · EV4 {st.max_temp_c:.0f}°C · 웹 제어 센터 동기화"
       foot_col = pal["sub"]
-    self._text(d, (898, foot_cy), foot_txt[:54], fill=foot_col, size=18 if compact else 19, bold=True, anchor="lm")
-    self._draw_page_dots(d, 1838, foot_cy, 2, pal, total=5)
+    self._text(d, (898, foot_cy), foot_txt[:48], fill=foot_col, size=19 if compact else 21, bold=True, anchor="lm")
     return im
 
   # ------------------------------------------------------------------
@@ -3171,10 +3350,10 @@ class TurzxHudRenderer:
     # Left panel header quick telemetry pill
     lead_s = f"선행 {st.lead_d_rel:.0f}m" if st.lead_present else "선행 없음"
     hdr_pill = f"{st.v_kph:.0f} km/h · {lead_s}"
-    hp_sz = 19 if compact else 21
+    hp_sz = 20 if compact else 23
     fo_hp, _ = self._smart_font(hdr_pill, hp_sz, bold=True)
     hp_w = d.textbbox((0, 0), hdr_pill, font=fo_hp)[2] + 28
-    self._pill(d, 868 - hp_w, top + (8 if compact else 10), hdr_pill, pal["accent_soft"], pal["accent"], pal["accent"], size=hp_sz, pad_x=14, pad_y=4, min_h=36 if compact else 40)
+    self._pill(d, 868 - hp_w, top + (7 if compact else 9), hdr_pill, pal["accent_soft"], pal["accent"], pal["accent"], size=hp_sz, pad_x=14, pad_y=4, min_h=38 if compact else 42)
 
     # 5 Big SCC Setting vs Actual rows
     stop_act = f"실제 {st.last_stop_dist_m:.1f}m" if st.last_stop_dist_m is not None else "정차 대기"
@@ -3190,13 +3369,13 @@ class TurzxHudRenderer:
     row_y0 = top + (50 if compact else 60)
     row_step = 56 if compact else 65
     row_h = 50 if compact else 58
-    sv_sz = 22 if compact else 25
-    av_sz = 20 if compact else 22
-    p_h = 36 if compact else 42
+    sv_sz = 24 if compact else 28
+    av_sz = 21 if compact else 24
+    p_h = 38 if compact else 44
     for idx, (sv, av, ac, abg) in enumerate(rows):
       ry = row_y0 + idx * row_step
       cy = ry + row_h // 2
-      self._text(d, (254, cy), sv, fill=pal["text"], size=sv_sz, bold=True, anchor="lm")
+      self._text(d, (268, cy), sv, fill=pal["text"], size=sv_sz, bold=True, anchor="lm")
       fo_av, _ = self._smart_font(av, av_sz, bold=True)
       av_w = d.textbbox((0, 0), av, font=fo_av)[2] + 32
       self._pill(d, 854 - av_w, cy - p_h // 2, av, abg, ac, ac, size=av_sz, pad_x=16, pad_y=4, min_h=p_h)
@@ -3209,11 +3388,11 @@ class TurzxHudRenderer:
       chg_txt = "웹 슬라이더 조절 시 6초간 변경값 하이라이트 표시"
     b_y0 = bot - 54
     d.rounded_rectangle((32, b_y0, 868, bot - 10), radius=11, fill=pal["accent_soft"] if has_recent else pal["card2"], outline=pal["accent"] if has_recent else pal["border"], width=1)
-    self._text(d, (48, (b_y0 + bot - 10) // 2), chg_txt[:46], fill=pal["accent"] if has_recent else pal["sub"], size=18 if compact else 19, bold=True, anchor="lm")
+    self._text(d, (48, (b_y0 + bot - 10) // 2), chg_txt[:42], fill=pal["accent"] if has_recent else pal["sub"], size=19 if compact else 21, bold=True, anchor="lm")
 
     # Right panel header badges
-    b_sz = 19 if compact else 21
-    b_h = 36 if compact else 40
+    b_sz = 20 if compact else 23
+    b_h = 38 if compact else 42
     jerk_val = abs(st.hold_jerk if holding else st.jerk_ms3)
     pills_r = [
       (f"EV4 · {st.max_temp_c:.0f}°C", pal["card2"], pal["sub"], pal["border"]),
@@ -3225,7 +3404,7 @@ class TurzxHudRenderer:
       fo_p, _ = self._smart_font(ptxt, b_sz, bold=True)
       pw = d.textbbox((0, 0), ptxt, font=fo_p)[2] + 28
       rx_cur -= pw
-      self._pill(d, rx_cur, top + (8 if compact else 10), ptxt, pbg, pfg, pbd, size=b_sz, pad_x=14, pad_y=4, min_h=b_h)
+      self._pill(d, rx_cur, top + (7 if compact else 9), ptxt, pbg, pfg, pbd, size=b_sz, pad_x=14, pad_y=4, min_h=b_h)
       rx_cur -= 10
 
     # Giant Full-Height Accel/Decel Waveform
@@ -3243,8 +3422,7 @@ class TurzxHudRenderer:
     # Bottom footer strip on Right Panel
     foot_cy = bot - 32
     lead_v = f"선행 {st.lead_v_kph:.0f} km/h" if st.lead_present else "전방 여유"
-    self._text(d, (938, foot_cy), f"3/5 · 종방향(SCC) · GAP {st.gap_bars}단 · {lead_v}", fill=pal["sub"], size=18 if compact else 19, bold=True, anchor="lm")
-    self._draw_page_dots(d, 1838, foot_cy, 3, pal, total=5)
+    self._text(d, (938, foot_cy), f"3/6 · 종방향(SCC) · GAP {st.gap_bars}단 · {lead_v}", fill=pal["sub"], size=19 if compact else 21, bold=True, anchor="lm")
     return im
 
   def _draw_big_trace_chart(
@@ -3269,21 +3447,21 @@ class TurzxHudRenderer:
     ly = y0 + 22
     lx = x0 + 22
     d.ellipse((lx, ly - 6, lx + 12, ly + 6), fill=pal["accent"])
-    self._text(d, (lx + 20, ly), legend_des, fill=pal["accent"], size=18, bold=True, anchor="lm")
-    fo_ld, _ = self._smart_font(legend_des, 18, bold=True)
-    lx2 = lx + 20 + d.textbbox((0, 0), legend_des, font=fo_ld)[2] + 28
+    self._text(d, (lx + 20, ly), legend_des, fill=pal["accent"], size=21, bold=True, anchor="lm")
+    fo_ld, _ = self._smart_font(legend_des, 21, bold=True)
+    lx2 = lx + 20 + d.textbbox((0, 0), legend_des, font=fo_ld)[2] + 24
     d.ellipse((lx2, ly - 6, lx2 + 12, ly + 6), fill=pal["green"])
-    self._text(d, (lx2 + 20, ly), legend_act, fill=pal["green"], size=18, bold=True, anchor="lm")
+    self._text(d, (lx2 + 20, ly), legend_act, fill=pal["green"], size=21, bold=True, anchor="lm")
     if show_override_legend:
-      fo_la, _ = self._smart_font(legend_act, 18, bold=True)
-      lx3 = lx2 + 20 + d.textbbox((0, 0), legend_act, font=fo_la)[2] + 28
+      fo_la, _ = self._smart_font(legend_act, 21, bold=True)
+      lx3 = lx2 + 20 + d.textbbox((0, 0), legend_act, font=fo_la)[2] + 24
       d.rounded_rectangle((lx3, ly - 7, lx3 + 14, ly + 7), radius=3, fill=pal["amber_soft"], outline=pal["amber"], width=2)
-      self._text(d, (lx3 + 22, ly), "핸들 개입", fill=pal["amber"], size=17, bold=True, anchor="lm")
+      self._text(d, (lx3 + 22, ly), "핸들 개입", fill=pal["amber"], size=20, bold=True, anchor="lm")
 
     if top_tag:
-      self._text(d, (x1 - 18, ly), top_tag, fill=pal["green"], size=16, bold=True, anchor="rm")
+      self._text(d, (x1 - 18, ly), top_tag, fill=pal["green"], size=19, bold=True, anchor="rm")
     if bot_tag:
-      self._text(d, (x1 - 18, y1 - 20), bot_tag, fill=pal["amber"], size=16, bold=True, anchor="rm")
+      self._text(d, (x1 - 18, y1 - 20), bot_tag, fill=pal["amber"], size=19, bold=True, anchor="rm")
 
     n = min(len(des_vals), len(act_vals))
     span = max([scale_min] + [abs(v) for v in des_vals] + [abs(v) for v in act_vals])
@@ -3295,7 +3473,7 @@ class TurzxHudRenderer:
       span = max(scale_min, math.ceil(span * 2.0) / 2.0)
       fmt_pos, fmt_zero, fmt_neg = f"+{span:.1f}", "0.0", f"-{span:.1f}"
 
-    plot_x0 = x0 + 74
+    plot_x0 = x0 + 82
     plot_x1 = x1 - 18
     y_top = y0 + (y1 - y0) * 0.24
     mid_y = y0 + (y1 - y0) * 0.54
@@ -3303,12 +3481,12 @@ class TurzxHudRenderer:
     amp = (y_bot - y_top) * 0.5
 
     # Y-axis scale labels
-    self._text(d, (plot_x0 - 10, y_top), fmt_pos, fill=pal["muted"], size=15, bold=True, anchor="rm", prefer_mono=True)
-    self._text(d, (plot_x0 - 10, mid_y), fmt_zero, fill=pal["sub"], size=15, bold=True, anchor="rm", prefer_mono=True)
-    self._text(d, (plot_x0 - 10, y_bot), fmt_neg, fill=pal["muted"], size=15, bold=True, anchor="rm", prefer_mono=True)
+    self._text(d, (plot_x0 - 10, y_top), fmt_pos, fill=pal["muted"], size=18, bold=True, anchor="rm", prefer_mono=True)
+    self._text(d, (plot_x0 - 10, mid_y), fmt_zero, fill=pal["sub"], size=18, bold=True, anchor="rm", prefer_mono=True)
+    self._text(d, (plot_x0 - 10, y_bot), fmt_neg, fill=pal["muted"], size=18, bold=True, anchor="rm", prefer_mono=True)
 
     if n < 2:
-      self._text(d, ((plot_x0 + plot_x1) // 2, int(mid_y)), "주행 데이터 수신 대기 중...", fill=pal["muted"], size=22, bold=True, anchor="mm")
+      self._text(d, ((plot_x0 + plot_x1) // 2, int(mid_y)), "주행 데이터 수신 대기 중...", fill=pal["muted"], size=25, bold=True, anchor="mm")
       return
 
     # Contiguous driver override amber band
@@ -3327,7 +3505,7 @@ class TurzxHudRenderer:
           sx1 = max(sx1, sx0 + 44)
           d.rounded_rectangle((sx0, y0 + 46, sx1, y1 - 12), radius=8, fill=pal["amber_soft"], outline=pal["amber"], width=2)
           if (sx1 - sx0) >= 64:
-            self._text(d, ((sx0 + sx1) / 2.0, y0 + 66), "핸들 개입", fill=pal["amber"], size=17, bold=True, anchor="mm")
+            self._text(d, ((sx0 + sx1) / 2.0, y0 + 68), "핸들 개입", fill=pal["amber"], size=20, bold=True, anchor="mm")
 
     pts_d, pts_a = [], []
     for i in range(n):
@@ -3375,9 +3553,9 @@ class TurzxHudRenderer:
     )
 
     self._text(
-      d, (32, top + 46),
+      d, (32, top + 45),
       f"{meta.get('car') or st.car_name} · {'주행 중 누적' if rep.get('live') else '최근 저장 요약'}",
-      fill=pal["sub"], size=16, bold=True,
+      fill=pal["sub"], size=18, bold=True,
     )
 
     kpis = (
@@ -3392,8 +3570,8 @@ class TurzxHudRenderer:
     for idx, (v, sub, col) in enumerate(kpis):
       kx = 30 + (idx % 2) * 268
       ky = kpi_y0 + (idx // 2) * (kpi_h + kpi_gap)
-      self._text(d, (kx + 16, ky + int(kpi_h * 0.50)), v, fill=col, size=34 if compact else 38, bold=True, anchor="lm")
-      self._text(d, (kx + 16, ky + kpi_h - 24), sub, fill=pal["muted"], size=15 if compact else 16, bold=True, anchor="lm")
+      self._text(d, (kx + 16, ky + int(kpi_h * 0.52)), v, fill=col, size=36 if compact else 42, bold=True, anchor="lm")
+      self._text(d, (kx + 16, ky + kpi_h - 22), sub, fill=pal["muted"], size=16 if compact else 18, bold=True, anchor="lm")
 
     # Speed band table (larger dashboard-readable text)
     tbl_y0 = top + (88 if compact else 98)
@@ -3408,15 +3586,15 @@ class TurzxHudRenderer:
       t_txt = f"{t_sec // 60}분 {t_sec % 60:02d}초" if t_sec >= 60 else f"{t_sec}초"
       warn = osc >= 18.0 and t_sec >= 10
       d.rounded_rectangle((606, ry, 1256, ry + row_h), radius=12, fill=pal["amber_soft"] if warn else pal["card2"], outline=pal["amber"] if warn else pal["border"], width=1)
-      self._text(d, (620, cy), lbl, fill=pal["text"], size=18 if compact else 19, bold=True, anchor="lm")
-      self._text(d, (774, cy), t_txt, fill=pal["sub"], size=17, bold=True, anchor="lm")
-      self._text(d, (926, cy), f"{_finite(b.get('angle_err_rms_deg', 0.0)):.2f}°", fill=pal["text"], size=18 if compact else 19, bold=True, anchor="mm", prefer_mono=True)
-      self._text(d, (1046, cy), f"{_finite(b.get('angle_err_mean_deg', 0.0)):+.2f}°", fill=pal["text"], size=18 if compact else 19, bold=True, anchor="mm", prefer_mono=True)
+      self._text(d, (620, cy), lbl, fill=pal["text"], size=19 if compact else 21, bold=True, anchor="lm")
+      self._text(d, (774, cy), t_txt, fill=pal["sub"], size=18 if compact else 19, bold=True, anchor="lm")
+      self._text(d, (926, cy), f"{_finite(b.get('angle_err_rms_deg', 0.0)):.2f}°", fill=pal["text"], size=19 if compact else 21, bold=True, anchor="mm", prefer_mono=True)
+      self._text(d, (1046, cy), f"{_finite(b.get('angle_err_mean_deg', 0.0)):+.2f}°", fill=pal["text"], size=19 if compact else 21, bold=True, anchor="mm", prefer_mono=True)
       self._pill(
-        d, 1134, cy - 17, f"{osc:.0f}/분",
+        d, 1130, cy - 18, f"{osc:.0f}/분",
         pal["amber"] if warn else pal["green_soft"],
         "#0B101A" if warn else pal["green"],
-        None if warn else pal["green"], size=16 if compact else 17, pad_x=14, pad_y=3, min_h=34,
+        None if warn else pal["green"], size=17 if compact else 19, pad_x=14, pad_y=3, min_h=36,
       )
 
     # Bottom radar & hardware strip
@@ -3425,21 +3603,20 @@ class TurzxHudRenderer:
     self._text(
       d, (622, hw_y0 + 22),
       f"레이더 매칭 {radar_pct}% · 급감속 {int(lon.get('hard_brake_count', 0) or 0)}회 · 경고 {int(meta.get('fault_count', 0) or 0)}건",
-      fill=pal["accent"], size=18 if compact else 19, bold=True, anchor="lm",
+      fill=pal["accent"], size=19 if compact else 21, bold=True, anchor="lm",
     )
     self._text(
-      d, (622, hw_y0 + 54),
+      d, (622, hw_y0 + 55),
       f"콤마4 {_finite(hw.get('max_temp_c', st.max_temp_c)):.0f}°C · CPU {_finite(hw.get('avg_cpu_pct', 0.0)):.0f}% · 메모리 {_finite(hw.get('max_mem_pct', 0.0)):.0f}%",
-      fill=pal["sub"], size=16, bold=True, anchor="lm",
+      fill=pal["sub"], size=17 if compact else 18, bold=True, anchor="lm",
     )
-    self._draw_page_dots(d, 1212, hw_y0 + 54, 4, pal, total=5)
 
     # Right column: AI Diagnostics (large readable cards)
     cards: list[tuple[str, str, str]] = []
     for hint in diags[:3]:
       parts = str(hint).split("->", 1)
-      t1 = parts[0].strip()[:32]
-      t2 = ("→ " + parts[1].strip()[:34]) if len(parts) > 1 else ""
+      t1 = parts[0].strip()[:30]
+      t2 = ("→ " + parts[1].strip()[:32]) if len(parts) > 1 else ""
       cards.append(("warn", t1, t2))
     if len(cards) < 3:
       bias = st.straight_bias_deg()
@@ -3461,9 +3638,9 @@ class TurzxHudRenderer:
       c_bg = pal["amber_soft"] if is_w else pal["green_soft"]
       c_bd = pal["amber"] if is_w else pal["green"]
       d.rounded_rectangle((1304, hy, 1890, hy + card_h), radius=12, fill=c_bg, outline=c_bd, width=1)
-      self._text(d, (1322, hy + (26 if t2 else card_h // 2)), t1, fill=c_bd, size=19 if compact else 20, bold=True, anchor="lm")
+      self._text(d, (1320, hy + (26 if t2 else card_h // 2)), t1, fill=c_bd, size=20 if compact else 22, bold=True, anchor="lm")
       if t2:
-        self._text(d, (1322, hy + card_h - 24), t2, fill=pal["text"], size=16 if compact else 17, bold=True, anchor="lm")
+        self._text(d, (1320, hy + card_h - 24), t2, fill=pal["text"], size=18 if compact else 19, bold=True, anchor="lm")
     return im
 
   # ------------------------------------------------------------------
@@ -3486,11 +3663,11 @@ class TurzxHudRenderer:
     if soc is not None:
       soc_c = max(0.0, min(100.0, float(soc)))
       s_col = pal["red"] if soc_c <= 15.0 else (pal["amber"] if soc_c < 30.0 else pal["green"])
-      self._text(d, (32, top + (54 if compact else 60)), f"{soc_c:.1f}%", fill=s_col, size=48 if compact else 56, bold=True, prefer_mono=True)
+      self._text(d, (32, top + (48 if compact else 50)), f"{soc_c:.1f}%", fill=s_col, size=56 if compact else 68, bold=True, prefer_mono=True)
       dte_txt = f"주행가능 {int(st.batt_dte_km)} km" if (st.batt_dte_km is not None and st.batt_dte_km > 0) else "주행거리 수신중"
-      self._text(d, (330, top + (58 if compact else 64)), dte_txt, fill=pal["text"], size=21 if compact else 23, bold=True)
+      self._text(d, (336, top + (54 if compact else 58)), dte_txt, fill=pal["text"], size=25 if compact else 28, bold=True)
       if st.batt_bms_soc_pct is not None:
-        self._text(d, (330, top + (88 if compact else 98)), f"BMS {st.batt_bms_soc_pct:.1f}%", fill=pal["sub"], size=17, bold=True, prefer_mono=True)
+        self._text(d, (336, top + (88 if compact else 98)), f"BMS {st.batt_bms_soc_pct:.1f}%", fill=pal["sub"], size=19 if compact else 21, bold=True, prefer_mono=True)
 
       bar_x0, bar_y0, bar_w, bar_h = 32, top + (126 if compact else 144), 564, 16
       d.rounded_rectangle((bar_x0, bar_y0, bar_x0 + bar_w, bar_y0 + bar_h), radius=8, fill=pal["track"])
@@ -3505,18 +3682,19 @@ class TurzxHudRenderer:
         trip_s = f"주행 시작 {st.batt_start_soc_pct:.1f}% → {soc_c:.1f}% ({dsoc:+.1f}%)"
       else:
         trip_s = f"표시 SOC {soc_c:.1f}% · 가용 81.4 kWh"
-      self._text(d, (32, bar_y0 + 26), trip_s, fill=pal["sub"], size=16 if compact else 17, bold=True)
+      self._text(d, (32, bar_y0 + 25), trip_s, fill=pal["sub"], size=18 if compact else 21, bold=True)
     else:
-      self._text(d, (315, top + (116 if compact else 130)), "EV4 BMS 데이터 수신 대기 중", fill=pal["muted"], size=22, bold=True, anchor="mm")
+      self._text(d, (315, top + (116 if compact else 130)), "EV4 BMS 데이터 수신 대기 중", fill=pal["muted"], size=26, bold=True, anchor="mm")
 
-    tile_y0 = top + (192 if compact else 224)
+    tile_y0 = top + (194 if compact else 224)
     tile_h = (bot - 14 - tile_y0 - 12) // 2
     tile_w = 274
     v_str = f"{st.batt_pack_v:.1f}V" if st.batt_pack_v is not None else "--.-V"
     a_str = f"{st.batt_current_a:+.1f}A" if st.batt_current_a is not None else "--.-A"
     eff_str = f"{st.batt_est_eff_km_per_kwh:.1f} km/kWh" if st.batt_est_eff_km_per_kwh is not None else "--.- km/kWh"
     if st.batt_temp_min_c is not None and st.batt_temp_max_c is not None:
-      t_str = f"{st.batt_temp_min_c:.0f}~{st.batt_temp_max_c:.0f}°C"
+      t0_i, t1_i = int(round(st.batt_temp_min_c)), int(round(st.batt_temp_max_c))
+      t_str = f"{t0_i}°C" if t0_i == t1_i else f"{t0_i}~{t1_i}°C"
     elif st.batt_temp_c is not None:
       t_str = f"{st.batt_temp_c:.0f}°C"
     else:
@@ -3534,9 +3712,10 @@ class TurzxHudRenderer:
     for idx, (val_s, v_col, sub_s) in enumerate(tile_vals):
       tx = 32 + (idx % 2) * (tile_w + 16)
       ty = tile_y0 + (idx // 2) * (tile_h + 12)
-      self._text(d, (tx + 14, ty + int(tile_h * 0.56)), val_s, fill=v_col, size=22 if compact else 24, bold=True, anchor="lm", prefer_mono=True)
+      vsz = (24 if compact else 26) if idx == 0 else (25 if compact else 28)
+      self._text(d, (tx + 14, ty + int(tile_h * 0.56)), val_s, fill=v_col, size=vsz, bold=True, anchor="lm", prefer_mono=True)
       if sub_s:
-        self._text(d, (tx + 14, ty + tile_h - 14), sub_s, fill=pal["sub"], size=13 if compact else 14, anchor="lm")
+        self._text(d, (tx + 14, ty + tile_h - 14), sub_s, fill=pal["sub"], size=15 if compact else 17, anchor="lm")
 
     # Middle panel: Live kW + 30s waveform
     if st.batt_power_kw is not None:
@@ -3547,21 +3726,21 @@ class TurzxHudRenderer:
       p_txt = f"{kw:+.1f} kW {'회생' if is_regen else '방전'}"
     else:
       p_col, p_bg, p_txt = pal["muted"], pal["card2"], "--.- kW"
-    fo_p, _ = self._smart_font(p_txt, 22, bold=True)
+    fo_p, _ = self._smart_font(p_txt, 25, bold=True)
     pw = d.textbbox((0, 0), p_txt, font=fo_p)[2] + 28
-    self._pill(d, 1340 - pw, top + 10, p_txt, p_bg, p_col, p_col, size=21, pad_x=14, pad_y=4, min_h=38)
+    self._pill(d, 1340 - pw, top + 8, p_txt, p_bg, p_col, p_col, size=25, pad_x=14, pad_y=4, min_h=42)
 
     pk_d = f"+{st.batt_peak_discharge_kw:.1f}" if st.batt_peak_discharge_kw is not None else "--"
     pk_r = f"-{st.batt_peak_regen_kw:.1f}" if st.batt_peak_regen_kw is not None else "--"
     self._text(
       d, (650, top + (60 if compact else 68)),
       f"최대 방전 {pk_d} kW  ·  최대 회생 {pk_r} kW",
-      fill=pal["sub"], size=17 if compact else 18, bold=True, prefer_mono=True,
+      fill=pal["sub"], size=19 if compact else 22, bold=True, prefer_mono=True,
     )
 
     c_y0 = top + (98 if compact else 112)
     c_y1 = bot - 58
-    plot_x0, plot_x1 = 716, 1326
+    plot_x0, plot_x1 = 720, 1326
     y_top = c_y0 + (c_y1 - c_y0) * 0.20
     mid_y = c_y0 + (c_y1 - c_y0) * 0.50
     y_bot = c_y0 + (c_y1 - c_y0) * 0.80
@@ -3569,9 +3748,9 @@ class TurzxHudRenderer:
     vals = list(st.trace_batt_kw)
     span = max([30.0] + [abs(v) for v in vals])
     span = max(30.0, math.ceil(span / 10.0) * 10.0)
-    self._text(d, (plot_x0 - 8, y_top), f"+{span:.0f}", fill=pal["muted"], size=14, bold=True, anchor="rm", prefer_mono=True)
-    self._text(d, (plot_x0 - 8, mid_y), "0kW", fill=pal["sub"], size=14, bold=True, anchor="rm", prefer_mono=True)
-    self._text(d, (plot_x0 - 8, y_bot), f"-{span:.0f}", fill=pal["muted"], size=14, bold=True, anchor="rm", prefer_mono=True)
+    self._text(d, (plot_x0 - 8, y_top), f"+{span:.0f}", fill=pal["muted"], size=17, bold=True, anchor="rm", prefer_mono=True)
+    self._text(d, (plot_x0 - 8, mid_y), "0kW", fill=pal["sub"], size=17, bold=True, anchor="rm", prefer_mono=True)
+    self._text(d, (plot_x0 - 8, y_bot), f"-{span:.0f}", fill=pal["muted"], size=17, bold=True, anchor="rm", prefer_mono=True)
     if len(vals) >= 2:
       n_pts = len(vals)
       pts = [
@@ -3589,12 +3768,12 @@ class TurzxHudRenderer:
         seg_col = pal["green"] if v_mid < -0.5 else (pal["amber"] if v_mid >= 40.0 else pal["accent"])
         d.line((x_a, y_a, x_b, y_b), fill=seg_col, width=4)
     else:
-      self._text(d, ((plot_x0 + plot_x1) // 2, int(mid_y)), "전력 파형 수집 중...", fill=pal["muted"], size=19, bold=True, anchor="mm")
+      self._text(d, ((plot_x0 + plot_x1) // 2, int(mid_y)), "전력 파형 수집 중...", fill=pal["muted"], size=22, bold=True, anchor="mm")
 
     self._text(
       d, (666, bot - 30),
       f"누적 방전 {st.batt_kwh_discharged:.2f} kWh · 회생 {st.batt_kwh_regen:.2f} kWh",
-      fill=pal["sub"], size=16 if compact else 17, bold=True, anchor="lm", prefer_mono=True,
+      fill=pal["sub"], size=19 if compact else 21, bold=True, anchor="lm", prefer_mono=True,
     )
 
     # Right panel: 93-cell voltage balance & delta mV
@@ -3602,18 +3781,18 @@ class TurzxHudRenderer:
     diff_col = pal["green"] if c_diff < 20 else (pal["amber"] if c_diff <= 40 else pal["red"])
     diff_bg = pal["green_soft"] if c_diff < 20 else (pal["amber_soft"] if c_diff <= 40 else pal["red_soft"])
     diff_txt = f"편차 {c_diff} mV" if (c_max > 0 and c_min > 0) else "편차 대기"
-    fo_df, _ = self._smart_font(diff_txt, 19, bold=True)
+    fo_df, _ = self._smart_font(diff_txt, 22, bold=True)
     dw = d.textbbox((0, 0), diff_txt, font=fo_df)[2] + 24
-    self._pill(d, 1886 - dw, top + 10, diff_txt, diff_bg, diff_col, diff_col, size=18, pad_x=12, pad_y=3, min_h=34)
+    self._pill(d, 1886 - dw, top + 8, diff_txt, diff_bg, diff_col, diff_col, size=22, pad_x=12, pad_y=3, min_h=38)
 
     if c_max > 0 and c_min > 0:
       self._text(
         d, (1394, top + (64 if compact else 72)),
         f"최고 {c_max / 1000.0:.3f}V  ·  최저 {c_min / 1000.0:.3f}V",
-        fill=pal["text"], size=20 if compact else 22, bold=True, prefer_mono=True,
+        fill=pal["text"], size=23 if compact else 26, bold=True, prefer_mono=True,
       )
     else:
-      self._text(d, (1394, top + (64 if compact else 72)), "최고/최저 셀 전압 대기중", fill=pal["muted"], size=19, bold=True)
+      self._text(d, (1394, top + (64 if compact else 72)), "최고/최저 셀 전압 대기중", fill=pal["muted"], size=23, bold=True)
 
     cb_y0 = top + (116 if compact else 128)
     cb_y1 = bot - 58
@@ -3635,12 +3814,312 @@ class TurzxHudRenderer:
         bh = int(round(gh * frac))
         bcol = pal["accent"] if mv == v_hi else (pal["amber"] if mv == v_lo else pal["green"])
         d.rectangle((bx0, gy1 - bh, bx0 + 3, gy1), fill=bcol)
-      self._text(d, (1408, cb_y0 + 12), f"수신 {len(pop_vals)}/{EV4_CELL_COUNT}셀", fill=pal["sub"], size=14, bold=True)
+      self._text(d, (1408, cb_y0 + 12), f"수신 {len(pop_vals)}/{EV4_CELL_COUNT}셀", fill=pal["sub"], size=18, bold=True)
     else:
-      self._text(d, (1640, (cb_y0 + cb_y1) // 2), "93셀 개별 전압 프레임(0x215) 수신 대기 중", fill=pal["muted"], size=17, bold=True, anchor="mm")
+      self._text(d, (1640, (cb_y0 + cb_y1) // 2), "93셀 개별 전압 프레임(0x215) 수신 대기 중", fill=pal["muted"], size=21, bold=True, anchor="mm")
 
-    self._text(d, (1410, bot - 30), "5/5 · EV4 BMS", fill=pal["sub"], size=16 if compact else 17, bold=True, anchor="lm")
-    self._draw_page_dots(d, 1850, bot - 30, 5, pal, total=5)
+    self._text(d, (1410, bot - 30), "5/6 · EV4 BMS", fill=pal["sub"], size=19 if compact else 21, bold=True, anchor="lm")
+    return im
+
+  # ------------------------------------------------------------------
+  # PAGE 6: Detailed Per-Cell Voltage Matrix & 4-Module Bank Diagnostics
+  # ------------------------------------------------------------------
+  def _render_page6_cells(
+    self,
+    st: HudTelemetryState,
+    pal: dict[str, str],
+    theme: str,
+    *,
+    compact: bool = False,
+  ) -> Image.Image:
+    cells_t = tuple(int(v) for v in st.batt_cells_mv[:EV4_CELL_COUNT])
+    if len(cells_t) < EV4_CELL_COUNT:
+      cells_t = cells_t + (0,) * (EV4_CELL_COUNT - len(cells_t))
+    mod_temps_t = tuple(int(round(t)) for t in st.batt_module_temps_c[:4])
+    pack_v_k = round(float(st.batt_pack_v), 1) if st.batt_pack_v is not None else None
+    soc_k = round(float(st.batt_soc_pct), 1) if st.batt_soc_pct is not None else None
+    cache_key = (
+      theme,
+      compact,
+      cells_t,
+      int(st.batt_cell_min_mv),
+      int(st.batt_cell_max_mv),
+      int(st.batt_cell_diff_mv),
+      pack_v_k,
+      soc_k,
+      mod_temps_t,
+    )
+    if self._p6_frame_cache is not None and self._p6_frame_cache[0] == cache_key:
+      return self._p6_frame_cache[1].copy()
+
+    passive_banks = (("M1", 0, 13), ("M2", 26, 39), ("M3", 52, 65), ("M4", 78, 91))
+    full_banks = (("M1", 0, 24), ("M2", 24, 48), ("M3", 48, 72), ("M4", 72, 93))
+    passive_idx = {i for _, s, e in passive_banks for i in range(s, e)}
+
+    pop_pairs = [(i, mv) for i, mv in enumerate(cells_t) if mv > 0]
+    use_4bank = (not pop_pairs) or all(i in passive_idx for i, _ in pop_pairs)
+    banks = passive_banks if use_4bank else full_banks
+    grid_mode = "wait" if not pop_pairs else ("52" if use_4bank else "93")
+    base_key = f"p6_{grid_mode}_{'c' if compact else 'n'}"
+
+    im = self._cached_base(base_key, theme, lambda p, th: self._build_p6_cells_base(p, th, compact=compact, grid_mode=grid_mode))
+    d = ImageDraw.Draw(im)
+    top = 60 if compact else 10
+    bot = 454
+
+    if pop_pairs:
+      pop_vals = [mv for _, mv in pop_pairs]
+      vis_lo = min(pop_vals)
+      vis_hi = max(pop_vals)
+      lo_idx = next(i for i, mv in pop_pairs if mv == vis_lo) + 1
+      hi_idx = next(i for i, mv in pop_pairs if mv == vis_hi) + 1
+      hi_cnt = sum(1 for mv in pop_vals if mv == vis_hi)
+      lo_cnt = sum(1 for mv in pop_vals if mv == vis_lo)
+      avg_mv = sum(pop_vals) / float(len(pop_vals))
+      global_diff = int(st.batt_cell_diff_mv) if (st.batt_cell_max_mv > 0 and st.batt_cell_min_mv > 0) else 0
+      eff_diff = max(global_diff, vis_hi - vis_lo)
+    else:
+      vis_lo = int(st.batt_cell_min_mv)
+      vis_hi = int(st.batt_cell_max_mv)
+      lo_idx = 0
+      hi_idx = 0
+      hi_cnt = 0
+      lo_cnt = 0
+      avg_mv = (vis_lo + vis_hi) * 0.5 if (vis_lo > 0 and vis_hi > 0) else 0.0
+      eff_diff = int(st.batt_cell_diff_mv) if (vis_lo > 0 and vis_hi > 0) else 0
+
+    # Left panel header health badge & subtitle
+    if pop_pairs or (vis_hi > 0 and vis_lo > 0):
+      if eff_diff < 20:
+        h_txt, h_col, h_bg = "밸런스 정상", pal["green"], pal["green_soft"]
+      elif eff_diff <= 40:
+        h_txt, h_col, h_bg = "편차 주의", pal["amber"], pal["amber_soft"]
+      else:
+        h_txt, h_col, h_bg = "셀 점검 필요", pal["red"], pal["red_soft"]
+    else:
+      h_txt, h_col, h_bg = "수신 대기", pal["muted"], pal["card2"]
+    fo_h, _ = self._smart_font(h_txt, 19, bold=True)
+    hw_px = d.textbbox((0, 0), h_txt, font=fo_h)[2] + 22
+    self._pill(d, 430 - hw_px, top + (8 if compact else 9), h_txt, h_bg, h_col, h_col, size=19, pad_x=11, pad_y=3, min_h=34)
+
+    sub_parts = [f"수신 {len(pop_pairs)}/{EV4_CELL_COUNT}셀"]
+    if pack_v_k is not None:
+      sub_parts.append(f"팩 {pack_v_k:.1f}V")
+    if soc_k is not None:
+      sub_parts.append(f"SOC {soc_k:.1f}%")
+    self._text(d, (30, top + (42 if compact else 45)), " · ".join(sub_parts), fill=pal["sub"], size=16 if compact else 17, bold=True, prefer_mono=True)
+
+    # Top 3 KPI tiles: MAX / MIN / ΔV
+    kpi_y0 = top + (60 if compact else 68)
+    kpi_h = 68 if compact else 82
+    kpi_w = 128
+    val_y = kpi_y0 + (36 if compact else 43)
+    sub_y = kpi_y0 + (56 if compact else 67)
+    val_sz = 22 if compact else 25
+    sub_sz = 14 if compact else 15
+    if vis_hi > 0 and vis_lo > 0:
+      hi_d = int(round(vis_hi - avg_mv)) if avg_mv > 0 else 0
+      lo_d = int(round(vis_lo - avg_mv)) if avg_mv > 0 else 0
+      hi_sub = f"#{hi_idx:02d} ({hi_d:+d}mV)" if hi_idx > 0 else "BMS 최고"
+      lo_sub = f"#{lo_idx:02d} ({lo_d:+d}mV)" if lo_idx > 0 else "BMS 최저"
+      avg_sub = f"평균 {avg_mv / 1000.0:.3f}V" if avg_mv > 0 else "93S 편차"
+      kpi_rows = (
+        (f"{vis_hi / 1000.0:.3f}V", hi_sub, pal["accent"]),
+        (f"{vis_lo / 1000.0:.3f}V", lo_sub, pal["amber"]),
+        (f"{eff_diff} mV", avg_sub, h_col),
+      )
+    else:
+      kpi_rows = (
+        ("--.---V", "대기", pal["muted"]),
+        ("--.---V", "대기", pal["muted"]),
+        ("-- mV", "평균 대기", pal["muted"]),
+      )
+    for idx, (v_txt, s_txt, v_col) in enumerate(kpi_rows):
+      kx = 30 + idx * (kpi_w + 8)
+      self._text(d, (kx + kpi_w // 2, val_y), v_txt, fill=v_col, size=val_sz, bold=True, anchor="mm", prefer_mono=True)
+      self._text(d, (kx + kpi_w // 2, sub_y), s_txt, fill=pal["sub"], size=sub_sz, bold=True, anchor="mm", prefer_mono=True)
+
+    # 4-Module Bank Health Table (M1 .. M4)
+    tbl_y0 = kpi_y0 + kpi_h + (8 if compact else 10)
+    tbl_y1 = bot - (48 if compact else 52)
+    rows_y0 = tbl_y0 + (30 if compact else 34)
+    row_h = (tbl_y1 - rows_y0 - 4) / 4.0
+    for b_idx, (b_name, s_i, e_i) in enumerate(banks):
+      ry = rows_y0 + int(round((b_idx + 0.5) * row_h))
+      if b_idx > 0:
+        ly = rows_y0 + int(round(b_idx * row_h))
+        d.line((40, ly, 420, ly), fill=pal["divider"], width=1)
+      b_vals = [cells_t[i] for i in range(s_i, e_i) if cells_t[i] > 0]
+      if b_vals:
+        b_avg = sum(b_vals) / float(len(b_vals))
+        b_diff = max(b_vals) - min(b_vals)
+        has_out = any((avg_mv - v) >= 20.0 for v in b_vals)
+        has_max = vis_hi > vis_lo and ((max(b_vals) == vis_hi and hi_cnt <= 10) or (s_i <= (hi_idx - 1) < e_i))
+        has_min = vis_hi > vis_lo and ((min(b_vals) == vis_lo and lo_cnt <= 10) or (s_i <= (lo_idx - 1) < e_i))
+        if has_out or b_diff > 40:
+          pill_bg, pill_fg = pal["red_soft"], pal["red"]
+        elif has_min or b_diff >= 20:
+          pill_bg, pill_fg = pal["amber_soft"], pal["amber"]
+        elif has_max:
+          pill_bg, pill_fg = pal["accent_soft"], pal["accent"]
+        else:
+          pill_bg, pill_fg = pal["green_soft"], pal["green"]
+        avg_s = f"{b_avg / 1000.0:.3f}V"
+        diff_s = f"{b_diff}mV"
+        diff_c = pal["green"] if b_diff < 20 else (pal["amber"] if b_diff <= 40 else pal["red"])
+      else:
+        pill_bg, pill_fg = pal["card"], pal["muted"]
+        avg_s, diff_s, diff_c = "--.---V", "--", pal["muted"]
+
+      self._pill(d, 38, ry - 14, b_name, pill_bg, pill_fg, pill_fg if b_vals else pal["border"], size=15, pad_x=9, pad_y=2, min_h=28)
+      self._text(d, (106, ry), f"#{s_i + 1:02d}~{e_i:02d}", fill=pal["sub"], size=16 if compact else 17, bold=True, anchor="lm", prefer_mono=True)
+      self._text(d, (238, ry), avg_s, fill=pal["text"] if b_vals else pal["muted"], size=18 if compact else 20, bold=True, anchor="mm", prefer_mono=True)
+      self._text(d, (324, ry), diff_s, fill=diff_c, size=16 if compact else 18, bold=True, anchor="mm", prefer_mono=True)
+      if b_idx < len(mod_temps_t):
+        mt = mod_temps_t[b_idx]
+        mt_c = pal["red"] if mt >= 50 else (pal["amber"] if mt >= 42 else pal["text"])
+        self._text(d, (418, ry), f"{mt}°C", fill=mt_c, size=18 if compact else 20, bold=True, anchor="rm", prefer_mono=True)
+      else:
+        self._text(d, (418, ry), "--°C", fill=pal["muted"], size=16, anchor="rm", prefer_mono=True)
+
+    # Left panel footer
+    foot_cy = bot - (26 if compact else 27)
+    self._text(d, (42, foot_cy), "6/6 · 0x215 BMS", fill=pal["sub"], size=16 if compact else 18, bold=True, anchor="lm")
+
+    # Right panel waiting state
+    if not pop_pairs:
+      d.rounded_rectangle((476, top + (52 if compact else 56), 1890, bot - 12), radius=14, fill=pal["card2"], outline=pal["border"], width=1)
+      cx_w, cy_w = (476 + 1890) // 2, (top + 56 + bot - 12) // 2
+      self._text(d, (cx_w, cy_w - 16), "EV4 개별 셀 전압 프레임(0x215) 수신 대기 중", fill=pal["sub"], size=24, bold=True, anchor="mm")
+      self._text(d, (cx_w, cy_w + 22), "차량 시동 ON(Ready) 상태에서 Bus 0 CAN-FD 멀티플렉스 셀 전압이 자동 표시됩니다", fill=pal["muted"], size=16, anchor="mm")
+      self._p6_frame_cache = (cache_key, im.copy())
+      return im
+
+    bar_lo = min(vis_lo - 6, int(round(avg_mv)) - 14)
+    bar_hi = max(vis_hi + 2, int(round(avg_mv)) + 8)
+    bar_span = max(16.0, float(bar_hi - bar_lo))
+
+    def _cell_style(cell_idx: int, mv: int) -> tuple[str, str, int, str, str]:
+      delta_v = mv - avg_mv
+      is_outlier = (delta_v <= -20.0) or ((vis_hi - mv) >= 35)
+      is_max = (vis_hi > vis_lo) and (mv == vis_hi) and (hi_cnt <= 10 or (cell_idx + 1) == hi_idx)
+      is_min = (vis_hi > vis_lo) and (mv == vis_lo) and (lo_cnt <= 10 or (cell_idx + 1) == lo_idx) and not is_outlier
+      if is_outlier:
+        return pal["red_soft"], pal["red"], 2, pal["red"], pal["red"]
+      if is_max:
+        return pal["accent_soft"], pal["accent"], 2, pal["accent"], pal["accent"]
+      if is_min:
+        return pal["amber_soft"], pal["amber"], 2, pal["amber"], pal["amber"]
+      return pal["card2"], pal["border"], 1, pal["green"], pal["text"]
+
+    if use_4bank:
+      # Mode A: Real Kia EV4 Bus 0 4-bank × 13-cell spacious layout (52 cells, neutral frames pre-baked)
+      grid_x0 = 532
+      grid_y0 = top + (48 if compact else 54)
+      grid_y1 = bot - 12
+      gap_x = 6
+      gap_y = 6 if compact else 8
+      cw = 99
+      ch = (grid_y1 - grid_y0 - 3 * gap_y) // 4
+      v_font_sz = 24 if compact else 27
+      id_sz = 14 if compact else 16
+      bar_h = 5 if compact else 6
+      fo_val = self._font(v_font_sz, bold=True, kind="mono")
+      fo_id = self._font(id_sz, bold=True, kind="mono")
+      fo_dash = self._font(20, bold=True, kind="mono")
+      id_off_y = 12 if compact else 14
+      val_off_y = int(ch * 0.55)
+      bar_pad_b = 7 if compact else 8
+
+      for r_idx, (_, s_i, _) in enumerate(passive_banks):
+        ry0 = grid_y0 + r_idx * (ch + gap_y)
+        ry1 = ry0 + ch
+        by1 = ry1 - bar_pad_b
+        by0 = by1 - bar_h
+        for c_idx in range(13):
+          cell_i = s_i + c_idx
+          mv = cells_t[cell_i]
+          cx0 = grid_x0 + c_idx * (cw + gap_x)
+          cx1 = cx0 + cw
+          if mv <= 0:
+            d.text((cx0 + cw // 2, ry0 + val_off_y), "--", fill=pal["muted"], font=fo_dash, anchor="mm")
+            continue
+
+          bg_c, bd_c, bd_w, bar_c, val_c = _cell_style(cell_i, mv)
+          delta_i = int(round(mv - avg_mv))
+          d_txt = f"{delta_i:+d}" if delta_i != 0 else "0"
+          d_col = bar_c if bd_w > 1 else (pal["sub"] if abs(delta_i) <= 3 else (pal["accent"] if delta_i > 0 else pal["amber"]))
+
+          if bd_w > 1:
+            d.rounded_rectangle((cx0, ry0, cx1, ry1), radius=10, fill=bg_c, outline=bd_c, width=bd_w)
+            d.text((cx0 + 6, ry0 + id_off_y), f"#{cell_i + 1:02d}", fill=bar_c, font=fo_id, anchor="lm")
+            d.rectangle((cx0 + 8, by0, cx1 - 8, by1), fill=pal["track"])
+          d.text((cx1 - 6, ry0 + id_off_y), d_txt, fill=d_col, font=fo_id, anchor="rm")
+          d.text((cx0 + cw // 2, ry0 + val_off_y), f"{mv / 1000.0:.3f}", fill=val_c, font=fo_val, anchor="mm")
+
+          bx0, bx1 = cx0 + 8, cx1 - 8
+          frac = max(0.08, min(1.0, (mv - bar_lo) / bar_span))
+          fw = max(6, int(round((bx1 - bx0) * frac)))
+          d.rectangle((bx0, by0, bx0 + fw, by1), fill=bar_c)
+    else:
+      # Mode B: Full 93-cell 6×16 dense matrix (neutral frames pre-baked)
+      cols, rows = 16, 6
+      grid_x0 = 481
+      grid_y0 = top + (46 if compact else 52)
+      grid_y1 = bot - 12
+      gap_x = 5
+      gap_y = 4 if compact else 5
+      cw = 83
+      ch = (grid_y1 - grid_y0 - (rows - 1) * gap_y) // rows
+      v_font_sz = 19 if compact else 21
+      id_sz = 12 if compact else 13
+      bar_h = 4
+      fo_val = self._font(v_font_sz, bold=True, kind="mono")
+      fo_id = self._font(id_sz, bold=True, kind="mono")
+      fo_dash = self._font(15, bold=False, kind="mono")
+      id_off_y = 9 if compact else 10
+      val_off_y = int(ch * 0.56)
+
+      for cell_i in range(EV4_CELL_COUNT):
+        r_idx, c_idx = divmod(cell_i, cols)
+        cx0 = grid_x0 + c_idx * (cw + gap_x)
+        ry0 = grid_y0 + r_idx * (ch + gap_y)
+        cx1 = cx0 + cw
+        ry1 = ry0 + ch
+        by1 = ry1 - 4
+        by0 = by1 - bar_h
+        mv = cells_t[cell_i]
+        if mv <= 0:
+          d.text((cx0 + cw // 2, ry0 + val_off_y), "--", fill=pal["muted"], font=fo_dash, anchor="mm")
+          continue
+
+        bg_c, bd_c, bd_w, bar_c, val_c = _cell_style(cell_i, mv)
+        delta_i = int(round(mv - avg_mv))
+        d_txt = f"{delta_i:+d}" if delta_i != 0 else "0"
+        d_col = bar_c if bd_w > 1 else (pal["sub"] if abs(delta_i) <= 3 else (pal["accent"] if delta_i > 0 else pal["amber"]))
+
+        if bd_w > 1:
+          d.rounded_rectangle((cx0, ry0, cx1, ry1), radius=7, fill=bg_c, outline=bd_c, width=bd_w)
+          d.text((cx0 + 5, ry0 + id_off_y), f"#{cell_i + 1:02d}", fill=bar_c, font=fo_id, anchor="lm")
+          d.rectangle((cx0 + 6, by0, cx1 - 6, by1), fill=pal["track"])
+        d.text((cx1 - 5, ry0 + id_off_y), d_txt, fill=d_col, font=fo_id, anchor="rm")
+        d.text((cx0 + cw // 2, ry0 + val_off_y), f"{mv / 1000.0:.3f}", fill=val_c, font=fo_val, anchor="mm")
+
+        bx0, bx1 = cx0 + 6, cx1 - 6
+        frac = max(0.08, min(1.0, (mv - bar_lo) / bar_span))
+        fw = max(5, int(round((bx1 - bx0) * frac)))
+        d.rectangle((bx0, by0, bx0 + fw, by1), fill=bar_c)
+
+      # Fill trailing 3 slots (#94..#96) with a clean pack status card
+      sx0 = grid_x0 + 13 * (cw + gap_x)
+      sx1 = grid_x0 + 16 * cw + 15 * gap_x
+      sy0 = grid_y0 + 5 * (ch + gap_y)
+      sy1 = sy0 + ch
+      d.rounded_rectangle((sx0, sy0, sx1, sy1), radius=8, fill=h_bg, outline=h_col, width=1)
+      self._text(d, ((sx0 + sx1) // 2, sy0 + int(ch * 0.34)), f"93S 전체 {len(pop_pairs)}셀 · {h_txt}", fill=h_col, size=16 if compact else 18, bold=True, anchor="mm")
+      self._text(d, ((sx0 + sx1) // 2, sy0 + int(ch * 0.72)), f"평균 {avg_mv / 1000.0:.3f}V · Δ{eff_diff}mV", fill=pal["text"], size=15 if compact else 16, bold=True, anchor="mm", prefer_mono=True)
+
+    self._p6_frame_cache = (cache_key, im.copy())
     return im
 
   # ------------------------------------------------------------------
@@ -3671,12 +4150,12 @@ class TurzxHudRenderer:
     fault_cnt = int(meta.get("fault_count", 0) or 0)
     temp_c = _finite(hw.get("max_temp_c", st.max_temp_c), st.max_temp_c)
 
-    self._text(d, (210, 222), meta.get("car") or st.car_name, fill=pal["muted"], size=18, bold=True)
+    self._text(d, (210, 222), meta.get("car") or st.car_name, fill=pal["muted"], size=23, bold=True)
     if st.aux_12v is not None and st.aux_12v > 5.0:
       v12_low = st.aux_12v < 12.1
       v12_c = pal["red"] if v12_low else pal["accent"]
       v12_bg = pal["red_soft"] if v12_low else pal["accent_soft"]
-      self._pill(d, 208, 260, f"12V  {st.aux_12v:.1f}V", v12_bg, v12_c, v12_c, size=15, pad_x=12, pad_y=4, radius=10, min_h=32)
+      self._pill(d, 208, 260, f"12V  {st.aux_12v:.1f}V", v12_bg, v12_c, v12_c, size=20, pad_x=14, pad_y=4, radius=10, min_h=38)
 
     metrics = (
       (dur_str, dur_sub, pal["text"]),
@@ -3686,16 +4165,16 @@ class TurzxHudRenderer:
     )
     for idx, (val, sub, col) in enumerate(metrics):
       tx = 406 + idx * 182
-      self._text(d, (tx + 84, 246), val, fill=col, size=44, bold=True, anchor="mm")
-      self._text(d, (tx + 84, 308), sub, fill=pal["muted"], size=15, bold=True, anchor="mm")
+      self._text(d, (tx + 84, 246), val, fill=col, size=54, bold=True, anchor="mm")
+      self._text(d, (tx + 84, 314), sub, fill=pal["muted"], size=21, bold=True, anchor="mm")
 
     # Hero EV4 Battery Usage Card (x: 1134 .. 1546)
     bx = 1160
     if st.batt_temp_c is not None:
       t_txt = f"배터리 {st.batt_temp_c:.0f}°C"
-      fo_bt, _ = self._smart_font(t_txt, 14, bold=True)
-      w_bt = d.textbbox((0, 0), t_txt, font=fo_bt)[2] + 20
-      self._pill(d, 1522 - w_bt, 122, t_txt, pal["card2"], pal["sub"], pal["border"], size=14, pad_x=10, pad_y=3, radius=9, min_h=28)
+      fo_bt, _ = self._smart_font(t_txt, 18, bold=True)
+      w_bt = d.textbbox((0, 0), t_txt, font=fo_bt)[2] + 22
+      self._pill(d, 1522 - w_bt, 118, t_txt, pal["card2"], pal["sub"], pal["border"], size=18, pad_x=11, pad_y=3, radius=9, min_h=32)
 
     if st.batt_soc_pct is not None:
       end_soc = max(0.0, min(100.0, float(st.batt_soc_pct)))
@@ -3707,11 +4186,11 @@ class TurzxHudRenderer:
         # Start% -> End% transition + usage badge
         s_txt = f"{start_soc:.0f}%"
         e_txt = f"{end_soc:.0f}%"
-        fo_s, _ = self._smart_font(s_txt, 32, bold=True)
+        fo_s, _ = self._smart_font(s_txt, 38, bold=True)
         w_s = d.textbbox((0, 0), s_txt, font=fo_s)[2]
-        self._text(d, (bx, 206), s_txt, fill=pal["sub"], size=32, bold=True, anchor="lm")
-        self._text(d, (bx + w_s + 12, 206), "→", fill=pal["muted"], size=26, bold=True, anchor="lm")
-        self._text(d, (bx + w_s + 46, 204), e_txt, fill=end_col, size=40, bold=True, anchor="lm")
+        self._text(d, (bx, 206), s_txt, fill=pal["sub"], size=38, bold=True, anchor="lm")
+        self._text(d, (bx + w_s + 8, 206), "→", fill=pal["muted"], size=30, bold=True, anchor="lm")
+        self._text(d, (bx + w_s + 42, 204), e_txt, fill=end_col, size=48, bold=True, anchor="lm")
 
         if used_soc > 0.05:
           u_txt = f"-{used_soc:.1f}%" if abs(used_soc - round(used_soc)) >= 0.05 else f"-{used_soc:.0f}%"
@@ -3723,12 +4202,12 @@ class TurzxHudRenderer:
         else:
           u_txt = "0% 사용"
           u_bg, u_fg, u_bd = pal["card2"], pal["sub"], pal["border"]
-        fo_u, _ = self._smart_font(u_txt, 19, bold=True)
+        fo_u, _ = self._smart_font(u_txt, 23, bold=True)
         w_u = d.textbbox((0, 0), u_txt, font=fo_u)[2] + 24
-        self._pill(d, 1522 - w_u, 186, u_txt, u_bg, u_fg, u_bd, size=19, pad_x=12, pad_y=4, radius=11, border_w=2, min_h=36)
+        self._pill(d, 1522 - w_u, 184, u_txt, u_bg, u_fg, u_bd, size=23, pad_x=12, pad_y=4, radius=11, border_w=2, min_h=40)
       else:
-        self._text(d, (bx, 204), f"{end_soc:.0f}%", fill=end_col, size=44, bold=True, anchor="lm")
-        self._text(d, (1522, 208), "현재 잔량", fill=pal["muted"], size=16, bold=True, anchor="rm")
+        self._text(d, (bx, 204), f"{end_soc:.0f}%", fill=end_col, size=52, bold=True, anchor="lm")
+        self._text(d, (1522, 208), "현재 잔량", fill=pal["muted"], size=20, bold=True, anchor="rm")
 
       # Dual-layer visual battery bar (remaining in green/amber/red + trip-consumed slice in amber!)
       bar_x0, bar_y0, bar_w, bar_h = 1160, 250, 362, 20
@@ -3741,46 +4220,46 @@ class TurzxHudRenderer:
 
       # Footer: remaining range + trip efficiency (km per 1%)
       dte_txt = f"잔여 {int(st.batt_dte_km)} km" if (st.batt_dte_km is not None and st.batt_dte_km > 0) else "잔여거리 수신중"
-      self._text(d, (1160, 316), dte_txt, fill=pal["accent"], size=21, bold=True, anchor="lm")
+      self._text(d, (1160, 316), dte_txt, fill=pal["accent"], size=27, bold=True, anchor="lm")
       if used_soc >= 0.5 and dist_km >= 0.5:
         eff_txt = f"{dist_km / used_soc:.1f} km/%"
-        self._text(d, (1522, 316), eff_txt, fill=pal["sub"], size=19, bold=True, anchor="rm", prefer_mono=True)
+        self._text(d, (1522, 316), eff_txt, fill=pal["sub"], size=24, bold=True, anchor="rm", prefer_mono=True)
       elif st.batt_cell_min_mv > 0:
-        self._text(d, (1522, 316), f"셀 {st.batt_cell_min_mv / 1000.0:.2f}V", fill=pal["muted"], size=17, bold=True, anchor="rm", prefer_mono=True)
+        self._text(d, (1522, 316), f"셀 {st.batt_cell_min_mv / 1000.0:.2f}V", fill=pal["muted"], size=21, bold=True, anchor="rm", prefer_mono=True)
     else:
-      self._text(d, (1340, 232), "BMS 데이터 대기 중", fill=pal["muted"], size=21, bold=True, anchor="mm")
-      self._text(d, (1340, 272), "EV4 주행 시 시작·종료 % 자동 기록", fill=pal["sub"], size=15, anchor="mm")
+      self._text(d, (1340, 232), "BMS 데이터 대기 중", fill=pal["muted"], size=26, bold=True, anchor="mm")
+      self._text(d, (1340, 274), "EV4 주행 시 시작·종료 % 자동 기록", fill=pal["sub"], size=19, anchor="mm")
 
     # Right health summary card (x: 1560 .. 1892)
     rx = 1560
-    self._text(d, (rx + 28, 146), "MAX TEMP", fill=pal["muted"], size=13, bold=True)
-    self._text(d, (rx + 28, 194), f"{temp_c:.0f}°C", fill=pal["amber"] if temp_c >= 75 else pal["text"], size=38, bold=True, anchor="lm")
+    self._text(d, (rx + 28, 142), "MAX TEMP", fill=pal["muted"], size=17, bold=True)
+    self._text(d, (rx + 28, 198), f"{temp_c:.0f}°C", fill=pal["amber"] if temp_c >= 75 else pal["text"], size=46, bold=True, anchor="lm")
 
-    self._text(d, (rx + 194, 146), "FAULTS", fill=pal["muted"], size=13, bold=True)
-    self._text(d, (rx + 194, 194), f"{fault_cnt}", fill=pal["green"] if fault_cnt == 0 else pal["amber"], size=38, bold=True, anchor="lm")
+    self._text(d, (rx + 194, 142), "FAULTS", fill=pal["muted"], size=17, bold=True)
+    self._text(d, (rx + 194, 198), f"{fault_cnt}", fill=pal["green"] if fault_cnt == 0 else pal["amber"], size=46, bold=True, anchor="lm")
 
     ok = fault_cnt == 0
     w_ok = self._pill(
-      d, rx + 26, 278,
+      d, rx + 20, 274,
       "상태 양호" if ok else "이벤트 확인",
       pal["green"] if ok else pal["amber"],
       "#041E14" if theme == "dark" else "#FFFFFF",
-      None, size=15, pad_x=15, pad_y=6, min_h=38,
+      None, size=19, pad_x=15, pad_y=6, min_h=44,
     )
     self._pill(
-      d, rx + 26 + w_ok + 10, 278,
+      d, rx + 20 + w_ok + 10, 274,
       "JSON 저장됨",
       pal["accent_soft"], pal["accent"], pal["accent"],
-      size=15, pad_x=14, pad_y=6, min_h=38,
+      size=19, pad_x=14, pad_y=6, min_h=44,
     )
     return im
 
-  def encode_preview_jpeg(self, img: Image.Image, quality: int = 76) -> bytes:
+  def encode_preview_jpeg(self, img: Image.Image, quality: int = 90) -> bytes:
     buf = self._preview_buf
     buf.seek(0)
     buf.truncate(0)
     rgb = img.convert("RGB") if img.mode != "RGB" else img
-    rgb.save(buf, format="JPEG", quality=quality, optimize=False, progressive=False, subsampling=2)
+    rgb.save(buf, format="JPEG", quality=quality, optimize=False, progressive=False, subsampling=0)
     return buf.getvalue()
 
 
@@ -3934,10 +4413,22 @@ class TurzxHudController:
     self._wake_event.set()
     return dict(merged)
 
+  def get_adas_navi_payload(self) -> dict[str, Any]:
+    data = read_ev4_adas_navi_shm()
+    if isinstance(data, dict):
+      return data
+    return {
+      "rear_radar": {"available": False, "left": {}, "right": {}},
+      "adasis": {"available": False, "speed_limit_kph": 0},
+      "tbt": {"received": False, "active": False, "rx_count": 0},
+    }
+
   def get_status(self) -> dict[str, Any]:
     with self._lock:
       self._batt_monitor.sync_from_shm(min_interval=0.4)
       self._batt_monitor.apply_to_telemetry(self.telemetry)
+      adas_data = self.get_adas_navi_payload()
+      self.telemetry.apply_ev4_adas_navi(adas_data)
       return {
         "connected": self.usb.is_connected,
         "product": self.usb.product_name or "TURZX 9.2 (미연결)",
@@ -3946,6 +4437,7 @@ class TurzxHudController:
         "frames_sent": int(self._frames_sent),
         "last_error": self._last_error,
         "ev4_batt": self._batt_monitor.get_debug_dict(self.telemetry.aux_12v),
+        "ev4_adas": adas_data,
       }
 
   def get_battery_payload(self) -> dict[str, Any]:
@@ -3964,13 +4456,14 @@ class TurzxHudController:
       cfg = dict(self._config)
       self._batt_monitor.sync_from_shm(now, min_interval=0.2)
       self._batt_monitor.apply_to_telemetry(self.telemetry)
+      self.telemetry.apply_ev4_adas_navi(read_ev4_adas_navi_shm())
       telemetry = self.telemetry
       show_park = bool(cfg.get("auto_park_summary", True)) and telemetry.gear == "P" and telemetry.onroad
       renderer = self._get_renderer()
       ntune_all = self._read_ntune_all()
       summary_data = self._current_summary_data() if (int(cfg.get("page", 1)) == 4 or show_park) else None
       img = renderer.render(telemetry, cfg, ntune_all, summary_data, show_park_summary=show_park)
-      jpg = renderer.encode_preview_jpeg(img, quality=78)
+      jpg = renderer.encode_preview_jpeg(img, quality=90)
       self._preview_jpeg = jpg
       self._preview_ts = now
       return jpg
@@ -4144,6 +4637,7 @@ class TurzxHudController:
                 continue
           self._batt_monitor.sync_from_shm(now, min_interval=0.4)
           self._batt_monitor.apply_to_telemetry(self.telemetry)
+          self.telemetry.apply_ev4_adas_navi(read_ev4_adas_navi_shm())
           if decode_side_radar:
             curv_live = self.telemetry.curvature if abs(self.telemetry.curvature) > 1e-5 else self.telemetry.desired_curvature
             self.telemetry.side_vehicles = self._side_tracker.get_side_vehicles(
@@ -4160,13 +4654,14 @@ class TurzxHudController:
           portrait_jpg = encode_portrait_jpeg(
             img,
             portrait_size=self.usb.portrait_size,
-            quality=66,
+            quality=92,
+            subsampling=0,
             rotate_180=bool(cfg["rotate_180"]),
             buf=self._portrait_buf,
           )
           render_ms = (time.perf_counter() - t0) * 1000.0
           if (now - self._preview_ts) >= 0.5:
-            self._preview_jpeg = renderer.encode_preview_jpeg(img, quality=76)
+            self._preview_jpeg = renderer.encode_preview_jpeg(img, quality=90)
             self._preview_ts = now
 
         t1 = time.perf_counter()

@@ -24,6 +24,12 @@ from openpilot.selfdrive.controls.neokii.curve_speed import NO_LIMIT_KPH, Vision
 from openpilot.selfdrive.controls.neokii.navi_controller import SpeedLimiter
 from openpilot.selfdrive.controls.ntune import ntune_scc_get
 
+try:
+  from openpilot.selfdrive.controls.neokii.ev4_adas_navi import read_ev4_adas_navi_shm
+except Exception:
+  def read_ev4_adas_navi_shm(*_args, **_kwargs):
+    return None
+
 SYNC_MARGIN = 3.
 CREEP_SPEED = 2.3
 
@@ -141,8 +147,18 @@ class SpeedController:
     curv_limit = 0
     self._cal_curve_speed(sm, CS)
     min_curve_ms = float(ntune_scc_get('curveMinSpeedKph')) * CV.KPH_TO_MS
-    if self.slow_on_curves and min_curve_ms <= self.curve_speed_ms < 250.0:
-      max_speed_clu = min(v_cruise_kph * CV.KPH_TO_MS, self.curve_speed_ms) * self.speed_conv_to_clu
+    eff_curve_ms = self.curve_speed_ms
+    if self.slow_on_curves and float(ntune_scc_get('ev4AdasisCurveDecel')) >= 0.5:
+      shm = read_ev4_adas_navi_shm()
+      adasis = shm.get("adasis") if isinstance(shm, dict) else None
+      if isinstance(adasis, dict) and adasis.get("available"):
+        adasis_crv_kph = float(adasis.get("curve_preview_kph") or 0.0)
+        if 10.0 <= adasis_crv_kph < 200.0:
+          adasis_crv_ms = max(min_curve_ms, adasis_crv_kph * CV.KPH_TO_MS)
+          if adasis_crv_ms < eff_curve_ms:
+            eff_curve_ms = adasis_crv_ms
+    if self.slow_on_curves and min_curve_ms <= eff_curve_ms < 250.0:
+      max_speed_clu = min(v_cruise_kph * CV.KPH_TO_MS, eff_curve_ms) * self.speed_conv_to_clu
       curv_limit = int(max_speed_clu)
     else:
       max_speed_clu = self.kph_to_clu(v_cruise_kph)

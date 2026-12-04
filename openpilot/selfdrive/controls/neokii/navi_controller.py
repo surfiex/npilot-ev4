@@ -25,6 +25,18 @@ try:
 except ImportError:
   fcntl = None
 
+try:
+  from openpilot.selfdrive.controls.neokii.ev4_adas_navi import read_ev4_adas_navi_shm
+except Exception:
+  def read_ev4_adas_navi_shm(*_args, **_kwargs):
+    return None
+
+try:
+  from openpilot.selfdrive.controls.ntune import ntune_scc_get
+except Exception:
+  def ntune_scc_get(_key):
+    return 1.0
+
 CAMERA_SPEED_FACTOR = 1.05
 ROAD_LIMIT_SERVICE = b'EON:ROAD_LIMIT_SERVICE:v2'
 REAR_CAMERA_TYPES = {75, 76, 86, 87, 88, 89}
@@ -486,6 +498,22 @@ class SpeedLimiter:
       self.active_cam = self.prev_active_cam = False
       self.active_cam_end_time = 0
 
+  def _get_stock_adasis(self):
+    if self.naviData is not None and getattr(self.naviData, "active", 0):
+      return None
+    try:
+      if float(ntune_scc_get("ev4StockAdasisLimit")) < 0.5:
+        return None
+    except Exception:
+      pass
+    shm = read_ev4_adas_navi_shm()
+    if not isinstance(shm, dict):
+      return None
+    adasis = shm.get("adasis")
+    if isinstance(adasis, dict) and adasis.get("available"):
+      return adasis
+    return None
+
   def get_active(self):
     self.recv()
     if self.naviData is not None:
@@ -494,8 +522,15 @@ class SpeedLimiter:
 
   def get_cam_active(self):
     self.recv()
-    if self.naviData is not None:
-      return bool(self.naviData.active and (self.naviData.camLimitSpeedLeftDist > 0 or self.naviData.sectionLeftDist > 0))
+    if self.naviData is not None and self.naviData.active:
+      return bool(self.naviData.camLimitSpeedLeftDist > 0 or self.naviData.sectionLeftDist > 0)
+    adasis = self._get_stock_adasis()
+    if adasis is not None:
+      return bool(
+        (adasis.get("cam_speed_kph", 0) > 0 and adasis.get("cam_dist_m", 0) > 0) or
+        adasis.get("bump_dist_m", 0) > 0 or
+        (adasis.get("section_speed_kph", 0) > 0 and adasis.get("section_dist_m", 0) > 0)
+      )
     return False
 
   def get_cam_alert(self):
@@ -519,16 +554,80 @@ class SpeedLimiter:
     return False
 
   def get_road_limit_speed(self):
-    if self.naviData is None or time.monotonic() - self.logMonoTime > 3.:
-      return 0
-    return self.naviData.roadLimitSpeed
+    if self.naviData is not None and time.monotonic() - self.logMonoTime <= 3. and self.naviData.roadLimitSpeed > 0:
+      return self.naviData.roadLimitSpeed
+    adasis = self._get_stock_adasis()
+    if adasis is not None:
+      return int(adasis.get("speed_limit_kph") or 0)
+    return 0
+
+  def _get_max_speed_from_adasis(self, adasis, cluster_speed, is_metric):
+    is_highway = int(adasis.get("link_class") or 0) in (1, 2, 3)
+    cam_speed = int(adasis.get("cam_speed_kph") or 0)
+    cam_dist = float(adasis.get("cam_dist_m") or 0.0)
+    bump_dist = float(adasis.get("bump_dist_m") or 0.0)
+    sec_speed = int(adasis.get("section_speed_kph") or 0)
+    sec_dist = float(adasis.get("section_dist_m") or 0.0)
+
+    cam_type = 0
+    if cam_speed > 0 and cam_dist > 0:
+      cam_type = 1
+      limit_kph = cam_speed
+      left_dist = cam_dist
+      factor = CAMERA_SPEED_FACTOR
+    elif bump_dist > 0 and not is_highway:
+      cam_type = 22
+      limit_kph = 30
+      left_dist = bump_dist
+      factor = 1.0
+    elif sec_speed > 0 and sec_dist > 0:
+      cam_type = 4
+      if not self.slowing_down:
+        self.slowing_down = True
+        first_started = True
+      else:
+        first_started = False
+      lim_clu = sec_speed if is_metric else sec_speed * CV.KPH_TO_MPH
+      return lim_clu * CAMERA_SPEED_FACTOR, lim_clu, sec_dist, first_started, cam_type, "ADASIS_SEC"
+    else:
+      self.slowing_down = False
+      return 0, 0, 0, False, 0, ""
+
+    limit_clu = limit_kph if is_metric else limit_kph * CV.KPH_TO_MPH
+    v_ego = cluster_speed * (CV.KPH_TO_MS if is_metric else CV.MPH_TO_MS)
+    diff_speed = cluster_speed - (limit_clu * factor)
+    safe_dist = v_ego * (4.0 if cam_type == 22 else 7.0)
+    starting_dist = v_ego * (8.0 if cam_type == 22 else 25.0)
+
+    if self.slowing_down and self.last_limit_speed_left_dist - left_dist < -(v_ego * 5.0):
+      self.slowing_down = False
+
+    if self.slowing_down or left_dist < starting_dist:
+      if not self.slowing_down:
+        self.started_dist = left_dist
+        self.slowing_down = True
+        first_started = True
+      else:
+        first_started = False
+      td = self.started_dist - safe_dist
+      d = left_dist - safe_dist
+      pp = ((d / td) ** 0.6) if (d > 0.0 and td > 0.0 and diff_speed > 0.0) else 0.0
+      self.last_limit_speed_left_dist = left_dist
+      return limit_clu * factor + int(pp * diff_speed), limit_clu, left_dist, first_started, cam_type, "ADASIS"
+
+    self.slowing_down = False
+    return 0, limit_clu, left_dist, False, cam_type, "ADASIS"
 
   def get_max_speed(self, cluster_speed, is_metric):
     log = ""
     self.recv()
 
-    if self.naviData is None:
-      return 0, 0, 0, False, 0, ""
+    if self.naviData is None or not getattr(self.naviData, "active", 0):
+      adasis = self._get_stock_adasis()
+      if adasis is not None:
+        return self._get_max_speed_from_adasis(adasis, cluster_speed, is_metric)
+      if self.naviData is None:
+        return 0, 0, 0, False, 0, ""
 
     try:
       is_highway = self.naviData.isHighway

@@ -88,28 +88,36 @@ def encode_portrait_jpeg(
   landscape_img: Image.Image,
   *,
   portrait_size: tuple[int, int] = (462, 1920),
-  quality: int = 74,
+  quality: int = 92,
+  subsampling: int = 0,
+  max_bytes: int = 420_000,
   rotate_180: bool = False,
   buf: BytesIO | None = None,
 ) -> bytes:
-  """Rotate 1920x462 landscape image to panel native portrait layout and encode JPEG."""
+  """Rotate 1920x462 landscape image to panel native portrait layout and encode high-clarity JPEG."""
   img = landscape_img.convert("RGB") if landscape_img.mode != "RGB" else landscape_img
   transpose_op = Image.Transpose.ROTATE_90 if rotate_180 else Image.Transpose.ROTATE_270
   rotated = img.transpose(transpose_op)
   if rotated.size != portrait_size:
-    rotated = rotated.resize(portrait_size, Image.Resampling.BILINEAR)
+    rotated = rotated.resize(portrait_size, Image.Resampling.LANCZOS)
   target = buf if buf is not None else BytesIO()
-  target.seek(0)
-  target.truncate(0)
   q = max(30, min(95, int(quality)))
-  rotated.save(
-    target,
-    format="JPEG",
-    quality=q,
-    optimize=False,
-    progressive=False,
-    subsampling=2,
-  )
+  sub = 0 if int(subsampling) == 0 else (1 if int(subsampling) == 1 else 2)
+
+  for try_q in (q, min(q, 84), min(q, 74)):
+    target.seek(0)
+    target.truncate(0)
+    rotated.save(
+      target,
+      format="JPEG",
+      quality=try_q,
+      optimize=False,
+      progressive=False,
+      subsampling=sub,
+    )
+    data = target.getvalue()
+    if max_bytes <= 0 or len(data) <= max_bytes or try_q <= 74:
+      return data
   return target.getvalue()
 
 

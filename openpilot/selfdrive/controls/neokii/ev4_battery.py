@@ -201,7 +201,7 @@ class Ev4BatteryDecoder:
         self._refresh_temp_summary()
         updated = True
 
-    elif addr == 0x215 and len(dat) >= 31:
+    elif addr == 0x215 and len(dat) >= 31 and dat[3] == 0x01:
       start_cell = dat[4]
       if 1 <= start_cell <= EV4_CELL_COUNT and (start_cell - 1) % 13 == 0:
         for idx in range(13):

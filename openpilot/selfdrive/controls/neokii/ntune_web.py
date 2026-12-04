@@ -826,7 +826,7 @@ input[type=range]{flex:1;height:44px;accent-color:var(--accent);cursor:pointer;}
 .hud-preview-img{display:block;width:100%;aspect-ratio:1920/462;border-radius:8px;object-fit:contain;background:#0b101a;}
 .page-cards{display:grid;grid-template-columns:1fr;gap:8px;margin-top:10px;}
 @media (min-width:600px){.page-cards{grid-template-columns:repeat(2,minmax(0,1fr));}}
-@media (min-width:960px){.page-cards{grid-template-columns:repeat(5,minmax(0,1fr));}}
+@media (min-width:960px){.page-cards{grid-template-columns:repeat(3,minmax(0,1fr));}}
 .page-btn{padding:12px;border-radius:11px;border:1px solid var(--border-strong);background:var(--surface2);text-align:left;cursor:pointer;color:var(--text);}
 .page-btn.active{background:var(--accent);border-color:var(--accent);color:#fff;}
 .page-btn .pt{font-weight:800;font-size:14px;}
@@ -1833,6 +1833,37 @@ function buildCellsSvg(cells){
   </svg>`;
 }
 
+function buildCellsDetailGrid(cells){
+  const arr = Array.isArray(cells) ? cells.map(Number) : [];
+  const valid = [];
+  for(let i = 0; i < arr.length; i++){
+    if(arr[i] > 0) valid.push({idx: i + 1, mv: arr[i]});
+  }
+  if(!valid.length) return "";
+  let lo = valid[0].mv, hi = valid[0].mv, sum = 0;
+  for(const c of valid){
+    if(c.mv < lo) lo = c.mv;
+    if(c.mv > hi) hi = c.mv;
+    sum += c.mv;
+  }
+  const avg = sum / valid.length;
+  const items = valid.map(c => {
+    const d = Math.round(c.mv - avg);
+    const dTxt = d > 0 ? `+${d}` : String(d);
+    const isOut = (avg - c.mv) >= 20;
+    const isHi = c.mv === hi && hi > lo;
+    const isLo = c.mv === lo && hi > lo && !isOut;
+    const bd = isOut ? "var(--danger)" : (isHi ? "var(--accent)" : (isLo ? "var(--warn)" : "var(--border)"));
+    const bg = isOut ? "rgba(220,38,38,.08)" : (isHi ? "var(--accent-soft)" : (isLo ? "var(--warn-soft)" : "var(--surface2)"));
+    const col = isOut ? "var(--danger)" : (isHi ? "var(--accent)" : (isLo ? "var(--warn)" : "var(--text)"));
+    return `<div style="border:1px solid ${bd};background:${bg};border-radius:8px;padding:5px 6px;font-family:ui-monospace,Consolas,monospace;">
+      <div style="display:flex;justify-content:space-between;font-size:10.5px;color:var(--text-sub);"><span>#${String(c.idx).padStart(2,"0")}</span><span style="color:${col};font-weight:700;">${dTxt}</span></div>
+      <div style="font-size:13px;font-weight:800;color:${col};text-align:center;margin-top:2px;">${(c.mv/1000).toFixed(3)}</div>
+    </div>`;
+  }).join("");
+  return `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(74px,1fr));gap:6px;margin-top:10px;">${items}</div>`;
+}
+
 function renderBatteryTab(root){
   if(!battTimer){
     battTimer = setInterval(() => {
@@ -1918,7 +1949,8 @@ function renderBatteryTab(root){
       <div><div class="card-title">93셀 개별 전압 분포 (0x215 멀티플렉스)</div><div class="card-desc">파랑: 최고 셀 · 주황: 최저 셀 · 초록: 정상 (수신 ${b.cells_populated || 0} / ${b.cell_count || 93} 셀)</div></div>
       <span class="val-badge">Δ ${diffMv} mV</span>
     </div>
-    ${buildCellsSvg(b.cells_mv)}`;
+    ${buildCellsSvg(b.cells_mv)}
+    ${buildCellsDetailGrid(b.cells_mv)}`;
   grid.appendChild(cellCard);
 
   root.appendChild(grid);
@@ -1940,7 +1972,7 @@ function renderHudTab(root){
   const st = hudData.status || {};
   const connText = st.connected
     ? (escHtml(st.product || "TURZX 9.2") + " 연결됨 · 렌더 " + (st.render_ms || 0) + "ms · USB " + (st.usb_ms || 0) + "ms · " + (st.frames_sent || 0) + " 프레임")
-    : "TURZX USB 미연결 (연결 전에도 아래 실시간 미리보기로 1~4페이지 확인 가능)";
+    : "TURZX USB 미연결 (연결 전에도 아래 실시간 미리보기로 1~6페이지 확인 가능)";
   const eb = st.ev4_batt || {};
   const battLine = (eb.soc_pct != null)
     ? ("EV4 배터리: " + (eb.start_soc_pct != null ? eb.start_soc_pct + "% → " : "") + eb.soc_pct + "%"
@@ -1951,6 +1983,17 @@ function renderHudTab(root){
       + "  [CAN대조 2B5=" + (eb.raw_2b5_soc || 0) + "/" + (eb.raw_2b5_dte || 0) + " · 150=" + (eb.raw_150_22 || 0) + " · 21A=" + (eb.raw_21a_7 || 0) + "]")
     : (eb.aux_12v != null ? ("차량 12V: " + eb.aux_12v + "V · EV4 BMS 수신 대기") : "");
 
+  const ea = st.ev4_adas || {};
+  const eaRr = ea.rear_radar || {};
+  const eaL = eaRr.left || {};
+  const eaR = eaRr.right || {};
+  const eaAd = ea.adasis || {};
+  const eaTbt = ea.tbt || {};
+  const fmtSide = (s) => s.far_approach ? "25m+접근!" : (s.receding ? "추월멀어짐" : (s.dist_m > 0 ? s.dist_m + "m" : "안전"));
+  const adasLine = "후측방 L:" + fmtSide(eaL) + " / R:" + fmtSide(eaR)
+    + " · ADASIS " + (eaAd.available ? ("제한 " + (eaAd.speed_limit_kph || "-") + "km/h" + (eaAd.curve_preview_kph ? " · 커브 " + eaAd.curve_preview_kph + "km/h" : "")) : "대기")
+    + " · 0x2A3 TBT: " + (eaTbt.received ? ((eaTbt.code || "") + " " + (eaTbt.label || "") + " (" + (eaTbt.rx_count || 0) + "건)") : "미수신(목적지 안내 대기)");
+
   const headCard = document.createElement("div");
   headCard.className = "card span-2";
   headCard.innerHTML = `<div class="switch-row">
@@ -1958,6 +2001,7 @@ function renderHudTab(root){
       <div class="card-title">TURZX 9.2" 외부 USB HUD (1920 × 462)</div>
       <div class="card-key">${connText}</div>
       ${battLine ? '<div class="card-key" style="color:var(--accent)">' + escHtml(battLine) + "</div>" : ""}
+      <div class="card-key" style="color:var(--text-sub)">${escHtml(adasLine)}</div>
       <div class="card-desc">초경량 2.5D 벡터 렌더러 · 리틀 코어 고정 · OFF/미연결 시 CPU 0% · 오프로드 30초 후 자동 절전</div>
     </div>
     <button class="toggle ${cfg.enabled ? "on" : ""}" id="hud-enable-btn" aria-label="외부 HUD 활성화"></button>
@@ -1973,6 +2017,7 @@ function renderHudTab(root){
     {id:3, title:"3 · 가감속 (SCC)", sub:"정차·차간·커브 매칭 · 10초 가감속 파형"},
     {id:4, title:"4 · 주행 리포트", sub:"속도대별 진동/편향 · 실시간 AI 튜닝 힌트"},
     {id:5, title:"5 · EV4 배터리", sub:"HV SOC · 입출력 kW · 모듈 온도 · 93셀 편차"},
+    {id:6, title:"6 · 셀 전압 상세", sub:"개별 셀 전압 매트릭스 · 평균 대비 mV · 4모듈 진단"},
   ];
   pageCard.innerHTML = `<div class="card-title">화면 페이지 즉시 전환</div>
     <div class="card-desc">TURZX 9.2" 디스플레이에 표시할 페이지를 실시간으로 전환합니다.</div>
@@ -2063,7 +2108,7 @@ function renderHudTab(root){
 
   const optCard = document.createElement("div");
   optCard.className = "card";
-  optCard.innerHTML = `<div class="card-title">편의 및 안전 오버레이</div>
+  optCard.innerHTML = `<div class="card-title">화면 편의 설정</div>
     <div style="display:flex;flex-direction:column;gap:14px;margin-top:12px">
       <div class="switch-row">
         <div><div class="card-title" style="font-size:14px">180° 화면 상하 반전</div><div class="card-desc">USB-C 케이블 방향이 반대일 때 화면을 뒤집습니다</div></div>
@@ -2073,14 +2118,9 @@ function renderHudTab(root){
         <div><div class="card-title" style="font-size:14px">기어 P 주차 시 주행 요약 자동 표시</div><div class="card-desc">P단 전환 또는 시동 OFF 직후 30초간 이번 주행 요약을 표시</div></div>
         <button class="toggle ${cfg.auto_park_summary ? "on" : ""}" id="hud-park-btn"></button>
       </div>
-      <div class="switch-row">
-        <div><div class="card-title" style="font-size:14px">전 페이지 공통 안전 경고 바</div><div class="card-desc">2·3페이지에서도 단속카메라·전방충돌·TPMS 저압을 상단에 고정 표시</div></div>
-        <button class="toggle ${cfg.safety_overlay ? "on" : ""}" id="hud-safe-btn"></button>
-      </div>
     </div>`;
   optCard.querySelector("#hud-rot-btn").onclick = () => saveHud({rotate_180: !cfg.rotate_180}, "화면 회전 설정 변경됨");
   optCard.querySelector("#hud-park-btn").onclick = () => saveHud({auto_park_summary: !cfg.auto_park_summary}, "P단 주행요약 설정 변경됨");
-  optCard.querySelector("#hud-safe-btn").onclick = () => saveHud({safety_overlay: !cfg.safety_overlay}, "안전 경고 오버레이 설정 변경됨");
   grid.appendChild(optCard);
 
   root.appendChild(grid);
@@ -2279,6 +2319,9 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       return
     if path == "/api/battery":
       self._send_json(200, {"ok": True, **self.server.hud_controller.get_battery_payload()})
+      return
+    if path == "/api/ev4_adas":
+      self._send_json(200, {"ok": True, **self.server.hud_controller.get_adas_navi_payload()})
       return
     self._send_json(404, {"ok": False, "error": "Not found"})
 

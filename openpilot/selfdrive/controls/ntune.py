@@ -84,6 +84,10 @@ NTUNE_SCHEMA: dict[str, list[dict]] = {
      "desc": "ON: P/R에서 D단으로 변속 시 버튼 없이 조향만 자동 활성화 (주행 중 수동 해제하면 다음 변속 전까지 유지, 실시간 반영)"},
     {"key": "madAutoGasTok", "label": "엑셀 톡 크루즈 진입 (AutoGasTok)", "min": 0.0, "max": 1.0, "default": 0.0, "step": 1.0, "unit": "", "kind": "bool",
      "desc": "ON: 조향만 켜진 상태에서 시속 15 km/h 이상일 때 엑셀을 짧게(0.4초 이내) 톡 밟았다 떼면 현재 속도로 크루즈 진입 (실시간 반영)"},
+    {"key": "ev4StockAdasisLimit", "label": "EV4 순정 내비(ADASIS) 감속 백업", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
+     "desc": "ON: 외부 내비 앱(Mappy/NDA) 미실행 시 차량 순정 ADASIS(0x364·0x093) 과속카메라·방지턱·구간단속 정보를 자동 연동하여 감속합니다 (실시간 반영)"},
+    {"key": "ev4AdasisCurveDecel", "label": "EV4 순정 지도(ADASIS) 램프·급커브 사전 감속", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
+     "desc": "ON: 고속도로·IC/JC 램프 진입 시 차량 지도 곡률(0x094·0x098)을 읽어 비전보다 먼저 부드럽게 감속합니다 (실시간 반영)"},
   ],
   GroupType.COMMON: [
     {"key": "useLiveSteerRatio", "label": "실시간 조향비 학습", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
@@ -106,6 +110,8 @@ NTUNE_SCHEMA: dict[str, list[dict]] = {
      "desc": "0 = OFF / 설정 각도(예: 50~65°) 이상 핸들을 1초 이상 직접 돌리면 조향을 잠시 해제했다가 15° 이내 복귀 후 0.5초 뒤 자동 재개 (실시간 반영)"},
     {"key": "ev4ClusterVisual", "label": "EV4 계기판 점선·모드 하이라이트", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
      "desc": "ON: EV4 계기판에 점선/실선 차선 구분과 E2E(초록)·차선(파랑)·수동개입(주황) 하이라이트 표시 (실시간 반영)"},
+    {"key": "ev4FarBsdBlock", "label": "후측방 원거리(25~88m) 차선변경 차단", "min": 0.0, "max": 1.0, "default": 0.0, "step": 1.0, "unit": "", "kind": "bool",
+     "desc": "OFF(권장): TURZX HUD 원거리 접근 경고만 표시하고 수동 깜빡이 차선변경은 허용 / ON: 후방 25~88m 신규 접근 차량 감지 시 차선변경 차단 (방금 추월해 멀어지는 차 제외)"},
   ],
   GroupType.TORQUE: [
     {"key": "useSteeringAngle", "label": "조향각 피드백 사용", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
