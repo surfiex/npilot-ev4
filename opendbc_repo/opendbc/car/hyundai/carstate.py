@@ -551,7 +551,8 @@ class CarState(CarStateBase):
       ret.exState.navSpeedLimit = spd if 0 < spd < 255 else 0
 
     if self.CP.openpilotLongitudinalControl and CruiseStateManager.instance().cruise_state_control:
-      CruiseStateManager.instance().update(ret, self.main_buttons, self.cruise_buttons, BUTTONS_DICT, -1, lfa_toggle=lfa_pressed)
+      CruiseStateManager.instance().update(ret, self.main_buttons, self.cruise_buttons, BUTTONS_DICT, -1,
+                                           lfa_toggle=lfa_pressed, separate_lfa_button=True)
       self.lfa_enabled = bool(ret.cruiseState.available)
     elif not ret.cruiseState.enabled and self.lfa_enabled:
       ret.cruiseState.available = True

@@ -513,6 +513,7 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
     speed_limiter = None
 
   cruise_enabled = bool(CC.enabled) if long_engaged is None else bool(long_engaged)
+  mad_mode = bool(CP.pcmCruise and CP.openpilotLongitudinalControl)
   interlock = longitudinal_interlock_active(CS)
   radar_state = getattr(CS, "radar_state", None)
   model_v2 = getattr(CS, "model_v2", None)
@@ -523,6 +524,7 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
 
   keep_stock_scc_main = (
     bool(CP.openpilotLongitudinalControl)
+    and (cruise_enabled or not mad_mode)
     and CS.scc_control is not None and CS.lfahda_cluster is not None
     and CS.out.canValid and CS.out.gearShifter == structs.CarState.GearShifter.drive
     and math.isfinite(CS.out.vEgo) and CS.out.vEgo > 3.0 and not CS.out.brakePressed and not interlock
@@ -557,6 +559,7 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
   if frame % 5 == 0:
     lat_active = bool(CC.latActive)
     main_enabled = bool(CS.out.cruiseState.available)
+    show_cruise_standby = main_enabled and not mad_mode
     lat_icon = lat_active or (bool(CC.enabled) and CS.out.standstill)
     nav_active = bool((speed_limiter is not None and speed_limiter.get_active()) or CS.out.exState.navSpeedLimit > 0)
 
@@ -564,20 +567,20 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
       stock_161 = CS.ccnc_0x161
       set_speed_units = hud_control.setSpeed * (CV.MS_TO_KPH if CS.is_metric else CV.MS_TO_MPH)
       u161 = {
-        "SETSPEED": (3 if cruise_enabled else 1) if main_enabled else 0,
-        "SETSPEED_HUD": (3 if cruise_enabled else 1) if main_enabled else 0,
-        "SETSPEED_SPEED": int(np.clip(round(set_speed_units), 0, 255)),
+        "SETSPEED": 3 if cruise_enabled else (1 if show_cruise_standby else 0),
+        "SETSPEED_HUD": 3 if cruise_enabled else (1 if show_cruise_standby else 0),
+        "SETSPEED_SPEED": int(np.clip(round(set_speed_units), 0, 255)) if (cruise_enabled or show_cruise_standby) else 0,
         "DISTANCE": int(np.clip(hud_control.leadDistanceBars, 1, 4)),
-        "DISTANCE_LEAD": 2 if (cruise_enabled and lead_visible) else (1 if (main_enabled and lead_visible) else 0),
-        "DISTANCE_CAR": 2 if cruise_enabled else (1 if main_enabled else 0),
+        "DISTANCE_LEAD": 2 if (cruise_enabled and lead_visible) else (1 if (show_cruise_standby and lead_visible) else 0),
+        "DISTANCE_CAR": 2 if cruise_enabled else (1 if show_cruise_standby else 0),
         "DISTANCE_SPACING": 1 if cruise_enabled else 0,
         "TARGET": 1 if (lead_visible and cruise_enabled) else 0,
         "TARGET_DISTANCE": lead_distance,
         "BACKGROUND": 6 if (lat_active and desire in (1, 2)) else (1 if cruise_enabled else (3 if lat_active else 7)),
         "CENTERLINE": 1 if hda_cntrl_mod > 0 else 0,
         "CAR_CIRCLE": 1 if cruise_enabled else 0,
-        "NAV_ICON": 2 if (nav_active and cruise_enabled) else (1 if (main_enabled and nav_active) else 0),
-        "HDA_ICON": 2 if cruise_enabled else (1 if main_enabled else 0),
+        "NAV_ICON": 2 if (nav_active and cruise_enabled) else (1 if (show_cruise_standby and nav_active) else 0),
+        "HDA_ICON": 2 if cruise_enabled else (1 if show_cruise_standby else 0),
         "LFA_ICON": 2 if lat_icon else (1 if main_enabled else 0),
         "LKA_ICON": 4 if lat_icon else (3 if main_enabled else 0),
         "FCA_ALT_ICON": 0,

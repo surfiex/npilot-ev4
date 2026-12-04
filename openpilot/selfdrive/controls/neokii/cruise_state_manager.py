@@ -5,12 +5,46 @@ from openpilot.common.numpy_fast import clip
 from openpilot.common.params import Params
 from openpilot.selfdrive.car.cruise import V_CRUISE_ENABLE_MIN, V_CRUISE_MAX
 from openpilot.selfdrive.controls.neokii.navi_controller import SpeedLimiter
+from openpilot.selfdrive.controls.ntune import ntune_scc_get
 
 V_CRUISE_MIN_CRUISE_STATE = 10
 
 V_CRUISE_DELTA_MI = 5 * CV.MPH_TO_KPH
 V_CRUISE_DELTA_KM = 10
+V_CRUISE_STEP_CHOICES = (1, 5, 10)
 ButtonType = car.CarState.ButtonEvent.Type
+
+
+def get_cruise_button_config() -> tuple[int, int, int, int]:
+  try:
+    short_raw = int(round(float(ntune_scc_get('cruiseStepShort'))))
+    long_raw = int(round(float(ntune_scc_get('cruiseStepLong'))))
+    long_sec = float(ntune_scc_get('cruiseLongPressSec'))
+  except Exception:
+    short_raw, long_raw, long_sec = 1, 10, 0.35
+
+  short_step = short_raw if short_raw in V_CRUISE_STEP_CHOICES else 1
+  long_step = long_raw if long_raw in V_CRUISE_STEP_CHOICES else 10
+  long_ticks = max(20, min(70, int(round(long_sec / 0.01))))
+  repeat_ticks = max(18, int(round(long_ticks * 0.65)))
+  return short_step, long_step, long_ticks, repeat_ticks
+
+
+def apply_cruise_speed_step(v_cruise_kph: float, is_accel: bool, step_kph: int, is_metric: bool) -> float:
+  delta = float(step_kph) if is_metric else float(step_kph) * CV.MPH_TO_KPH
+  if step_kph <= 1:
+    return (v_cruise_kph + delta) if is_accel else (v_cruise_kph - delta)
+  if is_accel:
+    rem = v_cruise_kph % delta
+    inc = delta - rem
+    if inc < 1e-3 or rem < 1e-3:
+      inc = delta
+    return v_cruise_kph + inc
+  rem = (-v_cruise_kph) % delta
+  dec = delta - rem
+  if dec < 1e-3 or rem < 1e-3:
+    dec = delta
+  return v_cruise_kph - dec
 
 
 def is_radar_disabler(CP):
@@ -77,13 +111,32 @@ class CruiseStateManager:
     return self.is_resume_spam_allowed(CP)
 
   def update(self, CS, main_buttons, cruise_buttons, buttons_dict, available=-1, cruise_state_control=True,
-             lfa_toggle=False):
+             lfa_toggle=False, separate_lfa_button=False):
+    main_pressed = (main_buttons[-1] != self.prev_main_buttons and bool(main_buttons[-1]))
     if CS.gearShifter in (car.CarState.GearShifter.park, car.CarState.GearShifter.reverse):
       self.available = False
       self.enabled = False
     elif available >= 0:
       self.available = bool(available)
-    elif (main_buttons[-1] != self.prev_main_buttons and main_buttons[-1]) or lfa_toggle:
+    elif separate_lfa_button:
+      if lfa_toggle:
+        self.available = not self.available
+        if not self.available:
+          self.enabled = False
+      elif main_pressed:
+        if self.enabled:
+          self.enabled = False
+        else:
+          self.available = True
+          if not CS.brakePressed:
+            self.enabled = True
+            v_cruise_kph = clip(
+              round(CS.vEgoCluster * CV.MS_TO_KPH, 1),
+              V_CRUISE_ENABLE_MIN if CS.vEgoCluster < 0.1 else V_CRUISE_MIN_CRUISE_STATE,
+              V_CRUISE_MAX,
+            )
+            self.speed = v_cruise_kph * CV.KPH_TO_MS
+    elif main_pressed or lfa_toggle:
       self.available = not self.available
 
     self.prev_main_buttons = main_buttons[-1]
@@ -141,26 +194,25 @@ class CruiseStateManager:
         self.btn_long_pressed = False
         self.btn_count = 0
 
-    if self.btn_count > 70:
+    _, _, long_ticks, repeat_ticks = get_cruise_button_config()
+    if self.prev_btn in (ButtonType.accelCruise, ButtonType.decelCruise):
+      threshold = repeat_ticks if self.btn_long_pressed else long_ticks
+    else:
+      threshold = max(50, long_ticks)
+
+    if self.btn_count > threshold:
       self.btn_long_pressed = True
       btn = self.prev_btn
-      self.btn_count %= 70
+      self.btn_count = 1
 
     return btn
 
   def update_cruise_state(self, CS, v_cruise_kph, btn):
     if self.enabled:
-      if not self.btn_long_pressed:
-        if btn == ButtonType.accelCruise:
-          v_cruise_kph += 1 if self.is_metric else 1 * CV.MPH_TO_KPH
-        elif btn == ButtonType.decelCruise:
-          v_cruise_kph -= 1 if self.is_metric else 1 * CV.MPH_TO_KPH
-      else:
-        v_cruise_delta = V_CRUISE_DELTA_KM if self.is_metric else V_CRUISE_DELTA_MI
-        if btn == ButtonType.accelCruise:
-          v_cruise_kph += v_cruise_delta - v_cruise_kph % v_cruise_delta
-        elif btn == ButtonType.decelCruise:
-          v_cruise_kph -= v_cruise_delta - -v_cruise_kph % v_cruise_delta
+      if btn in (ButtonType.accelCruise, ButtonType.decelCruise):
+        short_step, long_step, _, _ = get_cruise_button_config()
+        step = long_step if self.btn_long_pressed else short_step
+        v_cruise_kph = apply_cruise_speed_step(v_cruise_kph, btn == ButtonType.accelCruise, step, self.is_metric)
     else:
       if not self.btn_long_pressed:
         if btn == ButtonType.decelCruise and not self.enabled:

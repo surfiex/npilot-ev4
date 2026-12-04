@@ -31,7 +31,7 @@ NTUNE_GROUPS: list[dict[str, str]] = [
   {
     "id": GroupType.SCC,
     "title": "종방향 (SCC)",
-    "subtitle": "EV4 적용 · 정차 거리, 차간거리 배율, 커브 감속 및 가감속 반응",
+    "subtitle": "EV4 적용 · 정차 거리, 차간거리 배율, 크루즈 버튼 단위, 커브 감속 및 가감속 반응",
   },
   {
     "id": GroupType.COMMON,
@@ -70,6 +70,14 @@ NTUNE_SCHEMA: dict[str, list[dict]] = {
      "desc": "0 = 커브 자동감속 OFF / 1.0 = 기본 / 높을수록 커브 진입 전 더 여유 있게 감속"},
     {"key": "curveMinSpeedKph", "label": "커브 감속 최저속도", "min": 20.0, "max": 80.0, "default": 35.0, "step": 5.0, "unit": "km/h", "kind": "float",
      "desc": "커브 자동감속 시 이 속도 아래로는 줄이지 않음"},
+    {"key": "cruiseStepShort", "label": "크루즈 짧게 누름 단위", "min": 1.0, "max": 10.0, "default": 1.0, "step": 1.0, "unit": "km/h", "kind": "choice",
+     "choices": [1.0, 5.0, 10.0], "labels": ["1 km/h", "5 km/h", "10 km/h"],
+     "desc": "크루즈 속도 +/− 버튼을 짧게 한 번 누를 때 증감되는 속도 단위 (실시간 반영)"},
+    {"key": "cruiseStepLong", "label": "크루즈 길게 누름 단위", "min": 1.0, "max": 10.0, "default": 10.0, "step": 1.0, "unit": "km/h", "kind": "choice",
+     "choices": [1.0, 5.0, 10.0], "labels": ["1 km/h", "5 km/h", "10 km/h"],
+     "desc": "크루즈 속도 +/− 버튼을 길게 누를 때 증감되는 속도 단위 (실시간 반영)"},
+    {"key": "cruiseLongPressSec", "label": "크루즈 길게 누름 반응시간", "min": 0.20, "max": 0.70, "default": 0.35, "step": 0.05, "unit": "s", "kind": "float",
+     "desc": "속도 버튼을 길게 누를 때 첫 반응까지의 시간 (기존 0.70초 → 기본 0.35초, 낮을수록 빠름)"},
   ],
   GroupType.COMMON: [
     {"key": "useLiveSteerRatio", "label": "실시간 조향비 학습", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
@@ -205,6 +213,8 @@ def _normalize_schema_value(spec: dict, raw) -> float:
   val = max(float(spec["min"]), min(float(spec["max"]), val))
   if spec.get("kind") == "bool":
     val = 1.0 if val >= 0.5 else 0.0
+  elif spec.get("kind") == "choice" and spec.get("choices"):
+    val = float(min(spec["choices"], key=lambda c: (abs(float(c) - val), -float(c))))
   else:
     val = round(val, 6)
   return val
@@ -382,7 +392,7 @@ class nTune:
         self.checkValid()
         self.update()
 
-  def checkValue(self, key, min_, max_, default_):
+  def checkValue(self, key, min_, max_, default_, choices=None):
     updated = False
     if key not in self.config:
       self.config[key] = default_
@@ -405,12 +415,17 @@ class nTune:
       elif max_ < val:
         self.config[key] = max_
         updated = True
+      elif choices:
+        snapped = float(min(choices, key=lambda c: (abs(float(c) - val), -float(c))))
+        if abs(val - snapped) > 1e-6:
+          self.config[key] = snapped
+          updated = True
     return updated
 
   def _checkValidGroup(self, group: str) -> bool:
     updated = False
     for spec in NTUNE_SCHEMA[group]:
-      if self.checkValue(spec["key"], spec["min"], spec["max"], spec["default"]):
+      if self.checkValue(spec["key"], spec["min"], spec["max"], spec["default"], choices=spec.get("choices")):
         updated = True
     return updated
 

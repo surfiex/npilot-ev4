@@ -15,10 +15,10 @@ from openpilot.selfdrive.car.cruise import (
   V_CRUISE_UNSET,
 )
 from openpilot.selfdrive.controls.neokii.cruise_state_manager import (
-  V_CRUISE_DELTA_KM,
-  V_CRUISE_DELTA_MI,
   V_CRUISE_MIN_CRUISE_STATE,
   CruiseStateManager,
+  apply_cruise_speed_step,
+  get_cruise_button_config,
 )
 from openpilot.selfdrive.controls.neokii.curve_speed import NO_LIMIT_KPH, VisionCurveSpeed, curve_speed
 from openpilot.selfdrive.controls.neokii.navi_controller import SpeedLimiter
@@ -378,6 +378,7 @@ class SpeedController:
 
   def _update_cruise_button(self, v_cruise_kph, buttonEvents, enabled, metric):
     if enabled:
+      short_step, long_step, long_ticks, repeat_ticks = get_cruise_button_config()
       if self.button_count:
         self.button_count += 1
       for b in buttonEvents:
@@ -385,21 +386,17 @@ class SpeedController:
           self.button_count = 1
           self.prev_button = b.type
         elif not b.pressed and self.button_count:
-          if not self.long_pressed and b.type == ButtonType.accelCruise:
-            v_cruise_kph += 1 if metric else 1 * CV.MPH_TO_KPH
-          elif not self.long_pressed and b.type == ButtonType.decelCruise:
-            v_cruise_kph -= 1 if metric else 1 * CV.MPH_TO_KPH
+          if not self.long_pressed and b.type in (ButtonType.accelCruise, ButtonType.decelCruise):
+            v_cruise_kph = apply_cruise_speed_step(v_cruise_kph, b.type == ButtonType.accelCruise, short_step, metric)
           self.long_pressed = False
           self.button_count = 0
-      if self.button_count > 70:
+      threshold = repeat_ticks if self.long_pressed else long_ticks
+      if self.button_count > threshold:
         self.long_pressed = True
-        v_cruise_delta = V_CRUISE_DELTA_KM if metric else V_CRUISE_DELTA_MI
-        if self.prev_button == ButtonType.accelCruise:
-          v_cruise_kph += v_cruise_delta - v_cruise_kph % v_cruise_delta
-        elif self.prev_button == ButtonType.decelCruise:
-          v_cruise_kph -= v_cruise_delta - -v_cruise_kph % v_cruise_delta
-        self.button_count %= 70
-      v_cruise_kph = clip(v_cruise_kph, V_CRUISE_ENABLE_MIN, V_CRUISE_MAX)
+        if self.prev_button in (ButtonType.accelCruise, ButtonType.decelCruise):
+          v_cruise_kph = apply_cruise_speed_step(v_cruise_kph, self.prev_button == ButtonType.accelCruise, long_step, metric)
+        self.button_count = 1
+      v_cruise_kph = clip(round(v_cruise_kph, 1), V_CRUISE_ENABLE_MIN, V_CRUISE_MAX)
     return v_cruise_kph
 
   def _update_message(self, CS):

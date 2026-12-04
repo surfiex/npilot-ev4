@@ -1120,6 +1120,28 @@ function makeFieldCard(group, spec){
     return card;
   }
 
+  if(spec.kind === "choice" && Array.isArray(spec.choices)){
+    const defIdx = spec.choices.findIndex(c => Math.abs(Number(c) - def) < 1e-6);
+    const defLabel = (spec.labels && defIdx >= 0 && spec.labels[defIdx]) ? spec.labels[defIdx] : String(def);
+    card.innerHTML = `<div class="card-title">${spec.label}</div><div class="card-key">${spec.key} · 기본 ${defLabel}</div><div class="card-desc">${spec.desc}</div><div class="choices"></div>`;
+    const box = card.querySelector(".choices");
+    const buttons = [];
+    spec.choices.forEach((cval, idx) => {
+      const btn = document.createElement("button");
+      btn.className = "choice-btn" + (Math.abs(cur - Number(cval)) < 1e-6 ? " active" : "");
+      btn.textContent = (spec.labels && spec.labels[idx]) ? spec.labels[idx] : String(cval);
+      btn.onclick = () => {
+        const nv = Number(cval);
+        state.ntune[group][spec.key] = nv;
+        buttons.forEach((b, bIdx) => b.classList.toggle("active", bIdx === idx));
+        scheduleSave(group, spec.key, nv);
+      };
+      buttons.push(btn);
+      box.appendChild(btn);
+    });
+    return card;
+  }
+
   const changed = Math.abs(cur - def) > 1e-6;
   card.innerHTML = `
     <div class="card-head">
@@ -1341,6 +1363,10 @@ function renderSettingsTab(root){
   l1.textContent = "실시간 변경 가능한 주행 · 전원 설정";
   grid.appendChild(l1);
   live.forEach(spec => grid.appendChild(makeParamCard(spec, false)));
+  const cruiseLiveKeys = new Set(["cruiseStepShort", "cruiseStepLong", "cruiseLongPressSec"]);
+  (state.schema.scc_v3 || []).filter(spec => cruiseLiveKeys.has(spec.key)).forEach(spec => {
+    grid.appendChild(makeFieldCard("scc_v3", spec));
+  });
 
   const l2 = document.createElement("div");
   l2.className = "sec-label span-2";
