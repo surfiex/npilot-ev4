@@ -11,7 +11,8 @@ V_CRUISE_MIN_CRUISE_STATE = 10
 
 V_CRUISE_DELTA_MI = 5 * CV.MPH_TO_KPH
 V_CRUISE_DELTA_KM = 10
-V_CRUISE_STEP_CHOICES = (1, 5, 10)
+V_CRUISE_STEP_MIN = 1
+V_CRUISE_STEP_MAX = 10
 ButtonType = car.CarState.ButtonEvent.Type
 
 
@@ -23,8 +24,8 @@ def get_cruise_button_config() -> tuple[int, int, int, int]:
   except Exception:
     short_raw, long_raw, long_sec = 1, 10, 0.35
 
-  short_step = short_raw if short_raw in V_CRUISE_STEP_CHOICES else 1
-  long_step = long_raw if long_raw in V_CRUISE_STEP_CHOICES else 10
+  short_step = max(V_CRUISE_STEP_MIN, min(V_CRUISE_STEP_MAX, short_raw))
+  long_step = max(V_CRUISE_STEP_MIN, min(V_CRUISE_STEP_MAX, long_raw))
   long_ticks = max(20, min(70, int(round(long_sec / 0.01))))
   repeat_ticks = max(18, int(round(long_ticks * 0.65)))
   return short_step, long_step, long_ticks, repeat_ticks
@@ -32,7 +33,7 @@ def get_cruise_button_config() -> tuple[int, int, int, int]:
 
 def apply_cruise_speed_step(v_cruise_kph: float, is_accel: bool, step_kph: int, is_metric: bool) -> float:
   delta = float(step_kph) if is_metric else float(step_kph) * CV.MPH_TO_KPH
-  if step_kph <= 1:
+  if step_kph not in (5, 10):
     return (v_cruise_kph + delta) if is_accel else (v_cruise_kph - delta)
   if is_accel:
     rem = v_cruise_kph % delta
