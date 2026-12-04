@@ -50,6 +50,9 @@ class Controls:
     self.desired_curvature = 0.0
     self.mad_decel_active = False
     self.mad_decel_req_frames = 0
+    self.lat_suspend_active = False
+    self.lat_suspend_enter_t = 0.0
+    self.lat_suspend_hold_t = 0.0
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
@@ -107,6 +110,27 @@ class Controls:
     standstill = abs(CS.vEgo) <= max(self.CP.minSteerSpeed, 0.3) or CS.standstill
     CC.latActive = self.sm['selfdriveState'].active and not CS.steerFaultTemporary and not CS.steerFaultPermanent and \
                    (not standstill or self.CP.steerAtStandstill)
+    suspend_angle = float(ntune_common_get('latSuspendAngleDeg'))
+    if suspend_angle <= 0.0 or not self.sm['selfdriveState'].active:
+      self.lat_suspend_active = False
+      self.lat_suspend_enter_t = 0.0
+      self.lat_suspend_hold_t = 0.0
+    else:
+      if not self.lat_suspend_active:
+        if CS.steeringPressed and abs(CS.steeringAngleDeg) > suspend_angle:
+          self.lat_suspend_enter_t += DT_CTRL
+          if self.lat_suspend_enter_t >= 1.0:
+            self.lat_suspend_active = True
+            self.lat_suspend_hold_t = 0.0
+        else:
+          self.lat_suspend_enter_t = 0.0
+      if self.lat_suspend_active:
+        self.lat_suspend_hold_t += DT_CTRL
+        if self.lat_suspend_hold_t >= 0.5 and abs(CS.steeringAngleDeg) < 15.0 and not CS.steeringPressed:
+          self.lat_suspend_active = False
+          self.lat_suspend_enter_t = 0.0
+        else:
+          CC.latActive = False
     cruise_enabled = CS.cruiseState.enabled if self.CP.pcmCruise else CC.enabled
     CC.longActive = CC.enabled and not any(e.overrideLongitudinal for e in self.sm['onroadEvents']) and \
                     self.CP.openpilotLongitudinalControl and cruise_enabled

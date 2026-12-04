@@ -48,6 +48,15 @@ def apply_cruise_speed_step(v_cruise_kph: float, is_accel: bool, step_kph: int, 
   return v_cruise_kph - dec
 
 
+def _get_mad_convenience_config() -> tuple[bool, bool]:
+  try:
+    auto_engage = bool(float(ntune_scc_get('madAutoEngage')) >= 0.5)
+    auto_gas_tok = bool(float(ntune_scc_get('madAutoGasTok')) >= 0.5)
+    return auto_engage, auto_gas_tok
+  except Exception:
+    return False, False
+
+
 def is_radar_disabler(CP):
   return bool(CP.openpilotLongitudinalControl and CP.sccBus == 0)
 
@@ -99,6 +108,8 @@ class CruiseStateManager:
     self.is_cruise_enabled = False
 
     self.prev_brake_pressed = False
+    self._auto_engage_armed = True
+    self._gas_press_ticks = 0
 
     self.is_metric = self.params.get_bool('IsMetric')
     self.cruise_state_control = self.params.get_bool('CruiseStateControl')
@@ -113,18 +124,23 @@ class CruiseStateManager:
 
   def update(self, CS, main_buttons, cruise_buttons, buttons_dict, available=-1, cruise_state_control=True,
              lfa_toggle=False, separate_lfa_button=False):
+    auto_engage_opt, auto_gas_tok_opt = _get_mad_convenience_config()
     main_pressed = (main_buttons[-1] != self.prev_main_buttons and bool(main_buttons[-1]))
     if CS.gearShifter in (car.CarState.GearShifter.park, car.CarState.GearShifter.reverse):
       self.available = False
       self.enabled = False
+      self._auto_engage_armed = True
+      self._gas_press_ticks = 0
     elif available >= 0:
       self.available = bool(available)
     elif separate_lfa_button:
       if lfa_toggle:
         self.available = not self.available
+        self._auto_engage_armed = False
         if not self.available:
           self.enabled = False
       elif main_pressed:
+        self._auto_engage_armed = False
         if self.enabled:
           self.enabled = False
         else:
@@ -137,6 +153,10 @@ class CruiseStateManager:
               V_CRUISE_MAX,
             )
             self.speed = v_cruise_kph * CV.KPH_TO_MS
+      elif CS.gearShifter == car.CarState.GearShifter.drive and self._auto_engage_armed and not self.available:
+        if auto_engage_opt:
+          self.available = True
+          self._auto_engage_armed = False
     elif main_pressed or lfa_toggle:
       self.available = not self.available
 
@@ -154,6 +174,18 @@ class CruiseStateManager:
     button = self.update_buttons()
     if button != ButtonType.unknown:
       self.update_cruise_state(CS, int(round(self.speed * CV.MS_TO_KPH)), button)
+
+    if CS.gasPressed:
+      self._gas_press_ticks += 1
+    elif self._gas_press_ticks > 0:
+      was_tok = 1 <= self._gas_press_ticks <= 40
+      self._gas_press_ticks = 0
+      if (was_tok and auto_gas_tok_opt and self.available and not self.enabled
+          and not CS.brakePressed and CS.gearShifter == car.CarState.GearShifter.drive
+          and (CS.vEgoCluster * CV.MS_TO_KPH) >= 15.0):
+        self.enabled = True
+        v_cruise_kph = clip(round(CS.vEgoCluster * CV.MS_TO_KPH, 1), V_CRUISE_ENABLE_MIN, V_CRUISE_MAX)
+        self.speed = v_cruise_kph * CV.KPH_TO_MS
 
     if not self.available:
       self.enabled = False
@@ -245,6 +277,9 @@ class CruiseStateManager:
 
     if btn == ButtonType.cancel:
       self.enabled = False
+      if self.btn_long_pressed:
+        self.available = False
+        self._auto_engage_armed = False
 
     v_cruise_kph = clip(round(v_cruise_kph, 1), V_CRUISE_MIN_CRUISE_STATE, V_CRUISE_MAX)
     self.speed = v_cruise_kph * CV.KPH_TO_MS

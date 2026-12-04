@@ -80,6 +80,10 @@ NTUNE_SCHEMA: dict[str, list[dict]] = {
      "desc": "크루즈 OFF(조향만 ON) 시 순정 카메라 선행차 신호와 MainMode=0을 그대로 통과시켜 EV4 스마트 회생제동(AUTO)을 간섭 없이 유지합니다 (실시간 반영)"},
     {"key": "madDecelAssist", "label": "조향모드 회생감속 보조 (감속 전용)", "min": 0.0, "max": 1.0, "default": 0.0, "step": 1.0, "unit": "", "kind": "bool",
      "desc": "크루즈 OFF·조향 ON 상태에서 엑셀을 떼면 앞차·신호등·커브에 맞춰 가속 없이 부드러운 회생감속(최대 -2.2 m/s²)만 보조합니다. 페달 입력 시 즉시 해제 (실시간 반영)"},
+    {"key": "madAutoEngage", "label": "D단 자동 조향 대기 (AutoEngage)", "min": 0.0, "max": 1.0, "default": 0.0, "step": 1.0, "unit": "", "kind": "bool",
+     "desc": "ON: P/R에서 D단으로 변속 시 버튼 없이 조향만 자동 활성화 (주행 중 수동 해제하면 다음 변속 전까지 유지, 실시간 반영)"},
+    {"key": "madAutoGasTok", "label": "엑셀 톡 크루즈 진입 (AutoGasTok)", "min": 0.0, "max": 1.0, "default": 0.0, "step": 1.0, "unit": "", "kind": "bool",
+     "desc": "ON: 조향만 켜진 상태에서 시속 15 km/h 이상일 때 엑셀을 짧게(0.4초 이내) 톡 밟았다 떼면 현재 속도로 크루즈 진입 (실시간 반영)"},
   ],
   GroupType.COMMON: [
     {"key": "useLiveSteerRatio", "label": "실시간 조향비 학습", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
@@ -98,6 +102,10 @@ NTUNE_SCHEMA: dict[str, list[dict]] = {
      "desc": "신형 E2E 모드 차선 좌우 치우침 미세 보정 (기본 0.0°)"},
     {"key": "cameraOffset", "label": "차선인식 중앙 오프셋", "min": -0.25, "max": 0.25, "default": 0.0, "step": 0.02, "unit": "m", "kind": "float",
      "desc": "구형 차선인식(LaneLines) 모드 좌우 오프셋 보정 (기본 0.00m)"},
+    {"key": "latSuspendAngleDeg", "label": "급회전 수동개입 조향 일시정지 각도", "min": 0.0, "max": 120.0, "default": 0.0, "step": 5.0, "unit": "°", "kind": "float",
+     "desc": "0 = OFF / 설정 각도(예: 50~65°) 이상 핸들을 1초 이상 직접 돌리면 조향을 잠시 해제했다가 15° 이내 복귀 후 0.5초 뒤 자동 재개 (실시간 반영)"},
+    {"key": "ev4ClusterVisual", "label": "EV4 계기판 점선·모드 하이라이트", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
+     "desc": "ON: EV4 계기판에 점선/실선 차선 구분과 E2E(초록)·차선(파랑)·수동개입(주황) 하이라이트 표시 (실시간 반영)"},
   ],
   GroupType.TORQUE: [
     {"key": "useSteeringAngle", "label": "조향각 피드백 사용", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",

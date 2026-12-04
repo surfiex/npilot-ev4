@@ -1,5 +1,6 @@
 import copy
 import math
+import time
 from collections.abc import Mapping
 from typing import Any
 import numpy as np
@@ -322,17 +323,41 @@ def _stock_auto_regen_pass_enabled() -> bool:
     return True
 
 
+def _ev4_cluster_visual_enabled() -> bool:
+  try:
+    from openpilot.selfdrive.controls.ntune import ntune_common_get
+    return bool(float(ntune_common_get('ev4ClusterVisual')) >= 0.5)
+  except Exception:
+    return True
+
+
+_USE_LANELINES_CACHE = {"ts": 0.0, "val": False}
+
+
+def _use_lanelines_cached() -> bool:
+  now = time.monotonic()
+  if now - _USE_LANELINES_CACHE["ts"] >= 1.0:
+    _USE_LANELINES_CACHE["ts"] = now
+    try:
+      from openpilot.common.params import Params
+      _USE_LANELINES_CACHE["val"] = bool(Params().get_bool("UseLanelines"))
+    except Exception:
+      _USE_LANELINES_CACHE["val"] = False
+  return _USE_LANELINES_CACHE["val"]
+
+
 def create_acc_control_scc2(packer, CAN, enabled, accel_value_last, accel, stopping, gas_override, set_speed, hud_control, CS, decel_assist=False):
   if CS.scc_control is None:
     return None, accel_value_last
 
   interlock = longitudinal_interlock_active(CS)
+  paddle_blocked = bool(getattr(CS, "paddle_button", 0) > 0 or getattr(CS, "paddle_hold_frames", 0) > 0)
   decel_assist_active = bool(
-    decel_assist and not enabled and CS.out.cruiseState.available and not interlock
+    decel_assist and not enabled and CS.out.cruiseState.available and not interlock and not paddle_blocked
     and CS.out.canValid and CS.out.gearShifter == structs.CarState.GearShifter.drive
     and not CS.out.gasPressed and not CS.out.brakePressed and not CS.out.regenBraking
   )
-  acc_enabled = bool((enabled or decel_assist_active) and CS.out.cruiseState.available and not interlock)
+  acc_enabled = bool((enabled or decel_assist_active) and CS.out.cruiseState.available and not interlock and not paddle_blocked)
   if not acc_enabled and _stock_auto_regen_pass_enabled():
     updates = {
       "ACCMode": 0,
@@ -629,8 +654,18 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
       }
 
       # Lane lines (orange on blindspot/depart, green when lane change available, white when visible)
-      left_color = 4 if CS.out.leftBlindspot else 2
-      right_color = 4 if CS.out.rightBlindspot else 2
+      ev4_visual = (CP.carFingerprint == CAR.KIA_EV4) and _ev4_cluster_visual_enabled()
+      if ev4_visual:
+        left_color = 4 if CS.out.leftBlindspot else (6 if lat_active else 2)
+        right_color = 4 if CS.out.rightBlindspot else (6 if lat_active else 2)
+        if getattr(CS, "left_lane_dashed", False):
+          left_color = {2: 8, 6: 10}.get(left_color, left_color)
+        if getattr(CS, "right_lane_dashed", False):
+          right_color = {2: 8, 6: 10}.get(right_color, right_color)
+      else:
+        left_color = 4 if CS.out.leftBlindspot else 2
+        right_color = 4 if CS.out.rightBlindspot else 2
+
       if hud_control.leftLaneDepart:
         u161["LANELINE_LEFT"] = 4 if (frame // 50) % 2 == 0 else 1
       else:
@@ -640,6 +675,15 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
         u161["LANELINE_RIGHT"] = 4 if (frame // 50) % 2 == 0 else 1
       else:
         u161["LANELINE_RIGHT"] = right_color if hud_control.rightLaneVisible else 0
+
+      if ev4_visual:
+        if not lat_active:
+          u161["LANE_HIGHLIGHT"] = 0
+        elif CS.out.steeringPressed or CS.out.steerFaultTemporary:
+          u161["LANE_HIGHLIGHT"] = 4
+        else:
+          u161["LANE_HIGHLIGHT"] = 3 if _use_lanelines_cached() else 1
+        u161["LANE_HIGHLIGHT_DISTANCE"] = 50.0 if u161["LANE_HIGHLIGHT"] > 0 else 0.0
 
       # Suppress false camera alerts/chimes caused by openpilot replacing stock SCC/LFA
       if stock_161.get("ALERTS_2", 0) in (1, 2, 5, 6, 10, 21, 22):

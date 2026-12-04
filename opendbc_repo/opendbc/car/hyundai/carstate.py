@@ -114,6 +114,10 @@ class CarState(CarStateBase):
     self.cruise_buttons_alt2 = None
     self.lfa_block_msg = None
     self.cp_bsm = None
+    self.paddle_button = 0
+    self.paddle_hold_frames = 0
+    self.left_lane_dashed = False
+    self.right_lane_dashed = False
 
     # CAN-FD Camera-SCC (SCC2) live RX templates
     self.mdps = None
@@ -549,6 +553,30 @@ class CarState(CarStateBase):
       if not self.is_metric and 0 < spd < 255:
         spd = int(round(spd * CV.MPH_TO_KPH))
       ret.exState.navSpeedLimit = spd if 0 < spd < 255 else 0
+
+    paddle_button = 0
+    if 0x1CF in cp.dat and len(cp.dat[0x1CF]) >= 4:
+      b3 = cp.dat[0x1CF][3]
+      paddle_button = 1 if ((b3 >> 3) & 1) else (2 if ((b3 >> 1) & 1) else 0)
+    elif 0x45 in cp.dat and len(cp.dat[0x45]) >= 8:
+      b7 = cp.dat[0x45][7]
+      paddle_button = 1 if ((b7 >> 2) & 1) else (2 if ((b7 >> 1) & 1) else 0)
+    self.paddle_button = paddle_button
+    self.paddle_hold_frames = 30 if paddle_button > 0 else max(0, self.paddle_hold_frames - 1)
+
+    lane_raw = cp_cam.dat.get(0x362)
+    if lane_raw is None or len(lane_raw) < 7:
+      lane_raw = cp_cam.dat.get(0x2A4)
+    if lane_raw is not None and len(lane_raw) >= 7:
+      left_type = lane_raw[5] & 0x0F
+      right_type = (lane_raw[5] >> 4) & 0x0F
+      left_color = lane_raw[6] & 0x0F
+      right_color = (lane_raw[6] >> 4) & 0x0F
+      self.left_lane_dashed = bool(left_color > 0 and left_type in (0, 5))
+      self.right_lane_dashed = bool(right_color > 0 and right_type in (0, 5))
+    else:
+      self.left_lane_dashed = False
+      self.right_lane_dashed = False
 
     if self.CP.openpilotLongitudinalControl and CruiseStateManager.instance().cruise_state_control:
       CruiseStateManager.instance().update(ret, self.main_buttons, self.cruise_buttons, BUTTONS_DICT, -1,
