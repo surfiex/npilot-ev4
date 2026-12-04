@@ -21,7 +21,7 @@ from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
-from openpilot.selfdrive.controls.ntune import ntune_common_enabled, ntune_common_get
+from openpilot.selfdrive.controls.ntune import ntune_common_enabled, ntune_common_get, ntune_scc_get
 from openpilot.selfdrive.controls.neokii.lane_planner import LanePlanner
 
 State = log.SelfdriveState.OpenpilotState
@@ -48,6 +48,8 @@ class Controls:
     self.steer_limited_by_safety = False
     self.curvature = 0.0
     self.desired_curvature = 0.0
+    self.mad_decel_active = False
+    self.mad_decel_req_frames = 0
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
@@ -110,7 +112,6 @@ class Controls:
                     self.CP.openpilotLongitudinalControl and cruise_enabled
 
     actuators = CC.actuators
-    actuators.longControlState = self.LoC.long_control_state
 
     # Enable blinkers while lane changing
     if model_v2.meta.laneChangeState != LaneChangeState.off:
@@ -119,12 +120,51 @@ class Controls:
 
     if not CC.latActive:
       self.LaC.reset()
-    if not CC.longActive:
+
+    mad_decel_opt = bool(ntune_scc_get('madDecelAssist') >= 0.5)
+    mad_decel_eligible = (
+      mad_decel_opt
+      and self.CP.openpilotLongitudinalControl
+      and self.CP.pcmCruise
+      and CC.enabled
+      and CS.cruiseState.available
+      and not cruise_enabled
+      and not any(e.overrideLongitudinal for e in self.sm['onroadEvents'])
+      and not CS.gasPressed
+      and not CS.brakePressed
+      and not CS.regenBraking
+      and CS.gearShifter == car.CarState.GearShifter.drive
+      and not CS.brakeHoldActive
+      and not CS.parkingBrake
+    )
+    plan_a_target = float(long_plan.aTarget) if math.isfinite(long_plan.aTarget) else 0.0
+    plan_lead_stop = bool(long_plan.shouldStop and long_plan.hasLead and CS.vEgo < 2.0)
+    if not mad_decel_eligible:
+      self.mad_decel_active = False
+      self.mad_decel_req_frames = 0
+    elif not self.mad_decel_active:
+      if (CS.vEgo > 1.5 and plan_a_target <= -0.35) or (CS.vEgo > 0.35 and plan_lead_stop):
+        self.mad_decel_req_frames += 1
+        if self.mad_decel_req_frames >= 15:
+          self.mad_decel_active = True
+      else:
+        self.mad_decel_req_frames = 0
+    else:
+      if plan_a_target >= -0.10 and not plan_lead_stop:
+        self.mad_decel_active = False
+        self.mad_decel_req_frames = 0
+
+    if not (CC.longActive or self.mad_decel_active):
       self.LoC.reset()
 
     # accel PID loop
     pid_accel_limits = self.CI.get_pid_accel_limits(self.CP, CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
-    actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits))
+    if self.mad_decel_active and not CC.longActive:
+      decel_limits = (max(float(pid_accel_limits[0]), -2.2), 0.0)
+      actuators.accel = float(self.LoC.update(True, CS, min(0.0, plan_a_target), plan_lead_stop, decel_limits))
+    else:
+      actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits))
+    actuators.longControlState = self.LoC.long_control_state
 
     # Steering PID loop and lateral MPC
     lat_plan = self.sm['lateralPlan']

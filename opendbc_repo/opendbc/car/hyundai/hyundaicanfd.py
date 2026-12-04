@@ -314,12 +314,39 @@ def _display_lead_lateral(lead, model_v2):
   return lateral
 
 
-def create_acc_control_scc2(packer, CAN, enabled, accel_value_last, accel, stopping, gas_override, set_speed, hud_control, CS):
+def _stock_auto_regen_pass_enabled() -> bool:
+  try:
+    from openpilot.selfdrive.controls.ntune import ntune_scc_get
+    return bool(float(ntune_scc_get('stockAutoRegenPass')) >= 0.5)
+  except Exception:
+    return True
+
+
+def create_acc_control_scc2(packer, CAN, enabled, accel_value_last, accel, stopping, gas_override, set_speed, hud_control, CS, decel_assist=False):
   if CS.scc_control is None:
     return None, accel_value_last
 
   interlock = longitudinal_interlock_active(CS)
-  acc_enabled = bool(enabled and CS.out.cruiseState.available and not interlock)
+  decel_assist_active = bool(
+    decel_assist and not enabled and CS.out.cruiseState.available and not interlock
+    and CS.out.canValid and CS.out.gearShifter == structs.CarState.GearShifter.drive
+    and not CS.out.gasPressed and not CS.out.brakePressed and not CS.out.regenBraking
+  )
+  acc_enabled = bool((enabled or decel_assist_active) and CS.out.cruiseState.available and not interlock)
+  if not acc_enabled and _stock_auto_regen_pass_enabled():
+    updates = {
+      "ACCMode": 0,
+      "MainMode_ACC": 0,
+      "StopReq": 0,
+      "aReqValue": 0.0,
+      "aReqRaw": 0.0,
+      "AccelLimitBandUpper": 0.0,
+      "AccelLimitBandLower": 0.0,
+    }
+    return pack_from_rx_template(packer, "SCC_CONTROL", CAN.ECAN, CS.scc_control_raw, updates), 0.0
+
+  if decel_assist_active:
+    gas_override = False
   acc_mode = 0 if not acc_enabled else (2 if gas_override else 1)
 
   jerk_u = 2.0 if stopping else 3.0
@@ -327,6 +354,9 @@ def create_acc_control_scc2(packer, CAN, enabled, accel_value_last, accel, stopp
 
   if not acc_enabled or gas_override:
     a_val, a_raw = 0.0, 0.0
+  elif decel_assist_active:
+    a_raw = min(0.0, float(accel))
+    a_val = min(0.0, float(np.clip(a_raw, accel_value_last - jerk_l * ACC_CONTROL_DT, accel_value_last + jerk_u * ACC_CONTROL_DT)))
   else:
     a_raw = float(accel)
     a_val = float(np.clip(a_raw, accel_value_last - jerk_l * ACC_CONTROL_DT, accel_value_last + jerk_u * ACC_CONTROL_DT))
@@ -357,13 +387,18 @@ def create_acc_control_scc2(packer, CAN, enabled, accel_value_last, accel, stopp
   if info_display != 5:
     info_display = 4 if (not interlock and stopping and CS.out.standstill) else 0
 
+  if decel_assist_active:
+    v_set_dis = CS.out.vEgoCluster * (CV.MS_TO_KPH if CS.is_metric else CV.MS_TO_MPH)
+  else:
+    v_set_dis = set_speed
+
   updates = {
     "ACCMode": acc_mode,
     "MainMode_ACC": 1,
     "StopReq": stop_req,
     "aReqValue": a_val,
     "aReqRaw": a_raw,
-    "VSetDis": float(np.clip(round(set_speed), 0, 255)),
+    "VSetDis": float(np.clip(round(v_set_dis), 0, 255)),
     "JerkLowerLimit": jerk_l if acc_enabled else 1.0,
     "JerkUpperLimit": jerk_u,
     "DISTANCE_SETTING": int(np.clip(hud_control.leadDistanceBars, 1, 4)),

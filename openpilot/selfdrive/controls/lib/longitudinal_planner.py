@@ -67,7 +67,9 @@ class LongitudinalPlanner:
     reset_state = long_control_off if self.CP.openpilotLongitudinalControl else not sm['selfdriveState'].enabled
     # PCM cruise speed may be updated a few cycles later, check if initialized
     v_cruise_initialized = sm['carState'].vCruise != V_CRUISE_UNSET
-    reset_state = reset_state or not v_cruise_initialized or sm['carState'].gasPressed or sm['carState'].brakePressed
+    decel_assist_active = (not long_control_off) and (not v_cruise_initialized)
+    reset_state = (reset_state or (not v_cruise_initialized and not decel_assist_active)
+                   or sm['carState'].gasPressed or sm['carState'].brakePressed)
 
     if reset_state:
       self.v_desired_filter.x = v_ego

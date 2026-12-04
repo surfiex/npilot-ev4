@@ -76,6 +76,10 @@ NTUNE_SCHEMA: dict[str, list[dict]] = {
      "desc": "크루즈 속도 +/− 버튼을 길게 누를 때 증감되는 속도 단위 (1~10 km/h, 1단위 조절, 실시간 반영)"},
     {"key": "cruiseLongPressSec", "label": "크루즈 길게 누름 반응시간", "min": 0.20, "max": 0.70, "default": 0.35, "step": 0.05, "unit": "s", "kind": "float",
      "desc": "속도 버튼을 길게 누를 때 첫 반응까지의 시간 (기존 0.70초 → 기본 0.35초, 낮을수록 빠름)"},
+    {"key": "stockAutoRegenPass", "label": "순정 오토회생제동 유지 (A안)", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
+     "desc": "크루즈 OFF(조향만 ON) 시 순정 카메라 선행차 신호와 MainMode=0을 그대로 통과시켜 EV4 스마트 회생제동(AUTO)을 간섭 없이 유지합니다 (실시간 반영)"},
+    {"key": "madDecelAssist", "label": "조향모드 회생감속 보조 (감속 전용)", "min": 0.0, "max": 1.0, "default": 0.0, "step": 1.0, "unit": "", "kind": "bool",
+     "desc": "크루즈 OFF·조향 ON 상태에서 엑셀을 떼면 앞차·신호등·커브에 맞춰 가속 없이 부드러운 회생감속(최대 -2.2 m/s²)만 보조합니다. 페달 입력 시 즉시 해제 (실시간 반영)"},
   ],
   GroupType.COMMON: [
     {"key": "useLiveSteerRatio", "label": "실시간 조향비 학습", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",

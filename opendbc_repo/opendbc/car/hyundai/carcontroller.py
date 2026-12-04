@@ -457,9 +457,19 @@ class CarController(CarControllerBase):
 
       if self.frame % 2 == 0:
         if camera_scc:
+          decel_assist = (
+            not long_engaged
+            and bool(CC.enabled)
+            and self.CP.pcmCruise
+            and CC.actuators.longControlState != LongCtrlState.off
+            and accel <= 0.0
+            and not CS.out.gasPressed
+            and not CS.out.brakePressed
+            and not CS.out.regenBraking
+          )
           msg, self.accel_value_last = hyundaicanfd.create_acc_control_scc2(
             self.packer, self.CAN, long_engaged, self.accel_value_last, accel, stopping,
-            long_gas_override, set_speed_in_units, hud_control, CS,
+            long_gas_override, set_speed_in_units, hud_control, CS, decel_assist=decel_assist,
           )
           if msg is not None:
             can_sends.append(msg)
