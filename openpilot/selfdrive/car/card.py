@@ -77,6 +77,8 @@ class Car:
     self.CC_prev = car.CarControl.new_message()
     self.CS_prev = car.CarState.new_message()
     self.initialized_prev = False
+    self.can_valid_streak = 0
+    self.controls_ready_sent = False
 
     self.last_actuators_output = structs.CarControl.Actuators()
 
@@ -229,14 +231,21 @@ class Car:
   def controls_update(self, CS: car.CarState, CC: car.CarControl):
     """control update loop, driven by carControl"""
 
-    if not self.initialized_prev:
-      # Initialize CarInterface, once controls are ready
+    if not self.controls_ready_sent:
+      # Initialize CarInterface, once controls and CAN bus are actually ready
       # TODO: this can make us miss at least a few cycles when doing an ECU knockout
       self.CI.init(self.CP, *self.can_callbacks)
       # signal pandad to switch to car safety mode
       self.params.put_bool("ControlsReady", True)
+      self.controls_ready_sent = True
 
-    if self.sm.all_alive(['carControl']):
+    safety_ready = (
+      REPLAY or self.CP.notCar or len(self.CP.safetyConfigs) == 0
+      or any(ps.safetyModel == self.CP.safetyConfigs[0].safetyModel for ps in self.sm['pandaStates'])
+    )
+    can_tx_ok = REPLAY or self.CP.notCar or (CS.canValid and not CS.canTimeout)
+
+    if self.sm.all_alive(['carControl']) and safety_ready and can_tx_ok:
       # send car controls over can
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
       self.last_actuators_output, can_sends = self.CI.apply(CC, now_nanos)
@@ -250,12 +259,14 @@ class Car:
 
     self.state_publish(CS, RD)
 
+    self.can_valid_streak = (self.can_valid_streak + 1) if (CS.canValid and not CS.canTimeout) else 0
+    can_ready = REPLAY or self.CP.notCar or self.controls_ready_sent or (self.can_valid_streak >= 50)
     initialized = (not any(e.name == EventName.selfdriveInitializing for e in self.sm['onroadEvents']) and
                    self.sm.seen['onroadEvents'])
-    if not self.CP.passive and initialized:
+    if not self.CP.passive and initialized and can_ready:
       self.controls_update(CS, self.sm['carControl'])
 
-    self.initialized_prev = initialized
+    self.initialized_prev = initialized and can_ready
     self.CS_prev = CS
 
   def params_thread(self, evt):

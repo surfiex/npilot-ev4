@@ -44,7 +44,17 @@ from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.camera_sync import FrameMeta, receive_camera_pair
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
-from openpilot.selfdrive.modeld.helpers import MODELS_DIR, chestnut_present, chestnut_compiled, modeld_pkl_path, load_oob, wait_for_chestnut
+from openpilot.selfdrive.modeld.helpers import (
+  MODELS_DIR,
+  NonChestnutUsbError,
+  chestnut_compiled,
+  chestnut_present,
+  external_hud_usb_enabled,
+  load_oob,
+  modeld_pkl_path,
+  non_chestnut_usb_present,
+  wait_for_chestnut,
+)
 from openpilot.selfdrive.controls.ntune import ntune_common_get, ntune_scc_get
 
 SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
@@ -237,8 +247,13 @@ class ModelState:
 def main(demo=False):
   cloudlog.warning("modeld init")
 
-  # a cable is a chestnut on its way, unless a USB host is on it
-  CHESTNUT = chestnut_compiled() and (chestnut_present() or (cable_connected() and not usb_host_connected()))
+  # a cable is a chestnut on its way, unless a USB host or non-Chestnut USB peripheral (e.g. external HUD) is on it
+  CHESTNUT = chestnut_compiled() and (
+    chestnut_present() or (
+      cable_connected() and not usb_host_connected()
+      and not non_chestnut_usb_present() and not external_hud_usb_enabled()
+    )
+  )
   if CHESTNUT:
     from tinygrad.runtime.ops_amd import AMDDevice
     AMDDevice.wait_timeout_ms = 3000
@@ -278,20 +293,27 @@ def main(demo=False):
   model = None
   if CHESTNUT:
     big_model = None
+    non_chestnut_detected = False
     def load_big():
-      nonlocal big_model
+      nonlocal big_model, non_chestnut_detected
       try:
         wait_for_chestnut()
         m = ModelState(cam_w, cam_h, True)
         m.warmup()
         big_model = m
+      except NonChestnutUsbError:
+        non_chestnut_detected = True
+        cloudlog.warning("non-chestnut USB device detected; skipping big model")
       except Exception:
         cloudlog.exception("big model load failed")
     loader = threading.Thread(target=load_big, daemon=True)
     loader.start()
     loader.join(BIG_MODEL_TIMEOUT)
     model = big_model
-    if model is None and not params.get_bool("ChestnutRetry"):
+    if non_chestnut_detected:
+      CHESTNUT = False
+      params.remove("ChestnutActive")
+    elif model is None and not params.get_bool("ChestnutRetry"):
       # a crank can cut the chestnut power during the load, retry once with an onroad cycle
       cloudlog.error("big model load failed, cycling onroad to retry")
       params.put_bool("ChestnutRetry", True)

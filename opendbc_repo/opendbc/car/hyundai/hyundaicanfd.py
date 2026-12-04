@@ -1,12 +1,13 @@
 import copy
 import math
 from collections.abc import Mapping
+from typing import Any
 import numpy as np
 
 from opendbc.car import CanBusBase, DT_CTRL, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.crc import CRC16_XMODEM
-from opendbc.car.hyundai.values import HyundaiFlags
+from opendbc.car.hyundai.values import CAR, HyundaiFlags
 
 ACC_CONTROL_DT = 1.0 / 50.0
 EMERGENCY_STEERING_ALERTS = (11, 12, 13, 14, 15, 21, 22, 23, 24, 25, 26)
@@ -57,12 +58,41 @@ class CanBus(CanBusBase):
     return self._cam
 
 
+_TEMPLATE_META_CACHE: dict[tuple[int, int | str], tuple[Any, list[Any], list[Any], bool]] = {}
+_set_value_fn = None
+
+
+def _get_set_value():
+  global _set_value_fn
+  if _set_value_fn is None:
+    from opendbc.can.packer import set_value
+    _set_value_fn = set_value
+  return _set_value_fn
+
+
+def _get_template_meta(dbc, name_or_addr):
+  key = (id(dbc), name_or_addr)
+  cached = _TEMPLATE_META_CACHE.get(key)
+  if cached is not None:
+    return cached
+  msg = dbc.addr_to_msg.get(name_or_addr) if isinstance(name_or_addr, int) else dbc.name_to_msg.get(name_or_addr)
+  if msg is None:
+    return None
+  counter_sigs = [s for s in msg.sigs.values() if s.type == 1 or s.name == "COUNTER"]
+  checksum_sigs = [s for s in msg.sigs.values() if s.calc_checksum]
+  has_named_checksum = "CHECKSUM" in msg.sigs
+  meta = (msg, counter_sigs, checksum_sigs, has_named_checksum)
+  _TEMPLATE_META_CACHE[key] = meta
+  return meta
+
+
 def pack_from_rx_template(packer, name_or_addr, bus: int, raw_dat: bytes | bytearray | None, updates: Mapping[str, float]):
   """Pack updates onto a validated RX frame buffer so all unnamed OEM bits remain intact."""
-  from opendbc.can.packer import set_value
-  msg = packer.dbc.addr_to_msg.get(name_or_addr) if isinstance(name_or_addr, int) else packer.dbc.name_to_msg.get(name_or_addr)
-  if msg is None:
+  set_value = _get_set_value()
+  meta = _get_template_meta(packer.dbc, name_or_addr)
+  if meta is None:
     return 0, b'', bus
+  msg, counter_sigs, checksum_sigs, has_named_checksum = meta
   if raw_dat is None or len(raw_dat) != msg.size:
     return packer.make_can_msg(name_or_addr, bus, updates)
 
@@ -79,7 +109,6 @@ def pack_from_rx_template(packer, name_or_addr, bus: int, raw_dat: bytes | bytea
     if sig.type == 1 or sig.name == "COUNTER":
       counter_set = True
 
-  counter_sigs = [s for s in msg.sigs.values() if s.type == 1 or s.name == "COUNTER"]
   if counter_set:
     packer.counters[msg.address] = sum(s.get_raw_value(dat) << s.counter_shift for s in counter_sigs)
   elif counter_sigs:
@@ -93,11 +122,10 @@ def pack_from_rx_template(packer, name_or_addr, bus: int, raw_dat: bytes | bytea
     packer.counters[msg.address] = (counter + 1) % (counter_sigs[0].max_counter + 1)
 
   checksum_updated = False
-  for sig in msg.sigs.values():
-    if sig.calc_checksum:
-      set_value(dat, sig, sig.calc_checksum(msg.address, sig, dat))
-      checksum_updated = True
-  if not checksum_updated and "CHECKSUM" in msg.sigs:
+  for sig in checksum_sigs:
+    set_value(dat, sig, sig.calc_checksum(msg.address, sig, dat))
+    checksum_updated = True
+  if not checksum_updated and has_named_checksum:
     set_value(dat, msg.sigs["CHECKSUM"], hkg_can_fd_checksum(msg.address, None, dat))
 
   return msg.address, bytes(dat), bus
@@ -125,9 +153,9 @@ def create_steering_messages_camera_scc(frame, packer, CP, CAN, CC, apply_steer_
     if CS.lfa_alt is not None:
       lfa_alt_updates = {}
       if not emergency_steering:
-        lfa_alt_updates["ADAS_ActvACILvl2Sta"] = 2 if CC.latActive else 1
+        lfa_alt_updates["ADAS_ActvACILvl2Sta"] = 2 if apply_steer_req else 1
         lfa_alt_updates["ADAS_StrAnglReqVal"] = float(apply_angle)
-        lfa_alt_updates["ADAS_ACIAnglTqRedcGainVal"] = (float(max_torque) * 0.004) if CC.latActive else 0.0
+        lfa_alt_updates["ADAS_ACIAnglTqRedcGainVal"] = (float(max_torque) * 0.004) if apply_steer_req else 0.0
       ret.append(pack_from_rx_template(packer, "LFA_ALT", CAN.ECAN, CS.lfa_alt_raw, lfa_alt_updates))
 
     if CS.lfa is not None:
@@ -503,7 +531,7 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
   hda_cntrl_mod = CS.lfahda_cluster["HDA_CntrlModSta"] if CS.lfahda_cluster is not None else 0
   hda_lfa_sym = CS.lfahda_cluster["HDA_LFA_SymSta"] if CS.lfahda_cluster is not None else 0
 
-  if frame % 2 == 0:
+  if frame % 2 == 0 and CS.out.canValid:
     if CS.cruise_buttons_alt2 is not None:
       ret.append(create_alt2_adas_button_request(
         packer, CAN, frame, CC, CS, stopping, keep_stock_scc_main=keep_stock_scc_main, long_engaged=cruise_enabled,
@@ -666,7 +694,7 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
 
       ret.append(pack_from_rx_template(packer, "CCNC_0x162", CAN.ECAN, CS.ccnc_0x162_raw, u162))
 
-  if hda_cntrl_mod == 0:
+  if hda_cntrl_mod == 0 and CP.carFingerprint != CAR.KIA_EV4 and CS.out.canValid:
     if frame % 500 in (10, 20, 30):
       ret.append(packer.make_can_msg("NEW_MSG_4B9", CAN.CAM, {
         "BYTE_1": 0x00, "BYTE_2": 0x00, "BYTE_3": 0x80, "BYTE_4": 0x8A,

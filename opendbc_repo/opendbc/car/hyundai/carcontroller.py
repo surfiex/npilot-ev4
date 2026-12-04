@@ -145,6 +145,7 @@ class CarController(CarControllerBase):
     self.driver_torque_filtered = 0.0
     self.driver_torque_filtered_prev = 0.0
     self.pre_override_frames = 0
+    self.angle_override_yield = False
 
     self.param = Params()
     self.ldws_opt = self.param.get_bool('IsLdwsCar')
@@ -199,6 +200,7 @@ class CarController(CarControllerBase):
     angle_min_torque = float(np.clip(ntune_common_get('angleMinTorque'), 0.0, 80.0))
     angle_max_torque = float(np.clip(ntune_common_get('angleMaxTorque'), max(150.0, angle_min_torque), float(self.params.ANGLE_MAX_TORQUE)))
 
+    heavy_override = CC.latActive and CS.out.steeringPressed and (driver_torque_abs >= torque_threshold * 1.15)
     recovery_allowed = False
     torque_delta = 0.0
     if CS.out.steeringPressed:
@@ -218,6 +220,11 @@ class CarController(CarControllerBase):
     else:
       recovery_allowed = True
 
+    if heavy_override or (CC.latActive and CS.out.steerFaultTemporary and self.override_latched):
+      self.angle_override_yield = True
+    elif not self.override_latched:
+      self.angle_override_yield = False
+
     if recovery_allowed:
       y_std_1s = 0.2
       model_v2 = getattr(CS, "model_v2", None)
@@ -231,6 +238,8 @@ class CarController(CarControllerBase):
       torque_delta = base_rate_up * float(np.interp(torque_ratio, [0.6, 0.8], [1.0, 0.0]))
 
     self.lkas_max_torque = float(np.clip(self.lkas_max_torque + torque_delta, angle_min_torque, angle_max_torque))
+    if self.angle_override_yield:
+      self.lkas_max_torque = 0.0
 
     if not CS.out.steeringPressed and self.recovering_from_override and self.lkas_max_torque >= angle_max_torque:
       self.recovering_from_override = False
@@ -251,9 +260,10 @@ class CarController(CarControllerBase):
       self.driver_torque_filtered = 0.0
       self.driver_torque_filtered_prev = 0.0
       self.pre_override_frames = 0
+      self.angle_override_yield = False
 
     self.steering_pressed_prev = bool(CS.out.steeringPressed) if CC.latActive else False
-    return int(round(self.lkas_max_torque)) if CC.latActive else 0
+    return int(round(self.lkas_max_torque)) if (CC.latActive and not self.angle_override_yield) else 0
 
   def update(self, CC, CS, now_nanos):
     if hasattr(CC, "as_reader"):
@@ -279,23 +289,22 @@ class CarController(CarControllerBase):
                                                                        self.angle_limit_counter, MAX_ANGLE_FRAMES,
                                                                        MAX_ANGLE_CONSECUTIVE_FRAMES)
 
+    steering_authority = self._update_angle_authority(CC, CS) if angle_control else 0
+    if angle_control:
+      apply_steer_req = bool(CC.latActive and not self.angle_override_yield and steering_authority > 0)
+
     apply_angle = apply_steer_angle_limits_physics(
       actuators.steeringAngleDeg,
       self.apply_angle_last,
       CS.out.vEgoRaw,
       CS.out.steeringAngleDeg,
-      CC.latActive,
+      apply_steer_req if angle_control else CC.latActive,
       self.CP.wheelbase,
       self.CP.steerRatio,
       self.params.ANGLE_LIMITS.STEER_ANGLE_MAX,
       getattr(CS, "model_v2", None),
       angle_rate_scale=float(ntune_common_get('angleRateScale')),
     )
-
-    if angle_control:
-      apply_steer_req = bool(CC.latActive)
-
-    steering_authority = self._update_angle_authority(CC, CS) if angle_control else 0
 
     if not CC.latActive:
       apply_torque = 0

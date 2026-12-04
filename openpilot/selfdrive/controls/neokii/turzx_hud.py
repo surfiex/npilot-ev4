@@ -1401,10 +1401,16 @@ class TurzxHudController:
     sm = None
     messaging_mod = None
     last_usb_probe_mono = 0.0
+    last_meta_mono = -10.0
+    cached_offroad = True
+    cached_e2e = True
+    cached_car_name = ""
+    cached_ntune_all: dict[str, Any] = {}
     asleep = False
 
     while not self._stop_event.is_set():
       try:
+        frame_start = time.monotonic()
         cfg = self.get_config()
         if not cfg["enabled"]:
           if self.usb.is_connected:
@@ -1415,8 +1421,15 @@ class TurzxHudController:
           self._wake_event.clear()
           continue
 
-        offroad = self._is_offroad()
-        now = time.monotonic()
+        if (frame_start - last_meta_mono) >= 1.0:
+          cached_offroad = self._is_offroad()
+          cached_e2e = self._is_e2e()
+          cached_car_name = self._read_car_name()
+          cached_ntune_all = self._read_ntune_all()
+          last_meta_mono = frame_start
+
+        offroad = cached_offroad
+        now = frame_start
         if not offroad:
           self._last_onroad_mono = now
           asleep = False
@@ -1452,15 +1465,13 @@ class TurzxHudController:
           sm = messaging_mod.SubMaster(HUD_SERVICES)
 
         sm.update(0)
-        is_e2e = self._is_e2e()
-        car_name = self._read_car_name()
 
         t0 = time.perf_counter()
         with self._lock:
           self.telemetry.update_from_messages(
             onroad=not offroad,
-            car_name=car_name,
-            is_e2e=is_e2e,
+            car_name=cached_car_name,
+            is_e2e=cached_e2e,
             car_state=sm["carState"] if sm.alive["carState"] else None,
             controls_state=sm["controlsState"] if sm.alive["controlsState"] else None,
             selfdrive_state=sm["selfdriveState"] if sm.alive["selfdriveState"] else None,
@@ -1475,10 +1486,9 @@ class TurzxHudController:
             now_mono=now,
           )
           show_park = in_park_grace or (bool(cfg["auto_park_summary"]) and self.telemetry.gear == "P" and not offroad)
-          ntune_all = self._read_ntune_all()
           summary_data = self._current_summary_data() if (int(cfg["page"]) == 3 or show_park) else None
           renderer = self._get_renderer()
-          img = renderer.render(self.telemetry, cfg, ntune_all, summary_data, show_park_summary=show_park)
+          img = renderer.render(self.telemetry, cfg, cached_ntune_all, summary_data, show_park_summary=show_park)
           portrait_jpg = encode_portrait_jpeg(
             img,
             portrait_size=self.usb.portrait_size,
@@ -1501,7 +1511,8 @@ class TurzxHudController:
           self._last_error = ""
 
         interval = 0.5 if in_park_grace else (1.0 / max(1, int(cfg["fps"])))
-        self._wake_event.wait(max(0.01, interval))
+        elapsed = time.monotonic() - frame_start
+        self._wake_event.wait(max(0.015, interval - elapsed))
         self._wake_event.clear()
       except Exception as exc:
         with self._lock:

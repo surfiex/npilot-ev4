@@ -2345,6 +2345,7 @@ def create_server(
 def main() -> None:
   try:
     set_core_affinity([0, 1, 2, 3])
+    os.nice(10)
   except Exception:
     pass
 

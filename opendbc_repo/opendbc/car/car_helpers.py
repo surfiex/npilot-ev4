@@ -80,9 +80,32 @@ def can_fingerprint(can_recv: CanRecvCallable) -> tuple[str | None, dict[int, di
   return car_fingerprint, finger
 
 
+def _resolve_selected_hyundai_car():
+  try:
+    from openpilot.common.params import Params
+    selected_car = Params().get("SelectedCar_v2")
+    if not selected_car:
+      return None
+    if isinstance(selected_car, bytes):
+      selected_car = selected_car.decode('utf-8', errors='ignore')
+    selected_car = selected_car.strip()
+    if not selected_car:
+      return None
+    from opendbc.car.hyundai.values import CAR as HYUNDAI
+    for platform in HYUNDAI:
+      if selected_car == platform.value:
+        return platform
+      for doc in platform.config.car_docs:
+        if selected_car == doc.name:
+          return platform
+  except Exception:
+    pass
+  return None
+
+
 # **** for use live only ****
 def fingerprint(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_multiplexing: ObdCallback,
-                cached_params: CarParamsT | None) -> tuple[str | None, dict, str, list[CarParams.CarFw], CarParams.FingerprintSource, bool]:
+                cached_params: CarParamsT | None, selected_car: str | None = None) -> tuple[str | None, dict, str, list[CarParams.CarFw], CarParams.FingerprintSource, bool]:
   fixed_fingerprint = os.environ.get('FINGERPRINT', "")
   skip_fw_query = os.environ.get('SKIP_FW_QUERY', False)
   disable_fw_cache = os.environ.get('DISABLE_FW_CACHE', False)
@@ -90,12 +113,21 @@ def fingerprint(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_mu
 
   start_time = time.monotonic()
   if not skip_fw_query:
-    if cached_params is not None and cached_params.brand != "mock" and len(cached_params.carFw) > 0 and \
-       (cached_params.carVin != VIN_UNKNOWN or os.environ.get("REPLAY")) and not disable_fw_cache:
+    cache_ok = (cached_params is not None and cached_params.brand != "mock" and len(cached_params.carFw) > 0 and
+                (cached_params.carVin != VIN_UNKNOWN or os.environ.get("REPLAY")) and not disable_fw_cache and
+                (selected_car is None or cached_params.carFingerprint == selected_car))
+    if cache_ok:
       carlog.warning("Using cached CarParams")
       vin_rx_addr, vin_rx_bus, vin = -1, -1, cached_params.carVin
       car_fw = list(cached_params.carFw)
       cached = True
+      exact_fw_match, fw_candidates = match_fw_to_car(car_fw, vin)
+    elif selected_car is not None and not disable_fw_cache:
+      carlog.warning("Skipping live UDS VIN/FW query for SelectedCar_v2=%s", selected_car)
+      vin_rx_addr, vin_rx_bus, vin = -1, -1, VIN_UNKNOWN
+      car_fw = []
+      cached = False
+      exact_fw_match, fw_candidates = True, {selected_car}
     else:
       carlog.warning("Getting VIN & FW versions")
       # enable OBD multiplexing for VIN query
@@ -106,8 +138,7 @@ def fingerprint(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_mu
       ecu_rx_addrs = get_present_ecus(can_recv, can_send, set_obd_multiplexing)
       car_fw = get_fw_versions_ordered(can_recv, can_send, set_obd_multiplexing, vin, ecu_rx_addrs)
       cached = False
-
-    exact_fw_match, fw_candidates = match_fw_to_car(car_fw, vin)
+      exact_fw_match, fw_candidates = match_fw_to_car(car_fw, vin)
   else:
     vin_rx_addr, vin_rx_bus, vin = -1, -1, VIN_UNKNOWN
     exact_fw_match, fw_candidates, car_fw = True, set(), []
@@ -150,7 +181,9 @@ def fingerprint(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_mu
 
 def get_car(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_multiplexing: ObdCallback, alpha_long_allowed: bool,
             is_release: bool, cached_params: CarParamsT | None = None):
-  candidate, fingerprints, vin, car_fw, source, exact_match = fingerprint(can_recv, can_send, set_obd_multiplexing, cached_params)
+  selected_car = _resolve_selected_hyundai_car()
+  candidate, fingerprints, vin, car_fw, source, exact_match = fingerprint(can_recv, can_send, set_obd_multiplexing, cached_params,
+                                                                          selected_car=selected_car)
 
   if candidate is None:
     carlog.error({"event": "car doesn't match any fingerprints", "fingerprints": repr(fingerprints)})

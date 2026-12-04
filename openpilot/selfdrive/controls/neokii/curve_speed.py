@@ -25,6 +25,8 @@ RELEASE_HOLD = 0.35
 GEOMETRY_RELEASE_WINDOW = 0.25
 GEOMETRY_MIN_SPAN = 0.20
 RELEASE_RATE_KPH = 7.2
+_IDX_N = ModelConstants.IDX_N
+_MAX_MODEL_END = int(np.searchsorted(ModelConstants.T_IDXS, MAX_MODEL_TIME, side="right"))
 
 
 @dataclass(frozen=True)
@@ -43,56 +45,110 @@ def curve_speed(model, v_ego, sensitivity=1.0, lower_limit_kph=30.0, *, speed_ra
   relevant to the vehicle, even when the model predicts a different speed.
   Invalid/slow nodes break the neighbourhood instead of bridging missing data.
   """
-  if not all(math.isfinite(value) for value in (v_ego, sensitivity, lower_limit_kph, speed_ratio, a_ego)):
+  if not (math.isfinite(v_ego) and math.isfinite(sensitivity) and math.isfinite(lower_limit_kph)
+          and math.isfinite(speed_ratio) and math.isfinite(a_ego)):
     return None
   if sensitivity <= 0.0 or v_ego < 0.0:
     return None
   ratio = speed_ratio if 0.5 < speed_ratio <= 1.2 else 1.0
   try:
-    values = (model.position.x, model.position.y, model.position.z,
-              model.velocity.x, model.orientationRate.z)
-    if any(len(value) != ModelConstants.IDX_N for value in values):
+    pos = model.position
+    px_all, py_all, pz_all = pos.x, pos.y, pos.z
+    vel_all = model.velocity.x
+    yaw_all = model.orientationRate.z
+    if (len(px_all) != _IDX_N or len(py_all) != _IDX_N or len(pz_all) != _IDX_N
+        or len(vel_all) != _IDX_N or len(yaw_all) != _IDX_N):
       return None
-    # Do not let a bad distant tail discard valid near geometry.
-    end = int(np.searchsorted(ModelConstants.T_IDXS, MAX_MODEL_TIME, side="right"))
-    position = np.asarray(values[:3], dtype=float)[:, :end]
-    velocity, yaw_rate = np.asarray(values[3:], dtype=float)[:, :end]
+    n = _MAX_MODEL_END
   except (AttributeError, TypeError, ValueError):
     return None
-  if not np.all(np.isfinite(position)):
+
+  if n < 3:
     return None
-  distance = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(position, axis=1), axis=0))]
-  max_distance = min(MAX_PREVIEW_DISTANCE, max(30.0, v_ego * MAX_MODEL_TIME))
-  valid = np.isfinite(velocity) & np.isfinite(yaw_rate) & (velocity >= MIN_MODEL_SPEED)
-  curvature = np.divide(yaw_rate, velocity, out=np.zeros_like(yaw_rate), where=valid)
+
+  try:
+    x0 = float(px_all[0])
+    y0 = float(py_all[0])
+    z0 = float(pz_all[0])
+    if not (math.isfinite(x0) and math.isfinite(y0) and math.isfinite(z0)):
+      return None
+
+    dist = [0.0] * n
+    cum = 0.0
+    prev_x, prev_y, prev_z = x0, y0, z0
+    sqrt = math.sqrt
+    isfinite = math.isfinite
+    for i in range(1, n):
+      xi = float(px_all[i])
+      yi = float(py_all[i])
+      zi = float(pz_all[i])
+      if not (isfinite(xi) and isfinite(yi) and isfinite(zi)):
+        return None
+      dx = xi - prev_x
+      dy = yi - prev_y
+      dz = zi - prev_z
+      cum += sqrt(dx * dx + dy * dy + dz * dz)
+      dist[i] = cum
+      prev_x, prev_y, prev_z = xi, yi, zi
+
+    max_distance = min(MAX_PREVIEW_DISTANCE, max(30.0, v_ego * MAX_MODEL_TIME))
+    valid = [False] * n
+    curv = [0.0] * n
+    for i in range(n):
+      vi = float(vel_all[i])
+      yi = float(yaw_all[i])
+      if isfinite(vi) and isfinite(yi) and vi >= MIN_MODEL_SPEED:
+        valid[i] = True
+        curv[i] = yi / vi
+  except (IndexError, TypeError, ValueError):
+    return None
+
   # Include time to unwind acceleration and build gentle braking, as well as
   # controller/actuator response. The downstream planner still enforces jerk.
   response_time = RESPONSE_TIME + (max(0.0, a_ego) + APPROACH_DECEL) / (2.0 * APPROACH_JERK)
   response_distance = v_ego * response_time
   floor_ms = max(5.0, lower_limit_kph) * ratio / 3.6
-  lateral_budget = TARGET_LAT_ACCEL / float(np.clip(sensitivity, 0.5, 3.0))
-  best = CurveSpeed()
+  sens = min(max(float(sensitivity), 0.5), 3.0)
+  lateral_budget = TARGET_LAT_ACCEL / sens
+
+  best_approach_kph = NO_LIMIT_KPH
+  best_curve_kph = NO_LIMIT_KPH
+  best_distance = 0.0
+  best_direction = 1.0
   found_valid = False
-  for i in range(len(distance)):
-    start = min(max(i - 1, 0), len(distance) - 3)
-    neighbourhood = slice(start, start + 3)
-    if distance[i] > max_distance or not np.all(valid[neighbourhood]):
+  max_start = n - 3
+
+  for i in range(n):
+    di = dist[i]
+    if di > max_distance:
+      continue
+    start = min(max(i - 1, 0), max_start)
+    if not (valid[start] and valid[start + 1] and valid[start + 2]):
       continue
     # A stationary path with a nonzero velocity prediction is not usable.
-    if distance[start + 2] - distance[start] < 0.05:
+    if dist[start + 2] - dist[start] < 0.05:
       continue
     found_valid = True
-    curve = float(np.median(curvature[neighbourhood]))
-    if abs(curve) < 1e-6:
+    a = curv[start]
+    b = curv[start + 1]
+    c = curv[start + 2]
+    curve = a + b + c - min(a, b, c) - max(a, b, c)
+    abs_curve = abs(curve)
+    if abs_curve < 1e-6:
       continue
-    curve_ms = max(floor_ms, math.sqrt(lateral_budget / abs(curve)))
-    braking_distance = max(0.0, distance[i] - response_distance)
-    approach_ms = math.sqrt(curve_ms**2 + 2.0 * APPROACH_DECEL * braking_distance)
+    curve_ms = max(floor_ms, sqrt(lateral_budget / abs_curve))
+    braking_distance = max(0.0, di - response_distance)
+    approach_ms = sqrt(curve_ms * curve_ms + 2.0 * APPROACH_DECEL * braking_distance)
     approach_kph = min(NO_LIMIT_KPH, approach_ms * 3.6 / ratio)
-    if approach_kph < best.approach_kph:
-      best = CurveSpeed(approach_kph, min(NO_LIMIT_KPH, curve_ms * 3.6 / ratio),
-                        float(distance[i]), math.copysign(1.0, curve))
-  return best if found_valid else None
+    if approach_kph < best_approach_kph:
+      best_approach_kph = approach_kph
+      best_curve_kph = min(NO_LIMIT_KPH, curve_ms * 3.6 / ratio)
+      best_distance = di
+      best_direction = math.copysign(1.0, curve)
+
+  if not found_valid:
+    return None
+  return CurveSpeed(best_approach_kph, best_curve_kph, best_distance, best_direction)
 
 
 class VisionCurveSpeed:

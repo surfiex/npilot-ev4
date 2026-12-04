@@ -67,6 +67,8 @@ class SpeedController:
     self.max_speed_clu = 0.
     self.curve_speed_ms = 255.
     self.vision_curve_speed = VisionCurveSpeed()
+    self._last_curve_model_time = None
+    self._last_curve_result = None
 
     self.cruise_speed_kph = float(V_CRUISE_UNSET)
     self.real_set_speed_kph = float(V_CRUISE_UNSET)
@@ -118,6 +120,8 @@ class SpeedController:
     self.max_speed_clu = 0.
     self.curve_speed_ms = 255.
     self.vision_curve_speed = VisionCurveSpeed()
+    self._last_curve_model_time = None
+    self._last_curve_result = None
 
     self.slowing_down = False
     self.slowing_down_alert = False
@@ -199,23 +203,31 @@ class SpeedController:
     min_kph = float(ntune_scc_get('curveMinSpeedKph'))
     if not self.slow_on_curves or factor <= 0.05:
       self.vision_curve_speed = VisionCurveSpeed()
+      self._last_curve_model_time = None
+      self._last_curve_result = None
       self.curve_speed_ms = 255.0
       return
 
     model_ok = bool(sm.alive.get('modelV2', False) and sm.valid.get('modelV2', False))
     if model_ok:
-      res = curve_speed(
-        sm['modelV2'],
-        CS.vEgo,
-        sensitivity=factor,
-        lower_limit_kph=min_kph,
-        speed_ratio=CS.exState.vCluRatio,
-        a_ego=CS.aEgo,
-      )
+      model_time = sm.logMonoTime['modelV2']
+      if sm.updated.get('modelV2', False) or model_time != self._last_curve_model_time or self._last_curve_result is None:
+        self._last_curve_result = curve_speed(
+          sm['modelV2'],
+          CS.vEgo,
+          sensitivity=factor,
+          lower_limit_kph=min_kph,
+          speed_ratio=CS.exState.vCluRatio,
+          a_ego=CS.aEgo,
+        )
+        self._last_curve_model_time = model_time
+      res = self._last_curve_result
     else:
+      model_time = None
+      self._last_curve_model_time = None
+      self._last_curve_result = None
       res = None
 
-    model_time = sm.logMonoTime['modelV2'] if model_ok else None
     limit_kph = abs(self.vision_curve_speed.update(res, time.monotonic(), model_time=model_time))
     if limit_kph < NO_LIMIT_KPH - 0.5:
       self.curve_speed_ms = float(max(limit_kph, min_kph) * CV.KPH_TO_MS)
