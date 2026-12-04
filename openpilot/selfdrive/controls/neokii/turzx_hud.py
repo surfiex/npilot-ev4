@@ -71,7 +71,9 @@ except Exception:
   class TurzxUsbDevice:  # type: ignore[no-redef]
     is_connected = False
     product_name = ""
-    portrait_size = (462, 1920)
+    firmware = ""
+    last_error = ""
+    portrait_size = (464, 1920)
     def open(self, **_kwargs: Any) -> bool: return False
     def set_brightness(self, _pct: int) -> None: pass
     def set_fps(self, _fps: int) -> None: pass
@@ -102,6 +104,7 @@ HUD_CONFIG_DEFAULTS: dict[str, Any] = {
   "fps": 15,
   "rotate_180": False,
   "auto_park_summary": True,
+  "offroad_output": False,
 }
 
 HUD_SERVICES = [
@@ -229,6 +232,8 @@ def normalize_hud_config(raw: dict[str, Any], base: dict[str, Any] | None = None
     out["rotate_180"] = _parse_bool(raw["rotate_180"])
   if "auto_park_summary" in raw:
     out["auto_park_summary"] = _parse_bool(raw["auto_park_summary"])
+  if "offroad_output" in raw:
+    out["offroad_output"] = _parse_bool(raw["offroad_output"])
   return out
 
 
@@ -4429,13 +4434,15 @@ class TurzxHudController:
       self._batt_monitor.apply_to_telemetry(self.telemetry)
       adas_data = self.get_adas_navi_payload()
       self.telemetry.apply_ev4_adas_navi(adas_data)
+      usb_err = str(getattr(self.usb, "last_error", "") or "")
       return {
         "connected": self.usb.is_connected,
         "product": self.usb.product_name or "TURZX 9.2 (미연결)",
+        "firmware": str(getattr(self.usb, "firmware", "") or ""),
         "render_ms": round(self._render_ms, 1),
         "usb_ms": round(self._usb_ms, 1),
         "frames_sent": int(self._frames_sent),
-        "last_error": self._last_error,
+        "last_error": self._last_error or usb_err,
         "ev4_batt": self._batt_monitor.get_debug_dict(self.telemetry.aux_12v),
         "ev4_adas": adas_data,
       }
@@ -4502,6 +4509,7 @@ class TurzxHudController:
     can_sock = None
     messaging_mod = None
     last_usb_probe_mono = 0.0
+    last_usb_err_log_mono = -30.0
     last_meta_mono = -10.0
     last_ip_mono = -10.0
     cached_offroad = True
@@ -4539,6 +4547,7 @@ class TurzxHudController:
           last_ip_mono = frame_start
 
         offroad = cached_offroad
+        offroad_output = bool(cfg.get("offroad_output", False))
         now = frame_start
         if not offroad:
           if asleep or self._last_onroad_mono <= 0.0:
@@ -4550,9 +4559,15 @@ class TurzxHudController:
             except Exception:
               pass
           asleep = False
+        elif offroad_output and asleep and self.usb.is_connected:
+          try:
+            self.usb.set_brightness(cfg["brightness"])
+          except Exception:
+            pass
+          asleep = False
 
         in_park_grace = offroad and (self._last_onroad_mono > 0.0) and ((now - self._last_onroad_mono) < 30.0) and bool(cfg["auto_park_summary"])
-        if offroad and not in_park_grace:
+        if offroad and not in_park_grace and not offroad_output:
           if self.usb.is_connected and not asleep:
             self.usb.sleep_screen()
             asleep = True
@@ -4569,7 +4584,17 @@ class TurzxHudController:
             if self.usb.open(brightness=cfg["brightness"], fps=cfg["fps"]):
               with self._lock:
                 self._last_error = ""
+              if hasattr(cloudlog, "info"):
+                cloudlog.info(
+                  f"turzx_hud connected: {self.usb.product_name} fw={getattr(self.usb, 'firmware', '') or '?'}"
+                )
             else:
+              uerr = str(getattr(self.usb, "last_error", "") or "")
+              with self._lock:
+                self._last_error = uerr[:180]
+              if uerr and (now - last_usb_err_log_mono) >= 10.0:
+                cloudlog.warning(f"turzx_hud usb open failed: {uerr}")
+                last_usb_err_log_mono = now
               self._wake_event.wait(2.0)
               self._wake_event.clear()
               continue

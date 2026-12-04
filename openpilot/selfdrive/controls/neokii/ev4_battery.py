@@ -59,7 +59,8 @@ class Ev4BatteryDecoder:
     self._dirty: bool = False
 
   def _update_soc(self, raw_half_pct: int, source: str) -> bool:
-    if not (0 <= raw_half_pct <= 200):
+    # Ignore 0x00 (0.0%) boot-init frames emitted briefly at EV4 IG-ON before BMS initializes
+    if not (0 < raw_half_pct <= 200):
       return False
     soc = round(raw_half_pct * 0.5, 1)
     # 0x2FA[15] is primary; only fall back to 0x21A / 0x320 when primary hasn't been seen
@@ -166,7 +167,7 @@ class Ev4BatteryDecoder:
 
     elif addr == 0x235 and len(dat) >= 15:
       raw_bms = dat[10]
-      if 0 <= raw_bms <= 200:
+      if 0 < raw_bms <= 200:
         self.bms_soc_pct = round(raw_bms * 0.5, 1)
         updated = True
       raw_v = struct.unpack_from("<H", dat, 13)[0]

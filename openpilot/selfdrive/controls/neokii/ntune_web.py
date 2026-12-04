@@ -9,7 +9,9 @@ import signal
 import socket
 import struct
 import subprocess
+import tempfile
 import threading
+import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -27,6 +29,7 @@ from openpilot.selfdrive.controls.neokii.drive_summary import (
 )
 from openpilot.selfdrive.controls.neokii.turzx_hud import TurzxHudController
 from openpilot.selfdrive.controls.ntune import (
+  CONF_PATH,
   NTUNE_GROUPS,
   NTUNE_SCHEMA,
   _normalize_schema_value,
@@ -690,10 +693,416 @@ def _run_git_pull(repo_path: str) -> tuple[int, dict[str, Any]]:
     return 500, {"ok": False, "action": "git_pull", "error": str(exc)}
 
 
+GIT_UPDATER_DEFAULTS: dict[str, Any] = {
+  "auto_pull": True,
+  "auto_reboot_park": True,
+  "check_interval_s": 120,
+}
+PARK_REBOOT_HOLD_S = 5.0
+
+
+def _get_git_updater_config_path(conf_path: str | None = None) -> str:
+  base = conf_path if conf_path is not None else CONF_PATH
+  return os.path.join(base, "git_updater.json")
+
+
+def normalize_git_updater_config(
+  raw: dict[str, Any],
+  base: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+  if not isinstance(raw, dict):
+    raise ValueError("git_updater config must be a JSON object")
+  out = dict(base if base is not None else GIT_UPDATER_DEFAULTS)
+  for key in ("auto_pull", "auto_reboot_park"):
+    if key in raw:
+      val = raw[key]
+      if isinstance(val, bool):
+        out[key] = val
+      elif isinstance(val, int) and val in (0, 1):
+        out[key] = bool(val)
+      elif isinstance(val, str) and val.strip().lower() in ("1", "true", "0", "false"):
+        out[key] = val.strip().lower() in ("1", "true")
+      else:
+        raise ValueError(f"Invalid boolean for {key}: {val!r}")
+  if "check_interval_s" in raw:
+    iv = raw["check_interval_s"]
+    if isinstance(iv, bool):
+      raise ValueError("Invalid check_interval_s")
+    try:
+      iv_int = int(iv)
+    except (TypeError, ValueError) as exc:
+      raise ValueError("Invalid check_interval_s") from exc
+    out["check_interval_s"] = max(30, min(3600, iv_int))
+  return out
+
+
+def _atomic_write_json_file(path: str, payload: dict[str, Any]) -> None:
+  parent = os.path.dirname(path)
+  if parent:
+    os.makedirs(parent, exist_ok=True)
+  fd, tmp = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=parent or ".")
+  try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+      json.dump(payload, fh, ensure_ascii=False, indent=2)
+      fh.flush()
+      os.fsync(fh.fileno())
+    os.replace(tmp, path)
+  except Exception:
+    try:
+      os.unlink(tmp)
+    except OSError:
+      pass
+    raise
+
+
+def load_git_updater_config(conf_path: str | None = None) -> dict[str, Any]:
+  path = _get_git_updater_config_path(conf_path)
+  try:
+    with open(path, encoding="utf-8") as fh:
+      raw = json.load(fh)
+    return normalize_git_updater_config(raw, GIT_UPDATER_DEFAULTS)
+  except Exception:
+    return dict(GIT_UPDATER_DEFAULTS)
+
+
+def _resolve_git_remote_host(repo_path: str) -> tuple[str, int]:
+  try:
+    res = subprocess.run(
+      _git_base_cmd(repo_path) + ["remote", "get-url", "origin"],
+      capture_output=True, text=True, timeout=3, env=_safe_git_env(),
+    )
+    if res.returncode == 0:
+      url = res.stdout.strip()
+      if "://" in url:
+        parsed = urlparse(url)
+        if parsed.hostname:
+          port = parsed.port or (22 if parsed.scheme == "ssh" else 443)
+          return parsed.hostname, port
+      elif "@" in url and ":" in url:
+        host = url.split("@", 1)[1].split(":", 1)[0].strip()
+        if host:
+          return host, 22
+  except Exception:
+    pass
+  return "github.com", 443
+
+
+def _check_internet_online(host: str = "github.com", port: int = 443, timeout: float = 3.0) -> bool:
+  try:
+    with socket.create_connection((host, port), timeout=timeout):
+      return True
+  except OSError:
+    return False
+
+
+class GitAutoUpdater:
+  """Background internet-triggered Git auto-pull + P-gear-only safe auto-reboot manager."""
+
+  def __init__(
+    self,
+    *,
+    conf_path: str | None = None,
+    params: Any,
+    repo_path: str,
+    action_lock: threading.Lock,
+    write_lock: threading.Lock,
+    summary_collector: Any,
+    check_online_fn: Any | None = None,
+    git_check_fn: Any | None = None,
+    git_pull_fn: Any | None = None,
+    park_hold_target_s: float = PARK_REBOOT_HOLD_S,
+  ) -> None:
+    self.conf_path = conf_path
+    self.params = params
+    self.repo_path = repo_path
+    self.action_lock = action_lock
+    self.write_lock = write_lock
+    self.summary_collector = summary_collector
+    self._check_online_fn = check_online_fn
+    self._git_check_fn = git_check_fn or _run_git_check
+    self._git_pull_fn = git_pull_fn or _run_git_pull
+    self.park_hold_target_s = max(1.0, float(park_hold_target_s))
+
+    self._lock = threading.RLock()
+    self._stop_event = threading.Event()
+    self._wake_event = threading.Event()
+    self._thread: threading.Thread | None = None
+    self._config = load_git_updater_config(conf_path)
+    self._remote_host, self._remote_port = _resolve_git_remote_host(repo_path)
+
+    boot_info = _get_git_info(repo_path)
+    self._boot_commit = str(boot_info.get("commit", "") or "")
+    self._head_commit = self._boot_commit
+    self._online = False
+    self._prev_online = False
+    self._busy = False
+    self._pending_reboot = False
+    self._auto_reboot_armed = False
+    self._reboot_requested = False
+    self._park_since_mono: float | None = None
+    self._park_hold_s = 0.0
+    self._behind = 0
+    self._commits: list[str] = []
+    self._last_check_ts = 0.0
+    self._last_pull_ts = 0.0
+    self._last_message = ""
+    self._last_error = ""
+    self._last_output = ""
+    self._force_check = False
+
+  def start(self) -> None:
+    with self._lock:
+      if self._thread is not None and self._thread.is_alive():
+        return
+      self._stop_event.clear()
+      self._wake_event.clear()
+      self._thread = threading.Thread(target=self._run_loop, name="git_auto_updater", daemon=True)
+      self._thread.start()
+
+  def stop(self) -> None:
+    self._stop_event.set()
+    self._wake_event.set()
+    th = self._thread
+    if th is not None and th.is_alive():
+      th.join(timeout=2.0)
+
+  def get_config(self) -> dict[str, Any]:
+    with self._lock:
+      return dict(self._config)
+
+  def update_config(self, updates: dict[str, Any]) -> dict[str, Any]:
+    with self._lock:
+      arm_override = updates.get("auto_reboot_armed")
+      check_now = bool(updates.get("check_now", False))
+      cfg_keys = {k: v for k, v in updates.items() if k in GIT_UPDATER_DEFAULTS}
+      if cfg_keys:
+        merged = normalize_git_updater_config(cfg_keys, self._config)
+        _atomic_write_json_file(_get_git_updater_config_path(self.conf_path), merged)
+        prev_auto_pull = self._config["auto_pull"]
+        prev_auto_reboot = self._config["auto_reboot_park"]
+        self._config = merged
+        if not merged["auto_reboot_park"]:
+          self._auto_reboot_armed = False
+          self._park_since_mono = None
+          self._park_hold_s = 0.0
+        elif (not prev_auto_reboot) and merged["auto_reboot_park"] and self._pending_reboot:
+          self._auto_reboot_armed = True
+        if (not prev_auto_pull) and merged["auto_pull"]:
+          self._force_check = True
+      if arm_override is not None:
+        armed = bool(arm_override)
+        self._auto_reboot_armed = armed and self._pending_reboot
+        if not self._auto_reboot_armed:
+          self._park_since_mono = None
+          self._park_hold_s = 0.0
+      if check_now:
+        self._force_check = True
+      out = self.get_payload()
+    self._wake_event.set()
+    return out
+
+  def record_manual_check(self, payload: dict[str, Any]) -> None:
+    with self._lock:
+      self._last_check_ts = time.time()
+      if payload.get("ok"):
+        self._online = True
+        self._behind = int(payload.get("behind", 0) or 0)
+        self._commits = list(payload.get("commits") or [])
+        self._last_message = str(payload.get("message", "") or "")
+        self._last_output = str(payload.get("output", "") or "")
+        self._last_error = ""
+      else:
+        self._last_error = str(payload.get("error", "") or "")
+        self._last_output = str(payload.get("output", "") or "")
+
+  def record_manual_pull(self, payload: dict[str, Any]) -> None:
+    with self._lock:
+      self._last_check_ts = time.time()
+      if payload.get("ok"):
+        self._online = True
+        self._behind = 0
+        self._commits = []
+        self._last_error = ""
+        self._last_output = str(payload.get("output", "") or "")
+        after = str(payload.get("after", "") or "")
+        if after:
+          self._head_commit = after
+        if payload.get("updated") or (self._boot_commit and self._head_commit and self._head_commit != self._boot_commit):
+          self._last_pull_ts = time.time()
+          self._pending_reboot = True
+          self._auto_reboot_armed = bool(self._config.get("auto_reboot_park", True))
+          self._park_since_mono = None
+          self._park_hold_s = 0.0
+        self._last_message = str(payload.get("message", "") or "")
+      else:
+        self._last_error = str(payload.get("error", "") or "")
+        self._last_output = str(payload.get("output", "") or "")
+    self._wake_event.set()
+
+  def get_payload(self) -> dict[str, Any]:
+    with self._lock:
+      return {
+        "config": dict(self._config),
+        "status": {
+          "online": self._online,
+          "busy": self._busy,
+          "boot_commit": self._boot_commit,
+          "head_commit": self._head_commit,
+          "pending_reboot": self._pending_reboot,
+          "auto_reboot_armed": self._auto_reboot_armed,
+          "reboot_requested": self._reboot_requested,
+          "park_hold_s": round(self._park_hold_s, 1),
+          "park_hold_target_s": self.park_hold_target_s,
+          "behind": self._behind,
+          "commits": list(self._commits),
+          "last_check_ts": round(self._last_check_ts, 1) if self._last_check_ts > 0 else 0,
+          "last_pull_ts": round(self._last_pull_ts, 1) if self._last_pull_ts > 0 else 0,
+          "last_message": self._last_message,
+          "last_error": self._last_error,
+          "last_output": self._last_output,
+        },
+      }
+
+  def _is_online(self) -> bool:
+    if self._check_online_fn is not None:
+      return bool(self._check_online_fn())
+    return _check_internet_online(self._remote_host, self._remote_port, timeout=3.0)
+
+  def run_auto_check_and_pull(self) -> dict[str, Any]:
+    """Run one background check + auto-pull cycle if action_lock is free."""
+    if not self.action_lock.acquire(blocking=False):
+      return {"skipped": True, "reason": "busy"}
+    with self._lock:
+      self._busy = True
+    try:
+      st_chk, p_chk = self._git_check_fn(self.repo_path)
+      self.record_manual_check(p_chk)
+      if st_chk == 200 and p_chk.get("ok") and int(p_chk.get("behind", 0) or 0) > 0:
+        st_pull, p_pull = self._git_pull_fn(self.repo_path)
+        self.record_manual_pull(p_pull)
+        if st_pull == 200 and p_pull.get("ok") and p_pull.get("updated"):
+          cloudlog.warning(
+            f"git_auto_updater: auto-pulled {p_pull.get('before', '')} -> {p_pull.get('after', '')} "
+            f"(auto_reboot_park={self._config.get('auto_reboot_park', True)})"
+          )
+        return p_pull
+      return p_chk
+    except Exception as exc:
+      with self._lock:
+        self._last_error = str(exc)
+      return {"ok": False, "error": str(exc)}
+    finally:
+      with self._lock:
+        self._busy = False
+      self.action_lock.release()
+
+  def evaluate_park_reboot(self, now_mono: float | None = None) -> bool:
+    """Trigger DoReboot strictly when pending_reboot + armed + vehicle stably parked in P gear."""
+    now = time.monotonic() if now_mono is None else float(now_mono)
+    with self._lock:
+      if (not self._pending_reboot) or (not self._auto_reboot_armed) or (not self._config.get("auto_reboot_park", True)):
+        self._park_since_mono = None
+        self._park_hold_s = 0.0
+        return False
+      if self._reboot_requested or self._busy:
+        return False
+
+    veh = self.summary_collector.get_live_vehicle_state() if self.summary_collector is not None else {}
+    fresh = bool(veh.get("updated_mono", 0.0) > 0.0 and (now - float(veh.get("updated_mono", 0.0))) <= 3.5)
+    safe_park = (
+      bool(veh.get("onroad", False))
+      and bool(veh.get("car_alive", False))
+      and fresh
+      and str(veh.get("gear", "")) == "P"
+      and float(veh.get("v_ego", 99.0)) < 0.2
+      and not bool(veh.get("engaged", True))
+    )
+
+    with self._lock:
+      if not safe_park:
+        self._park_since_mono = None
+        self._park_hold_s = 0.0
+        return False
+      if self._park_since_mono is None:
+        self._park_since_mono = now
+        self._park_hold_s = 0.0
+        return False
+      self._park_hold_s = max(0.0, now - self._park_since_mono)
+      if self._park_hold_s < self.park_hold_target_s:
+        return False
+
+    if not self.action_lock.acquire(blocking=False):
+      return False
+    try:
+      with self._lock:
+        if (not self._pending_reboot) or (not self._auto_reboot_armed) or self._reboot_requested:
+          return False
+      try:
+        if self.summary_collector is not None:
+          self.summary_collector.save_current_snapshot()
+      except Exception:
+        pass
+      with self.write_lock:
+        self.params.put_bool("DoReboot", True, block=True)
+      with self._lock:
+        self._reboot_requested = True
+        self._last_message = "기어 P단 정차 확인 → 업데이트 적용을 위해 자동 재부팅을 시작합니다."
+      cloudlog.warning("git_auto_updater: P-gear safe auto-reboot triggered")
+      return True
+    finally:
+      self.action_lock.release()
+
+  def _run_loop(self) -> None:
+    boot_mono = time.monotonic()
+    last_net_probe = -100.0
+    last_auto_check = -10000.0
+    first_check_done = False
+
+    while not self._stop_event.is_set():
+      try:
+        now = time.monotonic()
+        cfg = self.get_config()
+
+        if cfg.get("auto_pull", True):
+          with self._lock:
+            force_now = self._force_check
+            self._force_check = False
+            was_online = self._online
+
+          probe_interval = 30.0 if was_online else 15.0
+          if force_now or (now - last_net_probe) >= probe_interval:
+            online_now = self._is_online()
+            last_net_probe = now
+            with self._lock:
+              self._prev_online = self._online
+              self._online = online_now
+            became_online = online_now and (not was_online)
+          else:
+            online_now = was_online
+            became_online = False
+
+          interval = float(cfg.get("check_interval_s", 120))
+          boot_ready = first_check_done or ((now - boot_mono) >= 10.0)
+          due_periodic = online_now and boot_ready and ((now - last_auto_check) >= interval)
+          if online_now and (force_now or became_online or due_periodic):
+            res = self.run_auto_check_and_pull()
+            if not res.get("skipped"):
+              last_auto_check = time.monotonic()
+              first_check_done = True
+
+        self.evaluate_park_reboot(time.monotonic())
+      except Exception:
+        cloudlog.exception("git_auto_updater loop error")
+
+      self._wake_event.wait(1.0)
+      self._wake_event.clear()
+
+
 def _build_state_payload(server: "NTuneWebServer") -> dict[str, Any]:
   ip = get_local_ip()
   port = server.bind_port
   selected_car = _read_selected_car(server.params)
+  veh = server.summary_collector.get_live_vehicle_state()
   return {
     "device": {
       "ip": ip,
@@ -702,9 +1111,14 @@ def _build_state_payload(server: "NTuneWebServer") -> dict[str, Any]:
       "onroad": _is_onroad(server.params),
       "selected_car": selected_car,
       "car_is_ev4": "EV4" in selected_car.upper(),
+      "gear": str(veh.get("gear", "") or ""),
+      "v_kph": round(float(veh.get("v_ego", 0.0)) * 3.6, 1),
+      "engaged": bool(veh.get("engaged", False)),
+      "car_alive": bool(veh.get("car_alive", False)),
     },
     "system": {
       "git": _get_git_info(server.repo_path),
+      "git_updater": server.git_updater.get_payload(),
       "calibration": _get_calibration_info(server.params),
       "storage": _get_storage_info(),
     },
@@ -1051,11 +1465,24 @@ async function deleteReport(name){
 function renderHeader(){
   const d = state.device;
   const g = (state.system && state.system.git) || {};
+  const gu = (state.system && state.system.git_updater && state.system.git_updater.status) || {};
   const sp = document.getElementById("status-pill");
-  sp.textContent = d.onroad ? "주행 중 (Onroad)" : "오프로드 (Offroad)";
+  const gearSuffix = (d.onroad && d.gear && d.gear !== "-") ? (" · " + d.gear + "단") : "";
+  sp.textContent = (d.onroad ? "주행 중 (Onroad)" : "오프로드 (Offroad)") + gearSuffix;
   sp.className = "pill " + (d.onroad ? "onroad" : "offroad");
   document.getElementById("car-pill").textContent = "차량: " + (d.selected_car || "자동 인식");
-  document.getElementById("git-pill").textContent = "Git: " + (g.branch || "-") + (g.commit ? " (" + g.commit + ")" : "");
+  const gp = document.getElementById("git-pill");
+  if(gu.pending_reboot){
+    gp.textContent = "Git: " + (gu.boot_commit || "-") + " → " + (gu.head_commit || g.commit || "-") + " (재부팅 대기)";
+    gp.style.background = "var(--warn-soft)";
+    gp.style.borderColor = "var(--warn-border)";
+    gp.style.color = "#92400e";
+  }else{
+    gp.textContent = "Git: " + (g.branch || "-") + (g.commit ? " (" + g.commit + ")" : "");
+    gp.style.background = "";
+    gp.style.borderColor = "";
+    gp.style.color = "";
+  }
   document.getElementById("url-text").textContent = d.url || window.location.origin;
 }
 
@@ -1072,11 +1499,23 @@ function renderTabs(){
         clearInterval(timers._hudAuto);
         timers._hudAuto = null;
       }
+      if(activeTab !== "device" && timers._devAuto){
+        clearInterval(timers._devAuto);
+        timers._devAuto = null;
+      }
       renderTabs();
       if(t.id === "report"){
         loadReports();
       }else if(t.id === "hud"){
         loadHud();
+      }else if(t.id === "device"){
+        loadState(false);
+        if(!timers._devAuto){
+          timers._devAuto = setInterval(() => {
+            if(activeTab !== "device"){ clearInterval(timers._devAuto); timers._devAuto = null; return; }
+            if(!gitBusy) loadState(false);
+          }, 5000);
+        }
       }else{
         renderBody();
       }
@@ -1418,14 +1857,49 @@ async function runAction(action, confirmMsg){
   }
 }
 
+async function saveGitUpdater(updates, toastMsg){
+  try{
+    const r = await api("/api/git_updater", updates);
+    if(state && state.system && r.git_updater){
+      state.system.git_updater = r.git_updater;
+    }
+    renderHeader();
+    renderBody();
+    if(toastMsg) showToast(toastMsg, "ok");
+  }catch(e){
+    showToast("자동 업데이트 설정 실패: " + e.message, "err");
+  }
+}
+
+function confirmRebootAction(){
+  const d = (state && state.device) || {};
+  const drivingWarn = d.onroad && (d.gear !== "P" || Number(d.v_kph || 0) >= 1.0 || d.engaged);
+  const msg = drivingWarn
+    ? "⚠️ 현재 주행 중(기어 " + (d.gear || "주행") + ", " + (d.v_kph || 0) + " km/h)입니다!\n지금 재부팅하면 오픈파일럿 제어가 즉시 해제됩니다.\n정말 지금 콤마4를 재부팅할까요?"
+    : "지금 콤마4를 재부팅할까요?";
+  return runAction("reboot", msg);
+}
+
 function renderDeviceTab(root){
-  const onroad = state.device.onroad;
+  const d = state.device || {};
+  const onroad = Boolean(d.onroad);
   const sys = state.system || {};
   const g = sys.git || {};
+  const guWrap = sys.git_updater || {};
+  const guCfg = guWrap.config || {auto_pull: true, auto_reboot_park: true, check_interval_s: 120};
+  const guSt = guWrap.status || {};
   const cal = sys.calibration || {};
   const st = sys.storage || {};
   const grid = document.createElement("div");
   grid.className = "grid";
+
+  const curBusy = gitBusy || Boolean(guSt.busy);
+  const behindCnt = Math.max(Number(gitBehind || 0), Number(guSt.behind || 0));
+  const gearLabel = !onroad ? "오프로드 (시동 OFF)"
+    : (d.gear === "P" ? (Number(d.v_kph || 0) < 1.0 ? "기어 P (정차)" : "기어 P (" + d.v_kph + " km/h)")
+    : ("기어 " + (d.gear || "-") + " · " + (d.v_kph || 0) + " km/h" + (d.engaged ? " · 제어중" : "")));
+  const netLabel = guSt.online ? "인터넷 온라인" : "오프라인 / 확인 대기";
+  const lastChkTxt = guSt.last_check_ts ? new Date(guSt.last_check_ts * 1000).toLocaleTimeString() : "-";
 
   const infoCard = document.createElement("div");
   infoCard.className = "card span-2";
@@ -1434,18 +1908,18 @@ function renderDeviceTab(root){
     <div class="stat-grid">
       <div class="stat-box">
         <div class="stat-k">현재 코드 버전 (Git)</div>
-        <div class="stat-v">${g.branch || "-"} · ${g.commit || "-"}</div>
-        <div class="stat-sub">${g.date || ""} ${g.subject || ""}</div>
+        <div class="stat-v">${escHtml(g.branch || "-")} · ${escHtml(g.commit || "-")}</div>
+        <div class="stat-sub">${escHtml((g.date || "") + " " + (g.subject || ""))}</div>
       </div>
       <div class="stat-box">
-        <div class="stat-k">캘리브레이션 상태</div>
-        <div class="stat-v">${cal.calibrated ? "보정 완료" : "미보정 / 진행중"}</div>
-        <div class="stat-sub">${cal.summary || "-"}</div>
+        <div class="stat-k">네트워크 · 차량 기어</div>
+        <div class="stat-v">${escHtml(netLabel)} · ${escHtml(gearLabel)}</div>
+        <div class="stat-sub">최근 자동확인: ${escHtml(lastChkTxt)}${guSt.boot_commit && guSt.pending_reboot ? " · 실행중 " + escHtml(guSt.boot_commit) : ""}</div>
       </div>
       <div class="stat-box">
-        <div class="stat-k">내부 저장소 (/data)</div>
-        <div class="stat-v">여유 ${st.free_gb || 0} GB / ${st.total_gb || 0} GB</div>
-        <div class="stat-sub">남은 공간 ${st.free_pct || 0}%</div>
+        <div class="stat-k">내부 저장소 (/data) · 보정</div>
+        <div class="stat-v">여유 ${st.free_gb || 0} GB (${st.free_pct || 0}%)</div>
+        <div class="stat-sub">${escHtml(cal.summary || (cal.calibrated ? "보정 완료" : "미보정 / 진행중"))}</div>
       </div>
     </div>`;
   grid.appendChild(infoCard);
@@ -1453,40 +1927,93 @@ function renderDeviceTab(root){
   if(onroad){
     const b = document.createElement("div");
     b.className = "banner warn span-2";
-    b.textContent = "현재 주행 중(Onroad)이므로 Git 업데이트, 캘리브레이션 리셋, 재부팅/전원 종료가 잠겨 있습니다. 시동을 끈 뒤 이용해 주세요.";
+    b.textContent = "주행 중(Onroad)에도 Git 확인 · Git Pull · 선택 재부팅을 직접 실행할 수 있습니다. (자동 재부팅은 기어 P단 5초 정차 시에만 작동 · 캘리브레이션 리셋/전원 끄기는 오프로드 전용)";
     grid.appendChild(b);
   }
 
   const gitCard = document.createElement("div");
   gitCard.className = "card span-2";
+  let pendingBannerHtml = "";
+  if(guSt.pending_reboot){
+    const remain = Math.max(0, Math.ceil(Number(guSt.park_hold_target_s || 5) - Number(guSt.park_hold_s || 0)));
+    const pMsg = guSt.reboot_requested
+      ? "재부팅이 요청되었습니다. 잠시 후 콤마4가 재시작됩니다."
+      : (guSt.auto_reboot_armed
+        ? (Number(guSt.park_hold_s || 0) > 0
+          ? ("기어 P단 정차 감지 — 자동 재부팅까지 약 " + remain + "초 남음")
+          : "새 코드가 반영되었습니다 (" + (guSt.boot_commit || "-") + " → " + (guSt.head_commit || g.commit || "-") + "). 기어 P단 5초 정차 시 자동 재부팅되며, 원할 때 직접 재부팅하거나 보류할 수 있습니다.")
+        : ("새 코드가 반영되었습니다 (" + (guSt.boot_commit || "-") + " → " + (guSt.head_commit || g.commit || "-") + "). 자동 재부팅 보류 상태 — 원할 때 아래 [재부팅으로 적용]을 눌러주세요."));
+    pendingBannerHtml = `<div class="banner warn" style="margin-top:10px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+      <span>${escHtml(pMsg)}</span>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn ok" id="btn-pending-reboot" ${curBusy ? "disabled" : ""}>지금 재부팅</button>
+        <button class="btn" id="btn-pending-arm">${guSt.auto_reboot_armed ? "자동 재부팅 보류" : "P단 자동 재부팅 켜기"}</button>
+      </div>
+    </div>`;
+  }
+  const mergedLog = gitLog || guSt.last_output || guSt.last_error || guSt.last_message || "";
   gitCard.innerHTML = `
     <div class="card-head">
-      <div><div class="card-title">소프트웨어 업데이트 (Git Pull)</div><div class="card-desc">현재 브랜치(<b>${g.branch || "-"}</b>)에서 최신 커밋을 확인하고 반영합니다. (${gitBehind > 0 ? "업데이트 " + gitBehind + "건 대기 중" : "대기 상태 확인"})</div></div>
+      <div>
+        <div class="card-title">소프트웨어 업데이트 (자동 · 수동 Git Pull)</div>
+        <div class="card-desc">브랜치 <b>${escHtml(g.branch || "-")}</b> · ${behindCnt > 0 ? "업데이트 " + behindCnt + "건 대기 중" : (guSt.pending_reboot ? "업데이트 반영 완료 (재부팅 대기)" : "최신 상태")}</div>
+      </div>
     </div>
+    <div style="display:flex;flex-direction:column;gap:12px;margin-top:12px;padding:12px;border-radius:12px;background:var(--surface2);border:1px solid var(--border)">
+      <div class="switch-row">
+        <div>
+          <div class="card-title" style="font-size:14px">인터넷 연결 시 자동 Git Pull</div>
+          <div class="card-desc">Wi-Fi/핫스팟 인터넷이 연결되면 자동으로 최신 커밋을 확인해 내려받습니다 (주기 ${guCfg.check_interval_s || 120}초)</div>
+        </div>
+        <button class="toggle ${guCfg.auto_pull ? "on" : ""}" id="git-auto-pull-btn" aria-label="자동 Git Pull"></button>
+      </div>
+      <div class="switch-row">
+        <div>
+          <div class="card-title" style="font-size:14px">기어 P단 정차 시 자동 재부팅</div>
+          <div class="card-desc">업데이트가 반영된 상태에서 기어 P단·정차·비활성 5초 유지 시에만 자동 재부팅 (주행 중 D/R/N단에서는 절대 자동 재부팅 안 함)</div>
+        </div>
+        <button class="toggle ${guCfg.auto_reboot_park ? "on" : ""}" id="git-auto-reb-btn" aria-label="P단 자동 재부팅"></button>
+      </div>
+    </div>
+    ${pendingBannerHtml}
     <div class="row-btns">
-      <button class="btn" id="btn-git-chk" ${(onroad || gitBusy) ? "disabled" : ""}>원격 업데이트 확인</button>
-      <button class="btn primary" id="btn-git-pull" ${(onroad || gitBusy) ? "disabled" : ""}>${gitBusy ? "실행 중..." : "Git Pull 실행"}</button>
-      <button class="btn ok" id="btn-git-reboot" ${(onroad || gitBusy) ? "disabled" : ""}>재부팅으로 적용</button>
+      <button class="btn" id="btn-git-chk" ${curBusy ? "disabled" : ""}>원격 업데이트 확인</button>
+      <button class="btn primary" id="btn-git-pull" ${curBusy ? "disabled" : ""}>${curBusy ? "실행 중..." : "Git Pull 실행"}</button>
+      <button class="btn ok" id="btn-git-reboot" ${curBusy ? "disabled" : ""}>재부팅으로 적용</button>
     </div>
-    ${gitLog ? '<pre class="log-box" id="git-log"></pre>' : ""}`;
+    ${mergedLog ? '<pre class="log-box" id="git-log"></pre>' : ""}`;
+  gitCard.querySelector("#git-auto-pull-btn").onclick = () => saveGitUpdater({auto_pull: !guCfg.auto_pull}, !guCfg.auto_pull ? "인터넷 자동 Git Pull 켜짐" : "자동 Git Pull 꺼짐");
+  gitCard.querySelector("#git-auto-reb-btn").onclick = () => saveGitUpdater({auto_reboot_park: !guCfg.auto_reboot_park}, !guCfg.auto_reboot_park ? "기어 P단 자동 재부팅 켜짐" : "자동 재부팅 꺼짐 (수동 선택)");
+  if(guSt.pending_reboot){
+    gitCard.querySelector("#btn-pending-reboot").onclick = () => confirmRebootAction();
+    gitCard.querySelector("#btn-pending-arm").onclick = () => saveGitUpdater(
+      {auto_reboot_armed: !guSt.auto_reboot_armed},
+      guSt.auto_reboot_armed ? "자동 재부팅을 보류했습니다 (원할 때 직접 재부팅)" : "P단 정차 시 자동 재부팅이 다시 예약되었습니다"
+    );
+  }
   gitCard.querySelector("#btn-git-chk").onclick = () => runAction("git_check");
-  gitCard.querySelector("#btn-git-pull").onclick = () => runAction("git_pull", "원격 저장소에서 최신 코드를 받아올까요? (git pull --ff-only)");
-  gitCard.querySelector("#btn-git-reboot").onclick = () => runAction("reboot", "지금 콤마4를 재부팅할까요?");
-  if(gitLog) gitCard.querySelector("#git-log").textContent = gitLog;
+  gitCard.querySelector("#btn-git-pull").onclick = () => runAction(
+    "git_pull",
+    onroad
+      ? "주행 중에도 디스크에 최신 코드를 미리 받아옵니다(현재 주행 제어는 유지). Git Pull을 실행할까요?"
+      : "원격 저장소에서 최신 코드를 받아올까요? (git pull --ff-only)"
+  );
+  gitCard.querySelector("#btn-git-reboot").onclick = () => confirmRebootAction();
+  if(mergedLog) gitCard.querySelector("#git-log").textContent = mergedLog;
   grid.appendChild(gitCard);
 
   const maintCard = document.createElement("div");
   maintCard.className = "card span-2";
   maintCard.innerHTML = `
     <div class="card-title">장치 유지보수 및 전원 제어</div>
-    <div class="card-desc">캘리브레이션 재학습 초기화 및 콤마4 재부팅/전원 종료를 실행합니다.</div>
+    <div class="card-desc">재부팅은 원할 때 직접 실행할 수 있으며, 캘리브레이션 리셋과 전원 종료는 안전을 위해 시동 OFF(오프로드)에서만 실행됩니다.</div>
     <div class="row-btns">
-      <button class="btn warn" id="btn-cal-reset" ${(onroad || gitBusy) ? "disabled" : ""}>캘리브레이션 리셋</button>
-      <button class="btn" id="btn-reboot" ${(onroad || gitBusy) ? "disabled" : ""}>콤마4 재부팅</button>
-      <button class="btn danger" id="btn-poweroff" ${(onroad || gitBusy) ? "disabled" : ""}>콤마4 전원 끄기</button>
+      <button class="btn warn" id="btn-cal-reset" ${(onroad || curBusy) ? "disabled" : ""}>캘리브레이션 리셋</button>
+      <button class="btn" id="btn-reboot" ${curBusy ? "disabled" : ""}>콤마4 재부팅</button>
+      <button class="btn danger" id="btn-poweroff" ${(onroad || curBusy) ? "disabled" : ""}>콤마4 전원 끄기</button>
     </div>`;
   maintCard.querySelector("#btn-cal-reset").onclick = () => runAction("reset_calibration", "학습된 캘리브레이션(카메라 각도, 조향지연, 토크학습)을 모두 초기화할까요?");
-  maintCard.querySelector("#btn-reboot").onclick = () => runAction("reboot", "콤마4를 재부팅할까요?");
+  maintCard.querySelector("#btn-reboot").onclick = () => confirmRebootAction();
   maintCard.querySelector("#btn-poweroff").onclick = () => runAction("poweroff", "콤마4 전원을 끌까요? 다시 켜려면 전원을 재인가해야 합니다.");
   grid.appendChild(maintCard);
 
@@ -1970,8 +2497,9 @@ function renderHudTab(root){
 
   const cfg = hudData.config;
   const st = hudData.status || {};
+  const fwTag = st.firmware ? (" (" + escHtml(st.firmware) + ")") : "";
   const connText = st.connected
-    ? (escHtml(st.product || "TURZX 9.2") + " 연결됨 · 렌더 " + (st.render_ms || 0) + "ms · USB " + (st.usb_ms || 0) + "ms · " + (st.frames_sent || 0) + " 프레임")
+    ? (escHtml(st.product || "TURZX 9.2") + fwTag + " 연결됨 · 렌더 " + (st.render_ms || 0) + "ms · USB " + (st.usb_ms || 0) + "ms · " + (st.frames_sent || 0) + " 프레임")
     : "TURZX USB 미연결 (연결 전에도 아래 실시간 미리보기로 1~6페이지 확인 가능)";
   const eb = st.ev4_batt || {};
   const battLine = (eb.soc_pct != null)
@@ -2118,9 +2646,14 @@ function renderHudTab(root){
         <div><div class="card-title" style="font-size:14px">기어 P 주차 시 주행 요약 자동 표시</div><div class="card-desc">P단 전환 또는 시동 OFF 직후 30초간 이번 주행 요약을 표시</div></div>
         <button class="toggle ${cfg.auto_park_summary ? "on" : ""}" id="hud-park-btn"></button>
       </div>
+      <div class="switch-row">
+        <div><div class="card-title" style="font-size:14px">오프로드(실내) 테스트 출력</div><div class="card-desc">시동 OFF·실내 전원 상태에서도 USB HUD 화면을 켜서 바로 테스트합니다</div></div>
+        <button class="toggle ${cfg.offroad_output ? "on" : ""}" id="hud-offroad-btn"></button>
+      </div>
     </div>`;
   optCard.querySelector("#hud-rot-btn").onclick = () => saveHud({rotate_180: !cfg.rotate_180}, "화면 회전 설정 변경됨");
   optCard.querySelector("#hud-park-btn").onclick = () => saveHud({auto_park_summary: !cfg.auto_park_summary}, "P단 주행요약 설정 변경됨");
+  optCard.querySelector("#hud-offroad-btn").onclick = () => saveHud({offroad_output: !cfg.offroad_output}, !cfg.offroad_output ? "오프로드 테스트 출력 켜짐" : "오프로드 테스트 출력 꺼짐");
   grid.appendChild(optCard);
 
   root.appendChild(grid);
@@ -2199,11 +2732,20 @@ class NTuneWebServer(ThreadingHTTPServer):
       params=self.params,
       summary_collector=self.summary_collector,
     )
+    self.git_updater = GitAutoUpdater(
+      conf_path=self.conf_path,
+      params=self.params,
+      repo_path=self.repo_path,
+      action_lock=self.action_lock,
+      write_lock=self.write_lock,
+      summary_collector=self.summary_collector,
+    )
     super().__init__(server_address, RequestHandlerClass)
     self.bind_port = int(self.server_address[1])
     if start_collector:
       self.summary_collector.start()
       self.hud_controller.start()
+      self.git_updater.start()
 
 
 class _RequestTooLargeError(ValueError):
@@ -2360,6 +2902,9 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
     if path == "/api/hud":
       self._handle_hud_update(body)
       return
+    if path == "/api/git_updater":
+      self._handle_git_updater_update(body)
+      return
     self._send_json(404, {"ok": False, "error": "Not found"})
 
   def _handle_ntune_update(self, body: dict[str, Any]) -> None:
@@ -2480,14 +3025,24 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       {"ok": True, "key": key, "value": written, "requires_reboot": bool(spec["requires_reboot"])},
     )
 
+  def _handle_git_updater_update(self, body: dict[str, Any]) -> None:
+    try:
+      res = self.server.git_updater.update_config(body)
+    except ValueError as exc:
+      self._send_json(400, {"ok": False, "error": str(exc)})
+      return
+    self._send_json(200, {"ok": True, "git_updater": res})
+
   def _handle_device_action(self, body: dict[str, Any]) -> None:
     action = body.get("action")
     if action not in ("git_check", "git_pull", "reset_calibration", "reboot", "poweroff"):
       self._send_json(400, {"ok": False, "error": f"Unsupported action: {action!r}"})
       return
 
-    if _is_onroad(self.server.params):
-      self._send_json(409, {"ok": False, "error": "주행 중(Onroad)에는 장치 제어 및 업데이트를 실행할 수 없습니다."})
+    # Allow manual git_check, git_pull, and user-chosen reboot even while onroad;
+    # keep reset_calibration and poweroff strictly offroad-only for safety.
+    if action in ("reset_calibration", "poweroff") and _is_onroad(self.server.params):
+      self._send_json(409, {"ok": False, "error": "주행 중(Onroad)에는 캘리브레이션 리셋 및 전원 종료를 실행할 수 없습니다."})
       return
 
     if not self.server.action_lock.acquire(blocking=False):
@@ -2499,8 +3054,18 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
     try:
       if action == "git_check":
         status, payload = _run_git_check(self.server.repo_path)
+        self.server.git_updater.record_manual_check(payload)
       elif action == "git_pull":
         status, payload = _run_git_pull(self.server.repo_path)
+        self.server.git_updater.record_manual_pull(payload)
+        if status == 200 and payload.get("ok") and payload.get("updated"):
+          gu_cfg = self.server.git_updater.get_config()
+          before = payload.get("before", "")
+          after = payload.get("after", "")
+          if gu_cfg.get("auto_reboot_park", True):
+            payload["message"] = f"업데이트 완료 ({before} → {after}). P단 정차 시 자동 재부팅되며, 원할 때 직접 재부팅하거나 보류할 수 있습니다."
+          else:
+            payload["message"] = f"업데이트 완료 ({before} → {after}). 원할 때 [재부팅으로 적용]을 눌러주세요."
       elif action == "reset_calibration":
         with self.server.write_lock:
           for k in ("CalibrationParams", "LiveTorqueParameters", "LiveParametersV2", "LiveDelay"):
@@ -2508,6 +3073,10 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
           self.server.params.put_bool("OnroadCycleRequested", True, block=True)
         status, payload = 200, {"ok": True, "action": "reset_calibration", "message": "캘리브레이션 및 학습값이 초기화되었습니다."}
       elif action == "reboot":
+        try:
+          self.server.summary_collector.save_current_snapshot()
+        except Exception:
+          pass
         with self.server.write_lock:
           self.server.params.put_bool("DoReboot", True, block=True)
         status, payload = 200, {"ok": True, "action": "reboot", "message": "콤마4 재부팅을 요청했습니다. 잠시 후 다시 접속해 주세요."}
@@ -2636,6 +3205,7 @@ def main() -> None:
   try:
     server.serve_forever(poll_interval=0.5)
   finally:
+    server.git_updater.stop()
     server.hud_controller.stop()
     server.summary_collector.stop()
     server.server_close()

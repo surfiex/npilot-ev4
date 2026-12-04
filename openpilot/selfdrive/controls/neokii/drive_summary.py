@@ -1057,6 +1057,36 @@ class DriveSessionAccumulator:
     }
 
 
+_GEAR_MAP = {
+  "unknown": "-",
+  "park": "P",
+  "drive": "D",
+  "neutral": "N",
+  "reverse": "R",
+  "sport": "S",
+  "low": "L",
+  "brake": "B",
+  "eco": "E",
+  "manumatic": "M",
+  "0": "-",
+  "1": "P",
+  "2": "D",
+  "3": "N",
+  "4": "R",
+  "5": "S",
+  "6": "L",
+}
+
+
+def _map_gear(gear_val: Any) -> str:
+  if gear_val is None:
+    return "-"
+  key = str(gear_val).strip().lower()
+  if "." in key:
+    key = key.rsplit(".", 1)[-1]
+  return _GEAR_MAP.get(key, "-")
+
+
 class DriveSummaryCollector:
   """Background collector thread hosted inside ntune_web with zero CPU overhead offroad."""
 
@@ -1079,6 +1109,15 @@ class DriveSummaryCollector:
     self._thread: threading.Thread | None = None
     self._session: DriveSessionAccumulator | None = None
     self._last_checkpoint_mono = 0.0
+    self._live_vehicle: dict[str, Any] = {
+      "onroad": False,
+      "car_alive": False,
+      "gear": "",
+      "v_ego": 0.0,
+      "standstill": True,
+      "engaged": False,
+      "updated_mono": 0.0,
+    }
 
   def start(self) -> None:
     with self._lock:
@@ -1208,6 +1247,32 @@ class DriveSummaryCollector:
     with self._lock:
       self._session = session
 
+  def get_live_vehicle_state(self) -> dict[str, Any]:
+    with self._lock:
+      return dict(self._live_vehicle)
+
+  def set_live_vehicle_state_for_test(
+    self,
+    *,
+    onroad: bool = True,
+    car_alive: bool = True,
+    gear: str = "P",
+    v_ego: float = 0.0,
+    standstill: bool = True,
+    engaged: bool = False,
+    updated_mono: float | None = None,
+  ) -> None:
+    with self._lock:
+      self._live_vehicle = {
+        "onroad": bool(onroad),
+        "car_alive": bool(car_alive),
+        "gear": str(gear),
+        "v_ego": float(v_ego),
+        "standstill": bool(standstill),
+        "engaged": bool(engaged),
+        "updated_mono": time.monotonic() if updated_mono is None else float(updated_mono),
+      }
+
   def _is_offroad(self) -> bool:
     try:
       return bool(self.params.get_bool("IsOffroad"))
@@ -1224,6 +1289,16 @@ class DriveSummaryCollector:
         if self._is_offroad():
           if self._session is not None:
             self._flush_session(clear=True, min_duration_s=MIN_SAVE_DURATION_S)
+          with self._lock:
+            self._live_vehicle = {
+              "onroad": False,
+              "car_alive": False,
+              "gear": "",
+              "v_ego": 0.0,
+              "standstill": True,
+              "engaged": False,
+              "updated_mono": time.monotonic(),
+            }
           sm = None
           self._stop_event.wait(1.0)
           continue
@@ -1247,21 +1322,42 @@ class DriveSummaryCollector:
         last_mono = now
 
         if sm.updated["carState"] or sm.alive["carState"]:
+          cs = sm["carState"] if sm.alive["carState"] else None
+          sd = sm["selfdriveState"] if sm.alive["selfdriveState"] else None
+          cc = sm["carControl"] if sm.alive["carControl"] else None
+          v_ego_live = max(0.0, _finite(getattr(cs, "vEgo", 0.0), 0.0)) if cs is not None else 0.0
+          gear_live = _map_gear(getattr(cs, "gearShifter", None)) if cs is not None else "-"
+          standstill_live = bool(getattr(cs, "standstill", v_ego_live < 0.1)) if cs is not None else True
+          cruise_en = bool(getattr(getattr(cs, "cruiseState", None), "enabled", False)) if cs is not None else False
+          ctrl_en = bool(getattr(cc, "enabled", False)) if cc is not None else bool(getattr(sd, "enabled", False))
           with self._lock:
+            self._live_vehicle = {
+              "onroad": True,
+              "car_alive": cs is not None,
+              "gear": gear_live,
+              "v_ego": v_ego_live,
+              "standstill": standstill_live,
+              "engaged": bool(ctrl_en or cruise_en),
+              "updated_mono": now,
+            }
             if self._session is not None:
               self._session.feed(
                 dt,
-                car_state=sm["carState"] if sm.alive["carState"] else None,
+                car_state=cs,
                 controls_state=sm["controlsState"] if sm.alive["controlsState"] else None,
-                selfdrive_state=sm["selfdriveState"] if sm.alive["selfdriveState"] else None,
+                selfdrive_state=sd,
                 long_plan=sm["longitudinalPlan"] if sm.alive["longitudinalPlan"] else None,
                 radar_state=sm["radarState"] if sm.alive["radarState"] else None,
-                car_control=sm["carControl"] if sm.alive["carControl"] else None,
+                car_control=cc,
                 car_output=sm["carOutput"] if sm.alive["carOutput"] else None,
                 onroad_events=sm["onroadEvents"] if sm.updated["onroadEvents"] else None,
                 vehicle_params=sm["vehicleParameters"] if sm.alive["vehicleParameters"] else None,
                 device_state=sm["deviceState"] if sm.alive["deviceState"] else None,
               )
+        else:
+          with self._lock:
+            self._live_vehicle["onroad"] = True
+            self._live_vehicle["car_alive"] = False
 
         if now - self._last_checkpoint_mono >= CHECKPOINT_INTERVAL_S:
           self._flush_session(clear=False, min_duration_s=MIN_SAVE_DURATION_S)
