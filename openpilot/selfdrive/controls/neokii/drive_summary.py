@@ -15,6 +15,12 @@ from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.controls.ntune import CONF_PATH, NTUNE_GROUPS, ntune_read_group
 
+try:
+  from openpilot.selfdrive.controls.neokii.ev4_battery import read_ev4_battery_shm
+except Exception:
+  def read_ev4_battery_shm(*_args: Any, **_kwargs: Any) -> dict[str, Any] | None:  # type: ignore[misc]
+    return None
+
 SCHEMA_VERSION = 1
 MAX_SAVED_SUMMARIES = 20
 MIN_SAVE_DURATION_S = 15.0
@@ -459,6 +465,21 @@ class DriveSessionAccumulator:
     self._cpu_sum = 0.0
     self.max_mem_pct = 0.0
 
+    # EV4 HV battery telemetry
+    self.batt_start_soc_pct: float | None = None
+    self.batt_end_soc_pct: float | None = None
+    self.batt_bms_soc_pct: float | None = None
+    self.batt_start_dte_km: int | None = None
+    self.batt_end_dte_km: int | None = None
+    self.batt_pack_v_last: float | None = None
+    self.batt_temp_min_c: float | None = None
+    self.batt_temp_max_c: float | None = None
+    self.batt_max_cell_diff_mv: int = 0
+    self.batt_peak_discharge_kw: float | None = None
+    self.batt_peak_regen_kw: float | None = None
+    self.batt_aux_12v_min: float | None = None
+    self._batt_poll_accum_s = 0.5
+
     # Rising-edge trackers
     self._prev_a_ego: float | None = None
     self._prev_steer_pressed = False
@@ -486,6 +507,8 @@ class DriveSessionAccumulator:
     onroad_events: Any = None,
     vehicle_params: Any = None,
     device_state: Any = None,
+    peripheral_state: Any = None,
+    batt_data: dict[str, Any] | None = None,
   ) -> None:
     if not math.isfinite(dt) or dt <= 0.0 or dt > 1.0:
       dt = 0.1
@@ -812,6 +835,66 @@ class DriveSessionAccumulator:
     self._prev_standstill = standstill
     self._prev_long_active = long_active
 
+    # --- EV4 Battery Stats ---
+    if peripheral_state is not None:
+      v12 = _finite(getattr(peripheral_state, "voltage", 0.0), 0.0) / 1000.0
+      if 5.0 <= v12 <= 18.0:
+        if self.batt_aux_12v_min is None or v12 < self.batt_aux_12v_min:
+          self.batt_aux_12v_min = v12
+
+    if batt_data is None:
+      self._batt_poll_accum_s += dt
+      if self._batt_poll_accum_s >= 0.5:
+        self._batt_poll_accum_s = 0.0
+        batt_data = read_ev4_battery_shm()
+
+    if isinstance(batt_data, dict) and batt_data.get("available"):
+      soc = _finite_or_none(batt_data.get("soc_pct"))
+      if soc is not None:
+        if self.batt_start_soc_pct is None:
+          self.batt_start_soc_pct = soc
+        self.batt_end_soc_pct = soc
+      bms_soc = _finite_or_none(batt_data.get("bms_soc_pct"))
+      if bms_soc is not None:
+        self.batt_bms_soc_pct = bms_soc
+      dte_raw = _finite_or_none(batt_data.get("dte_km"))
+      if dte_raw is not None:
+        dte_int = int(round(dte_raw))
+        if self.batt_start_dte_km is None and dte_int > 0:
+          self.batt_start_dte_km = dte_int
+        self.batt_end_dte_km = dte_int
+      pv = _finite_or_none(batt_data.get("pack_v"))
+      if pv is not None:
+        self.batt_pack_v_last = pv
+      tmin = _finite_or_none(batt_data.get("temp_min_c"))
+      if tmin is not None and (self.batt_temp_min_c is None or tmin < self.batt_temp_min_c):
+        self.batt_temp_min_c = tmin
+      tmax = _finite_or_none(batt_data.get("temp_max_c"))
+      if tmax is not None and (self.batt_temp_max_c is None or tmax > self.batt_temp_max_c):
+        self.batt_temp_max_c = tmax
+      cdiff = _finite_or_none(batt_data.get("cell_diff_mv"))
+      if cdiff is not None and int(round(cdiff)) > self.batt_max_cell_diff_mv:
+        self.batt_max_cell_diff_mv = int(round(cdiff))
+      pk_d = _finite_or_none(batt_data.get("peak_discharge_kw"))
+      if pk_d is not None and (self.batt_peak_discharge_kw is None or pk_d > self.batt_peak_discharge_kw):
+        self.batt_peak_discharge_kw = pk_d
+      pk_r = _finite_or_none(batt_data.get("peak_regen_kw"))
+      if pk_r is not None and (self.batt_peak_regen_kw is None or pk_r > self.batt_peak_regen_kw):
+        self.batt_peak_regen_kw = pk_r
+      kw_now = _finite_or_none(batt_data.get("power_kw"))
+      if kw_now is not None:
+        if kw_now >= 0.0:
+          if self.batt_peak_discharge_kw is None or kw_now > self.batt_peak_discharge_kw:
+            self.batt_peak_discharge_kw = kw_now
+        else:
+          r_mag = -kw_now
+          if self.batt_peak_regen_kw is None or r_mag > self.batt_peak_regen_kw:
+            self.batt_peak_regen_kw = r_mag
+      v12_shm = _finite_or_none(batt_data.get("aux_12v"))
+      if v12_shm is not None and 5.0 <= v12_shm <= 18.0:
+        if self.batt_aux_12v_min is None or v12_shm < self.batt_aux_12v_min:
+          self.batt_aux_12v_min = v12_shm
+
   def build_diagnostics(self) -> list[str]:
     hints: list[str] = []
     low = self.bands["low_0_30"]
@@ -866,6 +949,28 @@ class DriveSessionAccumulator:
     avg_stop_dist = (self.stop_dist_sum / self.lead_stop_count) if self.lead_stop_count > 0 else None
     avg_stop_jerk = (self.pre_stop_jerk_sum / self.stop_total_count) if self.stop_total_count > 0 else 0.0
     avg_cpu = (self._cpu_sum / self._cpu_samples) if self._cpu_samples > 0 else 0.0
+    batt_used_soc = (
+      _r(self.batt_start_soc_pct - self.batt_end_soc_pct, 1)
+      if (self.batt_start_soc_pct is not None and self.batt_end_soc_pct is not None)
+      else None
+    )
+    batt_obj: dict[str, Any] | None = None
+    if self.batt_end_soc_pct is not None or self.batt_pack_v_last is not None or self.batt_aux_12v_min is not None:
+      batt_obj = {
+        "start_soc_pct": _r(self.batt_start_soc_pct, 1) if self.batt_start_soc_pct is not None else None,
+        "end_soc_pct": _r(self.batt_end_soc_pct, 1) if self.batt_end_soc_pct is not None else None,
+        "used_soc_pct": batt_used_soc,
+        "bms_soc_pct": _r(self.batt_bms_soc_pct, 1) if self.batt_bms_soc_pct is not None else None,
+        "start_dte_km": self.batt_start_dte_km,
+        "end_dte_km": self.batt_end_dte_km,
+        "pack_v_last": _r(self.batt_pack_v_last, 1) if self.batt_pack_v_last is not None else None,
+        "temp_min_c": _r(self.batt_temp_min_c, 1) if self.batt_temp_min_c is not None else None,
+        "temp_max_c": _r(self.batt_temp_max_c, 1) if self.batt_temp_max_c is not None else None,
+        "max_cell_diff_mv": int(self.batt_max_cell_diff_mv),
+        "peak_discharge_kw": _r(self.batt_peak_discharge_kw, 2) if self.batt_peak_discharge_kw is not None else None,
+        "peak_regen_kw": _r(self.batt_peak_regen_kw, 2) if self.batt_peak_regen_kw is not None else None,
+        "aux_12v_min": _r(self.batt_aux_12v_min, 2) if self.batt_aux_12v_min is not None else None,
+      }
 
     return {
       "schema_version": SCHEMA_VERSION,
@@ -947,6 +1052,7 @@ class DriveSessionAccumulator:
         "avg_cpu_pct": _r(avg_cpu, 1),
         "max_mem_pct": _r(self.max_mem_pct, 1),
       },
+      "battery": batt_obj,
       "diagnostics": self.build_diagnostics(),
     }
 

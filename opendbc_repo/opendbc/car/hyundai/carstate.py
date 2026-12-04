@@ -3,12 +3,19 @@ import copy
 import math
 
 from opendbc.can import CANDefine, CANParser
+from opendbc.can.parser import MessageState
 from opendbc.car import Bus, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai.hyundaicanfd import CanBus, hkg_can_fd_checksum
 from opendbc.car.hyundai.values import HyundaiFlags, HyundaiExFlags, CAR, DBC, Buttons, CarControllerParams
 from opendbc.car.interfaces import CarStateBase
 from openpilot.selfdrive.controls.neokii.cruise_state_manager import CruiseStateManager
+
+try:
+  from openpilot.selfdrive.controls.neokii.ev4_battery import EV4_BATT_CAN_ADDRS, Ev4BatteryDecoder
+except Exception:
+  EV4_BATT_CAN_ADDRS = ()
+  Ev4BatteryDecoder = None
 
 ButtonType = structs.CarState.ButtonEvent.Type
 
@@ -118,6 +125,11 @@ class CarState(CarStateBase):
     self.paddle_hold_frames = 0
     self.left_lane_dashed = False
     self.right_lane_dashed = False
+    self._ev4_batt = Ev4BatteryDecoder() if (
+      Ev4BatteryDecoder is not None and (CP.flags & HyundaiFlags.EV) and (CP.flags & HyundaiFlags.CANFD)
+    ) else None
+    self._ev4_batt_registered = False
+    self._ev4_batt_ts: dict[int, int] = {}
 
     # CAN-FD Camera-SCC (SCC2) live RX templates
     self.mdps = None
@@ -585,7 +597,47 @@ class CarState(CarStateBase):
     elif not ret.cruiseState.enabled and self.lfa_enabled:
       ret.cruiseState.available = True
 
+    self._update_ev4_battery(cp)
     return ret
+
+  def _update_ev4_battery(self, cp: CANParser) -> None:
+    if self._ev4_batt is None or not EV4_BATT_CAN_ADDRS:
+      return
+    msg_states = getattr(cp, "message_states", None)
+    if not self._ev4_batt_registered and isinstance(msg_states, dict) and hasattr(cp, "vl") and hasattr(cp, "vl_all") and hasattr(cp, "ts_nanos"):
+      for addr in EV4_BATT_CAN_ADDRS:
+        if addr not in msg_states:
+          msg_states[addr] = MessageState(
+            address=addr,
+            name=f"EV4_BATT_{addr:03X}",
+            size=64,
+            signals=[],
+            ignore_alive=True,
+            ignore_checksum=True,
+            ignore_counter=True,
+            frequency=0.1,
+            timeout_threshold=1e12,
+          )
+          dict.__setitem__(cp.vl, addr, {})
+          cp.vl_all[addr] = {}
+          cp.ts_nanos[addr] = {}
+      self._ev4_batt_registered = True
+
+    dat_map = getattr(cp, "dat", None)
+    if not isinstance(dat_map, dict):
+      return
+    for addr in EV4_BATT_CAN_ADDRS:
+      raw = dat_map.get(addr)
+      if raw is None:
+        continue
+      st = msg_states.get(addr) if isinstance(msg_states, dict) else None
+      ts = st.timestamps[-1] if (st is not None and getattr(st, "timestamps", None)) else None
+      if ts is not None and ts == self._ev4_batt_ts.get(addr):
+        continue
+      if ts is not None:
+        self._ev4_batt_ts[addr] = ts
+      self._ev4_batt.feed_frame(0, addr, raw)
+    self._ev4_batt.maybe_write_shm(min_interval=0.5)
 
   def get_can_parsers_canfd(self, CP):
     msgs = []

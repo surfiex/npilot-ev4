@@ -825,7 +825,8 @@ input[type=range]{flex:1;height:44px;accent-color:var(--accent);cursor:pointer;}
 .hud-preview-box{margin-top:10px;background:#090c10;border-radius:12px;padding:8px;border:2px solid #334155;}
 .hud-preview-img{display:block;width:100%;aspect-ratio:1920/462;border-radius:8px;object-fit:contain;background:#0b101a;}
 .page-cards{display:grid;grid-template-columns:1fr;gap:8px;margin-top:10px;}
-@media (min-width:640px){.page-cards{grid-template-columns:repeat(3,minmax(0,1fr));}}
+@media (min-width:600px){.page-cards{grid-template-columns:repeat(2,minmax(0,1fr));}}
+@media (min-width:960px){.page-cards{grid-template-columns:repeat(5,minmax(0,1fr));}}
 .page-btn{padding:12px;border-radius:11px;border:1px solid var(--border-strong);background:var(--surface2);text-align:left;cursor:pointer;color:var(--text);}
 .page-btn.active{background:var(--accent);border-color:var(--accent);color:#fff;}
 .page-btn .pt{font-weight:800;font-size:14px;}
@@ -867,6 +868,7 @@ const TABS = [
   {id:"scc_v3", label:"종방향 (SCC)"},
   {id:"common", label:"공통·조향"},
   {id:"report", label:"주행 리포트"},
+  {id:"battery", label:"EV4 배터리"},
   {id:"hud", label:"외부 HUD"},
   {id:"settings", label:"주행·nPilot 설정"},
   {id:"device", label:"장치·업데이트"},
@@ -1738,6 +1740,190 @@ function renderReportTab(root){
   root.appendChild(grid);
 }
 
+let battData = null;
+let battInFlight = false;
+let battLastFetchMs = 0;
+let battTimer = null;
+
+async function loadBattery(reRender){
+  if(battInFlight) return;
+  battInFlight = true;
+  try{
+    const r = await api("/api/battery");
+    battData = r;
+    battLastFetchMs = Date.now();
+    if(reRender && activeTab === "battery") renderBody();
+  }catch(_){
+  }finally{
+    battInFlight = false;
+  }
+}
+
+function buildKwSvg(hist){
+  const vals = Array.isArray(hist) ? hist.map(Number).filter(v => Number.isFinite(v)) : [];
+  if(vals.length < 2){
+    return '<div class="card-desc" style="padding:28px 0;text-align:center;">실시간 전력 파형 수신 대기 중...</div>';
+  }
+  const w = 620, h = 150, padL = 44, padR = 12, padT = 14, padB = 14;
+  const maxAbs = Math.max(30, ...vals.map(v => Math.abs(v)));
+  const span = Math.ceil(maxAbs / 10) * 10;
+  const midY = (h - padT - padB) / 2 + padT;
+  const amp = (h - padT - padB) / 2;
+  const plotW = w - padL - padR;
+  let segs = "";
+  for(let i = 1; i < vals.length; i++){
+    const x1 = padL + (plotW * (i - 1)) / (vals.length - 1);
+    const x2 = padL + (plotW * i) / (vals.length - 1);
+    const y1 = midY - Math.max(-1, Math.min(1, vals[i - 1] / span)) * amp;
+    const y2 = midY - Math.max(-1, Math.min(1, vals[i] / span)) * amp;
+    const vm = (vals[i - 1] + vals[i]) * 0.5;
+    const col = vm < -0.5 ? "#16a34a" : (vm >= 40 ? "#d97706" : "#2563eb");
+    segs += `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${col}" stroke-width="3" stroke-linecap="round"/>`;
+  }
+  return `<svg viewBox="0 0 ${w} ${h}" style="width:100%;height:150px;display:block;margin-top:8px;background:var(--surface2);border-radius:10px;border:1px solid var(--border);">
+    <line x1="${padL}" y1="${padT}" x2="${w - padR}" y2="${padT}" stroke="var(--border)" stroke-dasharray="4 4"/>
+    <line x1="${padL}" y1="${midY}" x2="${w - padR}" y2="${midY}" stroke="var(--muted)" stroke-width="1.2"/>
+    <line x1="${padL}" y1="${h - padB}" x2="${w - padR}" y2="${h - padB}" stroke="var(--border)" stroke-dasharray="4 4"/>
+    <text x="${padL - 6}" y="${padT + 4}" text-anchor="end" font-size="11" fill="var(--muted)">+${span}</text>
+    <text x="${padL - 6}" y="${midY + 4}" text-anchor="end" font-size="11" fill="var(--text-sub)">0kW</text>
+    <text x="${padL - 6}" y="${h - padB + 4}" text-anchor="end" font-size="11" fill="var(--muted)">-${span}</text>
+    ${segs}
+  </svg>`;
+}
+
+function buildCellsSvg(cells){
+  const arr = Array.isArray(cells) ? cells.map(Number) : [];
+  const valid = [];
+  for(let i = 0; i < arr.length; i++){
+    if(arr[i] > 0) valid.push({idx: i + 1, mv: arr[i]});
+  }
+  if(!valid.length){
+    return '<div class="card-desc" style="padding:28px 0;text-align:center;">93셀 개별 전압 프레임(0x215) 수신 대기 중...</div>';
+  }
+  let lo = valid[0].mv, hi = valid[0].mv, loIdx = valid[0].idx, hiIdx = valid[0].idx;
+  for(const c of valid){
+    if(c.mv < lo){ lo = c.mv; loIdx = c.idx; }
+    if(c.mv > hi){ hi = c.mv; hiIdx = c.idx; }
+  }
+  const baseMv = Math.max(2500, lo - 25);
+  const spanMv = Math.max(50, hi - baseMv + 15);
+  const w = 930, h = 166, padX = 10, padT = 16, padB = 20;
+  const barSlot = (w - padX * 2) / Math.max(1, arr.length || 93);
+  const barW = Math.max(3, barSlot - 2);
+  const plotH = h - padT - padB;
+  let bars = "";
+  for(let i = 0; i < arr.length; i++){
+    const mv = arr[i];
+    const x = padX + i * barSlot;
+    if(!(mv > 0)){
+      bars += `<rect x="${x.toFixed(1)}" y="${h - padB - 3}" width="${barW.toFixed(1)}" height="3" rx="1" fill="var(--border)"/>`;
+      continue;
+    }
+    const frac = Math.max(0.06, Math.min(1, (mv - baseMv) / spanMv));
+    const bh = frac * plotH;
+    const y = h - padB - bh;
+    const col = mv === hi ? "#2563eb" : (mv === lo ? "#d97706" : "#16a34a");
+    bars += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="1.5" fill="${col}"><title>Cell #${i + 1}: ${(mv/1000).toFixed(3)}V (${mv}mV)</title></rect>`;
+  }
+  return `<svg viewBox="0 0 ${w} ${h}" style="width:100%;height:166px;display:block;margin-top:8px;background:var(--surface2);border-radius:10px;border:1px solid var(--border);">
+    ${bars}
+    <text x="12" y="${h - 5}" font-size="11" fill="var(--text-sub)">1번 셀</text>
+    <text x="${w / 2}" y="${h - 5}" text-anchor="middle" font-size="11" fill="var(--text-sub)">최저 #${loIdx} (${(lo/1000).toFixed(3)}V) · 최고 #${hiIdx} (${(hi/1000).toFixed(3)}V)</text>
+    <text x="${w - 12}" y="${h - 5}" text-anchor="end" font-size="11" fill="var(--text-sub)">${arr.length}번 셀</text>
+  </svg>`;
+}
+
+function renderBatteryTab(root){
+  if(!battTimer){
+    battTimer = setInterval(() => {
+      if(activeTab === "battery") loadBattery(true);
+    }, 1500);
+  }
+  if(!battData || (Date.now() - battLastFetchMs) > 1400){
+    loadBattery(true);
+  }
+  const grid = document.createElement("div");
+  grid.className = "grid";
+  const b = battData || {};
+  const avail = !!b.available;
+
+  // Card 1: SOC, DTE, Efficiency
+  const socCard = document.createElement("div");
+  socCard.className = "card";
+  const socTxt = b.soc_pct != null ? Number(b.soc_pct).toFixed(1) + "%" : "--.-%";
+  const bmsTxt = b.bms_soc_pct != null ? Number(b.bms_soc_pct).toFixed(1) + "%" : "-";
+  const dteTxt = b.dte_km != null ? b.dte_km + " km" : "-";
+  const effTxt = b.est_eff_km_per_kwh != null ? Number(b.est_eff_km_per_kwh).toFixed(2) + " km/kWh" : "-";
+  const socPct = Math.max(0, Math.min(100, Number(b.soc_pct || 0)));
+  const socCol = socPct <= 15 ? "var(--danger)" : (socPct < 30 ? "var(--warn)" : "var(--ok)");
+  socCard.innerHTML = `<div class="card-head">
+      <div><div class="card-title">EV4 고전압 SOC · 주행가능거리</div><div class="card-desc">Bus 0 BMS 실시간 디코딩 (${avail ? "수신중" : "신호 대기"})</div></div>
+      <button class="btn" id="btn-batt-refresh">새로고침</button>
+    </div>
+    <div style="display:flex;align-items:baseline;gap:14px;margin-top:12px;">
+      <div style="font-size:38px;font-weight:800;color:${avail ? socCol : "var(--muted)"};letter-spacing:-1px;">${socTxt}</div>
+      <div>
+        <div style="font-weight:700;font-size:15px;">주행가능 ${dteTxt}</div>
+        <div class="card-desc">BMS SOC ${bmsTxt} · 가용 ${b.usable_kwh || 81.4} kWh</div>
+      </div>
+    </div>
+    <div style="height:10px;background:var(--surface2);border-radius:999px;overflow:hidden;border:1px solid var(--border);margin-top:10px;">
+      <div style="height:100%;width:${avail ? socPct : 0}%;background:${socCol};border-radius:999px;"></div>
+    </div>
+    <div class="tbl-wrap"><table class="tbl"><tbody>
+      <tr><td>예상 전비</td><td>${effTxt}</td></tr>
+      <tr><td>주행 시작 SOC</td><td>${b.start_soc_pct != null ? Number(b.start_soc_pct).toFixed(1) + "%" : "-"}${b.used_soc_pct != null ? " (변화 " + (-Number(b.used_soc_pct)).toFixed(1) + "%)" : ""}</td></tr>
+    </tbody></table></div>`;
+  socCard.querySelector("#btn-batt-refresh").onclick = () => loadBattery(true);
+  grid.appendChild(socCard);
+
+  // Card 2: Live Power kW & 30s SVG Waveform
+  const pwrCard = document.createElement("div");
+  pwrCard.className = "card";
+  const kwVal = b.power_kw != null ? Number(b.power_kw) : null;
+  const kwStr = kwVal != null ? (kwVal >= 0 ? "+" : "") + kwVal.toFixed(1) + " kW" : "--.- kW";
+  const kwCol = kwVal == null ? "var(--muted)" : (kwVal < -0.5 ? "var(--ok)" : (kwVal >= 40 ? "var(--warn)" : "var(--accent)"));
+  const pwrState = kwVal == null ? "대기" : (kwVal < -0.5 ? "회생제동" : (kwVal > 0.5 ? "방전 주행" : "유휴"));
+  pwrCard.innerHTML = `<div class="card-head">
+      <div><div class="card-title">실시간 전력 · 팩 전압/전류</div><div class="card-desc">${b.pack_v != null ? b.pack_v.toFixed(1) + " V" : "-"} · ${b.current_a != null ? (b.current_a >= 0 ? "+" : "") + b.current_a.toFixed(1) + " A" : "-"}</div></div>
+      <span style="font-weight:800;font-size:20px;color:${kwCol};">${kwStr} <span style="font-size:12px;">(${pwrState})</span></span>
+    </div>
+    ${buildKwSvg(b.kw_history)}
+    <div class="card-desc" style="margin-top:8px;">최대 방전 ${b.peak_discharge_kw != null ? "+" + Number(b.peak_discharge_kw).toFixed(1) : "-"} kW · 최대 회생 ${b.peak_regen_kw != null ? "-" + Number(b.peak_regen_kw).toFixed(1) : "-"} kW · 누적 방전 ${Number(b.kwh_discharged || 0).toFixed(2)} / 회생 ${Number(b.kwh_regen || 0).toFixed(2)} kWh</div>`;
+  grid.appendChild(pwrCard);
+
+  // Card 3: Cell Health (delta mV), Temps & 12V Aux
+  const healthCard = document.createElement("div");
+  healthCard.className = "card";
+  const diffMv = Number(b.cell_diff_mv || 0);
+  const diffBadge = diffMv === 0 && !b.cell_max_mv ? "대기" : (diffMv < 20 ? "정상" : (diffMv <= 40 ? "주의" : "점검"));
+  const diffCol = diffMv < 20 ? "var(--ok)" : (diffMv <= 40 ? "var(--warn)" : "var(--danger)");
+  const mods = Array.isArray(b.module_temps_c) && b.module_temps_c.length ? b.module_temps_c.map((t, i) => `M${i + 1}: ${t}°C`).join(" · ") : "-";
+  healthCard.innerHTML = `<div class="card-head">
+      <div><div class="card-title">셀 밸런스 · 온도 · 12V 보조</div><div class="card-desc">모듈별 열관리 및 셀 편차 상태</div></div>
+      <span class="val-badge" style="color:${diffCol};">${diffMv} mV (${diffBadge})</span>
+    </div>
+    <div class="tbl-wrap"><table class="tbl"><tbody>
+      <tr><td>최고 / 최저 셀 전압</td><td>${b.cell_max_mv ? (b.cell_max_mv/1000).toFixed(3) + " V" : "-"} / ${b.cell_min_mv ? (b.cell_min_mv/1000).toFixed(3) + " V" : "-"}</td></tr>
+      <tr><td>배터리 최저 / 최고 온도</td><td>${b.temp_min_c != null ? b.temp_min_c + "°C" : "-"} / ${b.temp_max_c != null ? b.temp_max_c + "°C" : "-"}</td></tr>
+      <tr><td>모듈 센서 4채널</td><td>${mods}</td></tr>
+      <tr><td>12V 보조배터리</td><td>${b.aux_12v != null ? Number(b.aux_12v).toFixed(2) + " V" : "-"}</td></tr>
+    </tbody></table></div>`;
+  grid.appendChild(healthCard);
+
+  // Card 4: 93-Cell Voltage Bar Chart
+  const cellCard = document.createElement("div");
+  cellCard.className = "card span-2";
+  cellCard.innerHTML = `<div class="card-head">
+      <div><div class="card-title">93셀 개별 전압 분포 (0x215 멀티플렉스)</div><div class="card-desc">파랑: 최고 셀 · 주황: 최저 셀 · 초록: 정상 (수신 ${b.cells_populated || 0} / ${b.cell_count || 93} 셀)</div></div>
+      <span class="val-badge">Δ ${diffMv} mV</span>
+    </div>
+    ${buildCellsSvg(b.cells_mv)}`;
+  grid.appendChild(cellCard);
+
+  root.appendChild(grid);
+}
+
 function renderHudTab(root){
   const grid = document.createElement("div");
   grid.className = "grid";
@@ -1754,7 +1940,16 @@ function renderHudTab(root){
   const st = hudData.status || {};
   const connText = st.connected
     ? (escHtml(st.product || "TURZX 9.2") + " 연결됨 · 렌더 " + (st.render_ms || 0) + "ms · USB " + (st.usb_ms || 0) + "ms · " + (st.frames_sent || 0) + " 프레임")
-    : "TURZX USB 미연결 (연결 전에도 아래 실시간 미리보기로 1~3페이지 확인 가능)";
+    : "TURZX USB 미연결 (연결 전에도 아래 실시간 미리보기로 1~4페이지 확인 가능)";
+  const eb = st.ev4_batt || {};
+  const battLine = (eb.soc_pct != null)
+    ? ("EV4 배터리: " + (eb.start_soc_pct != null ? eb.start_soc_pct + "% → " : "") + eb.soc_pct + "%"
+      + (eb.used_soc_pct != null ? " (사용 " + eb.used_soc_pct + "%)" : "")
+      + (eb.dte_km != null ? " · 잔여 " + eb.dte_km + "km" : "")
+      + (eb.temp_c != null ? " · " + eb.temp_c + "°C" : "")
+      + (eb.aux_12v != null ? " · 12V " + eb.aux_12v + "V" : "")
+      + "  [CAN대조 2B5=" + (eb.raw_2b5_soc || 0) + "/" + (eb.raw_2b5_dte || 0) + " · 150=" + (eb.raw_150_22 || 0) + " · 21A=" + (eb.raw_21a_7 || 0) + "]")
+    : (eb.aux_12v != null ? ("차량 12V: " + eb.aux_12v + "V · EV4 BMS 수신 대기") : "");
 
   const headCard = document.createElement("div");
   headCard.className = "card span-2";
@@ -1762,6 +1957,7 @@ function renderHudTab(root){
     <div>
       <div class="card-title">TURZX 9.2" 외부 USB HUD (1920 × 462)</div>
       <div class="card-key">${connText}</div>
+      ${battLine ? '<div class="card-key" style="color:var(--accent)">' + escHtml(battLine) + "</div>" : ""}
       <div class="card-desc">초경량 2.5D 벡터 렌더러 · 리틀 코어 고정 · OFF/미연결 시 CPU 0% · 오프로드 30초 후 자동 절전</div>
     </div>
     <button class="toggle ${cfg.enabled ? "on" : ""}" id="hud-enable-btn" aria-label="외부 HUD 활성화"></button>
@@ -1772,9 +1968,11 @@ function renderHudTab(root){
   const pageCard = document.createElement("div");
   pageCard.className = "card span-2";
   const pages = [
-    {id:1, title:"1 · 주행 HUD", sub:"속도 · 크루즈/커브 · 2.5D 경로 · 선행차 · TPMS"},
-    {id:2, title:"2 · 파라미터 매칭", sub:"설정값 vs 실제움직임 · 개입토크 · 10초 파형"},
-    {id:3, title:"3 · 주행 리포트", sub:"속도대별 진동/편향 · 실시간 AI 튜닝 힌트"},
+    {id:1, title:"1 · 주행 HUD", sub:"속도 · NDA · 신호등 · 2.5D 경로 · TPMS"},
+    {id:2, title:"2 · 조향 튜닝", sub:"조향 매칭 · 개입토크 · 10초 조향 파형"},
+    {id:3, title:"3 · 가감속 (SCC)", sub:"정차·차간·커브 매칭 · 10초 가감속 파형"},
+    {id:4, title:"4 · 주행 리포트", sub:"속도대별 진동/편향 · 실시간 AI 튜닝 힌트"},
+    {id:5, title:"5 · EV4 배터리", sub:"HV SOC · 입출력 kW · 모듈 온도 · 93셀 편차"},
   ];
   pageCard.innerHTML = `<div class="card-title">화면 페이지 즉시 전환</div>
     <div class="card-desc">TURZX 9.2" 디스플레이에 표시할 페이지를 실시간으로 전환합니다.</div>
@@ -1898,6 +2096,8 @@ function renderBody(){
     renderGroupGrid(root, "common", "공통 · 조향 설정 (EV4 적용)");
   }else if(activeTab === "report"){
     renderReportTab(root);
+  }else if(activeTab === "battery"){
+    renderBatteryTab(root);
   }else if(activeTab === "hud"){
     renderHudTab(root);
   }else if(activeTab === "settings"){
@@ -2076,6 +2276,9 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       return
     if path == "/api/hud/preview.jpg":
       self._handle_hud_preview()
+      return
+    if path == "/api/battery":
+      self._send_json(200, {"ok": True, **self.server.hud_controller.get_battery_payload()})
       return
     self._send_json(404, {"ok": False, "error": "Not found"})
 

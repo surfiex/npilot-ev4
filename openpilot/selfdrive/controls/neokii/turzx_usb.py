@@ -170,13 +170,23 @@ class TurzxUsbDevice:
     import usb.util  # type: ignore
     return usb.core, usb.util
 
+  def _find_backend(self):
+    if platform.system() == "Windows":
+      try:
+        import libusb_package  # type: ignore
+        return libusb_package.get_libusb1_backend()
+      except Exception:
+        return None
+    return None
+
   def probe_available(self) -> int | None:
     """Return attached TURZX product ID without claiming USB interfaces, or None."""
     try:
       usb_core, _ = self._find_usb_core()
+      backend = self._find_backend()
       pids = [self.expected_pid] if self.expected_pid is not None else list(TURZX_PRODUCTS)
       for pid in pids:
-        dev = usb_core.find(idVendor=TURZX_VENDOR_ID, idProduct=pid)
+        dev = usb_core.find(idVendor=TURZX_VENDOR_ID, idProduct=pid, backend=backend)
         if dev is not None:
           return pid
     except Exception:
@@ -192,12 +202,13 @@ class TurzxUsbDevice:
       except Exception:
         return False
 
+      backend = self._find_backend()
       pids = [self.expected_pid] if self.expected_pid is not None else list(TURZX_PRODUCTS)
       found_dev = None
       found_pid: int | None = None
       for pid in pids:
         try:
-          cand = usb_core.find(idVendor=TURZX_VENDOR_ID, idProduct=pid)
+          cand = usb_core.find(idVendor=TURZX_VENDOR_ID, idProduct=pid, backend=backend)
         except Exception:
           cand = None
         if cand is not None:
@@ -328,6 +339,8 @@ class TurzxUsbDevice:
       if not self.is_connected:
         return
       try:
+        self._send_cmd(CMD_SYNC)
+        time.sleep(0.02)
         self._send_cmd(CMD_BRIGHTNESS, {8: 0})
       except Exception:
         pass
