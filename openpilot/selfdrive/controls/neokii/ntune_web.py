@@ -1148,7 +1148,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
   --shadow:0 1px 3px rgba(15,23,42,.06),0 1px 2px rgba(15,23,42,.04);
 }
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
-body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Noto Sans KR","Segoe UI",sans-serif;font-size:15px;line-height:1.45;padding-bottom:84px;}
+body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Noto Sans KR","Segoe UI",sans-serif;font-size:15px;line-height:1.45;padding-bottom:84px;word-break:keep-all;overflow-wrap:break-word;}
 header{position:sticky;top:0;z-index:30;background:rgba(255,255,255,.94);backdrop-filter:blur(10px);border-bottom:1px solid var(--border);box-shadow:0 1px 2px rgba(15,23,42,.04);}
 .header-inner{max-width:1140px;margin:0 auto;padding:12px 16px 10px;}
 .top-row{display:flex;align-items:center;justify-content:space-between;gap:10px;}
@@ -1185,27 +1185,43 @@ header{position:sticky;top:0;z-index:30;background:rgba(255,255,255,.94);backdro
   .content{padding-top:0;}
   .grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;}
 }
-.card{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:15px 16px;box-shadow:var(--shadow);}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:15px 16px;box-shadow:var(--shadow);display:flex;flex-direction:column;}
+.card.inactive-hint{opacity:.62;background:var(--surface2);}
 .card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;}
 .card-title{font-weight:700;font-size:15px;color:var(--text);}
 .card-key{font-size:11px;color:var(--muted);font-family:ui-monospace,SFMono-Regular,Consolas,monospace;margin-top:2px;}
 .card-desc{font-size:12.5px;color:var(--text-sub);margin-top:4px;}
-.val-badge{background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:4px 10px;font-weight:800;font-size:14px;font-variant-numeric:tabular-nums;min-width:72px;text-align:center;color:var(--text);}
+.val-badge{background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:4px 10px;font-weight:800;font-size:14px;font-variant-numeric:tabular-nums;min-width:74px;text-align:center;color:var(--text);white-space:nowrap;flex-shrink:0;}
 .val-badge.changed{border-color:var(--ok-border);background:var(--ok-soft);color:var(--ok);}
-.slider-row{display:flex;align-items:center;gap:8px;margin-top:12px;}
-.step-btn{width:44px;height:44px;border-radius:10px;border:1px solid var(--border-strong);background:var(--surface2);color:var(--text);font-size:20px;font-weight:700;cursor:pointer;flex-shrink:0;}
-.step-btn:active{background:#e2e8f0;}
-input[type=range]{flex:1;height:44px;accent-color:var(--accent);cursor:pointer;}
-.sub-row{display:flex;justify-content:space-between;align-items:center;margin-top:4px;font-size:11.5px;color:var(--muted);}
-.link-btn{background:none;border:none;color:var(--accent);font-size:12px;font-weight:700;padding:4px 6px;cursor:pointer;}
+.stepper-wrap{margin-top:auto;padding-top:12px;}
+.unit-row{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px;flex-wrap:wrap;}
+.unit-chips{display:flex;align-items:center;gap:5px;flex-wrap:wrap;}
+.unit-lbl{font-size:11px;font-weight:700;color:var(--muted);margin-right:2px;}
+.unit-chip{padding:4px 10px;min-height:30px;border-radius:8px;border:1px solid var(--border-strong);background:var(--surface2);color:var(--text-sub);font-size:12px;font-weight:800;font-variant-numeric:tabular-nums;cursor:pointer;touch-action:manipulation;transition:background .1s,color .1s,border-color .1s;}
+.unit-chip.active{background:var(--accent);border-color:var(--accent);color:#fff;}
+.unit-chip:disabled{opacity:.45;cursor:not-allowed;}
+.stepper-row{display:flex;align-items:center;gap:10px;}
+.step-btn{min-width:76px;height:46px;padding:0 10px;border-radius:11px;border:1px solid var(--border-strong);background:var(--surface2);color:var(--text);font-size:15px;font-weight:800;font-variant-numeric:tabular-nums;cursor:pointer;flex-shrink:0;touch-action:manipulation;display:inline-flex;align-items:center;justify-content:center;gap:2px;user-select:none;transition:background .1s,transform .08s;}
+.step-btn:hover:not(:disabled){background:#eef2f7;}
+.step-btn:active:not(:disabled){background:#dbeafe;border-color:var(--accent);color:var(--accent);transform:scale(.97);}
+.step-btn:disabled{opacity:.45;cursor:not-allowed;}
+.gauge-track{flex:1;height:10px;background:var(--surface2);border:1px solid var(--border);border-radius:999px;position:relative;pointer-events:none;user-select:none;touch-action:pan-y;}
+.gauge-fill{height:100%;background:var(--accent);border-radius:999px;transition:width .08s ease;}
+.gauge-dot{position:absolute;top:50%;width:16px;height:16px;border-radius:50%;background:#fff;border:3px solid var(--accent);transform:translate(-50%,-50%);box-shadow:0 1px 4px rgba(15,23,42,.22);transition:left .08s ease;}
+.sub-row{display:flex;justify-content:space-between;align-items:center;margin-top:7px;font-size:11.5px;color:var(--muted);gap:8px;flex-wrap:wrap;}
+.link-btn{background:none;border:none;color:var(--accent);font-size:12px;font-weight:700;padding:4px 6px;cursor:pointer;touch-action:manipulation;}
+.link-btn:disabled{opacity:.45;cursor:not-allowed;}
+.sub-group-title{font-size:12.5px;font-weight:800;color:var(--accent);letter-spacing:-.1px;padding:8px 2px 0;border-top:1px dashed var(--border);margin-top:4px;display:flex;align-items:center;gap:6px;}
+.sub-group-title.first{border-top:none;margin-top:0;padding-top:2px;}
+.mini-lbl{font-size:12px;font-weight:700;color:var(--text-sub);margin-top:12px;margin-bottom:4px;}
 .switch-row{display:flex;align-items:center;justify-content:space-between;gap:14px;}
-.toggle{width:54px;height:32px;border-radius:999px;border:1px solid var(--border-strong);background:#cbd5e1;position:relative;cursor:pointer;flex-shrink:0;transition:background .15s,border-color .15s;}
+.toggle{width:54px;height:32px;border-radius:999px;border:1px solid var(--border-strong);background:#cbd5e1;position:relative;cursor:pointer;flex-shrink:0;transition:background .15s,border-color .15s;touch-action:manipulation;}
 .toggle::after{content:"";position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.2);transition:transform .15s;}
 .toggle.on{background:var(--ok);border-color:var(--ok);}
 .toggle.on::after{transform:translateX(22px);}
 .toggle:disabled{opacity:.45;cursor:not-allowed;}
-.choices{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:12px;}
-.choice-btn{padding:10px 6px;border-radius:10px;border:1px solid var(--border-strong);background:var(--surface2);color:var(--text);font-weight:700;font-size:13px;cursor:pointer;min-height:44px;}
+.choices{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:8px;}
+.choice-btn{padding:10px 6px;border-radius:10px;border:1px solid var(--border-strong);background:var(--surface2);color:var(--text);font-weight:700;font-size:13px;cursor:pointer;min-height:44px;touch-action:manipulation;}
 .choice-btn.active{background:var(--accent);border-color:var(--accent);color:#fff;}
 .choice-btn:disabled{opacity:.45;cursor:not-allowed;}
 .banner{border-radius:12px;padding:11px 14px;font-size:13px;font-weight:600;border:1px solid var(--accent-border);background:var(--accent-soft);color:#1e40af;}
@@ -1213,10 +1229,10 @@ input[type=range]{flex:1;height:44px;accent-color:var(--accent);cursor:pointer;}
 .group-bar{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:2px 0;}
 .sec-label{font-size:13px;font-weight:800;color:var(--text-sub);letter-spacing:-.1px;display:flex;align-items:center;gap:6px;}
 .stat-grid{display:grid;grid-template-columns:1fr;gap:10px;margin-top:10px;}
-@media (min-width:640px){.stat-grid{grid-template-columns:repeat(3,minmax(0,1fr));}}
+@media (min-width:640px){.stat-grid{grid-template-columns:repeat(2,minmax(0,1fr));}}
 .stat-box{background:var(--surface2);border:1px solid var(--border);border-radius:11px;padding:11px 12px;}
 .stat-k{font-size:11.5px;color:var(--muted);font-weight:700;}
-.stat-v{font-size:14px;font-weight:800;color:var(--text);margin-top:3px;word-break:break-word;}
+.stat-v{font-size:14px;font-weight:800;color:var(--text);margin-top:3px;word-break:keep-all;}
 .stat-sub{font-size:11.5px;color:var(--text-sub);margin-top:2px;}
 .row-btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;}
 .log-box{margin-top:10px;background:#0f172a;color:#e2e8f0;border-radius:10px;padding:11px 12px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;max-height:200px;overflow:auto;white-space:pre-wrap;word-break:break-all;}
@@ -1238,14 +1254,14 @@ input[type=range]{flex:1;height:44px;accent-color:var(--accent);cursor:pointer;}
 .diag-ok{padding:8px 11px;border-radius:9px;background:var(--ok-soft);border:1px solid var(--ok-border);color:var(--ok);font-size:12.5px;font-weight:600;}
 .hud-preview-box{margin-top:10px;background:#090c10;border-radius:12px;padding:8px;border:2px solid #334155;}
 .hud-preview-img{display:block;width:100%;aspect-ratio:1920/462;border-radius:8px;object-fit:contain;background:#0b101a;}
-.page-cards{display:grid;grid-template-columns:1fr;gap:8px;margin-top:10px;}
-@media (min-width:600px){.page-cards{grid-template-columns:repeat(2,minmax(0,1fr));}}
+.page-cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:10px;}
 @media (min-width:960px){.page-cards{grid-template-columns:repeat(3,minmax(0,1fr));}}
-.page-btn{padding:12px;border-radius:11px;border:1px solid var(--border-strong);background:var(--surface2);text-align:left;cursor:pointer;color:var(--text);}
+.page-btn{padding:10px 11px;border-radius:11px;border:1px solid var(--border-strong);background:var(--surface2);text-align:left;cursor:pointer;color:var(--text);touch-action:manipulation;}
 .page-btn.active{background:var(--accent);border-color:var(--accent);color:#fff;}
-.page-btn .pt{font-weight:800;font-size:14px;}
-.page-btn .ps{font-size:11.5px;opacity:.85;margin-top:3px;}
+.page-btn .pt{font-weight:800;font-size:13.5px;}
+.page-btn .ps{font-size:11px;opacity:.85;margin-top:3px;line-height:1.35;}
 input[type=text],select,textarea{width:100%;background:var(--surface2);color:var(--text);border:1px solid var(--border-strong);border-radius:10px;padding:10px 12px;font-size:14px;font-family:inherit;}
+input[type=text]:disabled,select:disabled{opacity:.55;color:var(--muted);cursor:not-allowed;}
 textarea{min-height:170px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;}
 select{min-height:44px;font-weight:600;}
 #toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%) translateY(90px);background:#0f172a;color:#fff;padding:10px 18px;border-radius:999px;font-size:13px;font-weight:700;box-shadow:0 8px 24px rgba(15,23,42,.25);transition:transform .18s ease,opacity .18s ease;opacity:0;z-index:60;max-width:92vw;text-align:center;}
@@ -1286,7 +1302,7 @@ const TABS = [
   {id:"hud", label:"외부 HUD"},
   {id:"settings", label:"주행·nPilot 설정"},
   {id:"device", label:"장치·업데이트"},
-  {id:"lat_extra", label:"토크/INDI"},
+  {id:"lat_extra", label:"토크 조향"},
   {id:"backup", label:"백업/초기화"}
 ];
 let activeTab = "scc_v3";
@@ -1303,6 +1319,113 @@ let hudData = null;
 let hudAutoPreview = false;
 let hudPreviewTs = Date.now();
 const timers = {};
+const selectedSteps = {};
+
+function getStepOptions(min, max, baseStep){
+  const span = Math.abs(Number(max) - Number(min));
+  const step = Number(baseStep) || 1;
+  if(step >= 1){
+    return span <= 20 ? [1, 5, 10] : [1, 5, 10, 100];
+  }
+  const dec = step < 0.01 ? 3 : (step < 0.1 ? 2 : 1);
+  const mults = (span >= step * 50) ? [1, 5, 10, 100] : [1, 5, 10];
+  const opts = [];
+  mults.forEach(m => {
+    const v = Number((step * m).toFixed(dec));
+    if(v > 0 && !opts.some(x => Math.abs(x - v) < 1e-9)) opts.push(v);
+  });
+  return opts;
+}
+
+function fmtStepChip(v){
+  const n = Number(v);
+  if(Math.abs(n - Math.round(n)) < 1e-6) return String(Math.round(n));
+  return String(Number(n.toFixed(3)));
+}
+
+function mountStepper(container, opts){
+  const {keyId, min, max, baseStep, def, unit, disabled, getValue, onApply} = opts;
+  const stepOpts = getStepOptions(min, max, baseStep);
+  if(selectedSteps[keyId] == null || !stepOpts.some(x => Math.abs(x - selectedSteps[keyId]) < 1e-9)){
+    const defStep = stepOpts.find(x => Math.abs(x - Number(baseStep)) < 1e-9);
+    selectedSteps[keyId] = defStep != null ? defStep : stepOpts[0];
+  }
+  const precStep = Math.min(Number(baseStep) || 1, stepOpts[0]);
+
+  const wrap = document.createElement("div");
+  wrap.className = "stepper-wrap";
+  wrap.innerHTML = `
+    <div class="unit-row">
+      <div class="unit-chips"><span class="unit-lbl">단위</span></div>
+      ${def != null ? `<button type="button" class="link-btn" ${disabled ? "disabled" : ""}>기본값 복원</button>` : ""}
+    </div>
+    <div class="stepper-row">
+      <button type="button" class="step-btn" data-d="-1" ${disabled ? "disabled" : ""}></button>
+      <div class="gauge-track" aria-hidden="true"><div class="gauge-fill"></div><div class="gauge-dot"></div></div>
+      <button type="button" class="step-btn" data-d="1" ${disabled ? "disabled" : ""}></button>
+    </div>
+    <div class="sub-row">
+      <span>범위 ${min} ~ ${max}${unit ? " " + unit : ""}${def != null ? " · 기본 " + fmtNum(def, precStep) : ""}</span>
+      <span class="step-hint"></span>
+    </div>`;
+
+  const chipsBox = wrap.querySelector(".unit-chips");
+  const minusBtn = wrap.querySelector('.step-btn[data-d="-1"]');
+  const plusBtn = wrap.querySelector('.step-btn[data-d="1"]');
+  const fillEl = wrap.querySelector(".gauge-fill");
+  const dotEl = wrap.querySelector(".gauge-dot");
+  const hintEl = wrap.querySelector(".step-hint");
+  const resetBtn = wrap.querySelector(".link-btn");
+  const chipBtns = [];
+
+  const syncGauge = (val) => {
+    const span = Number(max) - Number(min);
+    const pct = span > 0 ? Math.max(0, Math.min(100, ((Number(val) - Number(min)) / span) * 100)) : 0;
+    fillEl.style.width = pct.toFixed(1) + "%";
+    dotEl.style.left = pct.toFixed(1) + "%";
+  };
+
+  const syncUnitLabels = () => {
+    const stp = selectedSteps[keyId];
+    const lbl = fmtStepChip(stp);
+    minusBtn.textContent = "− " + lbl;
+    plusBtn.textContent = "+ " + lbl;
+    hintEl.textContent = "버튼당 ±" + lbl + (unit ? " " + unit : "");
+    chipBtns.forEach(({btn, val}) => btn.classList.toggle("active", Math.abs(val - stp) < 1e-9));
+  };
+
+  stepOpts.forEach(sv => {
+    const cb = document.createElement("button");
+    cb.type = "button";
+    cb.className = "unit-chip";
+    cb.textContent = fmtStepChip(sv);
+    cb.disabled = Boolean(disabled);
+    cb.onclick = () => {
+      selectedSteps[keyId] = sv;
+      syncUnitLabels();
+    };
+    chipBtns.push({btn: cb, val: sv});
+    chipsBox.appendChild(cb);
+  });
+
+  const commit = (rawTarget) => {
+    const clamped = Math.max(Number(min), Math.min(Number(max), Number(rawTarget)));
+    const rounded = precStep >= 1 ? Math.round(clamped) : Number(fmtNum(clamped, precStep));
+    syncGauge(rounded);
+    onApply(rounded, precStep);
+  };
+
+  minusBtn.onclick = () => commit(Number(getValue()) - selectedSteps[keyId]);
+  plusBtn.onclick = () => commit(Number(getValue()) + selectedSteps[keyId]);
+  if(resetBtn && def != null){
+    resetBtn.onclick = () => commit(Number(def));
+  }
+
+  syncUnitLabels();
+  syncGauge(getValue());
+  container.appendChild(wrap);
+  return { syncGauge };
+}
 
 function escHtml(s){
   return String(s == null ? "" : s).replace(/[&<>"']/g, c => (
@@ -1489,7 +1612,12 @@ function renderHeader(){
 function renderTabs(){
   const root = document.getElementById("tabs");
   root.innerHTML = "";
-  TABS.forEach(t => {
+  const isEv4 = Boolean(state && state.device && state.device.car_is_ev4);
+  const visibleTabs = TABS.filter(t => !(t.id === "lat_extra" && isEv4));
+  if(!visibleTabs.some(t => t.id === activeTab)){
+    activeTab = "scc_v3";
+  }
+  visibleTabs.forEach(t => {
     const b = document.createElement("button");
     b.className = "nav-btn" + (t.id === activeTab ? " active" : "");
     b.textContent = t.label;
@@ -1549,7 +1677,7 @@ function makeFieldCard(group, spec){
     const on = cur >= 0.5;
     card.innerHTML = `<div class="switch-row">
       <div><div class="card-title">${spec.label}</div><div class="card-key">${spec.key} · 기본 ${def >= 0.5 ? "ON" : "OFF"}</div><div class="card-desc">${spec.desc}</div></div>
-      <button class="toggle ${on ? "on" : ""}" aria-label="${spec.label}"></button>
+      <button type="button" class="toggle ${on ? "on" : ""}" aria-label="${spec.label}"></button>
     </div>`;
     const btn = card.querySelector(".toggle");
     btn.onclick = () => {
@@ -1557,6 +1685,9 @@ function makeFieldCard(group, spec){
       state.ntune[group][spec.key] = nv;
       btn.classList.toggle("on", nv >= 0.5);
       scheduleSave(group, spec.key, nv);
+      if(group === "common" && spec.key === "useLiveSteerRatio"){
+        renderBody();
+      }
     };
     return card;
   }
@@ -1569,6 +1700,7 @@ function makeFieldCard(group, spec){
     const buttons = [];
     spec.choices.forEach((cval, idx) => {
       const btn = document.createElement("button");
+      btn.type = "button";
       btn.className = "choice-btn" + (Math.abs(cur - Number(cval)) < 1e-6 ? " active" : "");
       btn.textContent = (spec.labels && spec.labels[idx]) ? spec.labels[idx] : String(cval);
       btn.onclick = () => {
@@ -1583,41 +1715,49 @@ function makeFieldCard(group, spec){
     return card;
   }
 
+  const isManualSteerInactive = (group === "common" && spec.key === "steerRatio" && Number(state.ntune.common.useLiveSteerRatio) >= 0.5);
+  if(isManualSteerInactive) card.classList.add("inactive-hint");
+
+  const stepOpts0 = getStepOptions(spec.min, spec.max, spec.step)[0];
+  const dispStep = Math.min(Number(spec.step) || 1, stepOpts0);
   const changed = Math.abs(cur - def) > 1e-6;
   card.innerHTML = `
     <div class="card-head">
-      <div><div class="card-title">${spec.label}</div><div class="card-key">${spec.key}</div></div>
-      <span class="val-badge ${changed ? "changed" : ""}">${fmtNum(cur, spec.step)}${spec.unit ? " " + spec.unit : ""}</span>
+      <div>
+        <div class="card-title">${spec.label}${isManualSteerInactive ? ' <span style="font-size:11px;font-weight:700;color:var(--muted)">(자동 학습 ON · 미적용)</span>' : ""}</div>
+        <div class="card-key">${spec.key}</div>
+      </div>
+      <span class="val-badge ${changed ? "changed" : ""}">${fmtNum(cur, dispStep)}${spec.unit ? " " + spec.unit : ""}</span>
     </div>
-    <div class="card-desc">${spec.desc}</div>
-    <div class="slider-row">
-      <button class="step-btn" data-d="-1">−</button>
-      <input type="range" min="${spec.min}" max="${spec.max}" step="${spec.step}" value="${cur}">
-      <button class="step-btn" data-d="1">+</button>
-    </div>
-    <div class="sub-row">
-      <span>범위 ${spec.min} ~ ${spec.max} · 기본 ${fmtNum(def, spec.step)}</span>
-      <button class="link-btn">기본값 복원</button>
-    </div>`;
+    <div class="card-desc">${spec.desc}</div>`;
 
-  const range = card.querySelector("input[type=range]");
   const badge = card.querySelector(".val-badge");
-  const applyVal = (v) => {
-    const clamped = Math.max(spec.min, Math.min(spec.max, Number(v)));
-    const rounded = Number(fmtNum(clamped, spec.step));
-    state.ntune[group][spec.key] = rounded;
-    range.value = rounded;
-    badge.textContent = fmtNum(rounded, spec.step) + (spec.unit ? " " + spec.unit : "");
-    badge.classList.toggle("changed", Math.abs(rounded - def) > 1e-6);
-    scheduleSave(group, spec.key, rounded);
-  };
-  range.oninput = (e) => applyVal(e.target.value);
-  card.querySelectorAll(".step-btn").forEach(b => {
-    b.onclick = () => applyVal(Number(state.ntune[group][spec.key]) + Number(b.dataset.d) * spec.step);
+  mountStepper(card, {
+    keyId: group + ":" + spec.key,
+    min: spec.min,
+    max: spec.max,
+    baseStep: spec.step,
+    def: def,
+    unit: spec.unit,
+    disabled: false,
+    getValue: () => state.ntune[group][spec.key],
+    onApply: (rounded, precStep) => {
+      state.ntune[group][spec.key] = rounded;
+      badge.textContent = fmtNum(rounded, precStep) + (spec.unit ? " " + spec.unit : "");
+      badge.classList.toggle("changed", Math.abs(rounded - def) > 1e-6);
+      scheduleSave(group, spec.key, rounded);
+    },
   });
-  card.querySelector(".link-btn").onclick = () => applyVal(def);
   return card;
 }
+
+const SCC_SUBGROUPS = [
+  {title: "가감속 · 차간거리 · 정차", keys: ["stopDistance", "stoppingDecelRate", "followDistanceFactor", "comportBrake", "accelTargetFactor", "decelTargetFactor", "longActuatorDelay"]},
+  {title: "커브 자동 감속", keys: ["curveSpeedFactor", "curveMinSpeedKph"]},
+  {title: "크루즈 버튼 단위 · 반응", keys: ["cruiseStepShort", "cruiseStepLong", "cruiseLongPressSec"]},
+  {title: "MAD · 오토회생제동", keys: ["stockAutoRegenPass", "madDecelAssist", "madAutoEngage", "madAutoGasTok"]},
+  {title: "EV4 순정 내비 (ADASIS)", keys: ["ev4StockAdasisLimit", "ev4AdasisCurveDecel"]},
+];
 
 function renderGroupGrid(root, groupId, title){
   const grid = document.createElement("div");
@@ -1636,7 +1776,24 @@ function renderGroupGrid(root, groupId, title){
     }
   };
   grid.appendChild(bar);
-  (state.schema[groupId] || []).forEach(spec => grid.appendChild(makeFieldCard(groupId, spec)));
+  const specs = state.schema[groupId] || [];
+  if(groupId === "scc_v3"){
+    const byKey = {};
+    specs.forEach(s => { byKey[s.key] = s; });
+    const used = new Set();
+    SCC_SUBGROUPS.forEach((sg, idx) => {
+      const items = sg.keys.map(k => byKey[k]).filter(Boolean);
+      if(!items.length) return;
+      const sh = document.createElement("div");
+      sh.className = "sub-group-title span-2" + (idx === 0 ? " first" : "");
+      sh.textContent = sg.title;
+      grid.appendChild(sh);
+      items.forEach(s => { used.add(s.key); grid.appendChild(makeFieldCard(groupId, s)); });
+    });
+    specs.filter(s => !used.has(s.key)).forEach(s => grid.appendChild(makeFieldCard(groupId, s)));
+  }else{
+    specs.forEach(spec => grid.appendChild(makeFieldCard(groupId, spec)));
+  }
   root.appendChild(grid);
 }
 
@@ -1661,7 +1818,7 @@ function makeParamCard(spec, disabled){
     const cars = state.car_options || [];
     card.innerHTML = `
       <div class="card-head">
-        <div><div class="card-title">${spec.label}</div><div class="card-key">${spec.key} · 현재: ${cur || "자동 인식"}</div></div>
+        <div><div class="card-title">${spec.label}</div><div class="card-key">${spec.key} · 현재: ${escHtml(cur || "자동 인식")}</div></div>
         <button class="btn" id="car-auto-btn" ${disabled ? "disabled" : ""}>자동 인식</button>
       </div>
       <div class="card-desc">${spec.desc}</div>
@@ -1737,37 +1894,30 @@ function makeParamCard(spec, disabled){
     card.innerHTML = `
       <div class="card-head">
         <div><div class="card-title">${spec.label}</div><div class="card-key">${spec.key}</div></div>
-        <span class="val-badge ${changed ? "changed" : ""}">${val} ${spec.unit || ""}</span>
+        <span class="val-badge ${changed ? "changed" : ""}">${val}${spec.unit ? " " + spec.unit : ""}</span>
       </div>
-      <div class="card-desc">${spec.desc}</div>
-      <div class="slider-row">
-        <button class="step-btn" data-d="-1" ${disabled ? "disabled" : ""}>−</button>
-        <input type="range" min="${spec.min}" max="${spec.max}" step="${spec.step}" value="${val}" ${disabled ? "disabled" : ""}>
-        <button class="step-btn" data-d="1" ${disabled ? "disabled" : ""}>+</button>
-      </div>
-      <div class="sub-row">
-        <span>범위 ${spec.min} ~ ${spec.max} ${spec.unit || ""} · 기본 ${def}</span>
-        <button class="link-btn" ${disabled ? "disabled" : ""}>기본값 복원</button>
-      </div>`;
-    const range = card.querySelector("input[type=range]");
+      <div class="card-desc">${spec.desc}</div>`;
     const badge = card.querySelector(".val-badge");
-    const applyInt = (nv) => {
-      const clamped = Math.max(spec.min, Math.min(spec.max, Math.round(Number(nv) / spec.step) * spec.step));
-      state.params[spec.key] = clamped;
-      range.value = clamped;
-      badge.textContent = clamped + (spec.unit ? " " + spec.unit : "");
-      badge.classList.toggle("changed", clamped !== def);
-      clearTimeout(timers["p:" + spec.key]);
-      timers["p:" + spec.key] = setTimeout(() => {
-        saveParam(spec.key, clamped, spec.label + ": " + clamped + (spec.unit ? " " + spec.unit : ""))
-          .catch(e => { showToast(e.message, "err"); loadState(false); });
-      }, 150);
-    };
-    range.oninput = (e) => applyInt(e.target.value);
-    card.querySelectorAll(".step-btn").forEach(b => {
-      b.onclick = () => applyInt(Number(state.params[spec.key]) + Number(b.dataset.d) * spec.step);
+    mountStepper(card, {
+      keyId: "param:" + spec.key,
+      min: spec.min,
+      max: spec.max,
+      baseStep: spec.step || 1,
+      def: def,
+      unit: spec.unit || "",
+      disabled: disabled,
+      getValue: () => state.params[spec.key],
+      onApply: (rounded) => {
+        state.params[spec.key] = rounded;
+        badge.textContent = rounded + (spec.unit ? " " + spec.unit : "");
+        badge.classList.toggle("changed", rounded !== def);
+        clearTimeout(timers["p:" + spec.key]);
+        timers["p:" + spec.key] = setTimeout(() => {
+          saveParam(spec.key, rounded, spec.label + ": " + rounded + (spec.unit ? " " + spec.unit : ""))
+            .catch(e => { showToast(e.message, "err"); loadState(false); });
+        }, 150);
+      },
     });
-    card.querySelector(".link-btn").onclick = () => applyInt(def);
     return card;
   }
 
@@ -2009,7 +2159,7 @@ function renderDeviceTab(root){
     <div class="card-desc">재부팅은 원할 때 직접 실행할 수 있으며, 캘리브레이션 리셋과 전원 종료는 안전을 위해 시동 OFF(오프로드)에서만 실행됩니다.</div>
     <div class="row-btns">
       <button class="btn warn" id="btn-cal-reset" ${(onroad || curBusy) ? "disabled" : ""}>캘리브레이션 리셋</button>
-      <button class="btn" id="btn-reboot" ${curBusy ? "disabled" : ""}>콤마4 재부팅</button>
+      <button class="btn ${onroad ? "warn" : ""}" id="btn-reboot" ${curBusy ? "disabled" : ""}>${onroad ? "콤마4 재부팅 (주행중 주의)" : "콤마4 재부팅"}</button>
       <button class="btn danger" id="btn-poweroff" ${(onroad || curBusy) ? "disabled" : ""}>콤마4 전원 끄기</button>
     </div>`;
   maintCard.querySelector("#btn-cal-reset").onclick = () => runAction("reset_calibration", "학습된 캘리브레이션(카메라 각도, 조향지연, 토크학습)을 모두 초기화할까요?");
@@ -2181,10 +2331,26 @@ function renderReportTab(root){
     diagCard.className = "card span-2";
     diagCard.innerHTML = `<div class="card-title">자동 진단 힌트</div><div class="diag-list">${
       diags.length
-        ? diags.map(d => '<div class="diag-item">' + escHtml(d) + "</div>").join("")
+        ? diags.map(d => {
+            const isOk = /양호|유지 권장|정상/.test(String(d));
+            return '<div class="' + (isOk ? "diag-ok" : "diag-item") + '">' + escHtml(d) + "</div>";
+          }).join("")
         : '<div class="diag-ok">특이 진동·편향·급감속 이상 징후가 감지되지 않았습니다.</div>'
     }</div>`;
     grid.appendChild(diagCard);
+
+    const battRep = rep.battery || null;
+    if(battRep && (battRep.end_soc_pct != null || battRep.start_soc_pct != null)){
+      const battRepCard = document.createElement("div");
+      battRepCard.className = "card span-2";
+      battRepCard.innerHTML = `<div class="card-title">EV4 배터리 주행 요약</div>
+        <div class="kpi-grid">
+          <div class="stat-box"><div class="stat-k">SOC 변화</div><div class="stat-v">${battRep.start_soc_pct != null ? battRep.start_soc_pct + "% → " : ""}${battRep.end_soc_pct != null ? battRep.end_soc_pct + "%" : "-"}</div><div class="stat-sub">사용 ${battRep.used_soc_pct != null ? battRep.used_soc_pct + "%" : "-"} · 잔여 ${battRep.end_dte_km != null ? battRep.end_dte_km + " km" : "-"}</div></div>
+          <div class="stat-box"><div class="stat-k">배터리 온도 / 셀 편차</div><div class="stat-v">${battRep.temp_min_c != null ? battRep.temp_min_c + "~" + battRep.temp_max_c + "°C" : "-"}</div><div class="stat-sub">최대 셀 편차 ${battRep.max_cell_diff_mv != null ? battRep.max_cell_diff_mv + " mV" : "-"} · 12V 최저 ${battRep.aux_12v_min != null ? battRep.aux_12v_min + " V" : "-"}</div></div>
+          <div class="stat-box"><div class="stat-k">피크 전력</div><div class="stat-v">방전 ${battRep.peak_discharge_kw != null ? "+" + battRep.peak_discharge_kw + " kW" : "-"}</div><div class="stat-sub">최대 회생 ${battRep.peak_regen_kw != null ? "-" + battRep.peak_regen_kw + " kW" : "-"}</div></div>
+        </div>`;
+      grid.appendChild(battRepCard);
+    }
 
     const bands = lat.bands || {};
     const bandDefs = [
@@ -2193,7 +2359,7 @@ function renderReportTab(root){
       ["high_60_plus", "고속 (60+ km/h)"],
     ];
     const latCard = document.createElement("div");
-    latCard.className = "card";
+    latCard.className = "card span-2";
     latCard.innerHTML = `<div class="card-title">속도대별 조향 · 횡방향 성능</div>
       <div class="card-desc">직진 편향: ${lat.straight_bias_deg || 0}° · 학습 조향비: ${lat.live_steer_ratio != null ? lat.live_steer_ratio : "-"} · 최대토크: ${lat.max_torque_output_can || 0}</div>
       <div class="tbl-wrap"><table class="tbl"><thead><tr><th>구간</th><th>시간</th><th>각도오차 RMS</th><th>편향</th><th>진동/분</th><th>포화율</th></tr></thead><tbody>${
@@ -2205,7 +2371,7 @@ function renderReportTab(root){
     grid.appendChild(latCard);
 
     const lonCard = document.createElement("div");
-    lonCard.className = "card";
+    lonCard.className = "card span-2";
     lonCard.innerHTML = `<div class="card-title">종방향 · 커브 · 정차 상세</div>
       <div class="tbl-wrap"><table class="tbl"><tbody>
         <tr><td>가감속 추종 오차 (RMS)</td><td>${lon.accel_err_rms || 0} m/s² (최대가속 ${lon.max_accel_ms2 || 0} / 최대감속 ${lon.max_decel_ms2 || 0})</td></tr>
@@ -2452,7 +2618,7 @@ function renderBatteryTab(root){
 
   // Card 3: Cell Health (delta mV), Temps & 12V Aux
   const healthCard = document.createElement("div");
-  healthCard.className = "card";
+  healthCard.className = "card span-2";
   const diffMv = Number(b.cell_diff_mv || 0);
   const diffBadge = diffMv === 0 && !b.cell_max_mv ? "대기" : (diffMv < 20 ? "정상" : (diffMv <= 40 ? "주의" : "점검"));
   const diffCol = diffMv < 20 ? "var(--ok)" : (diffMv <= 40 ? "var(--warn)" : "var(--danger)");
@@ -2507,8 +2673,7 @@ function renderHudTab(root){
       + (eb.used_soc_pct != null ? " (사용 " + eb.used_soc_pct + "%)" : "")
       + (eb.dte_km != null ? " · 잔여 " + eb.dte_km + "km" : "")
       + (eb.temp_c != null ? " · " + eb.temp_c + "°C" : "")
-      + (eb.aux_12v != null ? " · 12V " + eb.aux_12v + "V" : "")
-      + "  [CAN대조 2B5=" + (eb.raw_2b5_soc || 0) + "/" + (eb.raw_2b5_dte || 0) + " · 150=" + (eb.raw_150_22 || 0) + " · 21A=" + (eb.raw_21a_7 || 0) + "]")
+      + (eb.aux_12v != null ? " · 12V " + eb.aux_12v + "V" : ""))
     : (eb.aux_12v != null ? ("차량 12V: " + eb.aux_12v + "V · EV4 BMS 수신 대기") : "");
 
   const ea = st.ev4_adas || {};
@@ -2598,20 +2763,18 @@ function renderHudTab(root){
   dispCard.className = "card";
   dispCard.innerHTML = `<div class="card-title">화면 테마 · 밝기 · FPS</div>
     <div class="card-desc">자동 테마는 주간(07~19시) 화이트 · 야간 다크로 자동 전환됩니다.</div>
+    <div class="mini-lbl">화면 테마</div>
     <div class="choices" id="hud-themes"></div>
-    <div class="choices" id="hud-fps" style="margin-top:8px"></div>
-    <div class="card-head" style="margin-top:12px">
-      <div class="card-desc" style="margin-top:0;font-weight:700">화면 밝기</div>
+    <div class="mini-lbl">주사율 (FPS)</div>
+    <div class="choices" id="hud-fps"></div>
+    <div class="card-head" style="margin-top:14px">
+      <div class="mini-lbl" style="margin:0">화면 밝기</div>
       <span class="val-badge" id="hud-br-badge">${cfg.brightness}%</span>
-    </div>
-    <div class="slider-row" style="margin-top:6px">
-      <button class="step-btn" data-d="-10">−</button>
-      <input type="range" id="hud-br-range" min="10" max="100" step="5" value="${cfg.brightness}">
-      <button class="step-btn" data-d="10">+</button>
     </div>`;
   const tBox = dispCard.querySelector("#hud-themes");
   [["dark", "다크 테마"], ["light", "화이트 (주간)"], ["auto", "주·야간 자동"]].forEach(([tid, tlbl]) => {
     const b = document.createElement("button");
+    b.type = "button";
     b.className = "choice-btn" + (cfg.theme === tid ? " active" : "");
     b.textContent = tlbl;
     b.onclick = () => saveHud({theme: tid}, "테마: " + tlbl);
@@ -2620,23 +2783,30 @@ function renderHudTab(root){
   const fBox = dispCard.querySelector("#hud-fps");
   [10, 15, 20].forEach(fv => {
     const b = document.createElement("button");
+    b.type = "button";
     b.className = "choice-btn" + (Number(cfg.fps) === fv ? " active" : "");
     b.textContent = fv + " FPS" + (fv === 15 ? " (권장)" : "");
     b.onclick = () => saveHud({fps: fv}, "주사율 " + fv + " FPS 적용");
     fBox.appendChild(b);
   });
-  const brRange = dispCard.querySelector("#hud-br-range");
   const brBadge = dispCard.querySelector("#hud-br-badge");
-  const applyBr = (nv) => {
-    const c = Math.max(10, Math.min(100, Math.round(Number(nv) / 5) * 5));
-    brRange.value = c;
-    brBadge.textContent = c + "%";
-    clearTimeout(timers._hudBr);
-    timers._hudBr = setTimeout(() => saveHud({brightness: c}, "밝기 " + c + "% 적용"), 160);
-  };
-  brRange.oninput = (e) => applyBr(e.target.value);
-  dispCard.querySelectorAll(".step-btn").forEach(b => {
-    b.onclick = () => applyBr(Number(brRange.value) + Number(b.dataset.d));
+  let curBr = Number(cfg.brightness);
+  mountStepper(dispCard, {
+    keyId: "hud:brightness",
+    min: 10,
+    max: 100,
+    baseStep: 5,
+    def: 80,
+    unit: "%",
+    disabled: false,
+    getValue: () => curBr,
+    onApply: (rounded) => {
+      curBr = rounded;
+      cfg.brightness = rounded;
+      brBadge.textContent = rounded + "%";
+      clearTimeout(timers._hudBr);
+      timers._hudBr = setTimeout(() => saveHud({brightness: rounded}, "밝기 " + rounded + "% 적용"), 160);
+    },
   });
   grid.appendChild(dispCard);
 
@@ -2687,13 +2857,9 @@ function renderBody(){
     const b = document.createElement("div");
     b.className = "banner";
     b.style.marginBottom = "12px";
-    b.textContent = "안내: 기아 EV4는 각도제어(ANGLE_CONTROL) 차량으로, 아래 토크/INDI 항목은 토크 제어 차량 전용입니다.";
+    b.textContent = "안내: 토크 조향 차량 전용 설정입니다. (EV4는 각도제어 차량으로 공통·조향 탭을 사용합니다)";
     root.appendChild(b);
     renderGroupGrid(root, "lat_torque_v4", "토크 조향 (lat_torque_v4)");
-    const gap = document.createElement("div");
-    gap.style.height = "16px";
-    root.appendChild(gap);
-    renderGroupGrid(root, "lat_indi", "INDI 조향 (lat_indi)");
   }else if(activeTab === "backup"){
     renderBackupTab(root);
   }
@@ -2955,11 +3121,17 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       self._send_json(400, {"ok": False, "error": "ntune mapping required"})
       return
     validated: dict[str, dict[str, float]] = {}
+    _LEGACY_IGNORED_GROUPS = {"lat_indi"}
+    _LEGACY_IGNORED_KEYS = {("lat_torque_v4", "useSteeringAngle")}
     for group, values in ntune_obj.items():
+      if group in _LEGACY_IGNORED_GROUPS:
+        continue
       if group not in _NTUNE_GROUP_SPEC_MAP or not isinstance(values, dict):
         self._send_json(400, {"ok": False, "error": f"Invalid group in import: {group!r}"})
         return
       for key, val in values.items():
+        if (group, key) in _LEGACY_IGNORED_KEYS:
+          continue
         if key not in _NTUNE_GROUP_SPEC_MAP[group]:
           self._send_json(400, {"ok": False, "error": f"Unknown key '{key}' in group '{group}'"})
           return
@@ -2968,6 +3140,9 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
           self._send_json(400, {"ok": False, "error": str(exc)})
           return
+    if not validated:
+      self._send_json(400, {"ok": False, "error": "No valid nTune values to import"})
+      return
 
     with self.server.write_lock:
       for group, updates in validated.items():

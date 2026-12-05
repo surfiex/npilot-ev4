@@ -153,7 +153,7 @@ class CarInterface(CarInterfaceBase):
           ret.exFlags |= HyundaiExFlags.SCC14.value
         ret.safetyConfigs[0].safetyParam |= HyundaiSafetyFlags.CAMERA_SCC.value
 
-    ret.centerToFront = ret.wheelbase * 0.4
+    ret.centerToFront = ret.wheelbase * (0.46 if candidate == CAR.KIA_EV4 else 0.4)
     if ret.flags & HyundaiFlags.ANGLE_CONTROL:
       ret.steerControlType = structs.CarParams.SteerControlType.angle
       ret.steerActuatorDelay = 0.1
@@ -182,7 +182,7 @@ class CarInterface(CarInterfaceBase):
     else:
       ret.pcmCruise = True
 
-    ret.longitudinalActuatorDelay = 0.5
+    ret.longitudinalActuatorDelay = 0.35 if candidate == CAR.KIA_EV4 else 0.5
 
     if ret.openpilotLongitudinalControl:
       ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.LONG.value

@@ -7,6 +7,7 @@ from io import BytesIO
 import json
 import math
 import os
+import re
 import socket
 import struct
 import tempfile
@@ -3229,7 +3230,7 @@ class TurzxHudRenderer:
     ip_col = pal["accent"] if (st.device_ip and st.device_ip != "127.0.0.1") else pal["muted"]
     self._text(d, (1894, 374), f"IP {ip_txt}", fill=ip_col, size=25, bold=True, anchor="rm", prefer_mono=True)
     temp_col = pal["red"] if st.max_temp_c >= 85 else (pal["amber"] if st.max_temp_c >= 75 else pal["sub"])
-    car_short = st.car_name.replace("KIA ", "").replace("HYUNDAI ", "")[:10] or "EV4"
+    car_short = re.sub(r"^(?:kia|hyundai|genesis)\s+", "", st.car_name, flags=re.IGNORECASE).strip()[:12] or "EV4"
     v12_seg = f" · {st.aux_12v:.1f}V" if (st.aux_12v is not None and st.aux_12v > 5.0) else ""
     self._text(d, (1894, 418), f"{st.max_temp_c:.0f}°C{v12_seg} · {car_short}", fill=temp_col, size=25, bold=True, anchor="rm")
     return im
@@ -3269,7 +3270,7 @@ class TurzxHudRenderer:
     rate_scale = float(common.get("angleRateScale", 1.0))
     path_factor = float(common.get("pathFactor", 0.95))
     yaw_trim = float(common.get("cameraYawTrimDeg", 0.0))
-    live_sr = st.live_steer_ratio if st.live_steer_ratio is not None else float(common.get("steerRatio", 16.5))
+    live_sr = st.live_steer_ratio if st.live_steer_ratio is not None else float(common.get("steerRatio", 14.1))
 
     now = time.monotonic()
     holding = now < st.hold_until_mono
@@ -3403,7 +3404,7 @@ class TurzxHudRenderer:
       (f"배율 {scc.get('followDistanceFactor', 1.0):.2f}x", gap_act, pal["green"], pal["green_soft"]),
       (f"{scc.get('stoppingDecelRate', 0.8):.2f} m/s³", f"직전저크 {st.pre_stop_jerk:.1f}", pal["green"], pal["green_soft"]),
       (f"민감도 {scc.get('curveSpeedFactor', 1.0):.2f}x", crv_act, pal["accent"], pal["accent_soft"]),
-      (f"{scc.get('longActuatorDelay', 0.5):.2f}s / {scc.get('comportBrake', 2.6):.2f}", f"오차 {abs(st.a_target - st.a_ego):.2f}", pal["green"], pal["green_soft"]),
+      (f"{scc.get('longActuatorDelay', 0.35):.2f}s / {scc.get('comportBrake', 2.6):.2f}", f"오차 {abs(st.a_target - st.a_ego):.2f}", pal["green"], pal["green_soft"]),
     )
     row_y0 = top + (50 if compact else 60)
     row_step = 56 if compact else 65

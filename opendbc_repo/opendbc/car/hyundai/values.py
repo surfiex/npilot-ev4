@@ -564,7 +564,7 @@ class CAR(Platforms):
   )
   KIA_EV4 = HyundaiCanFDPlatformConfig(
     [HyundaiCarDocs("Kia EV4 2025", "All", car_parts=CarParts.common([CarHarness.hyundai_q]))],
-    CarSpecs(wheelbase=2.83, steerRatio=14.5, tireStiffnessFactor=0.65),
+    CarSpecs(wheelbase=2.82, steerRatio=14.1, tireStiffnessFactor=0.60, centerToFrontRatio=0.46),
     flags=HyundaiFlags.EV | HyundaiFlags.CANFD_CAMERA_SCC | HyundaiFlags.ANGLE_CONTROL,
   )
   KIA_EV6 = HyundaiCanFDPlatformConfig(

@@ -15,13 +15,11 @@ except ImportError:
 
 class LatType(Enum):
   NONE = 0
-  INDI = 1
   TORQUE = 2
 
 
 class GroupType:
   NONE = "none"
-  INDI = "lat_indi"
   TORQUE = "lat_torque_v4"
   COMMON = "common"
   SCC = "scc_v3"
@@ -43,11 +41,6 @@ NTUNE_GROUPS: list[dict[str, str]] = [
     "title": "토크 조향",
     "subtitle": "토크 제어 차량 전용 (EV4는 각도제어 차량)",
   },
-  {
-    "id": GroupType.INDI,
-    "title": "INDI 조향",
-    "subtitle": "INDI 제어 차량 전용 (EV4는 각도제어 차량)",
-  },
 ]
 
 NTUNE_SCHEMA: dict[str, list[dict]] = {
@@ -60,8 +53,8 @@ NTUNE_SCHEMA: dict[str, list[dict]] = {
      "desc": "종방향 가속 목표 배율 (1.0 = 기본)"},
     {"key": "decelTargetFactor", "label": "감속 반응 배율", "min": 0.7, "max": 1.5, "default": 1.0, "step": 0.02, "unit": "x", "kind": "float",
      "desc": "종방향 감속 목표 배율 (1.0 = 기본)"},
-    {"key": "longActuatorDelay", "label": "가감속 응답 지연", "min": 0.1, "max": 1.0, "default": 0.5, "step": 0.05, "unit": "s", "kind": "float",
-     "desc": "차량 종방향 액추에이터 예측 지연 시간"},
+    {"key": "longActuatorDelay", "label": "가감속 응답 지연", "min": 0.1, "max": 1.0, "default": 0.35, "step": 0.05, "unit": "s", "kind": "float",
+     "desc": "차량 종방향 액추에이터 예측 지연 시간 (EV4 IEB·모터 기본 0.35s)"},
     {"key": "stoppingDecelRate", "label": "정차 감속률", "min": 0.2, "max": 1.5, "default": 0.8, "step": 0.05, "unit": "m/s³", "kind": "float",
      "desc": "정차 직전 브레이크 압력 증가 속도 (낮을수록 정차 울컥거림 감소)"},
     {"key": "followDistanceFactor", "label": "차간거리 배율", "min": 0.7, "max": 1.4, "default": 1.0, "step": 0.05, "unit": "x", "kind": "float",
@@ -92,8 +85,8 @@ NTUNE_SCHEMA: dict[str, list[dict]] = {
   GroupType.COMMON: [
     {"key": "useLiveSteerRatio", "label": "실시간 조향비 학습", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
      "desc": "ON: 주행 중 자동 학습 조향비 사용 / OFF: 아래 수동 조향비 사용"},
-    {"key": "steerRatio", "label": "수동 조향비", "min": 10.0, "max": 20.0, "default": 16.5, "step": 0.1, "unit": "", "kind": "float",
-     "desc": "실시간 조향비 학습 OFF 시 적용되는 조향비"},
+    {"key": "steerRatio", "label": "수동 조향비", "min": 10.0, "max": 20.0, "default": 14.1, "step": 0.1, "unit": "", "kind": "float",
+     "desc": "실시간 조향비 학습 OFF 시 적용되는 조향비 (EV4 공식 제원 14.1)"},
     {"key": "pathFactor", "label": "경로 조향 강도", "min": 0.9, "max": 1.1, "default": 0.95, "step": 0.01, "unit": "x", "kind": "float",
      "desc": "목표 곡률 및 경로 추종 배율 (기본 0.95)"},
     {"key": "angleRateScale", "label": "EV4 조향 반응속도 배율", "min": 0.5, "max": 1.5, "default": 1.0, "step": 0.05, "unit": "x", "kind": "float",
@@ -104,7 +97,7 @@ NTUNE_SCHEMA: dict[str, list[dict]] = {
      "desc": "곡선 주행 시 각도제어 최대 토크 권한 (기본 250, 안전 상한 250)"},
     {"key": "cameraYawTrimDeg", "label": "E2E 좌우 치우침 보정", "min": -2.0, "max": 2.0, "default": 0.0, "step": 0.1, "unit": "°", "kind": "float",
      "desc": "신형 E2E 모드 차선 좌우 치우침 미세 보정 (기본 0.0°)"},
-    {"key": "cameraOffset", "label": "차선인식 중앙 오프셋", "min": -0.25, "max": 0.25, "default": 0.0, "step": 0.02, "unit": "m", "kind": "float",
+    {"key": "cameraOffset", "label": "차선인식 중앙 오프셋", "min": -0.25, "max": 0.25, "default": 0.0, "step": 0.01, "unit": "m", "kind": "float",
      "desc": "구형 차선인식(LaneLines) 모드 좌우 오프셋 보정 (기본 0.00m)"},
     {"key": "latSuspendAngleDeg", "label": "급회전 수동개입 조향 일시정지 각도", "min": 0.0, "max": 120.0, "default": 0.0, "step": 5.0, "unit": "°", "kind": "float",
      "desc": "0 = OFF / 설정 각도(예: 50~65°) 이상 핸들을 1초 이상 직접 돌리면 조향을 잠시 해제했다가 15° 이내 복귀 후 0.5초 뒤 자동 재개 (실시간 반영)"},
@@ -114,24 +107,12 @@ NTUNE_SCHEMA: dict[str, list[dict]] = {
      "desc": "OFF(권장): TURZX HUD 원거리 접근 경고만 표시하고 수동 깜빡이 차선변경은 허용 / ON: 후방 25~88m 신규 접근 차량 감지 시 차선변경 차단 (방금 추월해 멀어지는 차 제외)"},
   ],
   GroupType.TORQUE: [
-    {"key": "useSteeringAngle", "label": "조향각 피드백 사용", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
-     "desc": "토크 제어 시 조향각 피드백 활성화"},
     {"key": "latAccelFactor", "label": "횡가속 계수 (latAccelFactor)", "min": 0.5, "max": 4.5, "default": 2.7, "step": 0.05, "unit": "", "kind": "float",
      "desc": "토크 컨트롤러 횡가속 게인"},
     {"key": "friction", "label": "조향 마찰 보정 (friction)", "min": 0.0, "max": 0.2, "default": 0.08, "step": 0.005, "unit": "", "kind": "float",
      "desc": "토크 컨트롤러 마찰 보상 계수"},
     {"key": "angle_deadzone_v2", "label": "조향각 데드존", "min": 0.0, "max": 2.0, "default": 0.0, "step": 0.1, "unit": "°", "kind": "float",
      "desc": "미세 조향 흔들림 억제 데드존"},
-  ],
-  GroupType.INDI: [
-    {"key": "actuatorEffectiveness", "label": "액추에이터 효율 (G)", "min": 0.5, "max": 3.0, "default": 1.8, "step": 0.05, "unit": "", "kind": "float",
-     "desc": "INDI 액추에이터 효율"},
-    {"key": "timeConstant", "label": "시정수 (RC)", "min": 0.5, "max": 3.0, "default": 1.4, "step": 0.05, "unit": "s", "kind": "float",
-     "desc": "INDI 응답 시정수"},
-    {"key": "innerLoopGain", "label": "내부 루프 게인", "min": 1.0, "max": 5.0, "default": 3.3, "step": 0.1, "unit": "", "kind": "float",
-     "desc": "INDI innerLoopGain"},
-    {"key": "outerLoopGain", "label": "외부 루프 게인", "min": 1.0, "max": 5.0, "default": 2.8, "step": 0.1, "unit": "", "kind": "float",
-     "desc": "INDI outerLoopGain"},
   ],
 }
 
@@ -142,7 +123,6 @@ _SCHEMA_BY_GROUP: dict[str, dict[str, dict]] = {
 
 
 CONF_PATH = os.environ.get('NTUNE_CONF_PATH', '/data/ntune/')
-CONF_LAT_INDI_FILE = os.path.join(CONF_PATH, GroupType.INDI + '.json')
 CONF_LAT_TORQUE_FILE = os.path.join(CONF_PATH, GroupType.TORQUE + '.json')
 
 ntunes = {}
@@ -318,9 +298,6 @@ class nTune:
     if "LatControlTorque" in str(type(ctrl)):
       self.type = LatType.TORQUE
       self.file = os.path.join(base_conf, GroupType.TORQUE + '.json') if conf_path is not None else CONF_LAT_TORQUE_FILE
-    elif "LatControlINDI" in str(type(ctrl)):
-      self.type = LatType.INDI
-      self.file = os.path.join(base_conf, GroupType.INDI + '.json') if conf_path is not None else CONF_LAT_INDI_FILE
     else:
       self.file = os.path.join(base_conf, f"{self.group}.json")
 
@@ -446,9 +423,7 @@ class nTune:
     return updated
 
   def checkValid(self):
-    if self.type == LatType.INDI or self.group == GroupType.INDI:
-      return self.checkValidIndi()
-    elif self.type == LatType.TORQUE or self.group == GroupType.TORQUE:
+    if self.type == LatType.TORQUE or self.group == GroupType.TORQUE:
       return self.checkValidTorque()
     elif self.group == GroupType.COMMON:
       return self.checkValidCommon()
@@ -459,16 +434,11 @@ class nTune:
   def update(self):
     if self.disable_lateral_live_tuning:
       return
-    if self.type == LatType.INDI:
-      self.updateIndi()
-    elif self.type == LatType.TORQUE:
+    if self.type == LatType.TORQUE:
       self.updateTorque()
 
   def checkValidCommon(self):
     return self._checkValidGroup(GroupType.COMMON)
-
-  def checkValidIndi(self):
-    return self._checkValidGroup(GroupType.INDI)
 
   def checkValidTorque(self):
     return self._checkValidGroup(GroupType.TORQUE)
@@ -476,20 +446,9 @@ class nTune:
   def checkValidSCC(self):
     return self._checkValidGroup(GroupType.SCC)
 
-  def updateIndi(self):
-    indi = self.get_ctrl()
-    if indi is not None:
-      indi._RC = ([0.], [float(self.config["timeConstant"])])
-      indi._G = ([0.], [float(self.config["actuatorEffectiveness"])])
-      indi._outer_loop_gain = ([0.], [float(self.config["outerLoopGain"])])
-      indi._inner_loop_gain = ([0.], [float(self.config["innerLoopGain"])])
-      indi.steer_filter.update_alpha(indi.RC)
-      indi.reset()
-
   def updateTorque(self):
     torque = self.get_ctrl()
     if torque is not None:
-      torque.use_steering_angle = float(self.config["useSteeringAngle"]) > 0.5
       torque.steering_angle_deadzone_deg = float(self.config["angle_deadzone_v2"])
       torque.torque_params.latAccelFactor = float(self.config["latAccelFactor"])
       torque.torque_params.friction = float(self.config["friction"])
@@ -498,10 +457,7 @@ class nTune:
   def read_cp(self):
     try:
       if self.CP is not None:
-        if self.type == LatType.INDI:
-          pass
-        elif self.type == LatType.TORQUE:
-          self.config["useSteeringAngle"] = 1.
+        if self.type == LatType.TORQUE:
           self.config["latAccelFactor"] = float(self.CP.lateralTuning.torque.latAccelFactor)
           self.config["friction"] = round(float(self.CP.lateralTuning.torque.friction), 3)
           self.config["angle_deadzone_v2"] = round(float(self.CP.lateralTuning.torque.steeringAngleDeadzoneDeg), 1)
