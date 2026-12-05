@@ -20,6 +20,14 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import config_realtime_process
 from openpilot.common.transformations.orientation import rot_from_euler, euler_from_rot
 from openpilot.common.swaglog import cloudlog
+try:
+  from openpilot.selfdrive.controls.ntune import ntune_common_get
+except Exception:
+  def ntune_common_get(_key):
+    return 0.0
+
+CAMERA_YAW_TRIM_MAX_DEG = 0.8
+TRIM_SETTLE_FRAMES = 10
 
 MIN_SPEED_FILTER = 15 * CV.MPH_TO_MS
 MAX_VEL_ANGLE_STD = np.radians(0.25)
@@ -88,6 +96,8 @@ class Calibrator:
 
     self.reset(rpy_init, valid_blocks, wide_from_device_euler, height)
     self.seeded = self.valid_blocks > 0
+    self._prev_yaw_trim_rad = 0.0
+    self._trim_settle_frames = 0
     self.update_status()
 
   def reset(self, rpy_init: np.ndarray = RPY_INIT,
@@ -185,8 +195,17 @@ class Calibrator:
                             wide_from_device_euler: list[float],
                             trans_std: list[float],
                             road_transform_trans: list[float],
-                            road_transform_trans_std: list[float]) -> np.ndarray | None:
+                            road_transform_trans_std: list[float],
+                            yaw_trim_deg: float = 0.0) -> np.ndarray | None:
     self.old_rpy_weight = max(0.0, self.old_rpy_weight - 1/SMOOTH_CYCLES)
+
+    yaw_trim_rad = float(np.radians(np.clip(yaw_trim_deg, -CAMERA_YAW_TRIM_MAX_DEG, CAMERA_YAW_TRIM_MAX_DEG)))
+    if abs(yaw_trim_rad - self._prev_yaw_trim_rad) > 1e-6:
+      self._prev_yaw_trim_rad = yaw_trim_rad
+      self._trim_settle_frames = TRIM_SETTLE_FRAMES
+    if self._trim_settle_frames > 0:
+      self._trim_settle_frames -= 1
+      return None
 
     straight_and_fast = ((self.v_ego > MIN_SPEED_FILTER) and (trans[0] > MIN_SPEED_FILTER) and (abs(rot[2]) < MAX_YAW_RATE_FILTER))
     angle_std_threshold = MAX_VEL_ANGLE_STD
@@ -204,7 +223,10 @@ class Calibrator:
     observed_rpy = np.array([0,
                              -np.arctan2(trans[2], trans[0]),
                              np.arctan2(trans[1], trans[0])])
-    new_rpy = euler_from_rot(rot_from_euler(self.get_smooth_rpy()).dot(rot_from_euler(observed_rpy)))
+    applied_rpy = self.get_smooth_rpy().copy()
+    # Account for modeld's user yaw trim so cameraOdometry measures true physical mount extrinsics.
+    applied_rpy[2] -= yaw_trim_rad
+    new_rpy = euler_from_rot(rot_from_euler(applied_rpy).dot(rot_from_euler(observed_rpy)))
     new_rpy = sanity_clip(new_rpy)
 
     if len(wide_from_device_euler) == 3:
@@ -289,12 +311,14 @@ def main() -> NoReturn:
 
     if sm.updated['cameraOdometry']:
       calibrator.handle_v_ego(sm['carState'].vEgo)
+      yaw_trim_deg = float(ntune_common_get('cameraYawTrimDeg'))
       new_rpy = calibrator.handle_cam_odom(sm['cameraOdometry'].trans,
                                            sm['cameraOdometry'].rot,
                                            sm['cameraOdometry'].wideFromDeviceEuler,
                                            sm['cameraOdometry'].transStd,
                                            sm['cameraOdometry'].roadTransformTrans,
-                                           sm['cameraOdometry'].roadTransformTransStd)
+                                           sm['cameraOdometry'].roadTransformTransStd,
+                                           yaw_trim_deg=yaw_trim_deg)
 
       if DEBUG and new_rpy is not None:
         print('got new rpy', new_rpy)

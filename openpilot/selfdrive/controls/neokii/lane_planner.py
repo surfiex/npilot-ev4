@@ -66,13 +66,15 @@ class LanePlanner:
     prob_mods = []
     for t_check in (0.0, 1.5, 3.0):
       width_at_t = interp(t_check * (v_ego + 7), self.ll_x, width_pts)
-      prob_mods.append(interp(width_at_t, [4.0, 5.0], [1.0, 0.0]))
+      prob_mods.append(interp(width_at_t, [4.3, 5.5], [1.0, 0.0]))
     mod = min(prob_mods)
     l_prob *= mod
     r_prob *= mod
 
-    l_std_mod = interp(self.lll_std, [.15, .3], [1.0, 0.0])
-    r_std_mod = interp(self.rll_std, [.15, .3], [1.0, 0.0])
+    # openpilot 0.11.3 modelV2 outputs urban laneLineStds around 0.25~0.55 even when
+    # laneLineProbs are 0.75~0.94; keep genuinely noisy/missing lines (>0.75) rejected.
+    l_std_mod = interp(self.lll_std, [0.30, 0.75], [1.0, 0.0])
+    r_std_mod = interp(self.rll_std, [0.30, 0.75], [1.0, 0.0])
     l_prob *= l_std_mod
     r_prob *= r_std_mod
 
@@ -80,14 +82,11 @@ class LanePlanner:
       self.frame += 1
       if self.frame > 20:
         self.frame = 0
-        current_lane_width = clip(abs(self.rll_y[0] - self.lll_y[0]), 2.5, 3.5)
+        current_lane_width = clip(abs(self.rll_y[0] - self.lll_y[0]), 2.6, 3.8)
         self.readings.append(current_lane_width)
         self.lane_width = mean(self.readings)
         if len(self.readings) >= 30:
           self.readings.pop(0)
-
-    if abs(self.rll_y[0] - self.lll_y[0]) > self.lane_width:
-      r_prob = r_prob / interp(l_prob, [0, 1], [1, 3])
 
     clipped_lane_width = min(4.0, self.lane_width)
     path_from_left_lane = self.lll_y + clipped_lane_width / 2.0
@@ -105,30 +104,32 @@ class LanePlanner:
     return path_xyz
 
   @staticmethod
-  def get_lag_adjusted_curvature(v_ego, psis, curvatures, distances, roll, lateralDelay):
+  def get_lag_adjusted_curvature(v_ego, psis, curvatures, distances, roll, lateralDelay,
+                                 prev_curvature=None, apply_path_factor=True):
     if len(psis) != CONTROL_N:
       psis = [0.0] * CONTROL_N
       curvatures = [0.0] * CONTROL_N
       distances = [0.0] * CONTROL_N
-    v_ego = max(1.0, v_ego)
+    v_ego_eff = max(4.0, float(v_ego))
 
-    path_factor = ntune_common_get('pathFactor')
+    path_factor = ntune_common_get('pathFactor') if apply_path_factor else 1.0
 
     current_curvature_desired = curvatures[0]
     psi = interp(lateralDelay, ModelConstants.T_IDXS[:CONTROL_N], psis)
-    distance = max(interp(lateralDelay, ModelConstants.T_IDXS[:CONTROL_N], distances), 0.001)
+    distance = max(interp(lateralDelay, ModelConstants.T_IDXS[:CONTROL_N], distances), 0.5)
     average_curvature_desired = psi / distance
     desired_curvature = 2 * average_curvature_desired - current_curvature_desired
 
-    max_curvature_rate = MAX_LATERAL_JERK / (v_ego ** 2)
+    anchor_curvature = current_curvature_desired if prev_curvature is None else float(prev_curvature)
+    max_curvature_rate = MAX_LATERAL_JERK / (v_ego_eff ** 2)
     new_curvature = clip(desired_curvature * path_factor,
-                         current_curvature_desired - max_curvature_rate * DT_MDL,
-                         current_curvature_desired + max_curvature_rate * DT_MDL)
+                         anchor_curvature - max_curvature_rate * DT_MDL,
+                         anchor_curvature + max_curvature_rate * DT_MDL)
 
     roll_compensation = roll * ACCELERATION_DUE_TO_GRAVITY
     max_lat_accel = MAX_LATERAL_ACCEL_NO_ROLL + roll_compensation
     min_lat_accel = -MAX_LATERAL_ACCEL_NO_ROLL + roll_compensation
-    new_curvature, limited_accel = clamp(new_curvature, min_lat_accel / v_ego ** 2, max_lat_accel / v_ego ** 2)
+    new_curvature, limited_accel = clamp(new_curvature, min_lat_accel / v_ego_eff ** 2, max_lat_accel / v_ego_eff ** 2)
 
     new_curvature, limited_max_curv = clamp(new_curvature, -MAX_CURVATURE, MAX_CURVATURE)
     return float(new_curvature), limited_accel or limited_max_curv

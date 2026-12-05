@@ -12,7 +12,7 @@ from openpilot.common.swaglog import cloudlog
 
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.vehicle_model import VehicleModel
-from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
+from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, laneless_curvature_smooth_tau, smooth_value
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, STEER_ANGLE_SATURATION_THRESHOLD
@@ -193,17 +193,28 @@ class Controls:
     # Steering PID loop and lateral MPC
     lat_plan = self.sm['lateralPlan']
     lat_delay = self.sm["lateralDelay"].lateralDelay + LAT_SMOOTH_SECONDS
-    if lat_plan.useLaneLines and len(lat_plan.curvatures) > 0:
-      self.desired_curvature, curvature_limited = LanePlanner.get_lag_adjusted_curvature(
-        CS.vEgo, lat_plan.psis, lat_plan.curvatures, lat_plan.distances, lp.roll, self.sm["lateralDelay"].lateralDelay
+    path_factor = float(ntune_common_get('pathFactor'))
+    if not CC.latActive:
+      # Reset desired curvature to current to avoid violating limits on engage
+      new_desired_curvature = self.curvature
+    elif lat_plan.useLaneLines and len(lat_plan.curvatures) > 0:
+      scaled_target, _ = LanePlanner.get_lag_adjusted_curvature(
+        CS.vEgo, lat_plan.psis, lat_plan.curvatures, lat_plan.distances, lp.roll,
+        self.sm["lateralDelay"].lateralDelay, prev_curvature=self.desired_curvature, apply_path_factor=True,
       )
+      lane_tau = max(0.10, laneless_curvature_smooth_tau(CS.vEgo, scaled_target, self.desired_curvature))
+      new_desired_curvature = smooth_value(scaled_target, self.desired_curvature, lane_tau, dt=DT_CTRL)
     else:
-      # Reset desired curvature to current to avoid violating the limits on engage
       if self.sm.valid['lateralManeuverPlan']:
-        new_desired_curvature = self.sm['lateralManeuverPlan'].desiredCurvature if CC.latActive else self.curvature
+        target_curvature = self.sm['lateralManeuverPlan'].desiredCurvature
       else:
-        new_desired_curvature = model_v2.action.desiredCurvature if CC.latActive else self.curvature
-      self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
+        target_curvature = model_v2.action.desiredCurvature
+      scaled_target = target_curvature * path_factor
+      laneless_tau = laneless_curvature_smooth_tau(CS.vEgo, scaled_target, self.desired_curvature)
+      new_desired_curvature = smooth_value(scaled_target, self.desired_curvature, laneless_tau, dt=DT_CTRL)
+    self.desired_curvature, curvature_limited = clip_curvature(
+      CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll, apply_path_factor=False
+    )
 
     actuators.curvature = self.desired_curvature
     steer, lateral_output, lac_log = self.LaC.update(CC.latActive, CS, self.VM, lp,

@@ -766,12 +766,25 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
         u162["VIBRATE"] = 1
 
       # Hide replaced ADAS LCA/HDA service warnings while keeping genuine sensor/AEB faults
+      real_sensor_or_aeb_fault = any(
+        stock_162.get(k, 0) != 0 for k in ("FAULT_FSS", "FAULT_FCA", "FAULT_SCC", "FAULT_ESS")
+      )
       service_hidden = False
       for fault in ("FAULT_LCA", "FAULT_HDA"):
         if stock_162.get(fault, 0) == 1:
           u162[fault] = 0
           service_hidden = True
-      if service_hidden and stock_162.get("FAULT_DAS", 0) == 1:
+      # On EV4 angle-control, Bus-0 openpilot steering while stock camera LFA is idle latches
+      # FAULT_LSS=1 + FAULT_DAS=1 even when MDPS/SCC/sensors report zero faults. Mask only
+      # FAULT_LSS=1 under strict hardware-healthy guards; preserve FAULT_LSS>=2 (blockage)
+      # and all genuine sensor/AEB/MDPS/SCC faults.
+      if CP.carFingerprint == CAR.KIA_EV4 and stock_162.get("FAULT_LSS", 0) == 1:
+        scc_ctrl = getattr(CS, "scc_control", None)
+        scc_fail = (scc_ctrl.get("SysFailState", 0) != 0) if isinstance(scc_ctrl, dict) else False
+        if not (real_sensor_or_aeb_fault or scc_fail or bool(CS.out.steerFaultPermanent)):
+          u162["FAULT_LSS"] = 0
+          service_hidden = True
+      if service_hidden and stock_162.get("FAULT_DAS", 0) == 1 and not real_sensor_or_aeb_fault:
         u162["FAULT_DAS"] = 0
 
       ret.append(pack_from_rx_template(packer, "CCNC_0x162", CAN.ECAN, CS.ccnc_0x162_raw, u162))

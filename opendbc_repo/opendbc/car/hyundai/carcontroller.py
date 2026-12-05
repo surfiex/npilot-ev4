@@ -31,6 +31,10 @@ PRE_OVERRIDE_MIN_RATE_RATIO = 0.50
 PRE_OVERRIDE_CONFIRM_FRAMES = 2
 PRE_OVERRIDE_MAX_TORQUE_DELTA = -10.0
 OVERRIDE_COUNT_MIN_FRAMES = int(0.3 / DT_CTRL)
+HEAVY_OVERRIDE_RATIO = 1.65
+HEAVY_OVERRIDE_CONFIRM_FRAMES = 5
+HEAVY_OVERRIDE_INSTANT_RATIO = 2.20
+OVERRIDE_RECOVERY_RATE_SCALE_CAP = 0.55
 LOW_SPEED_ANGLE_RATE_RAMP_SPEED = 15.0 * CV.KPH_TO_MS
 MID_SPEED_ANGLE_RATE_LIMIT_SPEED = 40.0 * CV.KPH_TO_MS
 LOW_SPEED_MAX_STEER_ANGLE_SPEED = 20.0 * CV.KPH_TO_MS
@@ -154,7 +158,9 @@ class CarController(CarControllerBase):
     self.driver_torque_filtered = 0.0
     self.driver_torque_filtered_prev = 0.0
     self.pre_override_frames = 0
+    self.heavy_override_frames = 0
     self.angle_override_yield = False
+    self.yield_recovering = False
 
     self.param = Params()
     self.ldws_opt = self.param.get_bool('IsLdwsCar')
@@ -208,8 +214,14 @@ class CarController(CarControllerBase):
 
     angle_min_torque = float(np.clip(ntune_common_get('angleMinTorque'), 0.0, 80.0))
     angle_max_torque = float(np.clip(ntune_common_get('angleMaxTorque'), max(150.0, angle_min_torque), float(self.params.ANGLE_MAX_TORQUE)))
+    self.angle_max_torque = angle_max_torque
 
-    heavy_override = CC.latActive and CS.out.steeringPressed and (driver_torque_abs >= torque_threshold * 1.15)
+    heavy_override_candidate = CC.latActive and CS.out.steeringPressed and (driver_torque_abs >= torque_threshold * HEAVY_OVERRIDE_RATIO)
+    self.heavy_override_frames = self.heavy_override_frames + 1 if heavy_override_candidate else 0
+    heavy_override = (
+      self.heavy_override_frames >= HEAVY_OVERRIDE_CONFIRM_FRAMES
+      or (CC.latActive and CS.out.steeringPressed and driver_torque_abs >= torque_threshold * HEAVY_OVERRIDE_INSTANT_RATIO)
+    )
     recovery_allowed = False
     torque_delta = 0.0
     if CS.out.steeringPressed:
@@ -231,6 +243,7 @@ class CarController(CarControllerBase):
 
     if heavy_override or (CC.latActive and CS.out.steerFaultTemporary and self.override_latched):
       self.angle_override_yield = True
+      self.yield_recovering = True
     elif not self.override_latched:
       self.angle_override_yield = False
 
@@ -246,9 +259,12 @@ class CarController(CarControllerBase):
       base_rate_up = (angle_max_torque - angle_min_torque) * DT_CTRL / recovery_time
       torque_delta = base_rate_up * float(np.interp(torque_ratio, [0.6, 0.8], [1.0, 0.0]))
 
-    self.lkas_max_torque = float(np.clip(self.lkas_max_torque + torque_delta, angle_min_torque, angle_max_torque))
+    min_torque_floor = 0.0 if self.yield_recovering else angle_min_torque
+    self.lkas_max_torque = float(np.clip(self.lkas_max_torque + torque_delta, min_torque_floor, angle_max_torque))
     if self.angle_override_yield:
       self.lkas_max_torque = 0.0
+    elif self.yield_recovering and self.lkas_max_torque >= angle_min_torque:
+      self.yield_recovering = False
 
     if not CS.out.steeringPressed and self.recovering_from_override and self.lkas_max_torque >= angle_max_torque:
       self.recovering_from_override = False
@@ -269,7 +285,9 @@ class CarController(CarControllerBase):
       self.driver_torque_filtered = 0.0
       self.driver_torque_filtered_prev = 0.0
       self.pre_override_frames = 0
+      self.heavy_override_frames = 0
       self.angle_override_yield = False
+      self.yield_recovering = False
 
     self.steering_pressed_prev = bool(CS.out.steeringPressed) if CC.latActive else False
     return int(round(self.lkas_max_torque)) if (CC.latActive and not self.angle_override_yield) else 0
@@ -302,6 +320,10 @@ class CarController(CarControllerBase):
     if angle_control:
       apply_steer_req = bool(CC.latActive and not self.angle_override_yield and steering_authority > 0)
 
+    angle_rate_scale = float(ntune_common_get('angleRateScale'))
+    if angle_control and self.recovering_from_override and steering_authority < self.angle_max_torque * 0.65:
+      angle_rate_scale = min(angle_rate_scale, OVERRIDE_RECOVERY_RATE_SCALE_CAP)
+
     apply_angle = apply_steer_angle_limits_physics(
       actuators.steeringAngleDeg,
       self.apply_angle_last,
@@ -312,7 +334,7 @@ class CarController(CarControllerBase):
       self.CP.steerRatio,
       self.params.ANGLE_LIMITS.STEER_ANGLE_MAX,
       getattr(CS, "model_v2", None),
-      angle_rate_scale=float(ntune_common_get('angleRateScale')),
+      angle_rate_scale=angle_rate_scale,
     )
 
     if not CC.latActive:

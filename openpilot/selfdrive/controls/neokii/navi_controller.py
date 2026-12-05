@@ -469,9 +469,13 @@ def compute_fallback_obstacle(cam_type: int, distance: float, speed_ms: float) -
   """Pure-Python 13-step MPC obstacle trajectory fallback when native nobsd is unavailable."""
   if cam_type == 22 and 0.0 < distance < 150.0 and speed_ms > 0.0:
     t_idxs = np.array([10.0 * ((i / 12.0) ** 2) for i in range(13)], dtype=np.float32)
-    obs = distance + speed_ms * t_idxs
+    stop_margin = (speed_ms ** 2) / 5.0
+    obs = distance + stop_margin + speed_ms * t_idxs
     return b'\x01' + struct.pack('13f', *obs.tolist())
   return b'\x00' + (b'\x00' * 52)
+
+
+NOBSD_CLEAR_DIST = 99999.0
 
 
 def send_obstacle(cam_type, distance, speed, v_ego, s, nobsd_running=True):
@@ -492,6 +496,8 @@ def publish_thread(server):
   params = Params()
   last_param_mono = 0.0
   use_navi_auto_decel = True
+  stock_bump_last_dist = 0
+  stock_bump_last_mono = 0.0
 
   while not terminate_flag.is_set():
     server.check()
@@ -578,8 +584,21 @@ def publish_thread(server):
         'distance': 0,
       }
       rear_motion.key = None
-      s_obs = 0.0
+      if navi.camType == 22 and navi.camLimitSpeedLeftDist > 0:
+        if navi.camLimitSpeedLeftDist != stock_bump_last_dist or stock_bump_last_mono <= 0.0:
+          stock_bump_last_dist = int(navi.camLimitSpeedLeftDist)
+          stock_bump_last_mono = now
+          s_obs = 0.0
+        else:
+          s_obs = max((now - stock_bump_last_mono) * max(v_ego, 0.0), 0.0)
+      else:
+        stock_bump_last_dist = 0
+        stock_bump_last_mono = 0.0
+        # Flush any latched speed-bump obstacle inside native nobsd immediately.
+        s_obs = NOBSD_CLEAR_DIST
     else:
+      stock_bump_last_dist = 0
+      stock_bump_last_mono = 0.0
       rl_d = road_limit or {}
       ts_d = traffic_signal or {}
       navi.roadLimitSpeed = _safe_int(rl_d.get("road_limit_speed", 0))
@@ -607,20 +626,25 @@ def publish_thread(server):
         'distance': _safe_int(ts_d.get("distance", 0)),
       }
 
-      t = now - last_updated
-      s = t * v_ego
+      t = max(now - last_updated, 0.0)
+      s = t * max(v_ego, 0.0)
       navi.camLimitSpeedLeftDist, navi.camRearPassed = rear_motion.update(
         navi.camType, rl_d.get("cam_limit_speed_left_dist", 0),
         rl_d.get("cam_rear_hold_dist"), rl_d.get("cam_distance_id"),
         last_updated, now, rl_d.get("cam_distance_age", 0.), v_ego)
       if navi.sectionLeftDist > 0:
         navi.sectionLeftDist = int(max(navi.sectionLeftDist - s, 0))
-      s_obs = s
+      s_obs = s if (source == "external" and navi.camType == 22 and navi.camLimitSpeedLeftDist > 0) else (
+        s if (source == "external" and s > 0.0) else NOBSD_CLEAR_DIST
+      )
 
     if use_navi_auto_decel:
-      send_obstacle(navi.camType, navi.camLimitSpeedLeftDist, navi.camLimitSpeed / 3.6, v_ego, s_obs, server.nobsd_running)
+      if navi.camType == 22 and navi.camLimitSpeedLeftDist > 0:
+        send_obstacle(navi.camType, navi.camLimitSpeedLeftDist, navi.camLimitSpeed / 3.6, v_ego, s_obs, server.nobsd_running)
+      else:
+        send_obstacle(0, 0, 0.0, v_ego, NOBSD_CLEAR_DIST, server.nobsd_running)
     else:
-      send_obstacle(0, 0, 0.0, v_ego, 0.0, server.nobsd_running)
+      send_obstacle(0, 0, 0.0, v_ego, NOBSD_CLEAR_DIST, server.nobsd_running)
 
     naviData.send(dat.to_bytes())
     rk.keep_time()

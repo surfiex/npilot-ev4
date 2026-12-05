@@ -376,7 +376,7 @@ def main(demo=False):
 
     sm.update(0)
     long_delay = float(ntune_scc_get('longActuatorDelay')) + LONG_SMOOTH_SECONDS
-    yaw_trim_deg = float(ntune_common_get('cameraYawTrimDeg'))
+    yaw_trim_deg = float(np.clip(ntune_common_get('cameraYawTrimDeg'), -0.8, 0.8))
     desire = DH.desire
     is_rhd = sm["driverMonitoringState"].isRHD
     frame_id = sm["narrowRoadCameraState"].frameId
@@ -385,7 +385,9 @@ def main(demo=False):
     if (sm.updated["extrinsicsCalibration"] or yaw_trim_deg != prev_yaw_trim_deg) and sm.seen['extrinsicsCalibration'] and sm.seen['narrowRoadCameraState'] and sm.seen['deviceState']:
       prev_yaw_trim_deg = yaw_trim_deg
       device_from_calib_euler = np.array(sm["extrinsicsCalibration"].rpyCalib, dtype=np.float32)
-      device_from_calib_euler[2] += math.radians(yaw_trim_deg)
+      # Sign convention matches cameraOffset: + shifts road/car right, - shifts left.
+      # calibrationd subtracts the same trim before composing cameraOdometry so auto-calib never fights it.
+      device_from_calib_euler[2] -= math.radians(yaw_trim_deg)
       dc = DEVICE_CAMERAS[(str(sm['deviceState'].deviceType), str(sm['narrowRoadCameraState'].sensor))]
       main_intrinsics = dc.wide_road.intrinsics if main_wide_camera else dc.narrow_road.intrinsics
       model_transform_main = get_warp_matrix(device_from_calib_euler, main_intrinsics, False).astype(np.float32)
