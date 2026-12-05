@@ -33,6 +33,9 @@ PRE_OVERRIDE_MAX_TORQUE_DELTA = -10.0
 OVERRIDE_COUNT_MIN_FRAMES = int(0.3 / DT_CTRL)
 LOW_SPEED_ANGLE_RATE_RAMP_SPEED = 15.0 * CV.KPH_TO_MS
 MID_SPEED_ANGLE_RATE_LIMIT_SPEED = 40.0 * CV.KPH_TO_MS
+LOW_SPEED_MAX_STEER_ANGLE_SPEED = 20.0 * CV.KPH_TO_MS
+HIGH_SPEED_MAX_STEER_ANGLE_SPEED = 25.0 * CV.KPH_TO_MS
+HIGH_SPEED_MAX_STEER_ANGLE_DEG = 180.0
 LARGE_ANGLE_UNWIND_RATE = 1.5
 
 
@@ -77,7 +80,13 @@ def apply_steer_angle_limits_physics(desired_sw_deg: float,
   max_sw_rate_deg_per_tick = float(np.interp(y_std_1s, [0.1, 0.2, 0.4], [2.0, 1.5, 0.8]))
   v = max(float(v_ego), 1.0)
 
-  target_sw = float(np.clip(desired_sw_deg, -steer_sw_max_deg, steer_sw_max_deg))
+  high_speed_sw_max_deg = min(float(steer_sw_max_deg), HIGH_SPEED_MAX_STEER_ANGLE_DEG)
+  eff_sw_max_deg = float(np.interp(
+    float(v_ego),
+    [LOW_SPEED_MAX_STEER_ANGLE_SPEED, HIGH_SPEED_MAX_STEER_ANGLE_SPEED],
+    [float(steer_sw_max_deg), high_speed_sw_max_deg],
+  ))
+  target_sw = float(np.clip(desired_sw_deg, -eff_sw_max_deg, eff_sw_max_deg))
   if v_ego < MID_SPEED_ANGLE_RATE_LIMIT_SPEED:
     low_mid_speed_cap = float(np.interp(
       v_ego,
