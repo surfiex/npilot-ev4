@@ -208,7 +208,7 @@ class NPilotLayoutMici(NavScroller):
     self._navi_toggle = BigParamControl(
       "단속카메라 자동감속",
       "UseExternalNaviRoutes",
-      description="외부 내비게이션(NDA/Tmap 연동)의 과속·구간단속 및 방지턱 정보를 수신해 자동 감속합니다.",
+      description="1순위 외부 내비(NDA·티맵·네이버지도), 미인식 시 2순위 EV4 순정 내비의 과속·구간단속 및 방지턱 정보로 자동 감속합니다.",
     )
 
     self._haptic_cam_toggle = BigParamControl(

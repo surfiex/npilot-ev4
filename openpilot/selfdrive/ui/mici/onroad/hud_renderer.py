@@ -317,6 +317,7 @@ class HudRenderer(Widget):
     # =========================================================================
     # ZONE 2: Speed Camera / Section Camera + Distance (or Road Speed Limit)
     # =========================================================================
+    active_nda = int(navi.active) if navi_alive else 0
     cam_limit = int(navi.camLimitSpeed) if navi_alive else 0
     cam_dist = int(navi.camLimitSpeedLeftDist) if navi_alive else 0
     sec_limit = int(navi.sectionLimitSpeed) if navi_alive else 0
@@ -325,18 +326,22 @@ class HudRenderer(Widget):
     cam_type = int(navi.camType) if navi_alive else 0
     rear_passed = bool(navi.camRearPassed) if navi_alive else False
 
+    if road_limit <= 0 and active_nda in (0, 3) and has_car and ex_state.navSpeedLimit > 0:
+      road_limit = int(ex_state.navSpeedLimit)
+
     active_limit = 0
     left_dist = 0
     is_section = False
     if cam_limit > 0 and cam_dist > 0:
       active_limit = cam_limit
       left_dist = cam_dist
+    elif cam_type == 22 and cam_dist > 0:
+      active_limit = 30
+      left_dist = cam_dist
     elif sec_limit > 0 and sec_dist > 0:
       active_limit = sec_limit
       left_dist = sec_dist
       is_section = True
-    elif (not navi_alive or navi.active <= 0) and has_car and ex_state.navSpeedLimit > 0:
-      active_limit = int(ex_state.navSpeedLimit)
 
     sign_cx = z1_x + z1_w + (38.0 if full_width else 30.0)
     sign_cy = rect.y + 40.0
@@ -384,7 +389,7 @@ class HudRenderer(Widget):
       lim_font = 14 if road_limit < 100 else 12
       self._draw_text_aligned(self._font_display, str(road_limit), sign_cx, sc_y + 0.5, lim_font, _with_alpha(rl.Color(20, 20, 25, 245), alpha))
       self._draw_text_aligned(
-        self._font_bold, "도로제한", sign_cx, sc_y + 30.0, 8,
+        self._font_bold, "순정제한" if active_nda == 3 else "도로제한", sign_cx, sc_y + 30.0, 8,
         _with_alpha(rl.Color(220, 230, 240, 200), alpha), shadow_alpha=int(120 * alpha), shadow_offset=1.0
       )
 
@@ -429,17 +434,19 @@ class HudRenderer(Widget):
       return
 
     # =========================================================================
-    # ZONE 4: Top-Right Status Badges (NDA/HDA + E2E/LL + Traffic Light / GPS)
+    # ZONE 4: Top-Right Status Badges (NDA/HDA/순정 + E2E/LL + Traffic Light / GPS)
     # Kept strictly <= x=486 so ConfidenceBall (x=494..526) never collides!
     # =========================================================================
     z4_x = rect.x + 312.0  # 384px on 536x240
-    active_nda = int(navi.active) if navi_alive else 0
     if active_nda == 1:
       nda_str = "NDA2" if navi.isNda2 else "NDA"
       nda_bg, nda_bd, nda_fg = rl.Color(12, 42, 32, 215), rl.Color(70, 235, 145, 215), rl.Color(95, 255, 165, 255)
-    elif active_nda >= 2:
+    elif active_nda == 2:
       nda_str = "HDA2" if navi.isNda2 else "HDA"
       nda_bg, nda_bd, nda_fg = rl.Color(12, 42, 32, 215), rl.Color(70, 235, 145, 215), rl.Color(95, 255, 165, 255)
+    elif active_nda == 3:
+      nda_str = "순정"
+      nda_bg, nda_bd, nda_fg = rl.Color(12, 34, 56, 215), rl.Color(56, 189, 248, 220), rl.Color(125, 225, 255, 255)
     else:
       nda_str = "OP"
       nda_bg, nda_bd, nda_fg = rl.Color(18, 22, 30, 185), rl.Color(255, 255, 255, 70), rl.Color(200, 212, 225, 215)

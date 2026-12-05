@@ -116,7 +116,7 @@ WEB_PARAMS_SCHEMA: list[dict[str, Any]] = [
     "section": "driving",
     "default": True,
     "requires_reboot": False,
-    "desc": "외부 내비게이션(NDA/Tmap) 카메라·방지턱 자동 감속",
+    "desc": "1순위 외부 내비(NDA·티맵·네이버지도) → 미인식 시 2순위 EV4 순정 내비 카메라·방지턱 자동 감속 (실시간 반영)",
   },
   {
     "key": "HapticFeedbackWhenSpeedCamera",
@@ -2517,6 +2517,11 @@ function renderHudTab(root){
   const eaR = eaRr.right || {};
   const eaAd = ea.adasis || {};
   const eaTbt = ea.tbt || {};
+  const ns = st.navi_source || {};
+  const naviLine = "내비 우선순위: " + (ns.label || "미수신")
+    + (ns.road_limit_kph ? (" · 제한 " + ns.road_limit_kph + "km/h") : "")
+    + " · 카메라 자동감속 " + (ns.auto_decel_enabled === false ? "OFF" : "ON")
+    + " · 2순위 순정백업 " + (ns.stock_backup_enabled === false ? "OFF" : "ON");
   const fmtSide = (s) => s.far_approach ? "25m+접근!" : (s.receding ? "추월멀어짐" : (s.dist_m > 0 ? s.dist_m + "m" : "안전"));
   const adasLine = "후측방 L:" + fmtSide(eaL) + " / R:" + fmtSide(eaR)
     + " · ADASIS " + (eaAd.available ? ("제한 " + (eaAd.speed_limit_kph || "-") + "km/h" + (eaAd.curve_preview_kph ? " · 커브 " + eaAd.curve_preview_kph + "km/h" : "")) : "대기")
@@ -2529,6 +2534,7 @@ function renderHudTab(root){
       <div class="card-title">TURZX 9.2" 외부 USB HUD (1920 × 462)</div>
       <div class="card-key">${connText}</div>
       ${battLine ? '<div class="card-key" style="color:var(--accent)">' + escHtml(battLine) + "</div>" : ""}
+      <div class="card-key" style="color:var(--ok)">${escHtml(naviLine)}</div>
       <div class="card-key" style="color:var(--text-sub)">${escHtml(adasLine)}</div>
       <div class="card-desc">초경량 2.5D 벡터 렌더러 · 리틀 코어 고정 · OFF/미연결 시 CPU 0% · 오프로드 30초 후 자동 절전</div>
     </div>

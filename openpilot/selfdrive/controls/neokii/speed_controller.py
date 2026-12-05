@@ -106,6 +106,7 @@ class SpeedController:
 
   def read_param(self):
     self.slow_on_curves = True
+    self.use_navi_speed_control = self.params.get_bool('UseExternalNaviRoutes')
     self.sync_set_speed_while_gas_pressed = self.params.get_bool('SyncSetSpeedWhileGas')
     self.is_metric = self.params.get_bool('IsMetric')
     init_kph = self.params.get("InitialCruiseSpeedKph")
@@ -141,8 +142,12 @@ class SpeedController:
     return False
 
   def _cal_max_speed(self, CS, sm, clu_speed, v_cruise_kph):
-    apply_limit_speed, road_limit_speed, left_dist, first_started, cam_type, _ = \
-      SpeedLimiter.instance().get_max_speed(clu_speed, self.is_metric)
+    if self.use_navi_speed_control:
+      apply_limit_speed, road_limit_speed, left_dist, first_started, cam_type, _ = \
+        SpeedLimiter.instance().get_max_speed(clu_speed, self.is_metric)
+    else:
+      SpeedLimiter.instance().reset_decel()
+      apply_limit_speed, road_limit_speed, left_dist, first_started, cam_type = 0, 0, 0, False, 0
 
     curv_limit = 0
     self._cal_curve_speed(sm, CS)

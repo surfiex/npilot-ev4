@@ -24,7 +24,7 @@ class DrivingLayoutMici(NavScroller):
     self._initial_cruise_speed = InitialCruiseSpeedButton()
     self._initial_cruise_speed.set_visible(lambda: ui_state.CP is not None and ui_state.has_longitudinal_control and not ui_state.CP.pcmCruise)
     navi_cam_toggle = BigParamControl("단속카메라 자동감속", "UseExternalNaviRoutes",
-                                      description="외부 내비게이션(NDA/Tmap 연동)의 단속카메라 및 구간단속 정보를 수신해 자동 감속합니다.")
+                                      description="1순위 외부 내비(NDA·티맵·네이버지도), 미인식 시 2순위 EV4 순정 내비의 단속카메라·구간단속·방지턱 정보를 수신해 자동 감속합니다.")
     ldw_toggle = BigParamControl("lane departure warnings", "IsLdwEnabled",
                                  description="Warn when you drift across a detected lane line.\n" +
                                              "Only above 31 mph (50 km/h), with no turn signal.")

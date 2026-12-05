@@ -621,6 +621,7 @@ class HudTelemetryState:
     self.section_avg_kph = 0
     self.section_left_s = 0
     self.road_limit_kph = 0
+    self.car_nav_limit_kph = 0
     self.road_name = ""
 
     self.ts_distance = 0
@@ -749,6 +750,8 @@ class HudTelemetryState:
     self._prev_a_ego: float | None = None
     self._prev_ts_mono = 0.0
     self._prev_standstill = False
+    self._pre_stop_max_jerk = 0.0
+    self._last_trace_mono = 0.0
 
   def apply_ev4_adas_navi(self, data: dict[str, Any] | None) -> None:
     if not isinstance(data, dict):
@@ -797,8 +800,6 @@ class HudTelemetryState:
     self.tbt_label = str(tbt.get("label") or "")
     self.tbt_dir = str(tbt.get("direction") or "none")
     self.tbt_mode = str(tbt.get("mode") or "")
-    self._pre_stop_max_jerk = 0.0
-    self._last_trace_mono = 0.0
 
   def notify_param_change(self, group: str, key: str, old_val: float, new_val: float) -> None:
     if abs(float(old_val) - float(new_val)) < 1e-6:
@@ -907,8 +908,7 @@ class HudTelemetryState:
           getattr(car_state, "brakeHoldActive", False)
         )
         nav_lim = int(_finite(getattr(ex, "navSpeedLimit", 0), 0))
-        if nav_lim > 0:
-          self.cam_limit_kph = nav_lim
+        self.car_nav_limit_kph = max(0, nav_lim) if 0 < nav_lim < 255 else 0
 
         tpms = getattr(ex, "tpms", None)
         if tpms is not None:
@@ -943,11 +943,14 @@ class HudTelemetryState:
       else:
         self.cam_type = 0
         self.cam_rear_passed = False
+        self.cam_limit_kph = 0
         self.cam_dist_m = 0
         self.section_limit_kph = 0
         self.section_dist_m = 0
         self.section_avg_kph = 0
         self.section_left_s = 0
+        self.road_limit_kph = max(0, int(_finite(getattr(navi_data, "roadLimitSpeed", 0), 0)))
+        self.road_name = ""
       ts = getattr(navi_data, "ts", None)
       if ts is not None:
         self.ts_distance = max(0, int(_finite(getattr(ts, "distance", 0), 0)))
@@ -967,11 +970,14 @@ class HudTelemetryState:
       self.is_nda2 = False
       self.cam_type = 0
       self.cam_rear_passed = False
+      self.cam_limit_kph = 0
       self.cam_dist_m = 0
       self.section_limit_kph = 0
       self.section_dist_m = 0
       self.section_avg_kph = 0
       self.section_left_s = 0
+      self.road_limit_kph = 0
+      self.road_name = ""
       self.ts_distance = 0
       self.ts_red = False
       self.ts_left = False
@@ -2548,37 +2554,65 @@ class TurzxHudRenderer:
     if page == 6:
       return self._render_page6_cells(st, pal, theme)
 
-    return self._render_page1(st, pal, theme)
+    stock_backup_enabled = float((ntune_all or {}).get("scc_v3", {}).get("ev4StockAdasisLimit", 1.0)) >= 0.5
+    return self._render_page1(st, pal, theme, stock_backup_enabled=stock_backup_enabled)
 
   # ------------------------------------------------------------------
   # PAGE 1: Real-time Driving HUD (Borderless 3-Zone Kia EV4 Cluster)
   # ------------------------------------------------------------------
-  def _render_page1(self, st: HudTelemetryState, pal: dict[str, str], theme: str) -> Image.Image:
+  def _render_page1(self, st: HudTelemetryState, pal: dict[str, str], theme: str, *, stock_backup_enabled: bool = True) -> Image.Image:
     im = self._cached_base("p1", theme, self._build_p1_base)
 
-    # Top ambient amber glow strip when point camera or section camera is active
-    use_adasis_backup = (st.navi_active == 0 and st.adasis_available)
-    eff_cam_kph = st.cam_limit_kph
-    eff_cam_dist = st.cam_dist_m
-    eff_cam_type = st.cam_type
-    eff_sec_kph = st.section_limit_kph
-    eff_sec_dist = st.section_dist_m
-    eff_road_lim = st.road_limit_kph
-    if use_adasis_backup:
-      if not (eff_cam_kph > 0 and eff_cam_dist > 0):
-        if st.adasis_cam_kph > 0 and st.adasis_cam_dist_m > 0:
-          eff_cam_kph = st.adasis_cam_kph
-          eff_cam_dist = st.adasis_cam_dist_m
-          eff_cam_type = 1
-        elif st.adasis_bump_dist_m > 0:
-          eff_cam_kph = 30
-          eff_cam_dist = st.adasis_bump_dist_m
-          eff_cam_type = 22
-      if not (eff_sec_kph > 0 and eff_sec_dist > 0) and st.adasis_section_kph > 0 and st.adasis_section_dist_m > 0:
+    # Priority 1: External NDA/HDA (navi_active in 1, 2)
+    # Priority 2: Stock EV4 Navi (navi_active == 3, or fallback when NDA is inactive and stock backup is enabled)
+    ext_active = st.navi_active in (1, 2)
+    use_adasis_backup = (
+      st.navi_active == 3 or
+      (not ext_active and stock_backup_enabled and (st.adasis_available or st.car_nav_limit_kph > 0))
+    )
+    if ext_active:
+      eff_cam_kph = st.cam_limit_kph
+      eff_cam_dist = st.cam_dist_m
+      eff_cam_type = st.cam_type
+      eff_sec_kph = st.section_limit_kph
+      eff_sec_dist = st.section_dist_m
+      eff_road_lim = st.road_limit_kph
+    elif use_adasis_backup:
+      if st.adasis_cam_kph > 0 and st.adasis_cam_dist_m > 0:
+        eff_cam_kph = st.adasis_cam_kph
+        eff_cam_dist = st.adasis_cam_dist_m
+        eff_cam_type = 1
+      elif st.adasis_bump_dist_m > 0:
+        eff_cam_kph = 30
+        eff_cam_dist = st.adasis_bump_dist_m
+        eff_cam_type = 22
+      elif st.cam_limit_kph > 0 and st.cam_dist_m > 0:
+        eff_cam_kph = st.cam_limit_kph
+        eff_cam_dist = st.cam_dist_m
+        eff_cam_type = st.cam_type
+      else:
+        eff_cam_kph = 0
+        eff_cam_dist = 0
+        eff_cam_type = 0
+
+      if st.adasis_section_kph > 0 and st.adasis_section_dist_m > 0:
         eff_sec_kph = st.adasis_section_kph
         eff_sec_dist = st.adasis_section_dist_m
-      if eff_road_lim <= 0 and st.adasis_speed_limit_kph > 0:
-        eff_road_lim = st.adasis_speed_limit_kph
+      else:
+        eff_sec_kph = st.section_limit_kph
+        eff_sec_dist = st.section_dist_m
+
+      eff_road_lim = (
+        st.adasis_speed_limit_kph if st.adasis_speed_limit_kph > 0
+        else (st.road_limit_kph if st.road_limit_kph > 0 else st.car_nav_limit_kph)
+      )
+    else:
+      eff_cam_kph = 0
+      eff_cam_dist = 0
+      eff_cam_type = 0
+      eff_sec_kph = 0
+      eff_sec_dist = 0
+      eff_road_lim = st.road_limit_kph if st.road_limit_kph > 0 else st.car_nav_limit_kph
 
     has_point_cam = eff_cam_kph > 0 and eff_cam_dist > 0
     has_section_cam = eff_sec_kph > 0 and eff_sec_dist > 0
@@ -2588,20 +2622,20 @@ class TurzxHudRenderer:
 
     d = ImageDraw.Draw(im)
 
-    # --- LEFT ZONE (x: 0 ~ 540): Mode Pills (NDA, E2E, SCC0/2, Gear), Speed, SET/CURVE, Camera ---
+    # --- LEFT ZONE (x: 0 ~ 540): Mode Pills (NDA/순정내비, E2E, SCC0/2, Gear), Speed, SET/CURVE, Camera ---
     x = 38
     if st.navi_active == 1:
       nda_txt = "NDA2" if st.is_nda2 else "NDA"
       nda_bg = "#6366F1" if theme == "dark" else "#4F46E5"
       nda_fg = "#FFFFFF"
       nda_bd = None
-    elif st.navi_active >= 2:
+    elif st.navi_active == 2:
       nda_txt = "HDA2" if st.is_nda2 else "HDA"
       nda_bg = "#6366F1" if theme == "dark" else "#4F46E5"
       nda_fg = "#FFFFFF"
       nda_bd = None
     elif use_adasis_backup:
-      nda_txt = "ADASIS"
+      nda_txt = "순정내비"
       nda_bg = "#0284C7" if theme == "dark" else "#0369A1"
       nda_fg = "#FFFFFF"
       nda_bd = None
@@ -2717,7 +2751,7 @@ class TurzxHudRenderer:
         tx = 124
       else:
         tx = 40
-      rd_title = "현재 도로" if st.road_name else ("순정 지도 제한" if (use_adasis_backup and eff_road_lim > 0) else "주행 상태")
+      rd_title = "현재 도로" if st.road_name else ("순정 내비 제한" if (use_adasis_backup and eff_road_lim > 0) else "주행 상태")
       rd_txt = st.road_name[:14] if st.road_name else ("오토홀드 정차 중" if is_stop_hold else ("오토파일럿 활성" if st.enabled else "주행 보조 대기"))
       self._text(d, (tx, 354), rd_title, fill=pal["muted"], size=20, bold=True, anchor="lm")
       self._text(d, (tx, 396), rd_txt, fill=pal["green"] if (is_stop_hold or st.enabled) else pal["sub"], size=30, bold=True, anchor="lm")
@@ -4428,6 +4462,46 @@ class TurzxHudController:
       "tbt": {"received": False, "active": False, "rx_count": 0},
     }
 
+  def _build_navi_source_status(self, adas_data: dict[str, Any]) -> dict[str, Any]:
+    st = self.telemetry
+    ntune_all = self._read_ntune_all()
+    stock_backup = float(ntune_all.get("scc_v3", {}).get("ev4StockAdasisLimit", 1.0)) >= 0.5
+    auto_decel = True
+    try:
+      if self.params is not None:
+        auto_decel = bool(self.params.get_bool("UseExternalNaviRoutes"))
+    except Exception:
+      auto_decel = True
+
+    adasis = adas_data.get("adasis") if isinstance(adas_data.get("adasis"), dict) else {}
+    adasis_avail = bool(adasis.get("available")) or st.car_nav_limit_kph > 0
+
+    if st.navi_active == 1:
+      src = "nda"
+      lbl = "1순위 NDA2 (티맵·네이버)" if st.is_nda2 else "1순위 NDA (티맵·네이버)"
+      road_lim = st.road_limit_kph
+    elif st.navi_active == 2:
+      src = "hda"
+      lbl = "1순위 HDA2 (외부 내비)" if st.is_nda2 else "1순위 HDA (외부 내비)"
+      road_lim = st.road_limit_kph
+    elif st.navi_active == 3 or (stock_backup and adasis_avail):
+      src = "stock"
+      lbl = "2순위 EV4 순정내비 (ADASIS)"
+      road_lim = int(adasis.get("speed_limit_kph") or 0) or st.road_limit_kph or st.car_nav_limit_kph
+    else:
+      src = "none"
+      lbl = "미수신 (NDA·순정내비 대기)"
+      road_lim = st.road_limit_kph or st.car_nav_limit_kph
+
+    return {
+      "source": src,
+      "active": int(st.navi_active),
+      "label": lbl,
+      "road_limit_kph": int(road_lim),
+      "auto_decel_enabled": auto_decel,
+      "stock_backup_enabled": stock_backup,
+    }
+
   def get_status(self) -> dict[str, Any]:
     with self._lock:
       self._batt_monitor.sync_from_shm(min_interval=0.4)
@@ -4445,6 +4519,7 @@ class TurzxHudController:
         "last_error": self._last_error or usb_err,
         "ev4_batt": self._batt_monitor.get_debug_dict(self.telemetry.aux_12v),
         "ev4_adas": adas_data,
+        "navi_source": self._build_navi_source_status(adas_data),
       }
 
   def get_battery_payload(self) -> dict[str, Any]:

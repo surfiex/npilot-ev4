@@ -40,7 +40,103 @@ except Exception:
 CAMERA_SPEED_FACTOR = 1.05
 ROAD_LIMIT_SERVICE = b'EON:ROAD_LIMIT_SERVICE:v2'
 REAR_CAMERA_TYPES = {75, 76, 86, 87, 88, 89}
+NAVI_ACTIVE_NONE = 0
+NAVI_ACTIVE_EXTERNAL_NDA = 1
+NAVI_ACTIVE_EXTERNAL_HDA = 2
+NAVI_ACTIVE_STOCK_ADASIS = 3
+NDA_TIMEOUT_S = 6.0
 terminate_flag = threading.Event()
+
+
+def _safe_int(val, default=0):
+  try:
+    return int(round(float(val)))
+  except (TypeError, ValueError):
+    return default
+
+
+def _safe_float(val, default=0.0):
+  try:
+    v = float(val)
+    return v if math.isfinite(v) else default
+  except (TypeError, ValueError):
+    return default
+
+
+def has_external_navi_data(road_limit, traffic_signal=None) -> bool:
+  """Return True when external NDA (Tmap / Naver Map) carries live visible road/camera/signal data."""
+  if isinstance(road_limit, dict):
+    if _safe_int(road_limit.get("road_limit_speed", 0)) > 0:
+      return True
+    if _safe_int(road_limit.get("cam_limit_speed", 0)) > 0 and _safe_int(road_limit.get("cam_limit_speed_left_dist", 0)) > 0:
+      return True
+    if _safe_int(road_limit.get("section_limit_speed", 0)) > 0 and _safe_int(road_limit.get("section_left_dist", 0)) > 0:
+      return True
+    if str(road_limit.get("current_road_name", "") or "").strip():
+      return True
+  if isinstance(traffic_signal, dict) and _safe_int(traffic_signal.get("distance", 0)) > 0:
+    if (traffic_signal.get("isRedLightOn") or traffic_signal.get("isLeftLightOn") or
+        traffic_signal.get("isGreenLightOn")):
+      return True
+  return False
+
+
+def _adasis_has_meaningful_data(adasis, car_nav_speed_limit=0) -> bool:
+  if _safe_int(car_nav_speed_limit) > 0:
+    return True
+  if not isinstance(adasis, dict) or not adasis.get("available"):
+    return False
+  if _safe_int(adasis.get("speed_limit_kph", 0)) > 0:
+    return True
+  if _safe_int(adasis.get("cam_speed_kph", 0)) > 0 and _safe_float(adasis.get("cam_dist_m", 0.0)) > 0.0:
+    return True
+  if _safe_float(adasis.get("bump_dist_m", 0.0)) > 0.0:
+    return True
+  if _safe_int(adasis.get("section_speed_kph", 0)) > 0 and _safe_float(adasis.get("section_dist_m", 0.0)) > 0.0:
+    return True
+  return False
+
+
+def resolve_navi_source(
+  ext_active: int,
+  road_limit,
+  traffic_signal,
+  last_valid_data_mono: float,
+  now: float,
+  adasis,
+  car_nav_speed_limit: int = 0,
+  stock_backup_enabled: bool = True,
+) -> tuple[str, int]:
+  """Resolve navigation priority:
+  1. External NDA (Tmap / Naver Map) when active and delivering fresh non-empty data
+  2. Stock EV4 Navi (ccNC ADASIS + 0x364) when NDA is unavailable or not visible/empty
+  3. External NDA standby (connected without road data while stock navi is also empty) or none
+  """
+  ext_code = _safe_int(ext_active, 0)
+  ext_on = ext_code in (NAVI_ACTIVE_EXTERNAL_NDA, NAVI_ACTIVE_EXTERNAL_HDA)
+  ext_has_data = ext_on and (
+    has_external_navi_data(road_limit, traffic_signal) or
+    (last_valid_data_mono > 0.0 and (now - last_valid_data_mono) <= NDA_TIMEOUT_S)
+  )
+  if ext_has_data:
+    return "external", ext_code
+
+  if stock_backup_enabled:
+    adasis_ok = isinstance(adasis, dict) and bool(adasis.get("available"))
+    adasis_val = _adasis_has_meaningful_data(adasis, car_nav_speed_limit)
+    if (not ext_on and (adasis_ok or _safe_int(car_nav_speed_limit) > 0)) or (ext_on and adasis_val):
+      return "stock_adasis", NAVI_ACTIVE_STOCK_ADASIS
+
+  if ext_on:
+    return "external_standby", ext_code
+  return "none", NAVI_ACTIVE_NONE
+
+
+def _is_stock_adasis_enabled() -> bool:
+  try:
+    return float(ntune_scc_get("ev4StockAdasisLimit")) >= 0.5
+  except Exception:
+    return True
 
 
 def camera_distance(cam_type, distance, hold_distance, travel, source_age=0., v_ego=0.):
@@ -106,8 +202,9 @@ class NaviServer:
     self.json_road_limit = None
     self.json_traffic_signal = None
     self.active = 0
-    self.last_updated = 0
-    self.last_updated_active = 0
+    self.last_updated = 0.0
+    self.last_updated_active = 0.0
+    self.last_valid_data_mono = 0.0
     self.last_exception = None
     self.lock = threading.Lock()
     self.remote_addr = None
@@ -115,6 +212,9 @@ class NaviServer:
     self.remote_gps_addr = None
     self.last_time_location = 0
     self.nobsd_running = False
+    self.v_ego = 0.0
+    self.car_nav_speed_limit = 0
+    self.location = None
 
     broadcast = Thread(target=self.broadcast_thread, daemon=True)
     broadcast.start()
@@ -133,7 +233,6 @@ class NaviServer:
     update.start()
 
     self.gps_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    self.location = None
 
     gps_thread = Thread(target=self.gps_thread, daemon=True)
     gps_thread.start()
@@ -147,21 +246,21 @@ class NaviServer:
   def gps_timer(self):
     try:
       if self.remote_gps_addr is not None:
-        if self.sm.updated['gpsLocationExternal']:
-          self.location = self.sm['gpsLocationExternal']
+        with self.lock:
+          location = self.location
 
-        if self.location is not None:
+        if location is not None:
           json_location = json.dumps({"location": [
-            self.location.latitude,
-            self.location.longitude,
-            self.location.altitude,
-            self.location.speed,
-            self.location.bearingDeg,
-            self.location.horizontalAccuracy,
-            self.location.unixTimestampMillis,
-            self.location.verticalAccuracy,
-            self.location.bearingAccuracyDeg,
-            self.location.speedAccuracy,
+            location.latitude,
+            location.longitude,
+            location.altitude,
+            location.speed,
+            location.bearingDeg,
+            location.horizontalAccuracy,
+            location.unixTimestampMillis,
+            location.verticalAccuracy,
+            location.bearingAccuracyDeg,
+            location.speedAccuracy,
           ]})
 
           address = (self.remote_gps_addr[0], Port.LOCATION_PORT)
@@ -212,16 +311,29 @@ class NaviServer:
   def update_thread(self, sm):
     rk = Ratekeeper(10, print_delay_threshold=None)
 
-    while not terminate_flag.is_set():
-      sm.update(0)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+      while not terminate_flag.is_set():
+        sm.update(0)
 
-      if sm.updated['carState']:
-        v_ego = sm['carState'].vEgo
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-          data_in_bytes = struct.pack('!f', v_ego)
-          sock.sendto(data_in_bytes, ('127.0.0.1', 3847))
+        if sm.updated['gpsLocationExternal']:
+          loc = sm['gpsLocationExternal']
+          with self.lock:
+            self.location = loc
 
-      rk.keep_time()
+        if sm.updated['carState']:
+          cs = sm['carState']
+          v_ego = float(cs.vEgo)
+          nav_lim = _safe_int(getattr(getattr(cs, 'exState', None), 'navSpeedLimit', 0), 0)
+          with self.lock:
+            self.v_ego = v_ego
+            self.car_nav_speed_limit = max(0, nav_lim)
+          try:
+            data_in_bytes = struct.pack('!f', v_ego)
+            sock.sendto(data_in_bytes, ('127.0.0.1', 3847))
+          except Exception:
+            pass
+
+        rk.keep_time()
 
   def send_sdp(self, sock):
     try:
@@ -257,20 +369,30 @@ class NaviServer:
           except Exception:
             pass
 
+        now_mono = time.monotonic()
         with self.lock:
           try:
             if 'active' in json_obj:
-              self.active = json_obj['active']
-              self.last_updated_active = time.monotonic()
+              act_val = _safe_int(json_obj['active'], 0)
+              self.active = act_val
+              self.last_updated_active = now_mono
+              if act_val <= 0:
+                self.json_road_limit = None
+                self.json_traffic_signal = None
+                self.last_valid_data_mono = 0.0
           except Exception:
             pass
 
           if 'road_limit' in json_obj:
             self.json_road_limit = json_obj['road_limit']
-            self.last_updated = time.monotonic()
+            self.last_updated = now_mono
 
           if 'traffic_signal' in json_obj:
             self.json_traffic_signal = json_obj['traffic_signal']
+
+          if self.active in (NAVI_ACTIVE_EXTERNAL_NDA, NAVI_ACTIVE_EXTERNAL_HDA) and \
+             has_external_navi_data(self.json_road_limit, self.json_traffic_signal):
+            self.last_valid_data_mono = now_mono
 
     except Exception:
       with self.lock:
@@ -282,13 +404,14 @@ class NaviServer:
   def check(self):
     now = time.monotonic()
     with self.lock:
-      if now - self.last_updated > 6.:
+      if now - self.last_updated > NDA_TIMEOUT_S:
         self.json_road_limit = None
         self.json_traffic_signal = None
 
-      if now - self.last_updated_active > 6.:
+      if now - self.last_updated_active > NDA_TIMEOUT_S:
         self.active = 0
         self.remote_addr = None
+        self.last_valid_data_mono = 0.0
 
   def get_limit_val(self, key, default=None):
     return self.get_json_val(self.json_road_limit, key, default)
@@ -362,63 +485,142 @@ def send_obstacle(cam_type, distance, speed, v_ego, s, nobsd_running=True):
 
 
 def publish_thread(server):
-  sm = server.sm
   naviData = messaging.pub_sock('naviData')
   rk = Ratekeeper(3.0, print_delay_threshold=None)
   v_ego_q = deque(maxlen=3)
   rear_motion = RearCameraMotion()
+  params = Params()
+  last_param_mono = 0.0
+  use_navi_auto_decel = True
 
   while not terminate_flag.is_set():
     server.check()
+    now = time.monotonic()
+    if (now - last_param_mono) >= 1.0:
+      last_param_mono = now
+      try:
+        use_navi_auto_decel = params.get_bool("UseExternalNaviRoutes")
+      except Exception:
+        use_navi_auto_decel = True
+
     with server.lock:
-      road_limit = server.json_road_limit or {}
-      traffic_signal = server.json_traffic_signal or {}
-      active = server.active
-      last_updated = server.last_updated
+      road_limit = dict(server.json_road_limit) if isinstance(server.json_road_limit, dict) else None
+      traffic_signal = dict(server.json_traffic_signal) if isinstance(server.json_traffic_signal, dict) else None
+      ext_active = int(server.active)
+      last_updated = float(server.last_updated)
+      last_valid_data_mono = float(server.last_valid_data_mono)
+      v_ego_now = float(server.v_ego)
+      car_nav_limit = int(server.car_nav_speed_limit)
+
+    v_ego_q.append(v_ego_now)
+    v_ego = mean(v_ego_q) if len(v_ego_q) > 0 else 0.0
+
+    stock_backup_enabled = _is_stock_adasis_enabled()
+    shm = read_ev4_adas_navi_shm() if stock_backup_enabled else None
+    adasis = shm.get("adasis") if isinstance(shm, dict) and isinstance(shm.get("adasis"), dict) else None
+
+    source, eff_active = resolve_navi_source(
+      ext_active=ext_active,
+      road_limit=road_limit,
+      traffic_signal=traffic_signal,
+      last_valid_data_mono=last_valid_data_mono,
+      now=now,
+      adasis=adasis,
+      car_nav_speed_limit=car_nav_limit,
+      stock_backup_enabled=stock_backup_enabled,
+    )
+
     dat = messaging.new_message('naviData', valid=True)
     navi = dat.naviData
-    navi.active = active
-    navi.roadLimitSpeed = road_limit.get("road_limit_speed", 0)
-    if not active and sm['carState'].exState.navSpeedLimit > 0:
-      navi.roadLimitSpeed = int(sm['carState'].exState.navSpeedLimit)
-    navi.isHighway = road_limit.get("is_highway", False)
-    navi.camType = road_limit.get("cam_type", 0)
-    navi.camLimitSpeed = road_limit.get("cam_limit_speed", 0)
-    navi.sectionLimitSpeed = road_limit.get("section_limit_speed", 0)
-    navi.sectionLeftDist = road_limit.get("section_left_dist", 0)
-    navi.sectionAvgSpeed = road_limit.get("section_avg_speed", 0)
-    navi.sectionLeftTime = road_limit.get("section_left_time", 0)
-    navi.sectionAdjustSpeed = road_limit.get("section_adjust_speed", False)
-    navi.camSpeedFactor = road_limit.get("cam_speed_factor", CAMERA_SPEED_FACTOR)
-    navi.currentRoadName = road_limit.get("current_road_name", "")
-    navi.isNda2 = road_limit.get("is_nda2", False)
+    navi.active = eff_active
 
-    navi.ts = {
-      'isGreenLightOn': traffic_signal.get("isGreenLightOn", False),
-      'isLeftLightOn': traffic_signal.get("isLeftLightOn", False),
-      'isRedLightOn': traffic_signal.get("isRedLightOn", False),
-      'greenLightRemainTime': traffic_signal.get("greenLightRemainTime", 0),
-      'leftLightRemainTime': traffic_signal.get("leftLightRemainTime", 0),
-      'redLightRemainTime': traffic_signal.get("redLightRemainTime", 0),
-      'distance': traffic_signal.get("distance", 0),
-    }
+    if source == "stock_adasis":
+      adasis_d = adasis or {}
+      adasis_lim = max(0, _safe_int(adasis_d.get("speed_limit_kph", 0)))
+      is_highway = _safe_int(adasis_d.get("link_class", 0)) in (1, 2, 3)
+      cam_speed = max(0, _safe_int(adasis_d.get("cam_speed_kph", 0)))
+      cam_dist = max(0, min(32767, _safe_int(adasis_d.get("cam_dist_m", 0))))
+      bump_dist = max(0, min(32767, _safe_int(adasis_d.get("bump_dist_m", 0))))
+      sec_speed = max(0, _safe_int(adasis_d.get("section_speed_kph", 0)))
+      sec_dist = max(0, min(32767, _safe_int(adasis_d.get("section_dist_m", 0))))
 
-    if sm.updated['carState']:
-      v_ego_q.append(sm['carState'].vEgo)
+      navi.roadLimitSpeed = adasis_lim if adasis_lim > 0 else max(0, car_nav_limit)
+      navi.isHighway = is_highway
+      if cam_speed > 0 and cam_dist > 0:
+        navi.camType = 1
+        navi.camLimitSpeed = cam_speed
+        navi.camLimitSpeedLeftDist = cam_dist
+      elif bump_dist > 0 and not is_highway:
+        navi.camType = 22
+        navi.camLimitSpeed = 30
+        navi.camLimitSpeedLeftDist = bump_dist
+      else:
+        navi.camType = 0
+        navi.camLimitSpeed = 0
+        navi.camLimitSpeedLeftDist = 0
 
-    v_ego = mean(v_ego_q) if len(v_ego_q) > 0 else 0.
-    now = time.monotonic()
-    t = now - last_updated
-    s = t * v_ego
+      navi.sectionLimitSpeed = sec_speed if (sec_speed > 0 and sec_dist > 0) else 0
+      navi.sectionLeftDist = sec_dist if (sec_speed > 0 and sec_dist > 0) else 0
+      navi.sectionAvgSpeed = 0
+      navi.sectionLeftTime = 0
+      navi.sectionAdjustSpeed = False
+      navi.camSpeedFactor = CAMERA_SPEED_FACTOR
+      navi.currentRoadName = ""
+      navi.isNda2 = False
+      navi.camRearPassed = False
+      navi.ts = {
+        'isGreenLightOn': False,
+        'isLeftLightOn': False,
+        'isRedLightOn': False,
+        'greenLightRemainTime': 0,
+        'leftLightRemainTime': 0,
+        'redLightRemainTime': 0,
+        'distance': 0,
+      }
+      rear_motion.key = None
+      s_obs = 0.0
+    else:
+      rl_d = road_limit or {}
+      ts_d = traffic_signal or {}
+      navi.roadLimitSpeed = _safe_int(rl_d.get("road_limit_speed", 0))
+      if eff_active == NAVI_ACTIVE_NONE and car_nav_limit > 0:
+        navi.roadLimitSpeed = int(car_nav_limit)
+      navi.isHighway = bool(rl_d.get("is_highway", False))
+      navi.camType = _safe_int(rl_d.get("cam_type", 0))
+      navi.camLimitSpeed = _safe_int(rl_d.get("cam_limit_speed", 0))
+      navi.sectionLimitSpeed = _safe_int(rl_d.get("section_limit_speed", 0))
+      navi.sectionLeftDist = _safe_int(rl_d.get("section_left_dist", 0))
+      navi.sectionAvgSpeed = _safe_int(rl_d.get("section_avg_speed", 0))
+      navi.sectionLeftTime = _safe_int(rl_d.get("section_left_time", 0))
+      navi.sectionAdjustSpeed = bool(rl_d.get("section_adjust_speed", False))
+      navi.camSpeedFactor = _safe_float(rl_d.get("cam_speed_factor", CAMERA_SPEED_FACTOR), CAMERA_SPEED_FACTOR)
+      navi.currentRoadName = str(rl_d.get("current_road_name", "") or "")
+      navi.isNda2 = bool(rl_d.get("is_nda2", False))
 
-    navi.camLimitSpeedLeftDist, navi.camRearPassed = rear_motion.update(
-      navi.camType, road_limit.get("cam_limit_speed_left_dist", 0),
-      road_limit.get("cam_rear_hold_dist"), road_limit.get("cam_distance_id"),
-      last_updated, now, road_limit.get("cam_distance_age", 0.), v_ego)
-    if navi.sectionLeftDist > 0:
-      navi.sectionLeftDist = int(max(navi.sectionLeftDist - s, 0))
+      navi.ts = {
+        'isGreenLightOn': bool(ts_d.get("isGreenLightOn", False)),
+        'isLeftLightOn': bool(ts_d.get("isLeftLightOn", False)),
+        'isRedLightOn': bool(ts_d.get("isRedLightOn", False)),
+        'greenLightRemainTime': _safe_int(ts_d.get("greenLightRemainTime", 0)),
+        'leftLightRemainTime': _safe_int(ts_d.get("leftLightRemainTime", 0)),
+        'redLightRemainTime': _safe_int(ts_d.get("redLightRemainTime", 0)),
+        'distance': _safe_int(ts_d.get("distance", 0)),
+      }
 
-    send_obstacle(navi.camType, navi.camLimitSpeedLeftDist, navi.camLimitSpeed / 3.6, v_ego, s, server.nobsd_running)
+      t = now - last_updated
+      s = t * v_ego
+      navi.camLimitSpeedLeftDist, navi.camRearPassed = rear_motion.update(
+        navi.camType, rl_d.get("cam_limit_speed_left_dist", 0),
+        rl_d.get("cam_rear_hold_dist"), rl_d.get("cam_distance_id"),
+        last_updated, now, rl_d.get("cam_distance_age", 0.), v_ego)
+      if navi.sectionLeftDist > 0:
+        navi.sectionLeftDist = int(max(navi.sectionLeftDist - s, 0))
+      s_obs = s
+
+    if use_navi_auto_decel:
+      send_obstacle(navi.camType, navi.camLimitSpeedLeftDist, navi.camLimitSpeed / 3.6, v_ego, s_obs, server.nobsd_running)
+    else:
+      send_obstacle(0, 0, 0.0, v_ego, 0.0, server.nobsd_running)
 
     naviData.send(dat.to_bytes())
     rk.keep_time()
@@ -475,11 +677,19 @@ class SpeedLimiter:
     self.naviData = None
     self.logMonoTime = 0
 
-    self.haptic_feedback_speed_camera = Params().get_bool('HapticFeedbackWhenSpeedCamera')
+    self._params = Params()
+    self.haptic_feedback_speed_camera = self._params.get_bool('HapticFeedbackWhenSpeedCamera')
+    self._last_haptic_param_mono = time.monotonic()
     self.prev_active_cam = False
     self.active_cam = False
     self.active_cam_time = time.monotonic()
     self.active_cam_end_time = 0
+
+  def reset_decel(self):
+    self.slowing_down = False
+    self.started_dist = 0
+    self.last_limit_speed_left_dist = 0
+    self.rear_passed = False
 
   def recv(self):
     try:
@@ -491,21 +701,20 @@ class SpeedLimiter:
       pass
     if self.naviData is not None and time.monotonic() - self.logMonoTime > 3.:
       self.naviData = None
-      self.slowing_down = False
-      self.started_dist = 0
-      self.last_limit_speed_left_dist = 0
-      self.rear_passed = False
+      self.reset_decel()
       self.active_cam = self.prev_active_cam = False
       self.active_cam_end_time = 0
 
+  def _is_external_active(self):
+    if self.naviData is None:
+      return False
+    return _safe_int(getattr(self.naviData, "active", 0), 0) in (NAVI_ACTIVE_EXTERNAL_NDA, NAVI_ACTIVE_EXTERNAL_HDA)
+
   def _get_stock_adasis(self):
-    if self.naviData is not None and getattr(self.naviData, "active", 0):
+    if self._is_external_active():
       return None
-    try:
-      if float(ntune_scc_get("ev4StockAdasisLimit")) < 0.5:
-        return None
-    except Exception:
-      pass
+    if not _is_stock_adasis_enabled():
+      return None
     shm = read_ev4_adas_navi_shm()
     if not isinstance(shm, dict):
       return None
@@ -517,12 +726,16 @@ class SpeedLimiter:
   def get_active(self):
     self.recv()
     if self.naviData is not None:
-      return self.naviData.active
+      act = _safe_int(getattr(self.naviData, "active", 0), 0)
+      if act > 0:
+        return act
+    if self._get_stock_adasis() is not None:
+      return NAVI_ACTIVE_STOCK_ADASIS
     return 0
 
   def get_cam_active(self):
     self.recv()
-    if self.naviData is not None and self.naviData.active:
+    if self._is_external_active():
       return bool(self.naviData.camLimitSpeedLeftDist > 0 or self.naviData.sectionLeftDist > 0)
     adasis = self._get_stock_adasis()
     if adasis is not None:
@@ -531,34 +744,61 @@ class SpeedLimiter:
         adasis.get("bump_dist_m", 0) > 0 or
         (adasis.get("section_speed_kph", 0) > 0 and adasis.get("section_dist_m", 0) > 0)
       )
+    if self.naviData is not None and _is_stock_adasis_enabled() and _safe_int(getattr(self.naviData, "active", 0), 0) == NAVI_ACTIVE_STOCK_ADASIS:
+      return bool(self.naviData.camLimitSpeedLeftDist > 0 or self.naviData.sectionLeftDist > 0)
     return False
 
   def get_cam_alert(self):
     self.recv()
-    if self.naviData is not None:
-      left_dist = self.naviData.camLimitSpeedLeftDist
-      limit_speed = self.naviData.camLimitSpeed
-      self.active_cam = limit_speed > 0 and left_dist > 0
+    now = time.monotonic()
+    if (now - self._last_haptic_param_mono) >= 1.0:
+      self._last_haptic_param_mono = now
+      try:
+        self.haptic_feedback_speed_camera = self._params.get_bool('HapticFeedbackWhenSpeedCamera')
+      except Exception:
+        pass
 
-      if self.haptic_feedback_speed_camera:
-        now = time.monotonic()
-        if self.prev_active_cam != self.active_cam:
-          self.prev_active_cam = self.active_cam
-          if self.active_cam and now - self.active_cam_time > 10.0:
-            self.active_cam_end_time = now + 1.5
-            self.active_cam_time = now
+    cam_detected = False
+    if self._is_external_active():
+      cam_detected = bool(self.naviData.camLimitSpeed > 0 and self.naviData.camLimitSpeedLeftDist > 0)
+    else:
+      adasis = self._get_stock_adasis()
+      if adasis is not None:
+        is_highway = _safe_int(adasis.get("link_class", 0)) in (1, 2, 3)
+        cam_detected = bool(
+          (_safe_int(adasis.get("cam_speed_kph", 0)) > 0 and _safe_float(adasis.get("cam_dist_m", 0.0)) > 0.0) or
+          (_safe_float(adasis.get("bump_dist_m", 0.0)) > 0.0 and not is_highway)
+        )
+      elif self.naviData is not None and _is_stock_adasis_enabled() and _safe_int(getattr(self.naviData, "active", 0), 0) == NAVI_ACTIVE_STOCK_ADASIS:
+        cam_detected = bool(self.naviData.camLimitSpeed > 0 and self.naviData.camLimitSpeedLeftDist > 0)
 
-        if self.active_cam_end_time - time.monotonic() > 0:
-          return True
+    self.active_cam = cam_detected
+    if self.haptic_feedback_speed_camera:
+      if self.prev_active_cam != self.active_cam:
+        self.prev_active_cam = self.active_cam
+        if self.active_cam and now - self.active_cam_time > 10.0:
+          self.active_cam_end_time = now + 1.5
+          self.active_cam_time = now
+
+      if self.active_cam_end_time - now > 0:
+        return True
+    else:
+      self.prev_active_cam = self.active_cam
+      self.active_cam_end_time = 0
 
     return False
 
   def get_road_limit_speed(self):
-    if self.naviData is not None and time.monotonic() - self.logMonoTime <= 3. and self.naviData.roadLimitSpeed > 0:
-      return self.naviData.roadLimitSpeed
+    self.recv()
+    if self._is_external_active() and self.naviData.roadLimitSpeed > 0:
+      return int(self.naviData.roadLimitSpeed)
     adasis = self._get_stock_adasis()
     if adasis is not None:
-      return int(adasis.get("speed_limit_kph") or 0)
+      lim = _safe_int(adasis.get("speed_limit_kph", 0))
+      if lim > 0:
+        return lim
+    if self.naviData is not None and self.naviData.roadLimitSpeed > 0:
+      return int(self.naviData.roadLimitSpeed)
     return 0
 
   def _get_max_speed_from_adasis(self, adasis, cluster_speed, is_metric):
@@ -622,11 +862,12 @@ class SpeedLimiter:
     log = ""
     self.recv()
 
-    if self.naviData is None or not getattr(self.naviData, "active", 0):
+    if not self._is_external_active():
       adasis = self._get_stock_adasis()
       if adasis is not None:
         return self._get_max_speed_from_adasis(adasis, cluster_speed, is_metric)
-      if self.naviData is None:
+      if self.naviData is None or not _is_stock_adasis_enabled() or _safe_int(getattr(self.naviData, "active", 0), 0) != NAVI_ACTIVE_STOCK_ADASIS:
+        self.slowing_down = False
         return 0, 0, 0, False, 0, ""
 
     try:
