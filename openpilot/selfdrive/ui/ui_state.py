@@ -14,7 +14,7 @@ from openpilot.selfdrive.ui.lib.notifications import Notifications
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.common.hardware import HARDWARE, PC
 from openpilot.common.hardware.usb import cable_connected, get_usb_state, is_chestnut_usb_id, usb_host_connected
-from openpilot.selfdrive.modeld.helpers import chestnut_compiled
+from openpilot.selfdrive.modeld.helpers import chestnut_compiled, external_hud_usb_enabled, non_chestnut_usb_present
 from openpilot.selfdrive.selfdrived.alertmanager import OFFROAD_ALERTS
 
 BACKLIGHT_OFFROAD = 65 if HARDWARE.get_device_type() == "mici" else 50
@@ -107,6 +107,7 @@ class UIState:
     self.usb_connected_ts: float | None = None
     self.usb_disconnected_ts: float | None = None
     self.usb_unknown: bool = False
+    self.external_hud_usb: bool = False
     self.chestnut_state = ChestnutState.DISCONNECTED
     self.started: bool = False
     self.ignition: bool = False
@@ -223,7 +224,13 @@ class UIState:
       if self.started:
         self._started_frame = self.sm.frame
         self.started_time = time.monotonic()
-        self.chestnut_present = self.sm["deviceState"].chestnutPresent or (self.chestnut_compiled and self.usb_connected and not usb_host_connected())
+        self.chestnut_present = self.sm["deviceState"].chestnutPresent or (
+          self.chestnut_compiled
+          and self.usb_connected
+          and not usb_host_connected()
+          and not self.usb_unknown
+          and not self.external_hud_usb
+        )
 
       for callback in self._offroad_transition_callbacks:
         callback()
@@ -238,6 +245,9 @@ class UIState:
                              ChestnutState.READY if detected and self.chestnut_compiled else
                              ChestnutState.UNCOMPILED if detected else ChestnutState.DISCONNECTED)
       return
+
+    if not detected and (self.usb_unknown or self.external_hud_usb):
+      self.chestnut_present = False
 
     model_seen = self.received_since_started("modelV2")
     if not self.chestnut_present:
@@ -281,12 +291,21 @@ class UIState:
     now = time.monotonic()
     if cable_connected():
       self.usb_disconnected_ts = None
+      chestnut_usb = any(is_chestnut_usb_id(d["vendorId"], d["productId"], True) for d in get_usb_state())
+      non_chestnut = (not chestnut_usb) and (non_chestnut_usb_present() or external_hud_usb_enabled())
+      self.external_hud_usb = non_chestnut
       if not self.usb_connected:
         self.usb_connected = True
-        self.usb_connected_ts = now
+        self.usb_connected_ts = None if non_chestnut else now
+        self.usb_unknown = non_chestnut
+      elif chestnut_usb:
         self.usb_unknown = False
+        self.usb_connected_ts = None
+      elif non_chestnut:
+        self.usb_unknown = True
+        self.usb_connected_ts = None
       elif self.usb_connected_ts is not None and now - self.usb_connected_ts > 10.:
-        self.usb_unknown = not any(is_chestnut_usb_id(d["vendorId"], d["productId"], True) for d in get_usb_state())
+        self.usb_unknown = not chestnut_usb
         self.usb_connected_ts = None
     elif self.usb_connected:
       if self.usb_disconnected_ts is None:
@@ -295,6 +314,9 @@ class UIState:
         self.usb_connected = False
         self.usb_connected_ts = None
         self.usb_unknown = False
+        self.external_hud_usb = False
+    else:
+      self.external_hud_usb = False
 
 
 class Device:
