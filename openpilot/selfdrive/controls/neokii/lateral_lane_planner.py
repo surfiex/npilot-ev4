@@ -170,6 +170,9 @@ class LateralLanePlanner:
     self._curve_e2e_fallback = False
     self._curve_e2e_release_cnt = 0
     self._param_counter = 0
+    self._eff_lc_state = log.LaneChangeState.off
+    self._eff_lc_dir = log.LaneChangeDirection.none
+    self._eff_desire = log.Desire.none
 
   def reset_mpc(self, x0=None):
     if x0 is None:
@@ -201,9 +204,37 @@ class LateralLanePlanner:
       self.v_ego = float(self.v_plan[0])
 
     lane_change_prob = self.LP.l_lane_change_prob + self.LP.r_lane_change_prob
-    self.DH.update(cs, lat_active, lane_change_prob)
+    self.DH.update(cs, lat_active, lane_change_prob, modeldata=md)
 
-    if self.DH.desire in (log.Desire.laneChangeRight, log.Desire.laneChangeLeft):
+    model_lc_state = md.meta.laneChangeState
+    model_lc_dir = md.meta.laneChangeDirection
+    model_lc_active = model_lc_state in (
+      log.LaneChangeState.laneChangeStarting,
+      log.LaneChangeState.laneChangeFinishing,
+    )
+    if model_lc_active:
+      eff_lc_state = model_lc_state
+      eff_lc_dir = model_lc_dir
+      if model_lc_dir == log.LaneChangeDirection.left:
+        eff_desire = log.Desire.laneChangeLeft
+      elif model_lc_dir == log.LaneChangeDirection.right:
+        eff_desire = log.Desire.laneChangeRight
+      else:
+        eff_desire = self.DH.desire
+      if self.DH.lane_change_state not in (
+        log.LaneChangeState.laneChangeStarting,
+        log.LaneChangeState.laneChangeFinishing,
+      ):
+        self.DH.lane_change_ll_prob = max(self.DH.lane_change_ll_prob - 2 * DT_MDL, 0.0)
+    else:
+      eff_lc_state = self.DH.lane_change_state
+      eff_lc_dir = self.DH.lane_change_direction
+      eff_desire = self.DH.desire
+    self._eff_lc_state = eff_lc_state
+    self._eff_lc_dir = eff_lc_dir
+    self._eff_desire = eff_desire
+
+    if eff_desire in (log.Desire.laneChangeRight, log.Desire.laneChangeLeft) or self.DH.lane_change_ll_prob < 0.99:
       self.LP.lll_prob *= self.DH.lane_change_ll_prob
       self.LP.rll_prob *= self.DH.lane_change_ll_prob
 
@@ -251,7 +282,7 @@ class LateralLanePlanner:
       and self._speed_ok
       and self._d_prob_ok
       and not self._curve_e2e_fallback
-      and self.DH.desire == log.Desire.none
+      and eff_desire == log.Desire.none
     )
 
     if self.lanelines_active:
@@ -318,9 +349,9 @@ class LateralLanePlanner:
     lateralPlan.curvatureRates = [float(x.item() / v_div2) for x in self.lat_mpc.u_sol[0:CONTROL_N - 1]] + [0.0]
     lateralPlan.mpcSolutionValid = bool(plan_solution_valid)
     lateralPlan.solverExecutionTime = float(self.lat_mpc.solve_time)
-    lateralPlan.desire = self.DH.desire
+    lateralPlan.desire = self._eff_desire
     lateralPlan.useLaneLines = bool(self.lanelines_active and plan_solution_valid)
-    lateralPlan.laneChangeState = self.DH.lane_change_state
-    lateralPlan.laneChangeDirection = self.DH.lane_change_direction
+    lateralPlan.laneChangeState = self._eff_lc_state
+    lateralPlan.laneChangeDirection = self._eff_lc_dir
 
     pm.send('lateralPlan', plan_send)

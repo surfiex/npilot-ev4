@@ -105,6 +105,10 @@ NTUNE_SCHEMA: dict[str, list[dict]] = {
      "desc": "ON: EV4 계기판에 점선/실선 차선 구분과 E2E(초록)·차선(파랑)·수동개입(주황) 하이라이트 표시 (실시간 반영)"},
     {"key": "ev4FarBsdBlock", "label": "후측방 원거리(25~88m) 차선변경 차단", "min": 0.0, "max": 1.0, "default": 0.0, "step": 1.0, "unit": "", "kind": "bool",
      "desc": "OFF(권장): TURZX HUD 원거리 접근 경고만 표시하고 수동 깜빡이 차선변경은 허용 / ON: 후방 25~88m 신규 접근 차량 감지 시 차선변경 차단 (방금 추월해 멀어지는 차 제외)"},
+    {"key": "autoLaneChange", "label": "깜빡이 자동 차선변경 (후측방 없을 때)", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
+     "desc": "ON: 시속 30 km/h 이상에서 방향지시등을 켜고 후측방 경고가 없으면 핸들 토크 없이 자동 차선변경 (연속 2차로 방지·가드레일 차단·반대 조향 시 즉시 취소) / OFF: 기존처럼 핸들 토크 확인 후 변경 (실시간 반영)"},
+    {"key": "autoLaneChangeDelay", "label": "자동 차선변경 지연시간", "min": 0.0, "max": 3.0, "default": 0.0, "step": 0.1, "unit": "s", "kind": "float",
+     "desc": "방향지시등을 켠 뒤 자동 차선변경을 시작하기까지의 대기 시간 (0.0s = 즉시, 0.3~0.5s 설정 시 깜빡이 1~2회 점멸 후 진입, 실시간 반영)"},
   ],
   GroupType.TORQUE: [
     {"key": "latAccelFactor", "label": "횡가속 계수 (latAccelFactor)", "min": 0.5, "max": 4.5, "default": 2.7, "step": 0.05, "unit": "", "kind": "float",
