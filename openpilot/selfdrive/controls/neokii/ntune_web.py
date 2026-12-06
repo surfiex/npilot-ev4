@@ -2665,8 +2665,10 @@ function renderHudTab(root){
   const cfg = hudData.config;
   const st = hudData.status || {};
   const fwTag = st.firmware ? (" (" + escHtml(st.firmware) + ")") : "";
+  const fpsTag = (st.live_fps && st.live_fps > 0) ? (" · 실측 " + st.live_fps + " FPS") : "";
+  const paceTag = st.pacing_mode ? (" [" + escHtml(st.pacing_mode) + "]") : "";
   const connText = st.connected
-    ? (escHtml(st.product || "TURZX 9.2") + fwTag + " 연결됨 · 렌더 " + (st.render_ms || 0) + "ms · USB " + (st.usb_ms || 0) + "ms · " + (st.frames_sent || 0) + " 프레임")
+    ? (escHtml(st.product || "TURZX 9.2") + fwTag + " 연결됨" + paceTag + fpsTag + " · 렌더 " + (st.render_ms || 0) + "ms · USB " + (st.usb_ms || 0) + "ms · " + (st.frames_sent || 0) + " 프레임")
     : "TURZX USB 미연결 (연결 전에도 아래 실시간 미리보기로 1~6페이지 확인 가능)";
   const eb = st.ev4_batt || {};
   const battLine = (eb.soc_pct != null)
@@ -2796,12 +2798,12 @@ function renderHudTab(root){
     tBox.appendChild(b);
   });
   const fBox = dispCard.querySelector("#hud-fps");
-  [10, 15, 20].forEach(fv => {
+  [10, 15, 20, 0].forEach(fv => {
     const b = document.createElement("button");
     b.type = "button";
     b.className = "choice-btn" + (Number(cfg.fps) === fv ? " active" : "");
-    b.textContent = fv + " FPS" + (fv === 15 ? " (권장)" : "");
-    b.onclick = () => saveHud({fps: fv}, "주사율 " + fv + " FPS 적용");
+    b.textContent = fv === 0 ? "실시간 MAX (ACK)" : (fv + " FPS" + (fv === 15 ? " (권장)" : ""));
+    b.onclick = () => saveHud({fps: fv}, fv === 0 ? "실시간 MAX (ACK 동기화 · 정차/고온 자동절전) 적용" : ("주사율 " + fv + " FPS 적용"));
     fBox.appendChild(b);
   });
   const brBadge = dispCard.querySelector("#hud-br-badge");

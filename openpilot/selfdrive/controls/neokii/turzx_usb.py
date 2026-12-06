@@ -119,11 +119,12 @@ def encode_portrait_jpeg(
   landscape_img: Image.Image,
   *,
   portrait_size: tuple[int, int] = (464, 1920),
-  quality: int = 90,
-  subsampling: int = 0,
+  quality: int = 84,
+  subsampling: int = 2,
   max_bytes: int = 900_000,
   rotate_180: bool = False,
   buf: BytesIO | None = None,
+  pad_canvas: Image.Image | None = None,
 ) -> bytes:
   """Rotate 1920x462 landscape image to panel native portrait layout (padded to 16px width alignment)."""
   img = landscape_img.convert("RGB") if landscape_img.mode != "RGB" else landscape_img
@@ -133,8 +134,11 @@ def encode_portrait_jpeg(
     pw, ph = portrait_size
     rw, rh = rotated.size
     if rh == ph and 0 < (pw - rw) <= 32:
-      # Pad hidden bezel strip on the right (e.g. 462 -> 464) without stretching visible pixels
-      padded = Image.new("RGB", (pw, ph), (0, 0, 0))
+      # Pad hidden bezel strip on the right (e.g. 462 -> 464) reusing caller canvas when available
+      if pad_canvas is not None and pad_canvas.size == portrait_size and pad_canvas.mode == "RGB":
+        padded = pad_canvas
+      else:
+        padded = Image.new("RGB", (pw, ph), (0, 0, 0))
       padded.paste(rotated, (0, 0))
       rotated = padded
     else:
@@ -353,7 +357,7 @@ class TurzxUsbDevice:
       self._ep_out = ep_out
       self._ep_in = ep_in
       self._brightness = max(0, min(100, int(brightness)))
-      self._fps = max(1, min(60, int(fps)))
+      self._fps = 60 if int(fps) <= 0 else max(1, min(60, int(fps)))
       self._firmware = ""
 
       try:
@@ -483,7 +487,7 @@ class TurzxUsbDevice:
         raise
 
   def set_fps(self, fps: int) -> None:
-    val = max(1, min(60, int(fps)))
+    val = 60 if int(fps) <= 0 else max(1, min(60, int(fps)))
     with self._lock:
       self._fps = val
       if not self.is_connected:
