@@ -2842,23 +2842,28 @@ class TurzxHudRenderer:
     base_ro = self._bg_cache[("p1", theme)]
 
     # --- LEFT ZONE (x: 0 ~ 526): Dirty-cached tile (mode pills, SET/CURVE, camera/road) + live speed ---
-    spd_int = max(0, int(round(st.v_kph)))
-    is_stop_hold = st.standstill and st.auto_hold
+    v_kph_safe = _finite(st.v_kph, 0.0)
+    set_kph_safe = _finite(st.set_kph, 0.0)
+    spd_int = max(0, int(round(v_kph_safe)))
+    is_stop_hold = bool(st.standstill and st.auto_hold)
     is_3digit = spd_int >= 100
     spd_x = 266 if is_3digit else 262
-    disp_crv_kph = st.curve_kph if st.curve_kph > 0 else (st.adasis_curve_kph if st.adasis_curve_kph > 0 else 0.0)
-    crv_lbl = "RAMP" if (st.curve_kph <= 0 and st.adasis_curve_kph > 0 and st.adasis_curve_is_ramp) else "CURVE"
-    cam_dist_txt = _fmt_cam_dist(int(eff_cam_dist)) if has_point_cam else ""
-    sec_dist_txt = _fmt_cam_dist(int(eff_sec_dist)) if has_section_cam else ""
-    sec_t_txt = _fmt_sec_time(int(st.section_left_s)) if has_section_cam else ""
+    crv_kph_s = _finite(st.curve_kph, 0.0)
+    ad_crv_s = _finite(st.adasis_curve_kph, 0.0)
+    disp_crv_kph = crv_kph_s if crv_kph_s > 0 else (ad_crv_s if ad_crv_s > 0 else 0.0)
+    crv_lbl = "RAMP" if (crv_kph_s <= 0 and ad_crv_s > 0 and st.adasis_curve_is_ramp) else "CURVE"
+    cam_dist_txt = _fmt_cam_dist(int(_finite(eff_cam_dist, 0.0))) if has_point_cam else ""
+    sec_dist_txt = _fmt_cam_dist(int(_finite(eff_sec_dist, 0.0))) if has_section_cam else ""
+    sec_t_txt = _fmt_sec_time(int(_finite(st.section_left_s, 0.0))) if has_section_cam else ""
+    road_name_s = str(st.road_name or "")
     left_key = (
       theme, st.navi_active, st.is_nda2, use_adasis_backup, st.is_e2e, int(st.scc_bus),
       st.gear or "-", is_3digit, is_stop_hold, st.enabled,
-      int(round(st.set_kph)) if st.set_kph > 0 else 0,
+      int(round(set_kph_safe)) if set_kph_safe > 0 else 0,
       int(round(disp_crv_kph)) if disp_crv_kph > 0 else 0, crv_lbl,
       has_point_cam, has_section_cam, int(eff_cam_type), int(eff_cam_kph), cam_dist_txt,
       bool(st.cam_rear_passed), int(eff_sec_kph), sec_dist_txt, int(st.section_avg_kph),
-      sec_t_txt, int(eff_road_lim), st.road_name[:14],
+      sec_t_txt, int(eff_road_lim), road_name_s[:14],
     )
     if self._p1_left_cache is not None and self._p1_left_cache[0] == left_key:
       left_tile = self._p1_left_cache[1]
@@ -2916,7 +2921,7 @@ class TurzxHudRenderer:
           pal["green_soft"], pal["green"], pal["green"],
           size=25, pad_x=22, pad_y=9, border_w=2, min_h=54,
         )
-        set_txt = f"SET {int(round(st.set_kph))}" if st.set_kph > 0 else "대기 중"
+        set_txt = f"SET {int(round(set_kph_safe))}" if set_kph_safe > 0 else "대기 중"
         self._text(dl, (286, 228), f"출발 시 자동 재개 · {set_txt}", fill=pal["sub"], size=20, bold=True)
       else:
         cx0, cw = 282, 232
@@ -2924,7 +2929,7 @@ class TurzxHudRenderer:
         set_bg = pal["green_soft"] if (st.enabled and theme == "dark") else (pal["card"] if theme == "light" else pal["card2"])
         dl.rounded_rectangle((cx0, 118, cx0 + cw, 184), radius=24, fill=set_bg, outline=set_border, width=2)
         self._text(dl, (cx0 + 20, 151), "SET", fill=pal["green"] if st.enabled else pal["muted"], size=25, bold=True, anchor="lm")
-        set_val = f"{int(round(st.set_kph))}" if st.set_kph > 0 else "--"
+        set_val = f"{int(round(set_kph_safe))}" if set_kph_safe > 0 else "--"
         self._text(dl, (cx0 + cw - 20, 151), set_val, fill=pal["text"], size=42, bold=True, anchor="rm")
 
         crv_on = disp_crv_kph > 0
@@ -2984,8 +2989,8 @@ class TurzxHudRenderer:
           tx = 124
         else:
           tx = 40
-        rd_title = "현재 도로" if st.road_name else ("순정 내비 제한" if (use_adasis_backup and eff_road_lim > 0) else "주행 상태")
-        rd_txt = st.road_name[:14] if st.road_name else ("오토홀드 정차 중" if is_stop_hold else ("오토파일럿 활성" if st.enabled else "주행 보조 대기"))
+        rd_title = "현재 도로" if road_name_s else ("순정 내비 제한" if (use_adasis_backup and eff_road_lim > 0) else "주행 상태")
+        rd_txt = road_name_s[:14] if road_name_s else ("오토홀드 정차 중" if is_stop_hold else ("오토파일럿 활성" if st.enabled else "주행 보조 대기"))
         self._text(dl, (tx, 354), rd_title, fill=pal["muted"], size=20, bold=True, anchor="lm")
         self._text(dl, (tx, 396), rd_txt, fill=pal["green"] if (is_stop_hold or st.enabled) else pal["sub"], size=30, bold=True, anchor="lm")
       self._p1_left_cache = (left_key, left_tile)
@@ -2997,21 +3002,30 @@ class TurzxHudRenderer:
 
     # --- RIGHT ZONE (x: 1394 ~ 1920): Dirty-cached tile (EV4 TPMS, Control Stack, Battery, Metadata) ---
     right_x0 = 1394
+    tp_fl, tp_fr = _finite(st.tpms_fl, 0.0), _finite(st.tpms_fr, 0.0)
+    tp_rl, tp_rr = _finite(st.tpms_rl, 0.0), _finite(st.tpms_rr, 0.0)
+    soc_safe = _finite_or_none(st.batt_soc_pct)
+    dte_safe = _finite_or_none(st.batt_dte_km)
+    kw_safe = _finite_or_none(st.batt_power_kw)
+    temp_safe = _finite(st.max_temp_c, 0.0)
+    aux_safe = _finite_or_none(st.aux_12v)
+    car_name_s = str(st.car_name or "")
+    ip_s = str(st.device_ip or "")
     right_key = (
       theme, bool(st.tpms_enabled),
-      (int(round(st.tpms_fl)), 0.0 < st.tpms_fl < 31.0) if (st.tpms_enabled and st.tpms_fl > 0) else (0, False),
-      (int(round(st.tpms_fr)), 0.0 < st.tpms_fr < 31.0) if (st.tpms_enabled and st.tpms_fr > 0) else (0, False),
-      (int(round(st.tpms_rl)), 0.0 < st.tpms_rl < 31.0) if (st.tpms_enabled and st.tpms_rl > 0) else (0, False),
-      (int(round(st.tpms_rr)), 0.0 < st.tpms_rr < 31.0) if (st.tpms_enabled and st.tpms_rr > 0) else (0, False),
+      (int(round(tp_fl)), 0.0 < tp_fl < 31.0) if (st.tpms_enabled and tp_fl > 0) else (0, False),
+      (int(round(tp_fr)), 0.0 < tp_fr < 31.0) if (st.tpms_enabled and tp_fr > 0) else (0, False),
+      (int(round(tp_rl)), 0.0 < tp_rl < 31.0) if (st.tpms_enabled and tp_rl > 0) else (0, False),
+      (int(round(tp_rr)), 0.0 < tp_rr < 31.0) if (st.tpms_enabled and tp_rr > 0) else (0, False),
       bool(st.left_blindspot), bool(st.left_blinker),
       bool(st.right_blindspot), bool(st.right_blinker),
       bool(st.lat_active), bool(st.long_active), bool(st.auto_hold),
-      (int(round(st.batt_soc_pct)), st.batt_soc_pct <= 15.0, st.batt_soc_pct < 30.0) if st.batt_soc_pct is not None else None,
-      int(st.batt_dte_km) if (st.batt_dte_km is not None and st.batt_dte_km > 0) else None,
-      round(float(st.batt_power_kw), 1) if st.batt_power_kw is not None else None,
-      st.device_ip or "", (int(round(st.max_temp_c)), st.max_temp_c >= 75.0, st.max_temp_c >= 85.0),
-      round(float(st.aux_12v), 1) if (st.aux_12v is not None and st.aux_12v > 5.0) else None,
-      st.car_name or "",
+      (int(round(soc_safe)), soc_safe <= 15.0, soc_safe < 30.0) if soc_safe is not None else None,
+      int(dte_safe) if (dte_safe is not None and dte_safe > 0) else None,
+      round(kw_safe, 1) if kw_safe is not None else None,
+      ip_s, (int(round(temp_safe)), temp_safe >= 75.0, temp_safe >= 85.0),
+      round(aux_safe, 1) if (aux_safe is not None and aux_safe > 5.0) else None,
+      car_name_s,
     )
     if self._p1_right_cache is not None and self._p1_right_cache[0] == right_key:
       right_tile = self._p1_right_cache[1]
@@ -3020,10 +3034,10 @@ class TurzxHudRenderer:
       dr = ImageDraw.Draw(right_tile)
       car_cx, car_cy = 1562 - right_x0, 158
       wheels = (
-        (car_cx - 47, car_cy - 64, car_cx - 76, st.tpms_fl, "rm"),
-        (car_cx + 47, car_cy - 64, car_cx + 76, st.tpms_fr, "lm"),
-        (car_cx - 47, car_cy + 48, car_cx - 76, st.tpms_rl, "rm"),
-        (car_cx + 47, car_cy + 48, car_cx + 76, st.tpms_rr, "lm"),
+        (car_cx - 47, car_cy - 64, car_cx - 76, tp_fl, "rm"),
+        (car_cx + 47, car_cy - 64, car_cx + 76, tp_fr, "lm"),
+        (car_cx - 47, car_cy + 48, car_cx - 76, tp_rl, "rm"),
+        (car_cx + 47, car_cy + 48, car_cx + 76, tp_rr, "lm"),
       )
       for wx, wy, tx, psi, anc in wheels:
         low = st.tpms_enabled and 0.0 < psi < 31.0
@@ -3065,13 +3079,13 @@ class TurzxHudRenderer:
         self._text(dr, (tx0 + tw // 2, ty + 24), t1, fill=t_fg, size=24, bold=True, anchor="mm")
         self._text(dr, (tx0 + tw // 2, ty + 53), t2, fill=t_fg, size=24, bold=True, anchor="mm")
 
-      if st.batt_soc_pct is not None:
-        soc = max(0.0, min(100.0, float(st.batt_soc_pct)))
+      if soc_safe is not None:
+        soc = max(0.0, min(100.0, soc_safe))
         b_col = pal["red"] if soc <= 15.0 else (pal["amber"] if soc < 30.0 else pal["green"])
         by_b = 324
         rx_cur = 1894 - right_x0
-        if st.batt_dte_km is not None and st.batt_dte_km > 0:
-          dte_str = f"{int(st.batt_dte_km)}km"
+        if dte_safe is not None and dte_safe > 0:
+          dte_str = f"{int(dte_safe)}km"
           fo_dte, _ = self._smart_font(dte_str, 26, bold=True)
           w_dte = dr.textbbox((0, 0), dte_str, font=fo_dte)[2]
           self._text(dr, (rx_cur, by_b + 1), dte_str, fill=pal["sub"], size=26, bold=True, anchor="rm")
@@ -3087,8 +3101,8 @@ class TurzxHudRenderer:
         dr.rounded_rectangle((bx1, by_b - 5, bx1 + 4, by_b + 5), radius=1, fill=b_col)
         fill_w = max(2, int(round(32.0 * soc / 100.0)))
         dr.rounded_rectangle((bx0 + 4, by_b - 6, bx0 + 4 + fill_w, by_b + 6), radius=2, fill=b_col)
-        if st.batt_power_kw is not None:
-          kw = float(st.batt_power_kw)
+        if kw_safe is not None:
+          kw = kw_safe
           kw_txt = f"{kw:+.1f}kW"
           kw_col = pal["green"] if kw < -0.5 else (pal["amber"] if kw >= 40.0 else pal["accent"])
           kw_bg = pal["green_soft"] if kw < -0.5 else (pal["amber_soft"] if kw >= 40.0 else pal["accent_soft"])
@@ -3096,13 +3110,13 @@ class TurzxHudRenderer:
           w_kw = dr.textbbox((0, 0), kw_txt, font=fo_kw)[2] + 22
           self._pill(dr, bx0 - w_kw - 12, by_b - 18, kw_txt, kw_bg, kw_col, kw_col, size=21, pad_x=11, pad_y=3, min_h=36)
 
-      ip_txt = st.device_ip if (st.device_ip and st.device_ip != "127.0.0.1") else "Wi-Fi 미연결"
-      ip_col = pal["accent"] if (st.device_ip and st.device_ip != "127.0.0.1") else pal["muted"]
+      ip_txt = ip_s if (ip_s and ip_s != "127.0.0.1") else "Wi-Fi 미연결"
+      ip_col = pal["accent"] if (ip_s and ip_s != "127.0.0.1") else pal["muted"]
       self._text(dr, (1894 - right_x0, 374), f"IP {ip_txt}", fill=ip_col, size=25, bold=True, anchor="rm", prefer_mono=True)
-      temp_col = pal["red"] if st.max_temp_c >= 85 else (pal["amber"] if st.max_temp_c >= 75 else pal["sub"])
-      car_short = re.sub(r"^(?:kia|hyundai|genesis)\s+", "", st.car_name, flags=re.IGNORECASE).strip()[:12] or "EV4"
-      v12_seg = f" · {st.aux_12v:.1f}V" if (st.aux_12v is not None and st.aux_12v > 5.0) else ""
-      self._text(dr, (1894 - right_x0, 418), f"{st.max_temp_c:.0f}°C{v12_seg} · {car_short}", fill=temp_col, size=25, bold=True, anchor="rm")
+      temp_col = pal["red"] if temp_safe >= 85 else (pal["amber"] if temp_safe >= 75 else pal["sub"])
+      car_short = re.sub(r"^(?:kia|hyundai|genesis)\s+", "", car_name_s, flags=re.IGNORECASE).strip()[:12] or "EV4"
+      v12_seg = f" · {aux_safe:.1f}V" if (aux_safe is not None and aux_safe > 5.0) else ""
+      self._text(dr, (1894 - right_x0, 418), f"{temp_safe:.0f}°C{v12_seg} · {car_short}", fill=temp_col, size=25, bold=True, anchor="rm")
       self._p1_right_cache = (right_key, right_tile)
 
     im.paste(right_tile, (right_x0, 0))
@@ -3148,11 +3162,13 @@ class TurzxHudRenderer:
     # Progressive + Sharp + S-Curve 2.5D Road Geometry:
     # Uses live drivingModelData.path.yCoefficients (0~4.2s lookahead trajectory) blended with
     # instantaneous curvature so approaching corners grow progressively and sharp IC/S-curves sweep vividly!
-    c_val = st.desired_curvature if abs(st.desired_curvature) > 1e-5 else st.curvature
+    des_curv_s = _finite(st.desired_curvature, 0.0)
+    curv_s = _finite(st.curvature, 0.0)
+    c_val = des_curv_s if abs(des_curv_s) > 1e-5 else curv_s
     yc = st.path_y_coeffs if isinstance(st.path_y_coeffs, list) else []
-    c1_p = float(yc[1]) if len(yc) > 1 else 0.0
-    c2_p = float(yc[2]) if len(yc) > 2 else 0.0
-    c3_p = float(yc[3]) if len(yc) > 3 else 0.0
+    c1_p = _finite(yc[1], 0.0) if len(yc) > 1 else 0.0
+    c2_p = _finite(yc[2], 0.0) if len(yc) > 2 else 0.0
+    c3_p = _finite(yc[3], 0.0) if len(yc) > 3 else 0.0
     has_model_path = (abs(c1_p) > 0.02) or (abs(c2_p) > 0.004) or (abs(c3_p) > 0.0008)
 
     ego_tire_y = 384.0
@@ -3191,7 +3207,7 @@ class TurzxHudRenderer:
     curve_mag = max(abs(far_shift), abs(mid_shift) * 1.45)
     disp_crv_kph = st.curve_kph if st.curve_kph > 0 else (st.adasis_curve_kph if st.adasis_curve_kph > 0 else 0.0)
     is_sharp_curve = (curve_mag >= 145.0) or (disp_crv_kph > 0.0)
-    phase_m = float(getattr(st, "road_phase_m", 0.0) or 0.0)
+    phase_m = _finite(getattr(st, "road_phase_m", 0.0), 0.0) % 10000.0
 
     def _y_to_z_m(y: float) -> float:
       """Perspective world distance (meters ahead) at screen y for realistic 1/z road scrolling."""
@@ -3825,10 +3841,10 @@ class TurzxHudRenderer:
     def _draw_side_vehicles_and_bsd() -> None:
       has_close_radar: dict[int, bool] = {-1: False, 1: False}
       # Render multi-radar adjacent vehicles back-to-front (farther first)
-      sv_list = sorted(st.side_vehicles or [], key=lambda item: -float(item.get("d_rel", 0.0)))
+      sv_list = sorted(st.side_vehicles or [], key=lambda item: -_finite(item.get("d_rel", 0.0), 0.0))
       for sv in sv_list:
-        side = -1 if int(sv.get("side", -1)) < 0 else 1
-        d_sv = max(0.0, min(80.0, float(sv.get("d_rel", 0.0))))
+        side = -1 if int(_finite(sv.get("side", -1), -1)) < 0 else 1
+        d_sv = max(0.0, min(80.0, _finite(sv.get("d_rel", 0.0), 0.0)))
         if d_sv < 10.5:
           has_close_radar[side] = True
         bsd_on = st.left_blindspot if side < 0 else st.right_blindspot
@@ -4170,7 +4186,8 @@ class TurzxHudRenderer:
 
     # Steering wheel icon (quantized 2° sprite cache — zero per-frame BICUBIC rotate!) + live angle
     steer_col = pal["amber"] if st.steer_pressed else (pal["green"] if st.lat_active else pal["muted"])
-    rot_deg = max(-90.0, min(90.0, st.act_angle_deg))
+    act_ang_s = _finite(st.act_angle_deg, 0.0)
+    rot_deg = max(-90.0, min(90.0, act_ang_s))
     q_deg = int(round(rot_deg / 2.0) * 2) if abs(rot_deg) > 1.5 else 0
     srot_key = (steer_col, q_deg)
     wheel_ic = self._steer_rot_cache.get(srot_key)
@@ -4181,7 +4198,7 @@ class TurzxHudRenderer:
         self._steer_rot_cache.clear()
       self._steer_rot_cache[srot_key] = wheel_ic
     im.paste(wheel_ic, (992, dock_cy - wheel_ic.height // 2), wheel_ic)
-    steer_lbl = f"{st.act_angle_deg:+.1f}°"
+    steer_lbl = f"{act_ang_s:+.1f}°"
     self._text(d, (1038, dock_cy), steer_lbl, fill=steer_col if st.steer_pressed else pal["text"], size=30, bold=True, anchor="lm")
     if st.steer_pressed:
       self._pill(d, 1180, dock_cy - 16, "개입", pal["amber_soft"], pal["amber"], pal["amber"], size=19, pad_x=11, pad_y=2, min_h=32)

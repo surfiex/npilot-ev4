@@ -145,8 +145,9 @@ _NDA_SHM_CACHE_DATA = None
 
 def _safe_int(val, default=0):
   try:
-    return int(round(float(val)))
-  except (TypeError, ValueError):
+    v = float(val)
+    return int(round(v)) if math.isfinite(v) else default
+  except (TypeError, ValueError, OverflowError):
     return default
 
 
