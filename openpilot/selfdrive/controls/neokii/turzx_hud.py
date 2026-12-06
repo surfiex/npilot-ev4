@@ -15,7 +15,7 @@ import threading
 import time
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 try:
   from openpilot.common.basedir import BASEDIR
@@ -673,6 +673,7 @@ class HudTelemetryState:
     self.lane_right_y = 1.75
     self.lane_left_prob = 0.7
     self.lane_right_prob = 0.7
+    self.road_phase_m = 0.0
 
     self.a_ego = 0.0
     self.a_target = 0.0
@@ -895,6 +896,8 @@ class HudTelemetryState:
       v_ego = max(0.0, _finite(getattr(car_state, "vEgo", 0.0), 0.0))
       v_clu = _finite(getattr(car_state, "vEgoCluster", 0.0), 0.0)
       self.v_kph = (v_clu if v_clu > 0.1 else v_ego) * 3.6
+      if dt > 0.0 and self.v_kph > 0.5:
+        self.road_phase_m = (self.road_phase_m + (self.v_kph / 3.6) * dt) % 10000.0
       a_ego = _finite(getattr(car_state, "aEgo", 0.0), 0.0)
       if self._prev_a_ego is not None:
         self.jerk_ms3 = (a_ego - self._prev_a_ego) / dt
@@ -1451,14 +1454,59 @@ class TurzxHudRenderer:
           px.append(base)
     im_small.putdata(px)
     bg = im_small.resize((HUD_W, HUD_H), Image.Resampling.BILINEAR)
-    d = ImageDraw.Draw(bg)
-    # Subtle stage horizon hairline inside center stage
-    hor_px = int(HUD_H * 0.245)
-    if theme == "dark":
-      d.line((560, hor_px, 1360, hor_px), fill="#15253E", width=1)
-    else:
-      d.line((555, hor_px, 1365, hor_px), fill="#C5D2E2", width=1)
     return bg
+
+  def _get_stage_vgrad(
+    self,
+    key: tuple[Any, ...],
+    stage_w: int,
+    stage_h: int,
+    stage_y0: float,
+    horizon_y: float,
+    bot_y: float,
+    c_bot: tuple[int, int, int],
+    c_mid: tuple[int, int, int],
+    c_top: tuple[int, int, int],
+    a_bot: int,
+    mid_t: float = 0.52,
+    fade_start: float = 0.70,
+    fade_pow: float = 1.45,
+  ) -> tuple[Image.Image, Image.Image]:
+    """Cached 1px-resolution smooth vertical RGB gradient + horizon-fading L alpha mask."""
+    def _build() -> tuple[Image.Image, Image.Image]:
+      col_rgb = Image.new("RGB", (1, stage_h))
+      col_a = Image.new("L", (1, stage_h))
+      px_rgb = []
+      px_a = []
+      span = max(1.0, bot_y - horizon_y)
+      for ry in range(stage_h):
+        y = stage_y0 + ry
+        if y < horizon_y - 2.0:
+          px_rgb.append(c_top)
+          px_a.append(0)
+          continue
+        t = max(0.0, min(1.0, (bot_y - y) / span))
+        if t < mid_t:
+          c = _lerp_rgb(c_bot, c_mid, t / max(1e-6, mid_t))
+        else:
+          c = _lerp_rgb(c_mid, c_top, (t - mid_t) / max(1e-6, 1.0 - mid_t))
+        if t <= fade_start:
+          fade = 1.0
+        else:
+          u_f = min(1.0, (t - fade_start) / max(1e-6, 1.0 - fade_start))
+          fade = max(0.0, 1.0 - (u_f ** fade_pow))
+        # Extra 4px soft mist feather right at horizon_y
+        if y < horizon_y + 4.0:
+          fade *= max(0.0, (y - (horizon_y - 2.0)) / 6.0)
+        px_rgb.append(c)
+        px_a.append(max(0, min(255, int(round(a_bot * fade)))))
+      col_rgb.putdata(px_rgb)
+      col_a.putdata(px_a)
+      return (
+        col_rgb.resize((stage_w, stage_h), Image.Resampling.NEAREST),
+        col_a.resize((stage_w, stage_h), Image.Resampling.NEAREST),
+      )
+    return self._sprite(("vgrad", key, stage_w, stage_h), _build)
 
   def _make_panel_backdrop(self, theme: str) -> Image.Image:
     gh = 64
@@ -2999,269 +3047,596 @@ class TurzxHudRenderer:
     mid_shift = _road_center_x(230.0) - cx_mid
     curve_mag = max(abs(far_shift), abs(mid_shift) * 1.45)
     disp_crv_kph = st.curve_kph if st.curve_kph > 0 else (st.adasis_curve_kph if st.adasis_curve_kph > 0 else 0.0)
-    is_sharp_curve = (curve_mag >= 150.0) or (disp_crv_kph > 0.0)
+    is_sharp_curve = (curve_mag >= 145.0) or (disp_crv_kph > 0.0)
+    phase_m = float(getattr(st, "road_phase_m", 0.0) or 0.0)
 
-    def _draw_tapered_lane(lane_offset_w: float, col: str, w_near: float, w_far: float, dashed: bool = False) -> None:
-      steps = 22
-      for k in range(steps):
-        if dashed and (k % 2 == 1):
-          continue
-        t0 = k / steps
-        t1 = (k + 1) / steps
-        y0 = bot_y - (bot_y - horizon_y) * t0
-        y1 = bot_y - (bot_y - horizon_y) * t1
-        x0 = _lane_x(lane_offset_w, y0)
-        x1 = _lane_x(lane_offset_w, y1)
-        hw0 = (w_near * (1.0 - t0) + w_far * t0) * 0.5
-        hw1 = (w_near * (1.0 - t1) + w_far * t1) * 0.5
-        d.polygon([(x0 - hw0, y0), (x0 + hw0, y0), (x1 + hw1, y1), (x1 - hw1, y1)], fill=col)
+    def _y_to_z_m(y: float) -> float:
+      """Perspective world distance (meters ahead) at screen y for realistic 1/z road scrolling."""
+      denom = max(0.055, (y - horizon_y + 22.0) / (bot_y - horizon_y + 22.0))
+      return 12.0 / denom
 
-    # Subtle 3D asphalt deck under ego + adjacent lanes on sharp curves/bifurcation for depth
+    def _z_m_to_y(z_m: float) -> float:
+      if z_m <= 0.1:
+        return bot_y
+      frac = 12.0 / max(12.0, z_m)
+      return horizon_y - 22.0 + frac * (bot_y - horizon_y + 22.0)
+
     tbt_branch_side = 1 if st.tbt_dir in ("fork_right", "right") else (-1 if st.tbt_dir in ("fork_left", "left") else 0)
     tbt_branch_active = bool(tbt_show and tbt_branch_side != 0 and (st.tbt_dist_m == 0 or st.tbt_dist_m <= 1200) and not is_stop_hold)
 
-    # Outer adjacent-lane boundary lines (clean 3-lane highway framing)
-    outer_col = "#1B2E4B" if theme == "dark" else "#B4C4D8"
-    _draw_tapered_lane(-405.0, outer_col, 3.8, 1.2)
-    _draw_tapered_lane(405.0, outer_col, 3.8, 1.2)
+    # --- SEAMLESS 1PX-GRADIENT STAGE COMPOSITOR (zero horizontal banding, zero overlap seams!) ---
+    stage_x0, stage_y0, stage_w, stage_h = 528, 106, 864, 356
+    da = ImageDraw.Draw(im, "RGBA")
 
-    # Dynamic Outer-Edge Corner Guide Chevrons (>>> / <<<) on genuine medium-to-sharp curves!
-    if curve_mag >= 115.0 and not is_stop_hold:
-      turn_sgn = 1 if (far_shift if abs(far_shift) >= abs(mid_shift) else mid_shift) >= 0 else -1
-      outer_lane_off = -turn_sgn * 428.0
-      chev_col = (
-        ("#FB7185" if curve_mag >= 210.0 else "#F59E0B") if is_sharp_curve
-        else ("#38BDF8" if theme == "dark" else "#0284C7")
-      )
-      chev_bg = "#23121A" if (is_sharp_curve and theme == "dark") else ("#0F1E33" if theme == "dark" else ("#FEF3C7" if is_sharp_curve else "#E0F2FE"))
-      for ci in range(5):
-        yc_p = 316.0 - ci * 42.0
-        persp_c = _road_persp(yc_p)
-        cx_c = _lane_x(outer_lane_off, yc_p)
-        if not (554.0 <= cx_c <= 1366.0):
-          continue
-        sz_w = max(16.0, 38.0 * persp_c)
-        sz_h = max(13.0, 29.0 * persp_c)
-        d.rounded_rectangle(
-          (cx_c - sz_w * 0.65, yc_p - sz_h * 0.62, cx_c + sz_w * 0.65, yc_p + sz_h * 0.62),
-          radius=max(3, int(6 * persp_c)),
-          fill=chev_bg, outline=chev_col, width=max(2, int(3.0 * persp_c)),
-        )
-        # Double chevron (>>) on sharp IC corners, single bold chevron (>) on medium curves
-        offsets = (-0.22, 0.14) if curve_mag >= 175.0 else (0.0,)
-        for ox_f in offsets:
-          ox = cx_c + turn_sgn * sz_w * ox_f
-          d.line([
-            (ox - turn_sgn * sz_w * 0.20, yc_p - sz_h * 0.34),
-            (ox + turn_sgn * sz_w * 0.18, yc_p),
-            (ox - turn_sgn * sz_w * 0.20, yc_p + sz_h * 0.34),
-          ], fill=chev_col, width=max(2, int(5.0 * persp_c)))
-
-    # ccNC AR HUD Style 3D Branching Exit Ramp Road (Layer 1: Asphalt Deck) & Glowing Pink Guidance Ribbon (Layer 2: On top of lane!)
-    tbt_ramp_state: dict[str, Any] = {}
-
-    def _draw_tbt_ramp_deck() -> None:
-      if not tbt_branch_active:
+    def _paste_vgrad_polys(
+      polys: list[list[tuple[float, float]]],
+      vgrad_key: tuple[Any, ...],
+      c_bot: tuple[int, int, int],
+      c_mid: tuple[int, int, int],
+      c_top: tuple[int, int, int],
+      a_bot: int,
+      mid_t: float = 0.52,
+      fade_start: float = 0.70,
+      fade_pow: float = 1.45,
+    ) -> None:
+      if not polys:
         return
+      m = Image.new("L", (stage_w, stage_h), 0)
+      dm = ImageDraw.Draw(m)
+      for pts in polys:
+        if len(pts) >= 3:
+          dm.polygon([(x - stage_x0, y - stage_y0) for (x, y) in pts], fill=255)
+      grad_rgb, grad_a = self._get_stage_vgrad(
+        vgrad_key, stage_w, stage_h, stage_y0, horizon_y, bot_y,
+        c_bot, c_mid, c_top, a_bot, mid_t=mid_t, fade_start=fade_start, fade_pow=fade_pow,
+      )
+      im.paste(grad_rgb, (stage_x0, stage_y0), ImageChops.darker(m, grad_a))
+
+    # --- PRECOMPUTE ccNC 3D Y-SPLIT EXIT RAMP GEOMETRY (when TBT bifurcation is active) ---
+    tbt_ramp_state: dict[str, Any] = {}
+    if tbt_branch_active:
       sgn = tbt_branch_side
       is_90 = st.tbt_dir in ("right", "left")
       if st.tbt_dist_m > 0:
-        t_app = max(0.0, min(1.0, (st.tbt_dist_m - 40.0) / 960.0))
-        y_split = 310.0 - (310.0 - (horizon_y + 46.0)) * (t_app ** 0.72)
+        t_app = max(0.0, min(1.0, (st.tbt_dist_m - 40.0) / 860.0))
+        y_nose = 296.0 - (296.0 - (horizon_y + 72.0)) * (t_app ** 0.72)
       else:
-        y_split = 224.0
-
-      da = ImageDraw.Draw(im, "RGBA")
-      ramp_steps = 22
-      y_ramp_start = bot_y
-      y_ramp_end = max(horizon_y + 18.0, y_split - (22.0 if is_90 else 68.0))
-      ramp_outer_pts: list[tuple[float, float]] = []
+        y_nose = 225.0
+      y_ramp_end = max(horizon_y + 12.0, y_nose - (56.0 if is_90 else 96.0))
+      ramp_steps = 36
       ramp_inner_pts: list[tuple[float, float]] = []
+      ramp_outer_pts: list[tuple[float, float]] = []
       ramp_mid_pts: list[tuple[float, float]] = []
+      ramp_main_pts: list[tuple[float, float]] = []
+      sweep_max = 295.0 if is_90 else 265.0
 
-      sweep_max = 365.0 if is_90 else 330.0
       for rk in range(ramp_steps + 1):
         u = rk / ramp_steps
-        yr = y_ramp_start - (y_ramp_start - y_ramp_end) * u
+        yr = bot_y - (bot_y - y_ramp_end) * u
         p_r = _road_persp(yr)
-        # Smooth ramp peel-off: stays flush beside ego lane near bottom, then flares gracefully outward above y_split!
-        peel = max(0.0, (y_split + 85.0 - yr) / max(1.0, (y_split + 85.0 - y_ramp_end)))
-        out_ease = (peel ** 1.55) * sweep_max + (22.0 * math.sin(peel * math.pi))
-        base_inner = _lane_x(sgn * ego_lane_hw, yr)
-        cx_inner = max(546.0, min(1374.0, base_inner + sgn * (out_ease * 0.76)))
-        ramp_w = (205.0 * p_r) * (0.85 + 0.30 * peel)
-        cx_outer = max(546.0, min(1374.0, cx_inner + sgn * ramp_w))
-        cx_mid_r = 0.5 * (cx_inner + cx_outer)
+        x_main_e = _lane_x(sgn * ego_lane_hw, yr)
+        ramp_main_pts.append((x_main_e, yr))
+        # C1-smooth outer pre-flare starting gently below y_nose (zero elbow kink!)
+        pre_u = max(0.0, min(1.0, (y_nose + 110.0 - yr) / 110.0))
+        pre_flare = 24.0 * (pre_u ** 2.2)
+        if yr >= y_nose:
+          cx_inner = x_main_e
+          cx_outer = max(542.0, min(1378.0, _lane_x(sgn * 405.0, yr) + sgn * pre_flare))
+        else:
+          # True C1-tangent peel (derivative == 0 at peel == 0 -> silky liquid S-curve, ZERO kink!)
+          peel = max(0.0, min(1.0, (y_nose - yr) / max(1.0, y_nose - y_ramp_end)))
+          dx_in = (peel ** 1.95) * sweep_max + (14.0 * (math.sin(peel * math.pi) ** 2))
+          cx_inner = max(542.0, min(1378.0, x_main_e + sgn * dx_in))
+          ramp_w = (217.0 * p_r + 24.0 * (1.0 - 0.50 * peel)) * (1.0 + 0.48 * (peel ** 1.25))
+          cx_outer = max(542.0, min(1378.0, cx_inner + sgn * ramp_w))
         ramp_inner_pts.append((cx_inner, yr))
         ramp_outer_pts.append((cx_outer, yr))
-        ramp_mid_pts.append((cx_mid_r, yr))
+        ramp_mid_pts.append((0.5 * (cx_inner + cx_outer), yr))
 
-      ramp_poly = ramp_inner_pts + list(reversed(ramp_outer_pts))
-      ramp_fill = (24, 34, 52, 236) if theme == "dark" else (82, 97, 118, 224)
-      da.polygon(ramp_poly, fill=ramp_fill)
-      edge_rgba = (226, 232, 240, 215) if theme == "dark" else (255, 255, 255, 235)
-      for rk in range(ramp_steps):
-        w_b = max(2, int(4.5 * (1.0 - rk / ramp_steps * 0.52)))
-        da.line((ramp_inner_pts[rk], ramp_inner_pts[rk + 1]), fill=edge_rgba, width=w_b)
-        da.line((ramp_outer_pts[rk], ramp_outer_pts[rk + 1]), fill=edge_rgba, width=w_b)
-        if rk % 2 == 0 and rk >= 2:
-          da.line((ramp_mid_pts[rk], ramp_mid_pts[rk + 1]), fill=(241, 245, 249, 185), width=max(1, w_b - 1))
+      tbt_ramp_state = {
+        "sgn": sgn,
+        "y_nose": y_nose,
+        "y_end": y_ramp_end,
+        "steps": ramp_steps,
+        "inner": ramp_inner_pts,
+        "outer": ramp_outer_pts,
+        "mid": ramp_mid_pts,
+        "main": ramp_main_pts,
+      }
 
-      tbt_ramp_state["mid"] = ramp_mid_pts
-      tbt_ramp_state["steps"] = ramp_steps
-      tbt_ramp_state["y_end"] = y_ramp_end
-      tbt_ramp_state["y_split"] = y_split
+    # --- LAYER 0: Unified Seamless 3D Shaded Asphalt Highway + Y-Branch Ramp Deck (ZERO seams!) ---
+    if theme == "dark":
+      deck_near, deck_mid, deck_far = (34, 46, 68), (23, 33, 51), (12, 18, 30)
+      shld_near, shld_far = (21, 30, 46), (11, 16, 27)
+    else:
+      deck_near, deck_mid, deck_far = (156, 170, 190), (186, 198, 214), (232, 240, 248)
+      shld_near, shld_far = (136, 150, 172), (224, 234, 244)
 
+    deck_n = 28
+    deck_ys = [bot_y - (bot_y - horizon_y) * (k / deck_n) for k in range(deck_n + 1)]
+    # Outer shoulders (omit exit side when ccNC ramp branches off)
+    shld_polys: list[list[tuple[float, float]]] = []
+    for s_side in (-1, 1):
+      if tbt_branch_active and tbt_branch_side == s_side:
+        continue
+      s_in_pts = [(_lane_x(s_side * 405.0, y), y) for y in deck_ys]
+      s_out_pts = [(_lane_x(s_side * 446.0, y), y) for y in deck_ys]
+      shld_polys.append(s_in_pts + list(reversed(s_out_pts)))
+    _paste_vgrad_polys(
+      shld_polys, ("shld", theme),
+      shld_near, _lerp_rgb(shld_near, shld_far, 0.55), shld_far,
+      175 if theme == "dark" else 165, mid_t=0.55, fade_start=0.68, fade_pow=1.45,
+    )
+
+    # Main highway deck polygon + Y-branch ramp polygon composited in ONE single mask (100% seamless!)
+    main_l_pts: list[tuple[float, float]] = []
+    main_r_pts: list[tuple[float, float]] = []
+    y_nose_cut = float(tbt_ramp_state.get("y_nose", -999.0))
+    for y in deck_ys:
+      if tbt_branch_active and y < y_nose_cut:
+        l_off = -ego_lane_hw if tbt_branch_side < 0 else -405.0
+        r_off = ego_lane_hw if tbt_branch_side > 0 else 405.0
+      else:
+        l_off, r_off = -405.0, 405.0
+      main_l_pts.append((_lane_x(l_off, y), y))
+      main_r_pts.append((_lane_x(r_off, y), y))
+    deck_polys = [main_l_pts + list(reversed(main_r_pts))]
+    if tbt_branch_active:
+      deck_polys.append(tbt_ramp_state["inner"] + list(reversed(tbt_ramp_state["outer"])))
+    _paste_vgrad_polys(
+      deck_polys, ("deck", theme),
+      deck_near, deck_mid, deck_far,
+      244 if theme == "dark" else 238, mid_t=0.52, fade_start=0.72, fade_pow=1.45,
+    )
+
+    # --- LAYER 1: Crisp ccNC V-Nose Gore Safety Triangle & Solid Ramp Borders ---
+    if tbt_branch_active:
+      r_in = tbt_ramp_state["inner"]
+      r_out = tbt_ramp_state["outer"]
+      r_main = tbt_ramp_state["main"]
+      r_steps = tbt_ramp_state["steps"]
+      y_nose = tbt_ramp_state["y_nose"]
+
+      # Compact V-Nose painted safety gore ONLY right at the split apex (separation 5..54px, never across sky!)
+      gore_l: list[tuple[float, float]] = []
+      gore_r: list[tuple[float, float]] = []
+      for rk in range(r_steps + 1):
+        xm, ym = r_main[rk]
+        xi, _ = r_in[rk]
+        sep = abs(xi - xm)
+        if ym < y_nose and 3.0 <= sep <= 58.0:
+          gore_l.append((xm, ym))
+          gore_r.append((xi, ym))
+      if len(gore_l) >= 2:
+        gore_fill = (20, 29, 45, 225) if theme == "dark" else (148, 162, 182, 215)
+        gore_stripe = (226, 232, 240, 185) if theme == "dark" else (255, 255, 255, 225)
+        da.polygon(gore_l + list(reversed(gore_r)), fill=gore_fill)
+        for gi in range(1, len(gore_l)):
+          da.line((gore_l[gi], gore_r[max(0, gi - 1)]), fill=gore_stripe, width=max(2, int(3.4 * _road_persp(gore_l[gi][1]))))
+
+      # Crisp white solid borders: outer ramp border (full length) + inner V-split arms above y_nose!
+      edge_rgb = (242, 246, 252) if theme == "dark" else (255, 255, 255)
+      for rk in range(r_steps):
+        yr_m = 0.5 * (r_out[rk][1] + r_out[rk + 1][1])
+        t_rm = _road_t(yr_m)
+        al_e = int(round(236 * (1.0 - max(0.0, (t_rm - 0.72) / 0.28) ** 1.3)))
+        if al_e <= 12:
+          continue
+        w_b = max(2, int(5.4 * _road_persp(yr_m)))
+        # Continuous outer edge of branching exit ramp
+        da.line((r_out[rk], r_out[rk + 1]), fill=(*edge_rgb, al_e), width=w_b)
+        # Inner V-nose ramp edge + main highway continuation edge strictly AT/ABOVE y_nose
+        if yr_m <= y_nose + 3.0:
+          da.line((r_in[rk], r_in[rk + 1]), fill=(*edge_rgb, al_e), width=w_b)
+          da.line((r_main[rk], r_main[rk + 1]), fill=(*edge_rgb, al_e), width=w_b)
+      # Extend main highway continuation solid white edge from y_ramp_end up to horizon_y
+      y_re = tbt_ramp_state["y_end"]
+      if y_re > horizon_y + 2.0:
+        for ek in range(8):
+          ye0 = y_re - (y_re - horizon_y) * (ek / 8.0)
+          ye1 = y_re - (y_re - horizon_y) * ((ek + 1) / 8.0)
+          t_em = _road_t(0.5 * (ye0 + ye1))
+          al_em = int(round(220 * (1.0 - max(0.0, (t_em - 0.65) / 0.35) ** 1.3)))
+          if al_em > 12:
+            da.line(
+              ((_lane_x(tbt_branch_side * ego_lane_hw, ye0), ye0), (_lane_x(tbt_branch_side * ego_lane_hw, ye1), ye1)),
+              fill=(*edge_rgb, al_em),
+              width=max(2, int(4.4 * _road_persp(ye0))),
+            )
+
+    def _draw_tapered_lane(
+      lane_offset_w: float,
+      col: str,
+      w_near: float,
+      w_far: float,
+      dashed: bool = False,
+      scrolling: bool = False,
+    ) -> None:
+      rgb_l = _hex_rgb(col)
+      if dashed and scrolling:
+        # True 1/z perspective speed-synced scrolling highway lane dashes!
+        stride = 14.0
+        dash_len = 6.2
+        z_start = 12.0 - (phase_m % stride)
+        z = z_start
+        while z < 165.0:
+          za = max(12.0, z)
+          zb = min(165.0, z + dash_len)
+          if zb > za + 0.4:
+            y0 = _z_m_to_y(za)
+            y1 = _z_m_to_y(zb)
+            if y0 > horizon_y + 2.0 and y1 < bot_y:
+              y0c = min(bot_y, max(horizon_y, y0))
+              y1c = min(bot_y, max(horizon_y, y1))
+              t0 = _road_t(y0c)
+              t1 = _road_t(y1c)
+              x0 = _lane_x(lane_offset_w, y0c)
+              x1 = _lane_x(lane_offset_w, y1c)
+              hw0 = (w_near * (1.0 - t0) + w_far * t0) * 0.5
+              hw1 = (w_near * (1.0 - t1) + w_far * t1) * 0.5
+              al = int(round(238 * (1.0 - max(0.0, (t1 - 0.70) / 0.30) ** 1.35)))
+              if al > 14:
+                da.polygon([(x0 - hw0, y0c), (x0 + hw0, y0c), (x1 + hw1, y1c), (x1 - hw1, y1c)], fill=(*rgb_l, al))
+          z += stride
+        return
+
+      steps = 26
+      pts_l: list[tuple[float, float]] = []
+      pts_r: list[tuple[float, float]] = []
+      for k in range(steps + 1):
+        tk = k / steps
+        yk = bot_y - (bot_y - horizon_y) * tk
+        xk = _lane_x(lane_offset_w, yk)
+        hwk = (w_near * (1.0 - tk) + w_far * tk) * 0.5
+        pts_l.append((xk - hwk, yk))
+        pts_r.append((xk + hwk, yk))
+      if not dashed:
+        _paste_vgrad_polys(
+          [pts_l + list(reversed(pts_r))],
+          ("lane_solid", col, theme),
+          rgb_l, rgb_l, rgb_l,
+          232 if theme == "dark" else 242, mid_t=0.5, fade_start=0.68, fade_pow=1.4,
+        )
+      else:
+        for k in range(0, steps, 2):
+          tm = (k + 0.5) / steps
+          al = int(round(230 * (1.0 - max(0.0, (tm - 0.70) / 0.30))))
+          if al > 14:
+            da.polygon([pts_l[k], pts_r[k], pts_r[k + 1], pts_l[k + 1]], fill=(*rgb_l, al))
+
+    # Outer adjacent-lane solid highway shoulders (hide side shoulder where ramp peels off!)
+    outer_col = "#647DA6" if theme == "dark" else "#FFFFFF"
+    if not (tbt_branch_active and tbt_branch_side < 0):
+      _draw_tapered_lane(-405.0, outer_col, 5.2, 1.6)
+    if not (tbt_branch_active and tbt_branch_side > 0):
+      _draw_tapered_lane(405.0, outer_col, 5.2, 1.6)
+
+    # --- LAYER 2: 3D Perspective Outer Guardrail + Roadside Curve Chevron Posts (IC & S-Curves!) ---
+    s_bend_mag = abs(far_shift - mid_shift * 1.6)
+    has_curve_posts = (curve_mag >= 105.0 or s_bend_mag >= 110.0) and not is_stop_hold
+    if has_curve_posts:
+      dom_turn_sgn = 1 if (far_shift if abs(far_shift) >= abs(mid_shift) else mid_shift) >= 0 else -1
+      # Sleek metallic 3D outer guardrail rail along strong sharp bends!
+      if curve_mag >= 140.0:
+        gr_off = -dom_turn_sgn * 432.0
+        gr_col = (148, 163, 184) if theme == "dark" else (100, 116, 139)
+        gr_hi = (226, 232, 240) if theme == "dark" else (248, 250, 252)
+        gr_steps = 20
+        gr_pts: list[tuple[float, float]] = []
+        for gk in range(gr_steps + 1):
+          yg = 358.0 - (358.0 - (horizon_y + 18.0)) * (gk / gr_steps)
+          pg = _road_persp(yg)
+          xg = _lane_x(gr_off, yg)
+          gr_pts.append((xg, yg - 12.0 * pg))
+        for gk in range(gr_steps):
+          xm0, ym0 = gr_pts[gk]
+          xm1, ym1 = gr_pts[gk + 1]
+          if not (542.0 <= xm0 <= 1378.0 and 542.0 <= xm1 <= 1378.0):
+            continue
+          pg = _road_persp(ym0)
+          t_g = _road_t(ym0)
+          al_g = int(round(195 * (1.0 - max(0.0, (t_g - 0.65) / 0.35) ** 1.3)))
+          if al_g > 15:
+            da.line((gr_pts[gk], gr_pts[gk + 1]), fill=(*gr_col, al_g), width=max(2, int(6.0 * pg)))
+            da.line(((xm0, ym0 - 1.5 * pg), (xm1, ym1 - 1.5 * pg)), fill=(*gr_hi, int(al_g * 0.72)), width=max(1, int(1.8 * pg)))
+
+      chev_col = (251, 113, 133, 255) if curve_mag >= 205.0 else ((250, 204, 21, 255) if is_sharp_curve else (56, 189, 248, 255))
+      board_bg = (13, 20, 34, 248) if theme == "dark" else (15, 23, 42, 244)
+      pole_col = (120, 138, 162, 225)
+      stride_c = 17.5
+      z_posts: list[float] = []
+      z_p = 19.0 - (phase_m % stride_c)
+      while z_p < 132.0:
+        if z_p >= 17.5:
+          z_posts.append(z_p)
+        z_p += stride_c
+      # Draw far-to-near for true 3D depth sorting
+      for zp in reversed(z_posts):
+        yc_g = _z_m_to_y(zp)
+        if not (horizon_y + 18.0 <= yc_g <= 346.0):
+          continue
+        # Detect local curve bend direction at yc_g (handles S-curves dynamically!)
+        local_dx = _road_center_x(max(horizon_y, yc_g - 32.0)) - _road_center_x(min(bot_y, yc_g + 16.0))
+        local_sgn = (1 if local_dx >= 0 else -1) if abs(local_dx) >= 14.0 else dom_turn_sgn
+        if tbt_branch_active and (-local_sgn == tbt_branch_side):
+          continue
+        persp_c = _road_persp(yc_g)
+        cx_c = _lane_x(-local_sgn * 436.0, yc_g)
+        if not (548.0 <= cx_c <= 1372.0):
+          continue
+        pw_s = max(18.0, 50.0 * persp_c)
+        ph_s = max(14.0, 35.0 * persp_c)
+        pole_h = max(9.0, 24.0 * persp_c)
+        # Soft ground shadow under pole
+        da.ellipse((cx_c - pw_s * 0.45, yc_g - 3, cx_c + pw_s * 0.45, yc_g + 4), fill=(0, 0, 0, 120))
+        # Vertical metallic pole
+        da.line((cx_c, yc_g, cx_c, yc_g - pole_h), fill=pole_col, width=max(2, int(3.8 * persp_c)))
+        # Subtle colored aura behind reflective board
+        by_mid = yc_g - pole_h - ph_s * 0.48
+        da.rounded_rectangle(
+          (cx_c - pw_s * 0.62, by_mid - ph_s * 0.60, cx_c + pw_s * 0.62, by_mid + ph_s * 0.60),
+          radius=max(4, int(6 * persp_c)),
+          fill=(chev_col[0], chev_col[1], chev_col[2], 38),
+        )
+        # High-contrast reflective chevron plaque mounted on top of pole
+        da.rounded_rectangle(
+          (cx_c - pw_s * 0.56, by_mid - ph_s * 0.52, cx_c + pw_s * 0.56, by_mid + ph_s * 0.52),
+          radius=max(3, int(5 * persp_c)),
+          fill=board_bg, outline=chev_col, width=max(1, int(2.8 * persp_c)),
+        )
+        # Bold double reflective chevron (>>) on sharp corners, single (>) on medium curves
+        offs = (-0.19, 0.17) if (curve_mag >= 155.0 or s_bend_mag >= 130.0) else (0.0,)
+        for ox_f in offs:
+          ox = cx_c + local_sgn * pw_s * ox_f
+          da.line([
+            (ox - local_sgn * pw_s * 0.17, by_mid - ph_s * 0.30),
+            (ox + local_sgn * pw_s * 0.16, by_mid),
+            (ox - local_sgn * pw_s * 0.17, by_mid + ph_s * 0.30),
+          ], fill=chev_col, width=max(2, int(5.0 * persp_c)))
+
+    # --- LAYER 4 HELPER: Hero Genesis/ccNC Twin Coral-Pink S-Curve Guidance Ribbons (100% Seamless!) ---
     def _draw_tbt_pink_ribbon() -> None:
       if not tbt_branch_active or "mid" not in tbt_ramp_state:
         return
-      ramp_mid_pts = tbt_ramp_state["mid"]
-      ramp_steps = tbt_ramp_state["steps"]
+      r_mid = tbt_ramp_state["mid"]
+      r_in = tbt_ramp_state["inner"]
+      r_out = tbt_ramp_state["outer"]
+      r_steps = tbt_ramp_state["steps"]
       y_ramp_end = tbt_ramp_state["y_end"]
-      da = ImageDraw.Draw(im, "RGBA")
+      sgn = tbt_ramp_state["sgn"]
 
-      rib_steps = 26
-      y_rib_bot = 368.0
-      glow_rgba = (255, 76, 122, 92) if theme == "dark" else (244, 63, 94, 72)
-      core_rgba = (255, 108, 140, 228) if theme == "dark" else (232, 64, 114, 224)
-      sheen_rgba = (255, 218, 228, 190) if theme == "dark" else (255, 232, 240, 185)
+      def _sample_pts(pts: list[tuple[float, float]], yr: float) -> float:
+        u_r = max(0.0, min(1.0, (bot_y - yr) / max(1.0, (bot_y - y_ramp_end))))
+        idx_f = u_r * r_steps
+        i0 = min(r_steps - 1, int(idx_f))
+        frac = idx_f - i0
+        return pts[i0][0] * (1.0 - frac) + pts[i0 + 1][0] * frac
 
-      rib_centers: list[tuple[float, float, float]] = []
+      rib_steps = 34
+      rib1_c: list[tuple[float, float, float]] = []
+      rib2_c: list[tuple[float, float, float]] = []
+      div_c: list[tuple[float, float]] = []
+
       for rk in range(rib_steps + 1):
         u = rk / rib_steps
-        yr = y_rib_bot - (y_rib_bot - y_ramp_end) * (u ** 0.96)
+        yr = bot_y - (bot_y - y_ramp_end) * (u ** 0.96)
         p_r = _road_persp(yr)
-        # Smooth ccNC S-curve transitioning right out of Ego EV4 lane into the branching ramp!
+        # Smooth cubic S-transition starting cleanly from bottom edge (y = bot_y = 458)!
         s_blend = 3.0 * (u ** 2) - 2.0 * (u ** 3)
         x_ego_c = _road_center_x(yr)
-        # Sample ramp_mid_pts at matching yr
-        u_ramp = max(0.0, min(1.0, (bot_y - yr) / max(1.0, (bot_y - y_ramp_end))))
-        idx_f = u_ramp * ramp_steps
-        i0 = min(ramp_steps - 1, int(idx_f))
-        frac = idx_f - i0
-        x_ramp_c = ramp_mid_pts[i0][0] * (1.0 - frac) + ramp_mid_pts[i0 + 1][0] * frac
-        x_rib = x_ego_c * (1.0 - s_blend) + x_ramp_c * s_blend
-        x_rib = max(552.0, min(1368.0, x_rib))
-        hw_rib = max(9.0, 48.0 * p_r * (1.0 - 0.14 * u))
-        rib_centers.append((x_rib, yr, hw_rib))
+        x_adj_c = _lane_x(sgn * 296.0, yr)
+        x_in_r = _sample_pts(r_in, yr)
+        x_mid_r = _sample_pts(r_mid, yr)
+        x_out_r = _sample_pts(r_out, yr)
 
+        # Hero Ribbon 1 (Ego lane -> Inner exit lane of 2-lane ramp)
+        x_lane1_t = 0.5 * (x_in_r + x_mid_r)
+        x_rib1 = max(544.0, min(1376.0, x_ego_c * (1.0 - s_blend) + x_lane1_t * s_blend))
+        hw_1 = max(10.0, 52.0 * p_r * (1.0 - 0.12 * u))
+        rib1_c.append((x_rib1, yr, hw_1))
+
+        # Twin Companion Ribbon 2 (Adjacent exit lane -> Outer exit lane of 2-lane ramp, ZERO blunt cut!)
+        x_lane2_t = 0.5 * (x_mid_r + x_out_r)
+        x_rib2 = max(544.0, min(1376.0, x_adj_c * (1.0 - s_blend) + x_lane2_t * s_blend))
+        hw_2 = max(8.5, 44.0 * p_r * (1.0 - 0.14 * u))
+        rib2_c.append((x_rib2, yr, hw_2))
+
+        # Curving white dashed lane divider cleanly separating Ribbon 1 & Ribbon 2!
+        x_div = 0.5 * (x_rib1 + x_rib2)
+        div_c.append((x_div, yr))
+
+      def _build_ribbon_poly(centers: list[tuple[float, float, float]], w_scale: float = 1.0) -> list[tuple[float, float]]:
+        lp: list[tuple[float, float]] = []
+        rp: list[tuple[float, float]] = []
+        n_c = len(centers)
+        for ci, (xc, yc, hw) in enumerate(centers):
+          # Slight curve-normal thickness compensation so angled S-curve stays lush and never pinches!
+          x_prev, y_prev, _ = centers[max(0, ci - 1)]
+          x_next, y_next, _ = centers[min(n_c - 1, ci + 1)]
+          dx_t, dy_t = x_next - x_prev, y_next - y_prev
+          slope_boost = min(1.38, math.hypot(dx_t, dy_t) / max(1.0, abs(dy_t)))
+          hw_eff = hw * w_scale * (0.65 + 0.35 * slope_boost)
+          lp.append((xc - hw_eff, yc))
+          rp.append((xc + hw_eff, yc))
+        return lp + list(reversed(rp))
+
+      # 1) Soft coral-pink atmospheric bloom around both ribbons (single smooth mask!)
+      _paste_vgrad_polys(
+        [_build_ribbon_poly(rib1_c, 1.32), _build_ribbon_poly(rib2_c, 1.18)],
+        ("pink_glow", theme),
+        (255, 76, 122), (255, 64, 112), (220, 48, 96),
+        86 if theme == "dark" else 62, mid_t=0.5, fade_start=0.68, fade_pow=1.4,
+      )
+
+      # 2) Companion Outer Exit Ribbon (rich Genesis coral-pink, slightly softer alpha so Hero leads!)
+      _paste_vgrad_polys(
+        [_build_ribbon_poly(rib2_c, 0.96)],
+        ("pink_aux", theme),
+        (255, 118, 146), (248, 86, 124), (224, 62, 104),
+        186 if theme == "dark" else 178, mid_t=0.52, fade_start=0.70, fade_pow=1.4,
+      )
+
+      # 3) Hero Inner Exit Ribbon (vibrant Genesis ccNC coral-pink S-ribbon + glossy center highlight!)
+      _paste_vgrad_polys(
+        [_build_ribbon_poly(rib1_c, 1.0)],
+        ("pink_hero", theme),
+        (255, 134, 158), (255, 96, 132), (236, 68, 112),
+        238 if theme == "dark" else 232, mid_t=0.50, fade_start=0.72, fade_pow=1.4,
+      )
+      _paste_vgrad_polys(
+        [_build_ribbon_poly(rib1_c, 0.24)],
+        ("pink_sheen", theme),
+        (255, 224, 234), (255, 206, 222), (255, 180, 204),
+        142 if theme == "dark" else 135, mid_t=0.5, fade_start=0.66, fade_pow=1.4,
+      )
+
+      # 4) Crisp speed-synced white dashed lane divider curving cleanly between the two pink ribbons!
       for k in range(rib_steps):
-        x0, y0, hw0 = rib_centers[k]
-        x1, y1, hw1 = rib_centers[k + 1]
-        y0_ov = y0 + 1.0
-        da.polygon([
-          (x0 - hw0 * 1.38, y0_ov), (x0 + hw0 * 1.38, y0_ov),
-          (x1 + hw1 * 1.38, y1), (x1 - hw1 * 1.38, y1),
-        ], fill=glow_rgba)
-        da.polygon([
-          (x0 - hw0, y0_ov), (x0 + hw0, y0_ov),
-          (x1 + hw1, y1), (x1 - hw1, y1),
-        ], fill=core_rgba)
-        da.polygon([
-          (x0 - hw0 * 0.24, y0_ov), (x0 + hw0 * 0.24, y0_ov),
-          (x1 + hw1 * 0.24, y1), (x1 - hw1 * 0.24, y1),
-        ], fill=sheen_rgba)
+        ym = 0.5 * (div_c[k][1] + div_c[k + 1][1])
+        z_m = _y_to_z_m(ym)
+        if ((z_m + phase_m) % 13.5) < 6.4:
+          t_d = _road_t(ym)
+          al_d = int(round(238 * (1.0 - max(0.0, (t_d - 0.72) / 0.28))))
+          if al_d > 16:
+            da.line((div_c[k], div_c[k + 1]), fill=(250, 252, 255, al_d), width=max(2, int(5.0 * _road_persp(ym))))
 
-      for k in (5, 11, 17, 22):
-        xc, yc_r, hw = rib_centers[k]
-        xn, yn_r, _ = rib_centers[min(rib_steps, k + 2)]
+      # 5) Animated flowing crisp white directional chevrons gliding forward along Hero Pink S-Ribbon!
+      flow_shift = (phase_m * 0.52) % 7.0
+      for base_k in (3.0, 10.0, 17.0, 24.0):
+        kf = base_k + flow_shift
+        if kf < 4.0 or kf > rib_steps - 3.0:
+          continue
+        ki = int(kf)
+        fr = kf - ki
+        xc = rib1_c[ki][0] * (1.0 - fr) + rib1_c[ki + 1][0] * fr
+        yc_r = rib1_c[ki][1] * (1.0 - fr) + rib1_c[ki + 1][1] * fr
+        hw = rib1_c[ki][2] * (1.0 - fr) + rib1_c[ki + 1][2] * fr
+        xn, yn_r, _ = rib1_c[min(rib_steps, ki + 2)]
         dx_r, dy_r = xn - xc, yn_r - yc_r
         mag = math.hypot(dx_r, dy_r) or 1.0
         ux, uy = dx_r / mag, dy_r / mag
         px_n, py_n = -uy, ux
-        tip = (xc + ux * hw * 0.45, yc_r + uy * hw * 0.45)
-        lpt = (xc - ux * hw * 0.25 + px_n * hw * 0.54, yc_r - uy * hw * 0.25 + py_n * hw * 0.54)
-        rpt = (xc - ux * hw * 0.25 - px_n * hw * 0.54, yc_r - uy * hw * 0.25 - py_n * hw * 0.54)
-        da.line([lpt, tip, rpt], fill=(255, 255, 255, 240), width=max(2, int(hw * 0.14)))
+        tip = (xc + ux * hw * 0.44, yc_r + uy * hw * 0.44)
+        lpt = (xc - ux * hw * 0.22 + px_n * hw * 0.54, yc_r - uy * hw * 0.22 + py_n * hw * 0.54)
+        rpt = (xc - ux * hw * 0.22 - px_n * hw * 0.54, yc_r - uy * hw * 0.22 - py_n * hw * 0.54)
+        da.line([lpt, tip, rpt], fill=(255, 255, 255, 242), width=max(2, int(hw * 0.14)))
 
-    # 3D Approaching Speed Bump on the 2.5D Road Surface (cam_type == 22, 0 < dist <= 150m)
+    # --- LAYER 5 HELPER: True 3D Embossed Convex Speed Bump + Korean Road Approach Triangles (▲ ▲ ▲) ---
     def _draw_road_speed_bump() -> None:
       if eff_cam_type != 22 or eff_cam_dist <= 0 or eff_cam_dist > 150 or is_stop_hold:
         return
       t_b = min(1.0, max(0.0, (eff_cam_dist / 145.0) ** 0.62))
-      by = 324.0 - (324.0 - (horizon_y + 34.0)) * t_b
+      by = 326.0 - (326.0 - (horizon_y + 34.0)) * t_b
       persp_b = _road_persp(by)
       cx_b = _road_center_x(by)
-      hw_b = ego_lane_hw * 0.88 * persp_b
-      h_b = max(7.0, 24.0 * persp_b)
-      da = ImageDraw.Draw(im, "RGBA")
-      # Ground drop shadow
-      da.rounded_rectangle(
-        (cx_b - hw_b - 3, by - h_b * 0.25, cx_b + hw_b + 3, by + h_b * 0.78),
-        radius=max(3, int(h_b * 0.45)),
-        fill=(0, 0, 0, 125 if theme == "dark" else 90),
-      )
-      # Raised yellow speed-bump bar
-      bx0, by0, bx1, by1 = cx_b - hw_b, by - h_b * 0.55, cx_b + hw_b, by + h_b * 0.45
-      y_fill = (250, 204, 21, 245) if theme == "dark" else (234, 179, 8, 248)
-      da.rounded_rectangle((bx0, by0, bx1, by1), radius=max(3, int(h_b * 0.42)), fill=y_fill, outline=(15, 23, 42, 230), width=max(1, int(2 * persp_b)))
-      # Crisp black diagonal hazard stripes across the speed bump
+      hw_b = ego_lane_hw * 0.90 * persp_b
+      h_b = max(9.0, 28.0 * persp_b)
+
+      # 1) Korean road-surface painted white approach triangles (▲ ▲ ▲) just before the speed bump!
+      tri_y = by + h_b * 1.45
+      if tri_y < 360.0:
+        p_t = _road_persp(tri_y)
+        cx_t = _road_center_x(tri_y)
+        tri_w = max(7.0, 22.0 * p_t)
+        tri_h = max(8.0, 22.0 * p_t)
+        tri_col = (241, 245, 249, 185) if theme == "dark" else (255, 255, 255, 232)
+        for t_off in (-0.54, 0.0, 0.54):
+          tx = cx_t + t_off * (ego_lane_hw * 0.90 * p_t)
+          da.polygon([(tx, tri_y - tri_h), (tx - tri_w * 0.55, tri_y), (tx + tri_w * 0.55, tri_y)], fill=tri_col)
+
+      # 2) Subtle amber warning halo when close (<55m)
+      if eff_cam_dist <= 55:
+        da.ellipse((cx_b - hw_b * 1.12, by - h_b * 1.15, cx_b + hw_b * 1.12, by + h_b * 1.15), fill=(250, 204, 21, 38))
+
+      # 3) Soft ambient occlusion ground shadow under & behind bump
+      da.ellipse((cx_b - hw_b * 1.03, by - h_b * 0.15, cx_b + hw_b * 1.03, by + h_b * 0.92), fill=(0, 0, 0, 145 if theme == "dark" else 105))
+
+      # 4) True 3D Convex Arched Hump Silhouette (14-segment arched polygon: taller in middle, tapering at edges!)
+      arch_n = 14
+      top_pts: list[tuple[float, float]] = []
+      bot_pts: list[tuple[float, float]] = []
+      crest_pts: list[tuple[float, float]] = []
+      for ai in range(arch_n + 1):
+        u = ai / arch_n
+        ax = (cx_b - hw_b) + (2.0 * hw_b) * u
+        crown = math.sin(u * math.pi) ** 0.45
+        y_top = by - h_b * (0.42 + 0.34 * crown)
+        y_bot = by + h_b * (0.42 + 0.08 * crown)
+        top_pts.append((ax, y_top))
+        bot_pts.append((ax, y_bot))
+        crest_pts.append((ax, y_top + h_b * 0.20))
+
+      # Dark shaded lower front lip (gives unmistakable 3D height!)
+      lip_pts = [(x, y - h_b * 0.24) for (x, y) in bot_pts]
+      da.polygon(lip_pts + list(reversed(bot_pts)), fill=(161, 98, 7, 248))
+      # Vibrant golden-yellow 3D arched hump deck
+      y_main = (250, 204, 21, 250) if theme == "dark" else (245, 190, 11, 250)
+      da.polygon(top_pts + list(reversed(lip_pts)), fill=y_main)
+
+      # Perspective-foreshortened black diagonal hazard wedges curving over the 3D hump!
       n_stripes = 7
-      step_w = (bx1 - bx0) / n_stripes
-      skew = h_b * 0.52
       for si in range(n_stripes):
-        sx0 = bx0 + si * step_w + step_w * 0.18
-        sx1 = sx0 + step_w * 0.46
-        p_stripe = [
-          (min(bx1 - 2, sx0 + skew), by0 + 1),
-          (min(bx1 - 2, sx1 + skew), by0 + 1),
-          (max(bx0 + 2, sx1), by1 - 1),
-          (max(bx0 + 2, sx0), by1 - 1),
-        ]
-        da.polygon(p_stripe, fill=(15, 23, 42, 235))
-      # Specular top ridge highlight for 3D embossed feel
-      da.line((bx0 + 6, by0 + 2, bx1 - 6, by0 + 2), fill=(254, 249, 195, 210), width=max(1, int(2.5 * persp_b)))
-      # Compact floating distance tag right beside bump (clear of center lead car)
-      b_tag = f"방지턱 {int(eff_cam_dist)}m"
-      fo_bt, _ = self._smart_font(b_tag, 19, bold=True)
-      btw = d.textbbox((0, 0), b_tag, font=fo_bt)[2] + 20
-      tx_b = int(min(1360 - btw, cx_b + hw_b + 12))
-      ty_b = int(max(92, min(330, by - 16)))
-      self._pill(d, tx_b, ty_b, b_tag, pal["amber_soft"], pal["amber"], pal["amber"], size=19, pad_x=10, pad_y=3, radius=9, border_w=2, min_h=32)
+        u0 = (si + 0.16) / n_stripes
+        u1 = (si + 0.62) / n_stripes
+        u0_top = min(0.98, u0 + 0.045)
+        u1_top = min(0.98, u1 + 0.045)
+        def _interp_arch(pts_list: list[tuple[float, float]], uu: float) -> tuple[float, float]:
+          ff = max(0.0, min(1.0, uu)) * arch_n
+          ii = min(arch_n - 1, int(ff))
+          fr = ff - ii
+          return (pts_list[ii][0] * (1.0 - fr) + pts_list[ii + 1][0] * fr,
+                  pts_list[ii][1] * (1.0 - fr) + pts_list[ii + 1][1] * fr)
+        da.polygon([
+          _interp_arch(top_pts, u0_top), _interp_arch(top_pts, u1_top),
+          _interp_arch(bot_pts, u1), _interp_arch(bot_pts, u0),
+        ], fill=(15, 23, 42, 238))
 
-    # Render ccNC 3D Branching Exit Ramp Deck behind lanes/path
-    _draw_tbt_ramp_deck()
+      # Bright specular highlight along the arched top ridge + crisp charcoal outline
+      for ai in range(arch_n):
+        da.line((crest_pts[ai], crest_pts[ai + 1]), fill=(254, 249, 195, 195), width=max(1, int(2.6 * persp_b)))
+        da.line((top_pts[ai], top_pts[ai + 1]), fill=(15, 23, 42, 210), width=max(1, int(1.8 * persp_b)))
+        da.line((bot_pts[ai], bot_pts[ai + 1]), fill=(15, 23, 42, 230), width=max(1, int(2.0 * persp_b)))
 
-    # Option 1 (BSD/BCW): Smoothly faded adjacent-lane warning glow when blindspot is occupied
+      # Floating distance badge beside bump
+      if eff_cam_dist >= 12:
+        b_tag = f"방지턱 {int(eff_cam_dist)}m"
+        fo_bt, _ = self._smart_font(b_tag, 19, bold=True)
+        btw = d.textbbox((0, 0), b_tag, font=fo_bt)[2] + 20
+        tx_b = int(min(1360 - btw, cx_b + hw_b + 14))
+        ty_b = int(max(92, min(318, by - 16)))
+        self._pill(d, tx_b, ty_b, b_tag, pal["amber_soft"], pal["amber"], pal["amber"], size=19, pad_x=10, pad_y=3, radius=9, border_w=2, min_h=32)
+
+    # Option 1 (BSD/BCW): Smooth 1px-gradient adjacent-lane warning glow when blindspot is occupied
     if st.left_blindspot or st.right_blindspot:
-      da = ImageDraw.Draw(im, "RGBA")
       for b_side, b_on, b_blk in ((-1, st.left_blindspot, st.left_blinker), (1, st.right_blindspot, st.right_blinker)):
         if not b_on:
           continue
         rgb_w = (244, 63, 94) if b_blk else (245, 158, 11)
-        a_max = (62 if theme == "dark" else 44) if b_blk else (46 if theme == "dark" else 34)
-        inner_o = b_side * ego_lane_hw
-        outer_o = b_side * 405.0
-        bands = 5
-        y_top_w = 228.0
-        for bi in range(bands):
-          yb0 = bot_y - (bot_y - y_top_w) * (bi / bands)
-          yb1 = bot_y - (bot_y - y_top_w) * ((bi + 1) / bands)
-          a_b = int(round(a_max * ((1.0 - (bi + 0.35) / bands) ** 1.35)))
-          if a_b <= 2:
-            continue
-          poly_w = [
-            (_lane_x(inner_o, yb0), yb0),
-            (_lane_x(outer_o, yb0), yb0),
-            (_lane_x(outer_o, yb1), yb1),
-            (_lane_x(inner_o, yb1), yb1),
-          ]
-          da.polygon(poly_w, fill=(*rgb_w, a_b))
+        a_max = (76 if theme == "dark" else 54) if b_blk else (58 if theme == "dark" else 42)
+        b_ys = [bot_y - (bot_y - horizon_y) * (bi / 20.0) for bi in range(21)]
+        b_in = [(_lane_x(b_side * ego_lane_hw, y), y) for y in b_ys]
+        b_out = [(_lane_x(b_side * 405.0, y), y) for y in b_ys]
+        _paste_vgrad_polys(
+          [b_in + list(reversed(b_out))],
+          ("bsd_glow2", b_blk, theme),
+          rgb_w, rgb_w, rgb_w, a_max, mid_t=0.30, fade_start=0.05, fade_pow=2.1,
+        )
 
-    # Primary left & right ego lanes (auto-highlight amber/red on BSD!)
+    # Primary left & right ego lanes (speed-synced scrolling dashes on asphalt deck; omit straight line across TBT exit!)
+    ego_lane_white = "#F1F5F9" if theme == "dark" else "#FFFFFF"
     if st.left_blindspot:
       left_c = pal["red"] if st.left_blinker else pal["amber"]
       _draw_tapered_lane(-ego_lane_hw, left_c, 8.5, 2.2, dashed=False)
-    else:
-      left_c = pal["lane"] if st.lane_left_prob > 0.38 else pal["lane_dim"]
-      _draw_tapered_lane(-ego_lane_hw, left_c, 6.5, 1.6, dashed=st.lane_left_prob <= 0.38)
+    elif not (tbt_branch_active and tbt_branch_side < 0):
+      left_c = ego_lane_white if st.lane_left_prob > 0.38 else pal["lane_dim"]
+      _draw_tapered_lane(-ego_lane_hw, left_c, 6.8, 1.8, dashed=True, scrolling=True)
 
     if st.right_blindspot:
       right_c = pal["red"] if st.right_blinker else pal["amber"]
       _draw_tapered_lane(ego_lane_hw, right_c, 8.5, 2.2, dashed=False)
-    else:
-      right_c = pal["lane"] if st.lane_right_prob > 0.38 else pal["lane_dim"]
-      _draw_tapered_lane(ego_lane_hw, right_c, 6.5, 1.6, dashed=st.lane_right_prob <= 0.38)
+    elif not (tbt_branch_active and tbt_branch_side > 0):
+      right_c = ego_lane_white if st.lane_right_prob > 0.38 else pal["lane_dim"]
+      _draw_tapered_lane(ego_lane_hw, right_c, 6.8, 1.8, dashed=True, scrolling=True)
 
     # Option 2 (Bus 1 Multi-Radar) + Option 1 (BSD) helper to draw adjacent-lane vehicles cleanly
     adj_lane_mid_offset = 296.0
@@ -3374,58 +3749,90 @@ class TurzxHudRenderer:
       self._pill(d, sx, sy, f"STOP  {st.lead_d_rel:.1f}m", pal["green"], "#041F15" if theme == "dark" else "#FFFFFF", None, size=25, pad_x=18, pad_y=8, radius=14, min_h=50)
       d.polygon([(sx - 10, sy + 25), (sx + 2, sy + 17), (sx + 2, sy + 33)], fill=pal["green"])
     else:
-      # Dynamic Driving View: Smooth 30-slice Gradient Curved Path Ribbon (locked to _road_center_x)
+      # Dynamic Driving View: 1px-Smooth Single-Mask Gradient Curved Path Ribbon (ZERO horizontal stripes!)
       if st.steer_pressed:
+        p_mode = "ovr"
         p_near, p_mid, p_far = _hex_rgb("#F59E0B"), _hex_rgb("#FBBF24"), _hex_rgb(pal["road_top"])
         edge_near, edge_far = _hex_rgb("#FDE68A"), _hex_rgb(pal["road_top"])
       elif st.lat_active:
         if is_sharp_curve:
+          p_mode = "sharp"
           if theme == "dark":
-            p_near, p_mid, p_far = (16, 224, 146), (245, 158, 11), (110, 34, 24)
+            p_near, p_mid, p_far = (16, 224, 146), (245, 158, 11), (185, 56, 36)
             edge_near, edge_far = (130, 255, 214), (251, 146, 60)
           else:
-            p_near, p_mid, p_far = (20, 204, 132), (245, 158, 11), (253, 215, 170)
+            p_near, p_mid, p_far = (20, 204, 132), (245, 158, 11), (249, 115, 22)
             edge_near, edge_far = (12, 168, 108), (217, 119, 6)
         elif theme == "dark":
-          p_near, p_mid, p_far = (16, 224, 146), (14, 198, 224), (13, 38, 56)
-          edge_near, edge_far = (130, 255, 214), (24, 118, 148)
+          p_mode = "lat"
+          p_near, p_mid, p_far = (16, 228, 152), (14, 198, 226), (14, 96, 134)
+          edge_near, edge_far = (138, 255, 218), (56, 189, 248)
         else:
-          p_near, p_mid, p_far = (20, 204, 132), (26, 152, 236), (186, 214, 240)
-          edge_near, edge_far = (12, 168, 108), (96, 165, 250)
+          p_mode = "lat"
+          p_near, p_mid, p_far = (20, 204, 132), (26, 152, 236), (96, 165, 250)
+          edge_near, edge_far = (12, 168, 108), (59, 130, 246)
       else:
+        p_mode = "idle"
         p_near = (52, 68, 92) if theme == "dark" else (164, 178, 198)
         p_mid = (36, 48, 68) if theme == "dark" else (186, 198, 214)
         p_far = _hex_rgb(pal["road_top"])
         edge_near, edge_far = (88, 108, 138), p_far
 
-      steps = 30
-      path_top_y = horizon_y + 8.0
+      steps = 34
+      path_top_y = horizon_y + 6.0
       left_edge_pts: list[tuple[float, float]] = []
       right_edge_pts: list[tuple[float, float]] = []
-      for k in range(steps):
-        t0 = k / steps
-        t1 = (k + 1) / steps
-        y0 = bot_y - (bot_y - path_top_y) * t0
-        y1 = bot_y - (bot_y - path_top_y) * t1
-        cx0 = _road_center_x(y0)
-        cx1 = _road_center_x(y1)
-        hw0 = 96.0 * _road_persp(y0)
-        hw1 = 96.0 * _road_persp(y1)
-        tm = (t0 + t1) * 0.5
-        col = _lerp_rgb(p_near, p_mid, tm / 0.55) if tm < 0.55 else _lerp_rgb(p_mid, p_far, (tm - 0.55) / 0.45)
-        y0_ov = y0 + (1.4 if k > 0 else 0.0)
-        d.polygon([(cx0 - hw0, y0_ov), (cx0 + hw0, y0_ov), (cx1 + hw1, y1), (cx1 - hw1, y1)], fill=col)
-        left_edge_pts.append((cx0 - hw0, y0))
-        right_edge_pts.append((cx0 + hw0, y0))
-      cx_top = _road_center_x(path_top_y)
-      hw_top = 96.0 * _road_persp(path_top_y)
-      left_edge_pts.append((cx_top - hw_top, path_top_y))
-      right_edge_pts.append((cx_top + hw_top, path_top_y))
-      for k in range(len(left_edge_pts) - 1):
-        ec = _lerp_rgb(edge_near, edge_far, k / steps)
-        w_e = 3 if k < steps // 2 else 2
-        d.line((left_edge_pts[k], left_edge_pts[k + 1]), fill=ec, width=w_e)
-        d.line((right_edge_pts[k], right_edge_pts[k + 1]), fill=ec, width=w_e)
+      for k in range(steps + 1):
+        tk = k / steps
+        yk = bot_y - (bot_y - path_top_y) * tk
+        cxk = _road_center_x(yk)
+        hwk = 96.0 * _road_persp(yk)
+        left_edge_pts.append((cxk - hwk, yk))
+        right_edge_pts.append((cxk + hwk, yk))
+
+      # When ccNC branching pink ribbon is active, dim straight ego path cleanly so pink ribbon leads!
+      if not tbt_branch_active:
+        path_alpha = 204 if theme == "dark" else 192
+        _paste_vgrad_polys(
+          [left_edge_pts + list(reversed(right_edge_pts))],
+          ("ego_path", p_mode, theme, False),
+          p_near, p_mid, p_far, path_alpha, mid_t=0.50, fade_start=0.68, fade_pow=1.45,
+        )
+        for k in range(steps):
+          tm = (k + 0.5) / steps
+          ec = _lerp_rgb(edge_near, edge_far, tm)
+          al_e = int(round(235 * (1.0 - max(0.0, (tm - 0.68) / 0.32) ** 1.35)))
+          if al_e > 12:
+            w_e = 3 if k < steps // 2 else 2
+            da.line((left_edge_pts[k], left_edge_pts[k + 1]), fill=(*ec, al_e), width=w_e)
+            da.line((right_edge_pts[k], right_edge_pts[k + 1]), fill=(*ec, al_e), width=w_e)
+      else:
+        # Subtle muted straight-continuation hint under the hero ccNC pink bifurcation ribbons
+        _paste_vgrad_polys(
+          [left_edge_pts + list(reversed(right_edge_pts))],
+          ("ego_path", p_mode, theme, True),
+          p_near, p_mid, p_far, 54 if theme == "dark" else 48, mid_t=0.50, fade_start=0.62, fade_pow=1.5,
+        )
+
+      # Animated speed-synced glowing forward chevrons gliding inside the 3D driving path ribbon!
+      if st.lat_active and not tbt_branch_active:
+        chev_stride = 16.0
+        z_c = 15.0 + (phase_m % chev_stride)
+        while z_c < 98.0:
+          yc_f = _z_m_to_y(z_c)
+          if path_top_y + 18.0 < yc_f < 352.0:
+            pc = _road_persp(yc_f)
+            xc0 = _road_center_x(yc_f)
+            xc1 = _road_center_x(yc_f - 14.0 * pc)
+            hw_c = 54.0 * pc
+            al_c = int(round(160 * (1.0 - _road_t(yc_f) * 0.65)))
+            c_ch = (255, 245, 210, al_c) if is_sharp_curve else (232, 255, 250, al_c)
+            da.line([
+              (xc0 - hw_c, yc_f),
+              (xc1, yc_f - 14.0 * pc),
+              (xc0 + hw_c, yc_f),
+            ], fill=c_ch, width=max(2, int(4.6 * pc)))
+          z_c += chev_stride
 
       # ccNC Glowing Pink/Coral Guidance Ribbon drawn cleanly OVER ego path & UNDER vehicles!
       _draw_tbt_pink_ribbon()
@@ -3525,7 +3932,7 @@ class TurzxHudRenderer:
         by0, by1 = 16, 82
 
       tbt_bg = "#0C1526" if theme == "dark" else "#0F172A"
-      tbt_bd = "#FB7185" if tbt_branch_active else ("#38BDF8" if theme == "dark" else "#0284C7")
+      tbt_bd = "#38BDF8" if theme == "dark" else "#1E293B"
       d.rounded_rectangle((bx0, by0, bx1, by1), radius=18, fill=tbt_bg, outline=tbt_bd, width=2)
       bcy = (by0 + by1) // 2
       im.paste(arr_spr, (bx0 + 10, bcy - arr_spr.height // 2), arr_spr)
