@@ -25,7 +25,14 @@ ADASIS_CURVE_DECEL_RATE = 1.2
 ADASIS_CURVE_CONTROL_END_S = 1.5
 ADASIS_ALLOWED_LINK_CLASSES = (1, 2)  # Freeway and IC/JC ramp
 ADASIS_RAMP_FRWINFO_VALUES = (1, 2, 3, 4)
-ADASIS_CAMERA_KINDS = (0, 1, 2)
+ADASIS_CAMERA_KINDS = (0, 1, 2, 3)    # 0=fixed, 1=signal+speed, 2=box, 3=mobile_zone
+ADASIS_REAR_CAMERA_FLAG = 0x321       # (pval >> 9) == 0x321 -> rear-facing camera
+ADASIS_SATURATED_OFFSET_M = 1985.0    # ~2 km horizon saturation clamp
+ADASIS_WARNING_LEAD_M_PER_KPH = 6.1   # EV4/HKG empirical warning start (~6.1 m per km/h)
+ADASIS_CAMERA_MATCH_MARGIN_M = 180.0
+ADASIS_ROUTE_TIMEOUT_S = 2.5
+ADASIS_BUMP_RECONFIRM_DELTA_M = 15.0
+ADASIS_BUMP_MAX_ROAD_LIMIT_KPH = 60   # >= 60 km/h arterial roads must not accept phantom 30 km/h bumps
 ADASIS_SECTION_DIST_SCALE = 20.0
 
 # Verified EV4 0x2A3 TBT display codes (Stock Navi + CarPlay)
@@ -246,6 +253,7 @@ class Ev4AdasisDecoder:
     self.total_dist_m: float = 0.0
     self.last_rx_mono: float = 0.0
     self.last_364_mono: float = 0.0
+    self.last_099_mono: float = 0.0
 
     # 0x364 HDA_INFO
     self.link_class: int = 0
@@ -255,6 +263,11 @@ class Ev4AdasisDecoder:
     self.map_source: int = 0
     self.toll_exist: int = 0
     self.tunnel_exist: int = 0
+
+    # 0x364 MapSource == 2 active vehicle camera warning state
+    self.cam_status_speed: int = 0
+    self.cam_status_target: float | None = None
+    self.cam_status_event: dict[str, Any] | None = None
 
     # 0x099 SEGMENT
     self.route_state: int = 0
@@ -269,6 +282,7 @@ class Ev4AdasisDecoder:
     self.stub_exit_dist_m: float | None = None
     self.stub_exit_side: int = 0                  # 1=left, 2=right
     self.stub_target_dist_m: float | None = None
+    self.last_093_debug: dict[str, Any] | None = None
 
     self.rx_counts: dict[str, int] = {
       "0x093": 0, "0x094": 0, "0x098": 0, "0x099": 0, "0x09a": 0, "0x364": 0,
@@ -282,6 +296,8 @@ class Ev4AdasisDecoder:
   def _prune(self) -> None:
     d = self.total_dist_m
     self.events = [ev for ev in self.events if ev["target"] >= d - 12.0]
+    if self.cam_status_event is not None and not any(ev is self.cam_status_event for ev in self.events):
+      self.cam_status_event = None
     self.curves = [c for c in self.curves if c["target"] >= d - 5.0]
     self.ramp_curves = [c for c in self.ramp_curves if c["target"] >= d - 5.0]
     if self.section is not None and self.section["end"] < d - 15.0:
@@ -290,13 +306,49 @@ class Ev4AdasisDecoder:
       self.stub_target_dist_m = None
       self.stub_exit_side = 0
 
-  def _add_event(self, ev_type: str, speed_kph: int, kind: int, offset_m: float) -> None:
+  def _add_event(
+    self,
+    ev_type: str,
+    speed_kph: int,
+    kind: int,
+    offset_m: float,
+    *,
+    is_rear: bool = False,
+    saturated: bool = False,
+    path_index: int = 8,
+  ) -> None:
     target = self.total_dist_m + offset_m
     for ev in self.events:
-      if ev["type"] == ev_type and ev["speed"] == speed_kph and ev["kind"] == kind and abs(ev["target"] - target) < 25.0:
-        ev["target"] = target
+      if (
+        ev["type"] == ev_type and
+        ev["speed"] == speed_kph and
+        ev["kind"] == kind and
+        bool(ev.get("rear", False)) == bool(is_rear) and
+        abs(ev["target"] - target) < 25.0
+      ):
+        if not saturated or ev.get("saturated", False):
+          ev["target"] = target
+        ev["saturated"] = bool(ev.get("saturated", False) and saturated)
+        ev["path_index"] = path_index
+        if ev_type == "bump":
+          prev_min = float(ev.get("min_offset", offset_m))
+          if offset_m < prev_min - ADASIS_BUMP_RECONFIRM_DELTA_M:
+            ev["reconfirmed"] = True
+          ev["min_offset"] = min(prev_min, offset_m)
         return
-    self.events.append({"type": ev_type, "speed": speed_kph, "kind": kind, "target": target})
+    new_ev: dict[str, Any] = {
+      "type": ev_type,
+      "speed": speed_kph,
+      "kind": kind,
+      "rear": bool(is_rear),
+      "saturated": bool(saturated),
+      "path_index": path_index,
+      "target": target,
+    }
+    if ev_type == "bump":
+      new_ev["min_offset"] = offset_m
+      new_ev["reconfirmed"] = False
+    self.events.append(new_ev)
     self.events.sort(key=lambda item: item["target"])
     del self.events[24:]
 
@@ -323,6 +375,50 @@ class Ev4AdasisDecoder:
   def _on_controlled_access(self) -> bool:
     return self.link_class in (1, 2, 3) or self.road_class in (1, 2)
 
+  def _sync_hda_camera_status(self, now: float) -> bool:
+    """Reconcile authoritative 0x364 MapSource==2 camera warning with 0x093 preview queue."""
+    fresh_364 = self.last_364_mono > 0.0 and (now - self.last_364_mono) <= 3.0
+    hda_cam_active = (
+      fresh_364 and
+      self.map_source == 2 and
+      self.speed_limit_kph > 0 and
+      not (self._on_controlled_access() and self.speed_limit_kph <= 30)
+    )
+    d = self.total_dist_m
+    if hda_cam_active:
+      cam_spd = int(self.speed_limit_kph)
+      if cam_spd != self.cam_status_speed:
+        if self.cam_status_event is not None:
+          self.events = [ev for ev in self.events if ev is not self.cam_status_event]
+          self.cam_status_event = None
+        self.cam_status_speed = cam_spd
+        lead_m = max(120.0, min(900.0, float(cam_spd) * ADASIS_WARNING_LEAD_M_PER_KPH))
+        self.cam_status_target = d + lead_m
+
+      if self.cam_status_event is not None and not any(ev is self.cam_status_event for ev in self.events):
+        self.cam_status_event = None
+
+      if self.cam_status_event is None:
+        upper_bound = (self.cam_status_target if self.cam_status_target is not None else d) + ADASIS_CAMERA_MATCH_MARGIN_M
+        matching = [
+          ev for ev in self.events
+          if ev["type"] == "camera"
+          and int(ev["speed"]) == cam_spd
+          and (d - 12.0) <= ev["target"] <= upper_bound
+        ]
+        if matching:
+          hard = [ev for ev in matching if ev.get("rear", False) or ev["kind"] in (0, 1)]
+          self.cam_status_event = hard[0] if hard else matching[0]
+      return True
+
+    # Warning ended on 0x364: immediately retire the matched camera event so decel stops cleanly
+    if self.cam_status_event is not None:
+      self.events = [ev for ev in self.events if ev is not self.cam_status_event]
+      self.cam_status_event = None
+    self.cam_status_speed = 0
+    self.cam_status_target = None
+    return False
+
   def feed_frame(self, src: int, addr: int, dat: bytes, now: float | None = None) -> bool:
     if src != 0:
       return False
@@ -342,6 +438,7 @@ class Ev4AdasisDecoder:
       self.last_364_mono = t
       self.last_rx_mono = t
       self.rx_counts["0x364"] += 1
+      self._sync_hda_camera_status(t)
       return True
 
     if addr == 0x099 and n >= 16:
@@ -356,17 +453,29 @@ class Ev4AdasisDecoder:
       rclass = (raw >> 24) & 0x7
       if pidx in (0, 63) and rstate in (0, 1):
         rstate = 3
+      if rclass != 7:
+        self.road_class = rclass
       if rstate in (2, 3):
         self.curves.clear()
         self.ramp_curves.clear()
+        self.events.clear()
+        self.section = None
+        self.cam_status_event = None
         self.path_index = None
       else:
+        path_changed = self.path_index is not None and self.path_index != pidx
+        left_route = self.route_state == 1 and rstate != 1
         if self.route_state != rstate or self.path_index != pidx:
           self.curves.clear()
           self.ramp_curves.clear()
+        if path_changed or left_route:
+          kept = [self.cam_status_event] if (self.cam_status_event is not None and self.cam_status_speed > 0) else []
+          self.events = kept
+          if path_changed:
+            self.section = None
         self.path_index = pidx
       self.route_state = rstate
-      self.road_class = rclass
+      self.last_099_mono = t
       self.last_rx_mono = t
       self.rx_counts["0x099"] += 1
       return True
@@ -378,24 +487,51 @@ class Ev4AdasisDecoder:
       val = int.from_bytes(chunk, "little")
       pval = val & 0xFFFFFFFF
       offset = (val >> 32) & 0x1FFF
+      pidx = (val >> 48) & 0x3F
       ptype = (val >> 54) & 0x1F
       self.rx_counts["0x093"] += 1
       self.last_rx_mono = t
-      if ptype != 16 or not (0 < offset <= ADASIS_MAX_EVENT_DIST_M):
+      if ptype != 16 or pval in (0, 0xFFFFFFFF) or not (0 < offset <= ADASIS_MAX_EVENT_DIST_M):
         return True
+      self.last_093_debug = {"pval": f"0x{pval:X}", "offset": int(offset), "pidx": int(pidx), "ptype": int(ptype)}
+
+      # Reject invalid or side-branch path indices (only accept active path or MPP=8)
+      if pidx in (0, 63):
+        return True
+      expected_pidx = self.path_index if self.path_index is not None else 8
+      if pidx != expected_pidx:
+        return True
+
+      fresh_364 = self.last_364_mono > 0.0 and (t - self.last_364_mono) <= 3.0
       if pval == 6:
-        if not self._on_controlled_access():
-          self._add_event("bump", 30, 6, float(offset))
+        if (
+          not self._on_controlled_access() and
+          self.road_class not in (1, 2, 3, 4) and
+          not (fresh_364 and self.speed_limit_kph >= ADASIS_BUMP_MAX_ROAD_LIMIT_KPH)
+        ):
+          self._add_event("bump", 30, 6, float(offset), path_index=pidx)
       elif pval == 9:
         if not self._on_controlled_access():
-          self._add_event("school_zone", 30, 9, float(offset))
-      elif 0 < pval <= 0x1FF:
-        kind = pval & 0xF
-        spd_code = pval >> 4
-        if kind in ADASIS_CAMERA_KINDS and 1 < spd_code <= 31:
+          self._add_event("school_zone", 30, 9, float(offset), path_index=pidx)
+      else:
+        upper = pval >> 9
+        low = pval & 0x1FF
+        kind = low & 0xF
+        spd_code = low >> 4
+        if upper in (0, ADASIS_REAR_CAMERA_FLAG) and kind in ADASIS_CAMERA_KINDS and 1 < spd_code <= 31:
           spd_kph = (spd_code - 1) * 5
+          is_rear = upper == ADASIS_REAR_CAMERA_FLAG
           if not (self._on_controlled_access() and spd_kph <= 30):
-            self._add_event("camera", spd_kph, kind, float(offset))
+            self._add_event(
+              "camera",
+              spd_kph,
+              kind,
+              float(offset),
+              is_rear=is_rear,
+              saturated=(offset >= ADASIS_SATURATED_OFFSET_M),
+              path_index=pidx,
+            )
+            self._sync_hda_camera_status(t)
       return True
 
     if addr == 0x094 and n >= 16:
@@ -415,12 +551,14 @@ class Ev4AdasisDecoder:
         if self.path_index is None or pidx == self.path_index:
           span = dist_raw * 2.0 if dist_raw < 1023 else 0.0
           self._add_curve(self.curves, float(offset), span, v0, is_ramp=False)
-      elif ptype == 16 and v0 == 0 and (v1 & 0x1F) == 0:
-        spd_code = v1 >> 5
-        length = dist_raw * ADASIS_SECTION_DIST_SCALE
-        if 7 < spd_code <= 31 and 0 < offset <= ADASIS_MAX_EVENT_DIST_M and length > 0.0:
-          start = self.total_dist_m + float(offset)
-          self.section = {"start": start, "end": start + length, "speed": (spd_code - 1) * 5}
+      elif ptype == 16 and v0 == 0 and (v1 & 0x1F) == 0 and pidx not in (0, 63):
+        expected_pidx = self.path_index if self.path_index is not None else 8
+        if pidx == expected_pidx:
+          spd_code = v1 >> 5
+          length = dist_raw * ADASIS_SECTION_DIST_SCALE
+          if 7 < spd_code <= 31 and 0 < offset <= ADASIS_MAX_EVENT_DIST_M and length > 0.0:
+            start = self.total_dist_m + float(offset)
+            self.section = {"start": start, "end": start + length, "speed": (spd_code - 1) * 5}
       return True
 
     if addr == 0x098 and n >= 16:
@@ -501,23 +639,81 @@ class Ev4AdasisDecoder:
     return round(best_prev, 1), round(best_dist, 1), best_ramp
 
   def to_dict(self, now: float, *, left_blinker: bool = False, right_blinker: bool = False) -> dict[str, Any]:
+    if self.route_state == 1 and self.last_099_mono > 0.0 and (now - self.last_099_mono) > ADASIS_ROUTE_TIMEOUT_S:
+      self.route_state = 0
     self._prune()
     fresh_364 = self.last_364_mono > 0.0 and (now - self.last_364_mono) <= 3.0
+    hda_cam_active = self._sync_hda_camera_status(now)
     d = self.total_dist_m
 
     cam_speed, cam_dist, cam_kind = 0, 0.0, 0
+    cam_is_rear = False
+    cam_confirmed = False
     bump_dist = 0.0
-    for ev in self.events:
-      rem = max(0.0, ev["target"] - d)
-      if ev["type"] == "camera" and cam_speed == 0:
-        cam_speed = int(ev["speed"])
+
+    if hda_cam_active and self.cam_status_speed > 0:
+      # Authoritative 0x364 MapSource == 2 active speed camera warning:
+      # always honor the vehicle's actual speed limit (e.g., 60 km/h), never let a mismatched
+      # 30 km/h preview or bump hijack it.
+      cam_speed = int(self.cam_status_speed)
+      cam_confirmed = True
+      if self.cam_status_event is not None:
+        cam_dist = round(max(1.0, self.cam_status_event["target"] - d), 1)
+        cam_kind = int(self.cam_status_event["kind"])
+        cam_is_rear = bool(self.cam_status_event.get("rear", False))
+      else:
+        rem = (self.cam_status_target - d) if self.cam_status_target is not None else 0.0
+        cam_dist = round(max(1.0, rem), 1)
+        cam_kind = 0
+        cam_is_rear = False
+    else:
+      for ev in self.events:
+        if ev["type"] != "camera":
+          continue
+        rem = ev["target"] - d
+        if rem <= 0.0:
+          continue
+        ev_spd = int(ev["speed"])
+        ev_kind = int(ev["kind"])
+        ev_rear = bool(ev.get("rear", False))
+        # Ignore unconfirmed mobile enforcement zones (kind 3) until 0x364 MapSource == 2 warns.
+        if ev_kind == 3 and not ev_rear:
+          continue
+        # Guard against unconfirmed side-street/ghost 30 km/h cameras hijacking >= 50 km/h roads:
+        # wait for 0x364 MapSource == 2 to confirm when the preview is far below the posted limit.
+        if fresh_364 and self.speed_limit_kph >= 50 and (ev_spd <= 30 or ev_spd <= self.speed_limit_kph - 30):
+          continue
+        cam_speed = ev_spd
         cam_dist = round(rem, 1)
-        cam_kind = int(ev["kind"])
-      elif ev["type"] == "bump" and bump_dist == 0.0 and rem <= 350.0:
+        cam_kind = ev_kind
+        cam_is_rear = ev_rear
+        break
+
+    bump_road_allowed = (
+      cam_speed == 0 and
+      not self._on_controlled_access() and
+      self.road_class not in (1, 2, 3, 4) and
+      not (fresh_364 and self.speed_limit_kph >= ADASIS_BUMP_MAX_ROAD_LIMIT_KPH)
+    )
+    if bump_road_allowed:
+      has_segment = self.last_099_mono > 0.0
+      for ev in self.events:
+        if ev["type"] != "bump":
+          continue
+        rem = ev["target"] - d
+        if not (0.0 < rem <= 350.0):
+          continue
+        if has_segment and not (
+          self.route_state == 1 or
+          self.road_class == 6 or
+          (ev.get("reconfirmed", False) and rem <= 250.0)
+        ):
+          continue
         bump_dist = round(rem, 1)
+        break
 
     sec_speed, sec_dist = 0, 0.0
-    if self.section is not None and d <= self.section["end"]:
+    if self.section is not None and (self.section["start"] - 20.0) <= d <= self.section["end"]:
       sec_speed = int(self.section["speed"])
       sec_dist = round(max(0.0, self.section["end"] - d), 1)
 
@@ -534,15 +730,20 @@ class Ev4AdasisDecoder:
       "country_code": self.country_code if fresh_364 else 0,
       "map_source": self.map_source if fresh_364 else 0,
       "route_state": self.route_state,
+      "road_class": self.road_class,
+      "path_index": self.path_index,
       "cam_speed_kph": cam_speed,
       "cam_dist_m": cam_dist,
       "cam_kind": cam_kind,
+      "cam_is_rear": cam_is_rear,
+      "cam_confirmed": cam_confirmed,
       "bump_dist_m": bump_dist,
       "section_speed_kph": sec_speed,
       "section_dist_m": sec_dist,
       "curve_preview_kph": crv_kph,
       "curve_dist_m": crv_dist,
       "curve_is_ramp": crv_ramp,
+      "last_093": dict(self.last_093_debug) if self.last_093_debug else None,
       "rx_counts": dict(self.rx_counts),
     }
 
@@ -643,6 +844,8 @@ class Ev4AdasNaviManager:
     self._left_blinker = bool(left_blinker)
     self._right_blinker = bool(right_blinker)
     self.adasis.update_odometry(v_ego_ms, dt)
+    if v_ego_ms > 0.1 and (self.adasis.events or self.adasis.cam_status_speed > 0 or self.adasis.section is not None):
+      self._dirty = True
     self.rear_radar.update_oem_bsd(left_bsd_oem, right_bsd_oem)
 
   def feed_frame(self, src: int, addr: int, dat: bytes, now: float | None = None) -> bool:

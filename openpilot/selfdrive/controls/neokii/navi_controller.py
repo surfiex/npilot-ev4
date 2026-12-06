@@ -139,6 +139,17 @@ def _is_stock_adasis_enabled() -> bool:
     return True
 
 
+def _adasis_cam_type(cam_kind: int, is_rear: bool = False) -> int:
+  """Map EV4 ADASIS camera kind/rear flag to openpilot naviData.camType."""
+  if is_rear:
+    return 76 if cam_kind == 1 else 75
+  if cam_kind == 1:
+    return 2
+  if cam_kind == 3:
+    return 7
+  return 1
+
+
 def camera_distance(cam_type, distance, hold_distance, travel, source_age=0., v_ego=0.):
   """Normalize v2 signed camera distance for existing positive-distance consumers."""
   if cam_type in REAR_CAMERA_TYPES and hold_distance is not None:
@@ -546,6 +557,8 @@ def publish_thread(server):
       is_highway = _safe_int(adasis_d.get("link_class", 0)) in (1, 2, 3)
       cam_speed = max(0, _safe_int(adasis_d.get("cam_speed_kph", 0)))
       cam_dist = max(0, min(32767, _safe_int(adasis_d.get("cam_dist_m", 0))))
+      cam_kind = _safe_int(adasis_d.get("cam_kind", 0))
+      cam_is_rear = bool(adasis_d.get("cam_is_rear", False))
       bump_dist = max(0, min(32767, _safe_int(adasis_d.get("bump_dist_m", 0))))
       sec_speed = max(0, _safe_int(adasis_d.get("section_speed_kph", 0)))
       sec_dist = max(0, min(32767, _safe_int(adasis_d.get("section_dist_m", 0))))
@@ -553,7 +566,7 @@ def publish_thread(server):
       navi.roadLimitSpeed = adasis_lim if adasis_lim > 0 else max(0, car_nav_limit)
       navi.isHighway = is_highway
       if cam_speed > 0 and cam_dist > 0:
-        navi.camType = 1
+        navi.camType = _adasis_cam_type(cam_kind, cam_is_rear)
         navi.camLimitSpeed = cam_speed
         navi.camLimitSpeedLeftDist = cam_dist
       elif bump_dist > 0 and not is_highway:
@@ -829,13 +842,15 @@ class SpeedLimiter:
     is_highway = int(adasis.get("link_class") or 0) in (1, 2, 3)
     cam_speed = int(adasis.get("cam_speed_kph") or 0)
     cam_dist = float(adasis.get("cam_dist_m") or 0.0)
+    cam_kind = _safe_int(adasis.get("cam_kind", 0))
+    cam_is_rear = bool(adasis.get("cam_is_rear", False))
     bump_dist = float(adasis.get("bump_dist_m") or 0.0)
     sec_speed = int(adasis.get("section_speed_kph") or 0)
     sec_dist = float(adasis.get("section_dist_m") or 0.0)
 
     cam_type = 0
     if cam_speed > 0 and cam_dist > 0:
-      cam_type = 1
+      cam_type = _adasis_cam_type(cam_kind, cam_is_rear)
       limit_kph = cam_speed
       left_dist = cam_dist
       factor = CAMERA_SPEED_FACTOR

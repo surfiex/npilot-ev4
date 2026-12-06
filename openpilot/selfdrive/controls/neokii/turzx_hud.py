@@ -717,6 +717,8 @@ class HudTelemetryState:
     self.adasis_speed_limit_kph: int = 0
     self.adasis_cam_kph: int = 0
     self.adasis_cam_dist_m: int = 0
+    self.adasis_cam_kind: int = 0
+    self.adasis_cam_is_rear: bool = False
     self.adasis_bump_dist_m: int = 0
     self.adasis_section_kph: int = 0
     self.adasis_section_dist_m: int = 0
@@ -764,6 +766,8 @@ class HudTelemetryState:
       self.adasis_speed_limit_kph = 0
       self.adasis_cam_kph = 0
       self.adasis_cam_dist_m = 0
+      self.adasis_cam_kind = 0
+      self.adasis_cam_is_rear = False
       self.adasis_bump_dist_m = 0
       self.adasis_section_kph = 0
       self.adasis_section_dist_m = 0
@@ -789,6 +793,8 @@ class HudTelemetryState:
     self.adasis_speed_limit_kph = max(0, int(_finite(ad.get("speed_limit_kph", 0), 0)))
     self.adasis_cam_kph = max(0, int(_finite(ad.get("cam_speed_kph", 0), 0)))
     self.adasis_cam_dist_m = max(0, int(round(_finite(ad.get("cam_dist_m", 0.0), 0.0))))
+    self.adasis_cam_kind = max(0, int(_finite(ad.get("cam_kind", 0), 0)))
+    self.adasis_cam_is_rear = bool(ad.get("cam_is_rear", False))
     self.adasis_bump_dist_m = max(0, int(round(_finite(ad.get("bump_dist_m", 0.0), 0.0))))
     self.adasis_section_kph = max(0, int(_finite(ad.get("section_speed_kph", 0), 0)))
     self.adasis_section_dist_m = max(0, int(round(_finite(ad.get("section_dist_m", 0.0), 0.0))))
@@ -2582,7 +2588,14 @@ class TurzxHudRenderer:
       if st.adasis_cam_kph > 0 and st.adasis_cam_dist_m > 0:
         eff_cam_kph = st.adasis_cam_kph
         eff_cam_dist = st.adasis_cam_dist_m
-        eff_cam_type = 1
+        if st.adasis_cam_is_rear:
+          eff_cam_type = 76 if st.adasis_cam_kind == 1 else 75
+        elif st.adasis_cam_kind == 1:
+          eff_cam_type = 2
+        elif st.adasis_cam_kind == 3:
+          eff_cam_type = 7
+        else:
+          eff_cam_type = 1
       elif st.adasis_bump_dist_m > 0:
         eff_cam_kph = 30
         eff_cam_dist = st.adasis_bump_dist_m

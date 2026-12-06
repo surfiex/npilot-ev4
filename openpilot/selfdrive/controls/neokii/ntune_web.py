@@ -2688,8 +2688,11 @@ function renderHudTab(root){
     + " · 카메라 자동감속 " + (ns.auto_decel_enabled === false ? "OFF" : "ON")
     + " · 2순위 순정백업 " + (ns.stock_backup_enabled === false ? "OFF" : "ON");
   const fmtSide = (s) => s.far_approach ? "25m+접근!" : (s.receding ? "추월멀어짐" : (s.dist_m > 0 ? s.dist_m + "m" : "안전"));
+  const adasCamTxt = eaAd.cam_speed_kph
+    ? (" · 카메라 " + eaAd.cam_speed_kph + "km/h " + Math.round(eaAd.cam_dist_m || 0) + "m" + (eaAd.cam_is_rear ? "(후방)" : "") + (eaAd.cam_confirmed ? "(순정확인)" : ""))
+    : (eaAd.bump_dist_m ? (" · 방지턱 " + Math.round(eaAd.bump_dist_m) + "m") : "");
   const adasLine = "후측방 L:" + fmtSide(eaL) + " / R:" + fmtSide(eaR)
-    + " · ADASIS " + (eaAd.available ? ("제한 " + (eaAd.speed_limit_kph || "-") + "km/h" + (eaAd.curve_preview_kph ? " · 커브 " + eaAd.curve_preview_kph + "km/h" : "")) : "대기")
+    + " · ADASIS " + (eaAd.available ? ("제한 " + (eaAd.speed_limit_kph || "-") + "km/h(MS" + (eaAd.map_source || 0) + ")" + adasCamTxt + (eaAd.curve_preview_kph ? " · 커브 " + eaAd.curve_preview_kph + "km/h" : "")) : "대기")
     + " · 0x2A3 TBT: " + (eaTbt.received ? ((eaTbt.code || "") + " " + (eaTbt.label || "") + " (" + (eaTbt.rx_count || 0) + "건)") : "미수신(목적지 안내 대기)");
 
   const headCard = document.createElement("div");
