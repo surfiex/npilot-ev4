@@ -90,6 +90,7 @@ class SpeedController:
     self.v_cruise_kph = V_CRUISE_UNSET
     self.v_cruise_cluster_kph = V_CRUISE_UNSET
     self.v_cruise_kph_last = 0
+    self._last_navi_param_mono = 0.0
 
   def kph_to_clu(self, kph):
     return int(kph * CV.KPH_TO_MS * self.speed_conv_to_clu)
@@ -142,6 +143,13 @@ class SpeedController:
     return False
 
   def _cal_max_speed(self, CS, sm, clu_speed, v_cruise_kph):
+    now_m = time.monotonic()
+    if (now_m - self._last_navi_param_mono) >= 1.0:
+      self._last_navi_param_mono = now_m
+      try:
+        self.use_navi_speed_control = self.params.get_bool('UseExternalNaviRoutes')
+      except Exception:
+        pass
     if self.use_navi_speed_control:
       apply_limit_speed, road_limit_speed, left_dist, first_started, cam_type, _ = \
         SpeedLimiter.instance().get_max_speed(clu_speed, self.is_metric)

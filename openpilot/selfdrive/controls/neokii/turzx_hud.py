@@ -67,6 +67,12 @@ except Exception:
     return None
 
 try:
+  from openpilot.selfdrive.controls.neokii.navi_controller import read_navi_nda_status_shm
+except Exception:
+  def read_navi_nda_status_shm(*_args: Any, **_kwargs: Any) -> dict[str, Any] | None:  # type: ignore[misc]
+    return None
+
+try:
   from openpilot.selfdrive.controls.neokii.turzx_usb import TurzxUsbDevice, encode_portrait_jpeg
 except Exception:
   class TurzxUsbDevice:  # type: ignore[no-redef]
@@ -4507,6 +4513,7 @@ class TurzxHudController:
       lbl = "미수신 (NDA·순정내비 대기)"
       road_lim = st.road_limit_kph or st.car_nav_limit_kph
 
+    nda_diag = read_navi_nda_status_shm() or {}
     return {
       "source": src,
       "active": int(st.navi_active),
@@ -4514,6 +4521,16 @@ class TurzxHudController:
       "road_limit_kph": int(road_lim),
       "auto_decel_enabled": auto_decel,
       "stock_backup_enabled": stock_backup,
+      "nda_connected": bool(nda_diag.get("nda_connected", False)),
+      "remote_ip": str(nda_diag.get("remote_ip") or ""),
+      "rx_packets": int(_finite(nda_diag.get("rx_packets", 0), 0)),
+      "rx_errors": int(_finite(nda_diag.get("rx_errors", 0), 0)),
+      "last_rx_age_s": nda_diag.get("last_rx_age_s"),
+      "fallback_reason": str(nda_diag.get("fallback_reason") or ""),
+      "broadcast_count": int(_finite(nda_diag.get("broadcast_count", 0), 0)),
+      "broadcast_ifaces": list(nda_diag.get("broadcast_ifaces") or []),
+      "broadcast_gateways": list(nda_diag.get("broadcast_gateways") or []),
+      "ext_road_name": str(nda_diag.get("ext_road_name") or st.road_name or ""),
     }
 
   def get_status(self) -> dict[str, Any]:

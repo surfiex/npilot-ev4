@@ -21,6 +21,12 @@ except Exception:
   def read_ev4_battery_shm(*_args: Any, **_kwargs: Any) -> dict[str, Any] | None:  # type: ignore[misc]
     return None
 
+try:
+  from openpilot.selfdrive.controls.neokii.navi_controller import read_navi_nda_status_shm
+except Exception:
+  def read_navi_nda_status_shm(*_args: Any, **_kwargs: Any) -> dict[str, Any] | None:  # type: ignore[misc]
+    return None
+
 SCHEMA_VERSION = 1
 MAX_SAVED_SUMMARIES = 20
 MIN_SAVE_DURATION_S = 15.0
@@ -42,6 +48,7 @@ COLLECTOR_SERVICES = [
   "onroadEvents",
   "vehicleParameters",
   "deviceState",
+  "naviData",
 ]
 
 _NON_FAULT_EVENTS = frozenset({
@@ -427,6 +434,10 @@ class DriveSessionAccumulator:
     self.curve_limit_active_s = 0.0
     self.curve_min_target_kph: float | None = None
     self.navi_cam_limit_s = 0.0
+    self.navi_nda_s = 0.0
+    self.navi_stock_s = 0.0
+    self.navi_nda_rx_packets = 0
+    self.navi_remote_ip = ""
 
     # Lead / radar
     self.lead_present_s = 0.0
@@ -509,6 +520,8 @@ class DriveSessionAccumulator:
     device_state: Any = None,
     peripheral_state: Any = None,
     batt_data: dict[str, Any] | None = None,
+    navi_data: Any = None,
+    nda_status: dict[str, Any] | None = None,
   ) -> None:
     if not math.isfinite(dt) or dt <= 0.0 or dt > 1.0:
       dt = 0.1
@@ -589,8 +602,30 @@ class DriveSessionAccumulator:
     ex_state = getattr(car_state, "exState", None)
     auto_hold = int(_finite(getattr(ex_state, "autoHold", 0), 0)) > 0 if ex_state is not None else False
     nav_limit = int(_finite(getattr(ex_state, "navSpeedLimit", 0), 0)) if ex_state is not None else 0
+    slowing_down_alert = bool(getattr(ex_state, "slowingDownAlert", False)) if ex_state is not None else False
     cruise_max = _finite_or_none(getattr(ex_state, "cruiseMaxSpeed", None)) if ex_state is not None else None
     apply_max = _finite_or_none(getattr(ex_state, "applyMaxSpeed", None)) if ex_state is not None else None
+
+    navi_active = int(_finite(getattr(navi_data, "active", 0), 0)) if navi_data is not None else 0
+    navi_cam_active = False
+    if navi_data is not None and navi_active > 0:
+      if navi_active in (1, 2):
+        self.navi_nda_s += dt
+      elif navi_active == 3:
+        self.navi_stock_s += dt
+      cam_spd = int(_finite(getattr(navi_data, "camLimitSpeed", 0), 0))
+      cam_dist = int(_finite(getattr(navi_data, "camLimitSpeedLeftDist", 0), 0))
+      cam_type = int(_finite(getattr(navi_data, "camType", 0), 0))
+      sec_spd = int(_finite(getattr(navi_data, "sectionLimitSpeed", 0), 0))
+      sec_dist = int(_finite(getattr(navi_data, "sectionLeftDist", 0), 0))
+      navi_cam_active = bool((cam_spd > 0 and cam_dist > 0) or (cam_type == 22 and cam_dist > 0) or (sec_spd > 0 and sec_dist > 0))
+    if isinstance(nda_status, dict):
+      rx_p = int(_finite(nda_status.get("rx_packets", 0), 0))
+      if rx_p > self.navi_nda_rx_packets:
+        self.navi_nda_rx_packets = rx_p
+      rip = str(nda_status.get("remote_ip") or "").strip()
+      if rip:
+        self.navi_remote_ip = rip
 
     # --- Lateral ---
     lat_kind, angle_err_deg, saturated = _extract_lat_state(controls_state)
@@ -691,15 +726,16 @@ class DriveSessionAccumulator:
           self.decel_err_n += 1
           self.decel_err_sq_sum += err * err
 
-      if nav_limit > 0:
-        self.navi_cam_limit_s += dt
-      elif (
+      speed_limited = (
         cruise_max is not None
         and apply_max is not None
         and 0.0 < cruise_max < 250.0
         and 0.0 < apply_max < 250.0
         and apply_max < cruise_max - 1.5
-      ):
+      )
+      if (navi_cam_active or slowing_down_alert) and speed_limited:
+        self.navi_cam_limit_s += dt
+      elif speed_limited:
         self.curve_limit_active_s += dt
         if self.curve_min_target_kph is None or apply_max < self.curve_min_target_kph:
           self.curve_min_target_kph = apply_max
@@ -1027,6 +1063,10 @@ class DriveSessionAccumulator:
         "curve_limit_active_s": _r(self.curve_limit_active_s, 1),
         "curve_min_target_kph": _r(self.curve_min_target_kph, 1) if self.curve_min_target_kph is not None else None,
         "navi_cam_limit_s": _r(self.navi_cam_limit_s, 1),
+        "navi_nda_s": _r(self.navi_nda_s, 1),
+        "navi_stock_s": _r(self.navi_stock_s, 1),
+        "navi_nda_rx_packets": int(self.navi_nda_rx_packets),
+        "navi_remote_ip": self.navi_remote_ip,
         "lead_present_s": _r(self.lead_present_s, 1),
         "lead_radar_ratio": _r(radar_ratio, 3),
         "lead_time_gap_avg_s": _r(gap_avg, 2) if gap_avg is not None else None,
@@ -1189,6 +1229,7 @@ class DriveSummaryCollector:
     params_snap = {
       "LongitudinalPersonality": self._read_param_int("LongitudinalPersonality", 1),
       "UseLanelines": self._read_param_bool("UseLanelines", False),
+      "UseExternalNaviRoutes": self._read_param_bool("UseExternalNaviRoutes", True),
       "CruiseStateControl": self._read_param_bool("CruiseStateControl", False),
       "InitialCruiseSpeedKph": self._read_param_int("InitialCruiseSpeedKph", 40),
       "MaxTimeOffroadMin": self._read_param_int("MaxTimeOffroadMin", 180),
@@ -1353,6 +1394,8 @@ class DriveSummaryCollector:
                 onroad_events=sm["onroadEvents"] if sm.updated["onroadEvents"] else None,
                 vehicle_params=sm["vehicleParameters"] if sm.alive["vehicleParameters"] else None,
                 device_state=sm["deviceState"] if sm.alive["deviceState"] else None,
+                navi_data=sm["naviData"] if sm.alive["naviData"] else None,
+                nda_status=read_navi_nda_status_shm(),
               )
         else:
           with self._lock:

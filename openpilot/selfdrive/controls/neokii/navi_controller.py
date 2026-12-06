@@ -45,7 +45,22 @@ NAVI_ACTIVE_EXTERNAL_NDA = 1
 NAVI_ACTIVE_EXTERNAL_HDA = 2
 NAVI_ACTIVE_STOCK_ADASIS = 3
 NDA_TIMEOUT_S = 6.0
+NDA_EMPTY_GRACE_S = 10.0
+NAVI_NDA_STATUS_SHM_PATH = "/dev/shm/navi_nda_status.json"
+FLAT_NDA_ROAD_KEYS = (
+  "road_limit_speed",
+  "cam_limit_speed",
+  "cam_limit_speed_left_dist",
+  "cam_type",
+  "section_limit_speed",
+  "section_left_dist",
+  "current_road_name",
+  "is_highway",
+  "is_nda2",
+)
 terminate_flag = threading.Event()
+_NDA_SHM_CACHE_MTIME = None
+_NDA_SHM_CACHE_DATA = None
 
 
 def _safe_int(val, default=0):
@@ -63,13 +78,34 @@ def _safe_float(val, default=0.0):
     return default
 
 
+def extract_road_limit_dict(json_obj):
+  """Extract road_limit payload from either nested {'road_limit': {...}} or flat NDA JSON."""
+  if not isinstance(json_obj, dict):
+    return None
+  rl = json_obj.get("road_limit")
+  if isinstance(rl, dict):
+    return rl
+  if any(k in json_obj for k in FLAT_NDA_ROAD_KEYS):
+    return json_obj
+  return None
+
+
 def has_external_navi_data(road_limit, traffic_signal=None) -> bool:
   """Return True when external NDA (Tmap / Naver Map) carries live visible road/camera/signal data."""
   if isinstance(road_limit, dict):
     if _safe_int(road_limit.get("road_limit_speed", 0)) > 0:
       return True
-    if _safe_int(road_limit.get("cam_limit_speed", 0)) > 0 and _safe_int(road_limit.get("cam_limit_speed_left_dist", 0)) > 0:
+    cam_type = _safe_int(road_limit.get("cam_type", 0))
+    cam_spd = _safe_int(road_limit.get("cam_limit_speed", 0))
+    cam_dist = _safe_float(road_limit.get("cam_limit_speed_left_dist", 0.0), 0.0)
+    if cam_spd > 0 and cam_dist > 0.0:
       return True
+    if cam_type == 22 and cam_dist > 0.0:
+      return True
+    if cam_type in REAR_CAMERA_TYPES and cam_spd > 0:
+      hold_dist = _safe_float(road_limit.get("cam_rear_hold_dist", 0.0), 0.0)
+      if hold_dist > 0.0 and cam_dist > -hold_dist:
+        return True
     if _safe_int(road_limit.get("section_limit_speed", 0)) > 0 and _safe_int(road_limit.get("section_left_dist", 0)) > 0:
       return True
     if str(road_limit.get("current_road_name", "") or "").strip():
@@ -106,6 +142,7 @@ def resolve_navi_source(
   adasis,
   car_nav_speed_limit: int = 0,
   stock_backup_enabled: bool = True,
+  empty_grace_s: float = NDA_EMPTY_GRACE_S,
 ) -> tuple[str, int]:
   """Resolve navigation priority:
   1. External NDA (Tmap / Naver Map) when active and delivering fresh non-empty data
@@ -116,7 +153,7 @@ def resolve_navi_source(
   ext_on = ext_code in (NAVI_ACTIVE_EXTERNAL_NDA, NAVI_ACTIVE_EXTERNAL_HDA)
   ext_has_data = ext_on and (
     has_external_navi_data(road_limit, traffic_signal) or
-    (last_valid_data_mono > 0.0 and (now - last_valid_data_mono) <= NDA_TIMEOUT_S)
+    (last_valid_data_mono > 0.0 and (now - last_valid_data_mono) <= max(float(empty_grace_s), NDA_TIMEOUT_S))
   )
   if ext_has_data:
     return "external", ext_code
@@ -130,6 +167,148 @@ def resolve_navi_source(
   if ext_on:
     return "external_standby", ext_code
   return "none", NAVI_ACTIVE_NONE
+
+
+def _read_proc_gateways(path: str = "/proc/net/route") -> list[str]:
+  gateways: list[str] = []
+  try:
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+      lines = f.readlines()[1:]
+    for line in lines:
+      parts = line.strip().split()
+      if len(parts) < 4:
+        continue
+      gw_hex = parts[2]
+      flags = int(parts[3], 16)
+      if not (flags & 0x2) or gw_hex == "00000000":
+        continue
+      ip_str = socket.inet_ntoa(struct.pack("<I", int(gw_hex, 16)))
+      if not ip_str.startswith("127.") and ip_str not in gateways:
+        gateways.append(ip_str)
+  except Exception:
+    pass
+  return gateways
+
+
+def _read_proc_arp_neighbors(path: str = "/proc/net/arp") -> list[str]:
+  neighbors: list[str] = []
+  try:
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+      lines = f.readlines()[1:]
+    for line in lines:
+      parts = line.strip().split()
+      if len(parts) < 4:
+        continue
+      ip_str, _hw_type, flags_hex, mac = parts[0], parts[1], parts[2], parts[3]
+      try:
+        flags = int(flags_hex, 16)
+      except ValueError:
+        flags = 0
+      if flags == 0 or mac == "00:00:00:00:00:00" or ip_str.startswith("127."):
+        continue
+      if ip_str not in neighbors:
+        neighbors.append(ip_str)
+  except Exception:
+    pass
+  return neighbors
+
+
+def discover_network_targets() -> dict:
+  """Discover all active non-loopback IPv4 interfaces, subnet broadcasts, gateways, and live ARP peers."""
+  ifaces = []
+  broadcasts: list[str] = []
+  local_ips: set[str] = set()
+
+  iface_names: list[str] = []
+  try:
+    if os.path.isdir("/sys/class/net"):
+      iface_names = sorted(n for n in os.listdir("/sys/class/net") if n != "lo")
+  except Exception:
+    iface_names = []
+  if not iface_names:
+    iface_names = ["wlan0", "wlan1", "ap0", "usb0", "rndis0", "eth0", "br0"]
+
+  if fcntl is not None:
+    try:
+      with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        for iface in iface_names:
+          try:
+            req = struct.pack('256s', iface[:15].encode('utf-8'))
+            ip = socket.inet_ntoa(fcntl.ioctl(s.fileno(), 0x8915, req)[20:24])
+            if ip.startswith("127.") or ip == "0.0.0.0":
+              continue
+            local_ips.add(ip)
+            try:
+              mask = socket.inet_ntoa(fcntl.ioctl(s.fileno(), 0x891b, req)[20:24])
+            except Exception:
+              mask = "255.255.255.0"
+            try:
+              brd = socket.inet_ntoa(fcntl.ioctl(s.fileno(), 0x8919, req)[20:24])
+            except Exception:
+              ip_i = struct.unpack("!I", socket.inet_aton(ip))[0]
+              mask_i = struct.unpack("!I", socket.inet_aton(mask))[0]
+              brd = socket.inet_ntoa(struct.pack("!I", ip_i | (~mask_i & 0xFFFFFFFF)))
+            ifaces.append({"iface": iface, "ip": ip, "mask": mask, "brd": brd})
+            if brd and brd != "0.0.0.0" and brd not in broadcasts:
+              broadcasts.append(brd)
+          except Exception:
+            continue
+    except Exception:
+      pass
+
+  if broadcasts and "255.255.255.255" not in broadcasts:
+    broadcasts.append("255.255.255.255")
+
+  gateways = [ip for ip in _read_proc_gateways() if ip not in local_ips]
+  neighbors = [ip for ip in _read_proc_arp_neighbors() if ip not in local_ips and ip not in gateways]
+  return {
+    "ifaces": ifaces,
+    "broadcasts": broadcasts,
+    "gateways": gateways,
+    "neighbors": neighbors,
+    "local_ips": sorted(local_ips),
+  }
+
+
+def write_navi_nda_status_shm(payload: dict, path: str = NAVI_NDA_STATUS_SHM_PATH) -> bool:
+  parent = os.path.dirname(path)
+  if not parent or not os.path.isdir(parent):
+    return False
+  tmp_path = f"{path}.tmp.{os.getpid()}"
+  try:
+    with open(tmp_path, "w", encoding="utf-8") as f:
+      json.dump(payload, f, separators=(",", ":"), ensure_ascii=False)
+    os.replace(tmp_path, path)
+    return True
+  except Exception:
+    try:
+      if os.path.exists(tmp_path):
+        os.unlink(tmp_path)
+    except Exception:
+      pass
+    return False
+
+
+def read_navi_nda_status_shm(path: str = NAVI_NDA_STATUS_SHM_PATH, max_age_s: float = 6.0) -> dict | None:
+  global _NDA_SHM_CACHE_MTIME, _NDA_SHM_CACHE_DATA
+  try:
+    st = os.stat(path)
+  except OSError:
+    return None
+  if max_age_s > 0.0 and (time.time() - st.st_mtime) > max_age_s:
+    return None
+  if _NDA_SHM_CACHE_MTIME == st.st_mtime and _NDA_SHM_CACHE_DATA is not None:
+    return _NDA_SHM_CACHE_DATA
+  try:
+    with open(path, "r", encoding="utf-8") as f:
+      data = json.load(f)
+    if isinstance(data, dict):
+      _NDA_SHM_CACHE_MTIME = st.st_mtime
+      _NDA_SHM_CACHE_DATA = data
+      return data
+  except Exception:
+    return None
+  return None
 
 
 def _is_stock_adasis_enabled() -> bool:
@@ -227,6 +406,17 @@ class NaviServer:
     self.car_nav_speed_limit = 0
     self.location = None
 
+    # NDA live reception & discovery diagnostics
+    self.rx_packets = 0
+    self.rx_errors = 0
+    self.last_rx_mono = 0.0
+    self.last_remote_ip = ""
+    self.last_error_msg = ""
+    self.broadcast_count = 0
+    self.broadcast_ifaces: list[str] = []
+    self.broadcast_gateways: list[str] = []
+    self.broadcast_addrs: list[str] = []
+
     broadcast = Thread(target=self.broadcast_thread, daemon=True)
     broadcast.start()
 
@@ -280,41 +470,86 @@ class NaviServer:
       self.remote_gps_addr = None
 
   def get_broadcast_address(self):
-    if fcntl is None:
-      return None
-    try:
-      with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        ip = fcntl.ioctl(
-          s.fileno(),
-          0x8919,
-          struct.pack('256s', 'wlan0'.encode('utf-8'))
-        )[20:24]
-        return socket.inet_ntoa(ip)
-    except Exception:
-      return None
+    targets = discover_network_targets()
+    if targets["broadcasts"]:
+      return targets["broadcasts"][0]
+    return None
 
   def broadcast_thread(self):
-    broadcast_address = None
+    targets = None
     frame = 0
 
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
       try:
+        try:
+          sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        except Exception:
+          pass
+
         while not terminate_flag.is_set():
           try:
-            if broadcast_address is None or frame % 10 == 0:
-              broadcast_address = self.get_broadcast_address()
+            with self.lock:
+              nda_linked = self.active in (NAVI_ACTIVE_EXTERNAL_NDA, NAVI_ACTIVE_EXTERNAL_HDA) and self.remote_addr is not None
 
-            if broadcast_address is not None and self.remote_addr is None:
+            if not nda_linked:
+              if targets is None or frame % 3 == 0:
+                targets = discover_network_targets()
+                with self.lock:
+                  self.broadcast_ifaces = [f"{i['iface']}:{i['ip']}" for i in targets["ifaces"]]
+                  self.broadcast_gateways = list(targets["gateways"])
+                  self.broadcast_addrs = list(targets["broadcasts"])
+
               msg = ROAD_LIMIT_SERVICE
-              for i in range(1, 255):
-                ip_tuple = socket.inet_aton(broadcast_address)
-                new_ip = ip_tuple[:-1] + bytes([i])
-                address = (socket.inet_ntoa(new_ip), Port.BROADCAST_PORT)
-                sock.sendto(msg, address)
+              sent_any = False
+              # 1) Direct unicast to gateways (phone IP on Android/iOS WiFi hotspot & USB tether)
+              for ip in targets["gateways"]:
+                try:
+                  sock.sendto(msg, (ip, Port.BROADCAST_PORT))
+                  sent_any = True
+                except OSError:
+                  pass
+              # 2) True UDP broadcast across every active subnet (/23, /24, /28, USB, AP, etc.)
+              for brd in targets["broadcasts"]:
+                try:
+                  sock.sendto(msg, (brd, Port.BROADCAST_PORT))
+                  sent_any = True
+                except OSError:
+                  pass
+              # 3) Direct unicast to known live ARP neighbors (works across /23 even if AP blocks broadcast)
+              for ip in targets["neighbors"]:
+                try:
+                  sock.sendto(msg, (ip, Port.BROADCAST_PORT))
+                  sent_any = True
+                except OSError:
+                  pass
+              # 4) Safe periodic fallback scan of each interface's own /24 every ~10s (per-packet safe)
+              if frame % 5 == 0:
+                local_set = set(targets["local_ips"])
+                already = set(targets["gateways"]) | set(targets["neighbors"]) | local_set
+                for info in targets["ifaces"]:
+                  try:
+                    ip_bytes = socket.inet_aton(info["ip"])
+                  except OSError:
+                    continue
+                  for host_i in range(1, 255):
+                    if terminate_flag.is_set():
+                      break
+                    cand = socket.inet_ntoa(ip_bytes[:-1] + bytes([host_i]))
+                    if cand in already:
+                      continue
+                    try:
+                      sock.sendto(msg, (cand, Port.BROADCAST_PORT))
+                    except OSError:
+                      pass
+                    if host_i % 32 == 0:
+                      time.sleep(0.002)
+              if sent_any:
+                with self.lock:
+                  self.broadcast_count += 1
           except Exception:
             pass
 
-          time.sleep(5.)
+          time.sleep(2.0)
           frame += 1
       except Exception:
         pass
@@ -359,13 +594,15 @@ class NaviServer:
       ready = select.select([sock], [], [], 1.)
       ret = bool(ready[0])
       if ret:
-        data, self.remote_addr = sock.recvfrom(2048)
-        json_obj = json.loads(data.decode())
+        data, sender_addr = sock.recvfrom(8192)
+        json_obj = json.loads(data.decode("utf-8", errors="ignore"))
+        if not isinstance(json_obj, dict):
+          raise ValueError("non-dict NDA packet")
 
         if 'request_gps' in json_obj:
           try:
-            if json_obj['request_gps'] == 1:
-              self.remote_gps_addr = self.remote_addr
+            if _safe_int(json_obj['request_gps'], 0) == 1:
+              self.remote_gps_addr = sender_addr
             else:
               self.remote_gps_addr = None
             ret = False
@@ -375,40 +612,60 @@ class NaviServer:
         if 'echo' in json_obj:
           try:
             echo = json.dumps(json_obj["echo"])
-            sock.sendto(echo.encode(), (self.remote_addr[0], Port.BROADCAST_PORT))
+            sock.sendto(echo.encode(), (sender_addr[0], Port.BROADCAST_PORT))
             ret = False
           except Exception:
             pass
 
+        road_limit_in = extract_road_limit_dict(json_obj)
+        traffic_signal_in = json_obj.get('traffic_signal') if isinstance(json_obj.get('traffic_signal'), dict) else None
+        has_active_key = 'active' in json_obj
+        is_nda_pkt = has_active_key or (road_limit_in is not None) or (traffic_signal_in is not None)
+
         now_mono = time.monotonic()
         with self.lock:
-          try:
-            if 'active' in json_obj:
+          if is_nda_pkt:
+            self.remote_addr = sender_addr
+            self.rx_packets += 1
+            self.last_rx_mono = now_mono
+            self.last_remote_ip = str(sender_addr[0])
+            self.last_error_msg = ""
+
+          explicit_inactive = False
+          if has_active_key:
+            try:
               act_val = _safe_int(json_obj['active'], 0)
               self.active = act_val
               self.last_updated_active = now_mono
               if act_val <= 0:
+                explicit_inactive = True
                 self.json_road_limit = None
                 self.json_traffic_signal = None
                 self.last_valid_data_mono = 0.0
-          except Exception:
-            pass
+            except Exception:
+              pass
 
-          if 'road_limit' in json_obj:
-            self.json_road_limit = json_obj['road_limit']
+          if road_limit_in is not None and not explicit_inactive:
+            self.json_road_limit = road_limit_in
             self.last_updated = now_mono
+            self.last_updated_active = now_mono
 
-          if 'traffic_signal' in json_obj:
-            self.json_traffic_signal = json_obj['traffic_signal']
+          if traffic_signal_in is not None and not explicit_inactive:
+            self.json_traffic_signal = traffic_signal_in
+            self.last_updated = now_mono
+            self.last_updated_active = now_mono
 
-          if self.active in (NAVI_ACTIVE_EXTERNAL_NDA, NAVI_ACTIVE_EXTERNAL_HDA) and \
-             has_external_navi_data(self.json_road_limit, self.json_traffic_signal):
-            self.last_valid_data_mono = now_mono
+          if not explicit_inactive and has_external_navi_data(self.json_road_limit, self.json_traffic_signal):
+            if self.active <= 0:
+              self.active = NAVI_ACTIVE_EXTERNAL_NDA
+              self.last_updated_active = now_mono
+            if self.active in (NAVI_ACTIVE_EXTERNAL_NDA, NAVI_ACTIVE_EXTERNAL_HDA):
+              self.last_valid_data_mono = now_mono
 
-    except Exception:
+    except Exception as e:
       with self.lock:
-        self.json_road_limit = None
-        self.json_traffic_signal = None
+        self.rx_errors += 1
+        self.last_error_msg = str(e)[:120]
 
     return ret
 
@@ -509,6 +766,8 @@ def publish_thread(server):
   use_navi_auto_decel = True
   stock_bump_last_dist = 0
   stock_bump_last_mono = 0.0
+  last_status_shm_mono = 0.0
+  last_status_sig = None
 
   while not terminate_flag.is_set():
     server.check()
@@ -528,6 +787,15 @@ def publish_thread(server):
       last_valid_data_mono = float(server.last_valid_data_mono)
       v_ego_now = float(server.v_ego)
       car_nav_limit = int(server.car_nav_speed_limit)
+      rx_packets = int(server.rx_packets)
+      rx_errors = int(server.rx_errors)
+      last_rx_mono = float(server.last_rx_mono)
+      last_remote_ip = str(server.last_remote_ip)
+      last_error_msg = str(server.last_error_msg)
+      broadcast_count = int(server.broadcast_count)
+      broadcast_ifaces = list(server.broadcast_ifaces)
+      broadcast_gateways = list(server.broadcast_gateways)
+      broadcast_addrs = list(server.broadcast_addrs)
 
     v_ego_q.append(v_ego_now)
     v_ego = mean(v_ego_q) if len(v_ego_q) > 0 else 0.0
@@ -615,8 +883,12 @@ def publish_thread(server):
       rl_d = road_limit or {}
       ts_d = traffic_signal or {}
       navi.roadLimitSpeed = _safe_int(rl_d.get("road_limit_speed", 0))
-      if eff_active == NAVI_ACTIVE_NONE and car_nav_limit > 0:
-        navi.roadLimitSpeed = int(car_nav_limit)
+      if navi.roadLimitSpeed <= 0:
+        adasis_lim_fb = max(0, _safe_int((adasis or {}).get("speed_limit_kph", 0))) if stock_backup_enabled else 0
+        if adasis_lim_fb > 0:
+          navi.roadLimitSpeed = adasis_lim_fb
+        elif (eff_active == NAVI_ACTIVE_NONE or stock_backup_enabled) and car_nav_limit > 0:
+          navi.roadLimitSpeed = int(car_nav_limit)
       navi.isHighway = bool(rl_d.get("is_highway", False))
       navi.camType = _safe_int(rl_d.get("cam_type", 0))
       navi.camLimitSpeed = _safe_int(rl_d.get("cam_limit_speed", 0))
@@ -660,6 +932,50 @@ def publish_thread(server):
       send_obstacle(0, 0, 0.0, v_ego, NOBSD_CLEAR_DIST, server.nobsd_running)
 
     naviData.send(dat.to_bytes())
+
+    nda_linked = ext_active in (NAVI_ACTIVE_EXTERNAL_NDA, NAVI_ACTIVE_EXTERNAL_HDA)
+    if source == "external":
+      fb_reason = "ok"
+    elif source == "external_standby":
+      fb_reason = "nda_connected_empty_data"
+    elif source == "stock_adasis":
+      fb_reason = "nda_empty_fallback_stock" if nda_linked else "nda_no_udp_fallback_stock"
+    else:
+      fb_reason = "waiting_udp_and_stock"
+    status_sig = (source, eff_active, fb_reason, last_remote_ip, int(navi.roadLimitSpeed), int(navi.camLimitSpeed))
+    if (now - last_status_shm_mono) >= 1.0 or status_sig != last_status_sig:
+      last_status_shm_mono = now
+      last_status_sig = status_sig
+      rl_diag = road_limit or {}
+      write_navi_nda_status_shm({
+        "updated_wall": time.time(),
+        "source": source,
+        "active": int(eff_active),
+        "ext_active": int(ext_active),
+        "nda_connected": bool(nda_linked),
+        "fallback_reason": fb_reason,
+        "remote_ip": last_remote_ip,
+        "rx_packets": rx_packets,
+        "rx_errors": rx_errors,
+        "last_rx_age_s": round(max(0.0, now - last_rx_mono), 1) if last_rx_mono > 0.0 else None,
+        "last_valid_age_s": round(max(0.0, now - last_valid_data_mono), 1) if last_valid_data_mono > 0.0 else None,
+        "last_error": last_error_msg,
+        "broadcast_count": broadcast_count,
+        "broadcast_ifaces": broadcast_ifaces,
+        "broadcast_gateways": broadcast_gateways,
+        "broadcast_addrs": broadcast_addrs,
+        "ext_road_limit_kph": _safe_int(rl_diag.get("road_limit_speed", 0)),
+        "ext_cam_kph": _safe_int(rl_diag.get("cam_limit_speed", 0)),
+        "ext_cam_dist_m": _safe_int(rl_diag.get("cam_limit_speed_left_dist", 0)),
+        "ext_cam_type": _safe_int(rl_diag.get("cam_type", 0)),
+        "ext_road_name": str(rl_diag.get("current_road_name", "") or ""),
+        "ext_is_nda2": bool(rl_diag.get("is_nda2", False)),
+        "pub_road_limit_kph": int(navi.roadLimitSpeed),
+        "pub_cam_kph": int(navi.camLimitSpeed),
+        "pub_cam_dist_m": int(navi.camLimitSpeedLeftDist),
+        "pub_cam_type": int(navi.camType),
+      })
+
     rk.keep_time()
 
 
@@ -710,7 +1026,7 @@ class SpeedLimiter:
     self.last_limit_speed_left_dist = 0
     self.rear_passed = False
 
-    self.sock = messaging.sub_sock("naviData")
+    self.sock = messaging.sub_sock("naviData", conflate=True)
     self.naviData = None
     self.logMonoTime = 0
 
@@ -939,6 +1255,8 @@ class SpeedLimiter:
 
       if cam_type == 22:  # speed bump
         MIN_LIMIT = 10
+        if cam_limit_speed is None or cam_limit_speed <= 0:
+          cam_limit_speed = 30
 
       if cam_limit_speed_left_dist is not None and cam_limit_speed is not None and cam_limit_speed_left_dist > 0:
         if rear_passed and MIN_LIMIT <= cam_limit_speed <= MAX_LIMIT:

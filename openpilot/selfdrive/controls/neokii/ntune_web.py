@@ -2378,6 +2378,7 @@ function renderReportTab(root){
         <tr><td>급감속 / 저크 스파이크</td><td>급감속 ${lon.hard_brake_count || 0}회 · 저크 ${lon.jerk_spike_count || 0}회 (최대 ${lon.max_abs_jerk_ms3 || 0} m/s³)</td></tr>
         <tr><td>선행차 레이더 매칭률</td><td>${Math.round((lon.lead_radar_ratio || 0) * 100)}% (평균 차간시간 ${lon.lead_time_gap_avg_s != null ? lon.lead_time_gap_avg_s + " s" : "-"} · ${lon.lead_distance_bars_last != null ? lon.lead_distance_bars_last + "단" : "-"})</td></tr>
         <tr><td>커브 / 카메라 감속 시간</td><td>커브 ${lon.curve_limit_active_s || 0}s${lon.curve_min_target_kph != null ? " (최저 " + lon.curve_min_target_kph + " km/h)" : ""} · 카메라 ${lon.navi_cam_limit_s || 0}s</td></tr>
+        <tr><td>내비 수신 (1순위 NDA / 2순위 순정)</td><td>NDA ${lon.navi_nda_s || 0}s (${lon.navi_nda_rx_packets || 0}패킷${lon.navi_remote_ip ? " · " + escHtml(lon.navi_remote_ip) : ""}) · 순정 ${lon.navi_stock_s || 0}s</td></tr>
         <tr><td>정차 거리 / 직전 저크</td><td>최소 ${stopsInfo.min_stop_dist_m != null ? stopsInfo.min_stop_dist_m + " m" : "-"} · 평균 저크 ${stopsInfo.avg_pre_stop_jerk || 0} m/s³</td></tr>
       </tbody></table></div>`;
     grid.appendChild(lonCard);
@@ -2687,6 +2688,14 @@ function renderHudTab(root){
     + (ns.road_limit_kph ? (" · 제한 " + ns.road_limit_kph + "km/h") : "")
     + " · 카메라 자동감속 " + (ns.auto_decel_enabled === false ? "OFF" : "ON")
     + " · 2순위 순정백업 " + (ns.stock_backup_enabled === false ? "OFF" : "ON");
+  const ndaIfTxt = (ns.broadcast_ifaces && ns.broadcast_ifaces.length) ? ns.broadcast_ifaces.join(", ") : "-";
+  const ndaGwTxt = (ns.broadcast_gateways && ns.broadcast_gateways.length) ? (" / GW " + ns.broadcast_gateways.join(",")) : "";
+  const ndaDiagLine = ns.nda_connected
+    ? ("NDA 수신중: " + (ns.remote_ip || "-") + " · " + (ns.rx_packets || 0) + "패킷"
+      + (ns.last_rx_age_s != null ? (" (" + ns.last_rx_age_s + "s 전)") : "")
+      + (ns.ext_road_name ? (" · " + ns.ext_road_name) : "")
+      + (ns.fallback_reason && ns.fallback_reason !== "ok" ? (" · " + ns.fallback_reason) : ""))
+    : ("NDA 대기 (" + (ns.rx_packets || 0) + "패킷 · 탐색 " + ndaIfTxt + ndaGwTxt + ")");
   const fmtSide = (s) => s.far_approach ? "25m+접근!" : (s.receding ? "추월멀어짐" : (s.dist_m > 0 ? s.dist_m + "m" : "안전"));
   const adasCamTxt = eaAd.cam_speed_kph
     ? (" · 카메라 " + eaAd.cam_speed_kph + "km/h " + Math.round(eaAd.cam_dist_m || 0) + "m" + (eaAd.cam_is_rear ? "(후방)" : "") + (eaAd.cam_confirmed ? "(순정확인)" : ""))
@@ -2703,6 +2712,7 @@ function renderHudTab(root){
       <div class="card-key">${connText}</div>
       ${battLine ? '<div class="card-key" style="color:var(--accent)">' + escHtml(battLine) + "</div>" : ""}
       <div class="card-key" style="color:var(--ok)">${escHtml(naviLine)}</div>
+      <div class="card-key" style="color:var(--text-sub)">${escHtml(ndaDiagLine)}</div>
       <div class="card-key" style="color:var(--text-sub)">${escHtml(adasLine)}</div>
       <div class="card-desc">초경량 2.5D 벡터 렌더러 · 리틀 코어 고정 · OFF/미연결 시 CPU 0% · 오프로드 30초 후 자동 절전</div>
     </div>
