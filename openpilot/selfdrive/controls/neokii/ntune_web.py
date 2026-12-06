@@ -2690,12 +2690,14 @@ function renderHudTab(root){
     + " · 2순위 순정백업 " + (ns.stock_backup_enabled === false ? "OFF" : "ON");
   const ndaIfTxt = (ns.broadcast_ifaces && ns.broadcast_ifaces.length) ? ns.broadcast_ifaces.join(", ") : "-";
   const ndaGwTxt = (ns.broadcast_gateways && ns.broadcast_gateways.length) ? (" / GW " + ns.broadcast_gateways.join(",")) : "";
+  const ndaProtoTag = ns.protocol === "carrotlink" ? "CarrotLink" : (ns.protocol === "nda" ? "NDA" : "외부내비");
+  const dualCntTxt = "NDA " + (ns.nda_rx_packets || 0) + " / Carrot " + (ns.carrot_rx_packets || 0) + "패킷";
   const ndaDiagLine = ns.nda_connected
-    ? ("NDA 수신중: " + (ns.remote_ip || "-") + " · " + (ns.rx_packets || 0) + "패킷"
+    ? ("외부내비 수신중 [" + ndaProtoTag + "]: " + (ns.remote_ip || "-") + " · " + dualCntTxt
       + (ns.last_rx_age_s != null ? (" (" + ns.last_rx_age_s + "s 전)") : "")
       + (ns.ext_road_name ? (" · " + ns.ext_road_name) : "")
       + (ns.fallback_reason && ns.fallback_reason !== "ok" ? (" · " + ns.fallback_reason) : ""))
-    : ("NDA 대기 (" + (ns.rx_packets || 0) + "패킷 · 탐색 " + ndaIfTxt + ndaGwTxt + ")");
+    : ("외부내비 대기 (" + dualCntTxt + " · 2899/3843·7705/7706 · 탐색 " + ndaIfTxt + ndaGwTxt + ")");
   const fmtSide = (s) => s.far_approach ? "25m+접근!" : (s.receding ? "추월멀어짐" : (s.dist_m > 0 ? s.dist_m + "m" : "안전"));
   const adasCamTxt = eaAd.cam_speed_kph
     ? (" · 카메라 " + eaAd.cam_speed_kph + "km/h " + Math.round(eaAd.cam_dist_m || 0) + "m" + (eaAd.cam_is_rear ? "(후방)" : "") + (eaAd.cam_confirmed ? "(순정확인)" : ""))

@@ -4495,36 +4495,53 @@ class TurzxHudController:
 
     adasis = adas_data.get("adasis") if isinstance(adas_data.get("adasis"), dict) else {}
     adasis_avail = bool(adasis.get("available")) or st.car_nav_limit_kph > 0
+    nda_diag = read_navi_nda_status_shm() or {}
+    diag_active = int(_finite(nda_diag.get("active", 0), 0))
+    diag_proto = str(nda_diag.get("protocol") or "none")
+    eff_active = int(st.navi_active) if int(st.navi_active) > 0 else diag_active
+    eff_is_nda2 = bool(st.is_nda2 or nda_diag.get("ext_is_nda2", False))
+    diag_road_lim = int(_finite(nda_diag.get("pub_road_limit_kph", 0), 0))
 
-    if st.navi_active == 1:
-      src = "nda"
-      lbl = "1순위 NDA2 (티맵·네이버)" if st.is_nda2 else "1순위 NDA (티맵·네이버)"
-      road_lim = st.road_limit_kph
-    elif st.navi_active == 2:
+    if eff_active == 1:
+      if diag_proto == "carrotlink":
+        src = "carrotlink"
+        lbl = "1순위 CarrotLink (외부 내비)"
+      else:
+        src = "nda"
+        lbl = "1순위 NDA2 (티맵·네이버)" if eff_is_nda2 else "1순위 NDA (티맵·네이버)"
+      road_lim = st.road_limit_kph or diag_road_lim
+    elif eff_active == 2:
       src = "hda"
-      lbl = "1순위 HDA2 (외부 내비)" if st.is_nda2 else "1순위 HDA (외부 내비)"
-      road_lim = st.road_limit_kph
-    elif st.navi_active == 3 or (stock_backup and adasis_avail):
+      lbl = "1순위 HDA2 (외부 내비)" if eff_is_nda2 else "1순위 HDA (외부 내비)"
+      road_lim = st.road_limit_kph or diag_road_lim
+    elif eff_active == 3 or (stock_backup and adasis_avail):
       src = "stock"
       lbl = "2순위 EV4 순정내비 (ADASIS)"
-      road_lim = int(adasis.get("speed_limit_kph") or 0) or st.road_limit_kph or st.car_nav_limit_kph
+      road_lim = int(adasis.get("speed_limit_kph") or 0) or st.road_limit_kph or diag_road_lim or st.car_nav_limit_kph
     else:
       src = "none"
-      lbl = "미수신 (NDA·순정내비 대기)"
-      road_lim = st.road_limit_kph or st.car_nav_limit_kph
+      lbl = "미수신 (NDA·CarrotLink·순정내비 대기)"
+      road_lim = st.road_limit_kph or diag_road_lim or st.car_nav_limit_kph
 
-    nda_diag = read_navi_nda_status_shm() or {}
     return {
       "source": src,
-      "active": int(st.navi_active),
+      "protocol": diag_proto,
+      "active": int(eff_active),
       "label": lbl,
       "road_limit_kph": int(road_lim),
       "auto_decel_enabled": auto_decel,
       "stock_backup_enabled": stock_backup,
       "nda_connected": bool(nda_diag.get("nda_connected", False)),
+      "nda_connected_live": bool(nda_diag.get("nda_connected_live", False)),
+      "carrot_connected": bool(nda_diag.get("carrot_connected", False)),
       "remote_ip": str(nda_diag.get("remote_ip") or ""),
       "rx_packets": int(_finite(nda_diag.get("rx_packets", 0), 0)),
       "rx_errors": int(_finite(nda_diag.get("rx_errors", 0), 0)),
+      "nda_rx_packets": int(_finite(nda_diag.get("nda_rx_packets", 0), 0)),
+      "nda_remote_ip": str(nda_diag.get("nda_remote_ip") or ""),
+      "carrot_rx_packets": int(_finite(nda_diag.get("carrot_rx_packets", 0), 0)),
+      "carrot_remote_ip": str(nda_diag.get("carrot_remote_ip") or ""),
+      "carrot_broadcast_count": int(_finite(nda_diag.get("carrot_broadcast_count", 0), 0)),
       "last_rx_age_s": nda_diag.get("last_rx_age_s"),
       "fallback_reason": str(nda_diag.get("fallback_reason") or ""),
       "broadcast_count": int(_finite(nda_diag.get("broadcast_count", 0), 0)),

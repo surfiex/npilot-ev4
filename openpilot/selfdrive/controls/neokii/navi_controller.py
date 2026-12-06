@@ -58,6 +58,30 @@ FLAT_NDA_ROAD_KEYS = (
   "is_highway",
   "is_nda2",
 )
+CARROT_ROAD_KEYS = (
+  "nRoadLimitSpeed",
+  "nSdiType",
+  "nSdiSpeedLimit",
+  "nSdiDist",
+  "nSdiBlockType",
+  "nSdiBlockSpeed",
+  "nSdiBlockDist",
+  "nSdiPlusType",
+  "nSdiPlusSpeedLimit",
+  "nSdiPlusDist",
+  "szPosRoadName",
+  "roadcate",
+)
+CARROT_LINK_KEYS = CARROT_ROAD_KEYS + (
+  "carrotIndex",
+  "carrotCmd",
+  "goalPosX",
+  "vpPosPointLat",
+  "nTBTTurnType",
+  "nTBTDist",
+  "latitude",
+)
+CARROT_POINT_CAM_TYPES = frozenset({0, 1, 2, 7, 8, 75, 76, 86, 87, 88, 89})
 terminate_flag = threading.Event()
 _NDA_SHM_CACHE_MTIME = None
 _NDA_SHM_CACHE_DATA = None
@@ -88,6 +112,227 @@ def extract_road_limit_dict(json_obj):
   if any(k in json_obj for k in FLAT_NDA_ROAD_KEYS):
     return json_obj
   return None
+
+
+def extract_traffic_signal_dict(json_obj):
+  """Extract normalized Neokii traffic_signal dict from NDA or CarrotLink JSON."""
+  if not isinstance(json_obj, dict):
+    return None
+  raw = json_obj.get("traffic_signal")
+  if not isinstance(raw, dict):
+    raw = json_obj.get("trafficLight")
+  if not isinstance(raw, dict):
+    if any(k in json_obj for k in ("isRedLightOn", "isLeftLightOn", "isGreenLightOn",
+                                   "redLightOn", "leftLightOn", "greenLightOn")):
+      raw = json_obj
+    else:
+      return None
+  return {
+    "isGreenLightOn": bool(raw.get("isGreenLightOn", raw.get("greenLightOn", False))),
+    "isLeftLightOn": bool(raw.get("isLeftLightOn", raw.get("leftLightOn", False))),
+    "isRedLightOn": bool(raw.get("isRedLightOn", raw.get("redLightOn", False))),
+    "greenLightRemainTime": max(0, _safe_int(raw.get("greenLightRemainTime", 0))),
+    "leftLightRemainTime": max(0, _safe_int(raw.get("leftLightRemainTime", 0))),
+    "redLightRemainTime": max(0, _safe_int(raw.get("redLightRemainTime", 0))),
+    "distance": max(0, _safe_int(raw.get("distance", 0))),
+  }
+
+
+def _map_carrot_cam_type(sdi_type: int) -> int:
+  """Map CarrotLink/Tmap nSdiType codes to openpilot naviData.camType."""
+  if sdi_type == 0:
+    return 2  # 신호과속
+  if sdi_type in (3, 4):
+    return 4  # 구간단속
+  return int(sdi_type)
+
+
+def convert_carrotlink_to_nda(json_obj):
+  """Convert a CarrotLink UDP 7706 JSON packet into (road_limit_dict, traffic_signal_dict, is_carrot_packet).
+
+  Heartbeat/GPS-only CarrotLink packets (e.g. carrotIndex/latitude without SDI keys)
+  return (None, traffic_signal, True) so callers refresh liveness without clearing
+  previously received road/camera state.
+  """
+  if not isinstance(json_obj, dict):
+    return None, None, False
+
+  has_road_keys = any(k in json_obj for k in CARROT_ROAD_KEYS)
+  ts_dict = extract_traffic_signal_dict(json_obj)
+  is_carrot = has_road_keys or any(k in json_obj for k in CARROT_LINK_KEYS)
+  if not is_carrot:
+    return None, ts_dict, False
+  if not has_road_keys:
+    return None, ts_dict, True
+
+  raw_lim = _safe_int(json_obj.get("nRoadLimitSpeed"), 0)
+  if raw_lim > 200:
+    raw_lim = _safe_int((raw_lim - 20) / 10.0, 0)
+  road_limit_speed = raw_lim if (10 <= raw_lim <= 150) else 0
+
+  roadcate_raw = json_obj.get("roadcate")
+  roadcate = _safe_int(roadcate_raw, -1) if roadcate_raw is not None else -1
+  is_highway = roadcate in (0, 1)
+
+  road_name = str(json_obj.get("szPosRoadName") or "").strip()
+  if road_name.lower() in ("null", "none"):
+    road_name = ""
+
+  sdi_type = _safe_int(json_obj.get("nSdiType"), -1)
+  sdi_speed = max(0, _safe_int(json_obj.get("nSdiSpeedLimit"), 0))
+  sdi_dist = max(0.0, _safe_float(json_obj.get("nSdiDist"), 0.0))
+  block_type = _safe_int(json_obj.get("nSdiBlockType"), -1)
+  block_speed = max(0, _safe_int(json_obj.get("nSdiBlockSpeed"), 0))
+  block_dist = max(0, _safe_int(json_obj.get("nSdiBlockDist"), 0))
+
+  plus_type = _safe_int(json_obj.get("nSdiPlusType"), -1)
+  plus_speed = max(0, _safe_int(json_obj.get("nSdiPlusSpeedLimit"), 0))
+  plus_dist = max(0.0, _safe_float(json_obj.get("nSdiPlusDist"), 0.0))
+  plus_block_type = _safe_int(json_obj.get("nSdiPlusBlockType"), -1)
+  plus_block_speed = max(0, _safe_int(json_obj.get("nSdiPlusBlockSpeed"), 0))
+  plus_block_dist = max(0, _safe_int(json_obj.get("nSdiPlusBlockDist"), 0))
+
+  sec_speed = 0
+  sec_dist = 0
+  if block_type in (1, 2, 3) and block_dist > 0:
+    sec_speed = block_speed if block_speed > 0 else sdi_speed
+    sec_dist = block_dist
+  elif plus_block_type in (1, 2, 3) and plus_block_dist > 0:
+    sec_speed = plus_block_speed if plus_block_speed > 0 else plus_speed
+    sec_dist = plus_block_dist
+  elif sdi_type in (3, 4) and sdi_speed > 0 and sdi_dist > 0.0:
+    sec_speed = sdi_speed
+    sec_dist = int(round(sdi_dist))
+
+  cam_type = 0
+  cam_speed = 0
+  cam_dist = 0.0
+  if sdi_type in CARROT_POINT_CAM_TYPES and sdi_speed > 0 and sdi_dist > 0.0:
+    cam_type = _map_carrot_cam_type(sdi_type)
+    cam_speed = sdi_speed
+    cam_dist = sdi_dist
+  elif block_type in (2, 3) or sdi_type in (3, 4):
+    if sec_speed > 0 and sec_dist > 0:
+      cam_type = 4
+  elif plus_type in CARROT_POINT_CAM_TYPES and plus_speed > 0 and plus_dist > 0.0:
+    cam_type = _map_carrot_cam_type(plus_type)
+    cam_speed = plus_speed
+    cam_dist = plus_dist
+  elif (sdi_type == 22 or plus_type == 22) and not is_highway:
+    bump_dist = sdi_dist if (sdi_type == 22 and sdi_dist > 0.0) else (
+      plus_dist if (plus_type == 22 and plus_dist > 0.0) else 0.0
+    )
+    if bump_dist > 0.0:
+      cam_type = 22
+      cam_speed = 30
+      cam_dist = bump_dist
+
+  road_limit = {
+    "road_limit_speed": road_limit_speed,
+    "is_highway": is_highway,
+    "cam_type": cam_type,
+    "cam_limit_speed": cam_speed,
+    "cam_limit_speed_left_dist": cam_dist,
+    "section_limit_speed": sec_speed if (sec_speed > 0 and sec_dist > 0) else 0,
+    "section_left_dist": sec_dist if (sec_speed > 0 and sec_dist > 0) else 0,
+    "section_avg_speed": 0,
+    "section_left_time": 0,
+    "section_adjust_speed": False,
+    "cam_speed_factor": CAMERA_SPEED_FACTOR,
+    "current_road_name": road_name,
+    "is_nda2": False,
+  }
+  return road_limit, ts_dict, True
+
+
+def resolve_external_protocol(
+  nda_active: int,
+  nda_road_limit,
+  nda_traffic_signal,
+  nda_last_updated: float,
+  nda_last_valid_mono: float,
+  carrot_active: int,
+  carrot_road_limit,
+  carrot_traffic_signal,
+  carrot_last_updated: float,
+  carrot_last_valid_mono: float,
+  now: float,
+  empty_grace_s: float = NDA_EMPTY_GRACE_S,
+):
+  """Select active external protocol: live NDA > live CarrotLink > standby NDA > standby CarrotLink."""
+  grace = max(float(empty_grace_s), NDA_TIMEOUT_S)
+  nda_code = _safe_int(nda_active, 0)
+  nda_on = nda_code in (NAVI_ACTIVE_EXTERNAL_NDA, NAVI_ACTIVE_EXTERNAL_HDA)
+  nda_live = nda_on and (
+    has_external_navi_data(nda_road_limit, nda_traffic_signal) or
+    (nda_last_valid_mono > 0.0 and (now - nda_last_valid_mono) <= grace)
+  )
+  carrot_code = _safe_int(carrot_active, 0)
+  carrot_on = carrot_code in (NAVI_ACTIVE_EXTERNAL_NDA, NAVI_ACTIVE_EXTERNAL_HDA)
+  carrot_live = carrot_on and (
+    has_external_navi_data(carrot_road_limit, carrot_traffic_signal) or
+    (carrot_last_valid_mono > 0.0 and (now - carrot_last_valid_mono) <= grace)
+  )
+
+  if nda_live:
+    return "nda", nda_code, nda_road_limit, nda_traffic_signal, nda_last_updated, nda_last_valid_mono
+  if carrot_live:
+    return "carrotlink", carrot_code, carrot_road_limit, carrot_traffic_signal, carrot_last_updated, carrot_last_valid_mono
+  if nda_on:
+    return "nda", nda_code, nda_road_limit, nda_traffic_signal, nda_last_updated, nda_last_valid_mono
+  if carrot_on:
+    return "carrotlink", carrot_code, carrot_road_limit, carrot_traffic_signal, carrot_last_updated, carrot_last_valid_mono
+  return "none", NAVI_ACTIVE_NONE, None, None, 0.0, 0.0
+
+
+def _select_local_ip_for_target(target_ip: str, ifaces: list[dict]) -> str:
+  if not ifaces:
+    return "0.0.0.0"
+  try:
+    tgt_i = struct.unpack("!I", socket.inet_aton(target_ip))[0]
+    for info in ifaces:
+      ip_i = struct.unpack("!I", socket.inet_aton(info["ip"]))[0]
+      mask_i = struct.unpack("!I", socket.inet_aton(info.get("mask", "255.255.255.0")))[0]
+      if (ip_i & mask_i) == (tgt_i & mask_i):
+        return str(info["ip"])
+  except Exception:
+    pass
+  for info in ifaces:
+    if info.get("iface") == "wlan0":
+      return str(info["ip"])
+  return str(ifaces[0]["ip"])
+
+
+def build_carrot_discovery_payload(
+  local_ip: str,
+  version: str = "0.11.3",
+  is_onroad: bool = False,
+  v_ego_kph: int = 0,
+  v_cruise_kph: float = 0.0,
+  car_cruise_kph: float = 0.0,
+  controls_active: bool = False,
+  sdi_dist: int = 0,
+) -> bytes:
+  """Build CarrotMan-compatible UDP 7705 discovery/status JSON for CarrotLink."""
+  payload = {
+    "Carrot2": str(version or "0.11.3"),
+    "IsOnroad": bool(is_onroad),
+    "CarrotRouteActive": False,
+    "ip": str(local_ip or "0.0.0.0"),
+    "port": Port.CARROT_RECEIVE_PORT,
+    "navi_debug": 0,
+    "navi_http_port": Port.CARROT_NAVI_HTTP_PORT,
+    "log_carrot": "",
+    "v_cruise_kph": float(v_cruise_kph),
+    "carcruiseSpeed": float(car_cruise_kph),
+    "v_ego_kph": int(v_ego_kph),
+    "tbt_dist": 0,
+    "sdi_dist": int(sdi_dist),
+    "active": bool(controls_active),
+    "xState": 0,
+    "trafficState": 0,
+  }
+  return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
 
 def has_external_navi_data(road_limit, traffic_signal=None) -> bool:
@@ -383,12 +628,16 @@ class Port:
   BROADCAST_PORT = 2899
   RECEIVE_PORT = 3843
   LOCATION_PORT = BROADCAST_PORT
+  CARROT_BROADCAST_PORT = 7705
+  CARROT_RECEIVE_PORT = 7706
+  CARROT_NAVI_HTTP_PORT = 7713
 
 
 class NaviServer:
   def __init__(self):
     self.sm = messaging.SubMaster(['gpsLocationExternal', 'carState'])
 
+    # nPilot NDA (UDP 2899 / 3843) state
     self.json_road_limit = None
     self.json_traffic_signal = None
     self.active = 0
@@ -399,12 +648,39 @@ class NaviServer:
     self.lock = threading.Lock()
     self.remote_addr = None
 
+    # CarrotLink (UDP 7705 / 7706) state
+    self.carrot_json_road_limit = None
+    self.carrot_json_traffic_signal = None
+    self.carrot_active = 0
+    self.carrot_last_updated = 0.0
+    self.carrot_last_updated_active = 0.0
+    self.carrot_last_valid_data_mono = 0.0
+    self.carrot_remote_addr = None
+    self.carrot_rx_packets = 0
+    self.carrot_rx_errors = 0
+    self.carrot_last_rx_mono = 0.0
+    self.carrot_last_remote_ip = ""
+    self.carrot_last_error_msg = ""
+    self.carrot_broadcast_count = 0
+
     self.remote_gps_addr = None
     self.last_time_location = 0
     self.nobsd_running = False
     self.v_ego = 0.0
+    self.v_cruise_kph = 0.0
+    self.car_cruise_kph = 0.0
+    self.controls_active = False
+    self.is_onroad = False
+    self.pub_cam_dist_m = 0
     self.car_nav_speed_limit = 0
     self.location = None
+    try:
+      ver = Params().get("Version")
+      if isinstance(ver, bytes):
+        ver = ver.decode("utf-8", errors="ignore").strip()
+      self.version_str = str(ver or "0.11.3").strip() or "0.11.3"
+    except Exception:
+      self.version_str = "0.11.3"
 
     # NDA live reception & discovery diagnostics
     self.rx_packets = 0
@@ -478,6 +754,7 @@ class NaviServer:
   def broadcast_thread(self):
     targets = None
     frame = 0
+    scan_half = 0
 
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
       try:
@@ -490,51 +767,61 @@ class NaviServer:
           try:
             with self.lock:
               nda_linked = self.active in (NAVI_ACTIVE_EXTERNAL_NDA, NAVI_ACTIVE_EXTERNAL_HDA) and self.remote_addr is not None
+              carrot_linked = self.carrot_active in (NAVI_ACTIVE_EXTERNAL_NDA, NAVI_ACTIVE_EXTERNAL_HDA) and self.carrot_remote_addr is not None
+              carrot_remote_ip = self.carrot_remote_addr[0] if self.carrot_remote_addr is not None else ""
+              is_onroad = self.is_onroad
+              v_ego_kph = int(round(max(self.v_ego, 0.0) * 3.6))
+              v_cruise_kph = self.v_cruise_kph
+              car_cruise_kph = self.car_cruise_kph
+              controls_active = self.controls_active
+              sdi_dist = self.pub_cam_dist_m
+              version_str = self.version_str
 
-            if not nda_linked:
-              if targets is None or frame % 3 == 0:
-                targets = discover_network_targets()
-                with self.lock:
-                  self.broadcast_ifaces = [f"{i['iface']}:{i['ip']}" for i in targets["ifaces"]]
-                  self.broadcast_gateways = list(targets["gateways"])
-                  self.broadcast_addrs = list(targets["broadcasts"])
+            if targets is None or frame % 5 == 0:
+              targets = discover_network_targets()
+              with self.lock:
+                self.broadcast_ifaces = [f"{i['iface']}:{i['ip']}" for i in targets["ifaces"]]
+                self.broadcast_gateways = list(targets["gateways"])
+                self.broadcast_addrs = list(targets["broadcasts"])
 
+            # --- 1) nPilot NDA discovery (UDP 2899) every 2s when unlinked ---
+            if (not nda_linked) and (frame % 2 == 0):
               msg = ROAD_LIMIT_SERVICE
               sent_any = False
-              # 1) Direct unicast to gateways (phone IP on Android/iOS WiFi hotspot & USB tether)
               for ip in targets["gateways"]:
                 try:
                   sock.sendto(msg, (ip, Port.BROADCAST_PORT))
                   sent_any = True
                 except OSError:
                   pass
-              # 2) True UDP broadcast across every active subnet (/23, /24, /28, USB, AP, etc.)
               for brd in targets["broadcasts"]:
                 try:
                   sock.sendto(msg, (brd, Port.BROADCAST_PORT))
                   sent_any = True
                 except OSError:
                   pass
-              # 3) Direct unicast to known live ARP neighbors (works across /23 even if AP blocks broadcast)
               for ip in targets["neighbors"]:
                 try:
                   sock.sendto(msg, (ip, Port.BROADCAST_PORT))
                   sent_any = True
                 except OSError:
                   pass
-              # 4) Safe periodic fallback scan of each interface's own /24 every ~10s (per-packet safe)
-              if frame % 5 == 0:
+              # Safe periodic fallback scan every ~10s (handles /23 sibling block too if AP filters broadcast)
+              if frame % 10 == 0:
                 local_set = set(targets["local_ips"])
                 already = set(targets["gateways"]) | set(targets["neighbors"]) | local_set
                 for info in targets["ifaces"]:
                   try:
-                    ip_bytes = socket.inet_aton(info["ip"])
+                    ip_bytes = bytearray(socket.inet_aton(info["ip"]))
                   except OSError:
                     continue
+                  if info.get("mask") == "255.255.254.0" and (scan_half % 2 == 1):
+                    ip_bytes[2] ^= 1
+                  prefix = bytes(ip_bytes[:-1])
                   for host_i in range(1, 255):
                     if terminate_flag.is_set():
                       break
-                    cand = socket.inet_ntoa(ip_bytes[:-1] + bytes([host_i]))
+                    cand = socket.inet_ntoa(prefix + bytes([host_i]))
                     if cand in already:
                       continue
                     try:
@@ -543,13 +830,83 @@ class NaviServer:
                       pass
                     if host_i % 32 == 0:
                       time.sleep(0.002)
+                scan_half += 1
               if sent_any:
                 with self.lock:
                   self.broadcast_count += 1
+
+            # --- 2) CarrotLink discovery / status keepalive (UDP 7705) every 1s ---
+            ifaces = targets["ifaces"]
+            if ifaces:
+              sent_carrot = False
+              if carrot_linked and carrot_remote_ip:
+                lip = _select_local_ip_for_target(carrot_remote_ip, ifaces)
+                cmsg = build_carrot_discovery_payload(
+                  local_ip=lip, version=version_str, is_onroad=is_onroad,
+                  v_ego_kph=v_ego_kph, v_cruise_kph=v_cruise_kph,
+                  car_cruise_kph=car_cruise_kph, controls_active=controls_active,
+                  sdi_dist=sdi_dist,
+                )
+                try:
+                  sock.sendto(cmsg, (carrot_remote_ip, Port.CARROT_BROADCAST_PORT))
+                  sent_carrot = True
+                except OSError:
+                  pass
+              else:
+                # Broadcast per active interface with that interface's own IP, plus gateways & live ARP peers
+                payload_cache: dict[str, bytes] = {}
+                def _cmsg_for(lip_str: str) -> bytes:
+                  if lip_str not in payload_cache:
+                    payload_cache[lip_str] = build_carrot_discovery_payload(
+                      local_ip=lip_str, version=version_str, is_onroad=is_onroad,
+                      v_ego_kph=v_ego_kph, v_cruise_kph=v_cruise_kph,
+                      car_cruise_kph=car_cruise_kph, controls_active=controls_active,
+                      sdi_dist=sdi_dist,
+                    )
+                  return payload_cache[lip_str]
+
+                sent_dsts: set[str] = set()
+                for info in ifaces:
+                  brd = info.get("brd")
+                  if brd and brd != "0.0.0.0" and brd not in sent_dsts:
+                    try:
+                      sock.sendto(_cmsg_for(info["ip"]), (brd, Port.CARROT_BROADCAST_PORT))
+                      sent_dsts.add(brd)
+                      sent_carrot = True
+                    except OSError:
+                      pass
+                primary_ip = _select_local_ip_for_target(targets["gateways"][0] if targets["gateways"] else ifaces[0]["ip"], ifaces)
+                if "255.255.255.255" not in sent_dsts:
+                  try:
+                    sock.sendto(_cmsg_for(primary_ip), ("255.255.255.255", Port.CARROT_BROADCAST_PORT))
+                    sent_dsts.add("255.255.255.255")
+                    sent_carrot = True
+                  except OSError:
+                    pass
+                for ip in targets["gateways"]:
+                  if ip not in sent_dsts:
+                    try:
+                      sock.sendto(_cmsg_for(_select_local_ip_for_target(ip, ifaces)), (ip, Port.CARROT_BROADCAST_PORT))
+                      sent_dsts.add(ip)
+                      sent_carrot = True
+                    except OSError:
+                      pass
+                if frame % 2 == 0:
+                  for ip in targets["neighbors"]:
+                    if ip not in sent_dsts:
+                      try:
+                        sock.sendto(_cmsg_for(_select_local_ip_for_target(ip, ifaces)), (ip, Port.CARROT_BROADCAST_PORT))
+                        sent_dsts.add(ip)
+                        sent_carrot = True
+                      except OSError:
+                        pass
+              if sent_carrot:
+                with self.lock:
+                  self.carrot_broadcast_count += 1
           except Exception:
             pass
 
-          time.sleep(2.0)
+          time.sleep(1.0)
           frame += 1
       except Exception:
         pass
@@ -570,8 +927,17 @@ class NaviServer:
           cs = sm['carState']
           v_ego = float(cs.vEgo)
           nav_lim = _safe_int(getattr(getattr(cs, 'exState', None), 'navSpeedLimit', 0), 0)
+          cs_cruise = getattr(cs, 'cruiseState', None)
+          car_cruise_kph = float(getattr(cs_cruise, 'speed', 0.0) or 0.0) * 3.6 if cs_cruise is not None else 0.0
+          v_cruise_kph = float(getattr(cs, 'vCruise', 0.0) or 0.0)
+          if v_cruise_kph <= 0.0:
+            v_cruise_kph = car_cruise_kph
+          ctrl_active = bool(getattr(cs_cruise, 'enabled', False)) if cs_cruise is not None else False
           with self.lock:
             self.v_ego = v_ego
+            self.v_cruise_kph = v_cruise_kph
+            self.car_cruise_kph = car_cruise_kph
+            self.controls_active = ctrl_active
             self.car_nav_speed_limit = max(0, nav_lim)
           try:
             data_in_bytes = struct.pack('!f', v_ego)
@@ -583,89 +949,157 @@ class NaviServer:
 
   def send_sdp(self, sock):
     try:
-      if self.remote_addr is not None:
-        sock.sendto(ROAD_LIMIT_SERVICE, (self.remote_addr[0], Port.BROADCAST_PORT))
+      with self.lock:
+        addr = self.remote_addr
+      if addr is not None:
+        sock.sendto(ROAD_LIMIT_SERVICE, (addr[0], Port.BROADCAST_PORT))
     except Exception:
       pass
 
+  def _ingest_nda_json(self, json_obj: dict, sender_addr, sock=None) -> bool:
+    ret = True
+    if 'request_gps' in json_obj:
+      try:
+        if _safe_int(json_obj['request_gps'], 0) == 1:
+          self.remote_gps_addr = sender_addr
+        else:
+          self.remote_gps_addr = None
+        ret = False
+      except Exception:
+        pass
+
+    if 'echo' in json_obj:
+      try:
+        if sock is not None:
+          echo = json.dumps(json_obj["echo"])
+          sock.sendto(echo.encode(), (sender_addr[0], Port.BROADCAST_PORT))
+        ret = False
+      except Exception:
+        pass
+
+    road_limit_in = extract_road_limit_dict(json_obj)
+    traffic_signal_in = extract_traffic_signal_dict(json_obj)
+    has_active_key = 'active' in json_obj
+    is_nda_pkt = has_active_key or (road_limit_in is not None) or (traffic_signal_in is not None)
+
+    now_mono = time.monotonic()
+    with self.lock:
+      if is_nda_pkt:
+        self.remote_addr = sender_addr
+        self.rx_packets += 1
+        self.last_rx_mono = now_mono
+        self.last_remote_ip = str(sender_addr[0])
+        self.last_error_msg = ""
+
+      explicit_inactive = False
+      if has_active_key:
+        try:
+          act_val = _safe_int(json_obj['active'], 0)
+          self.active = act_val
+          self.last_updated_active = now_mono
+          if act_val <= 0:
+            explicit_inactive = True
+            self.json_road_limit = None
+            self.json_traffic_signal = None
+            self.last_valid_data_mono = 0.0
+        except Exception:
+          pass
+
+      if road_limit_in is not None and not explicit_inactive:
+        self.json_road_limit = road_limit_in
+        self.last_updated = now_mono
+        self.last_updated_active = now_mono
+
+      if traffic_signal_in is not None and not explicit_inactive:
+        self.json_traffic_signal = traffic_signal_in
+        self.last_updated = now_mono
+        self.last_updated_active = now_mono
+
+      if not explicit_inactive and has_external_navi_data(self.json_road_limit, self.json_traffic_signal):
+        if self.active <= 0:
+          self.active = NAVI_ACTIVE_EXTERNAL_NDA
+          self.last_updated_active = now_mono
+        if self.active in (NAVI_ACTIVE_EXTERNAL_NDA, NAVI_ACTIVE_EXTERNAL_HDA):
+          self.last_valid_data_mono = now_mono
+    return ret
+
+  def _ingest_carrot_json(self, json_obj: dict, sender_addr) -> bool:
+    road_limit_in, traffic_signal_in, is_carrot_pkt = convert_carrotlink_to_nda(json_obj)
+    if not is_carrot_pkt:
+      # Fallback: if an app sends standard Neokii NDA JSON to port 7706, accept it cleanly too.
+      if extract_road_limit_dict(json_obj) is not None or 'active' in json_obj:
+        return self._ingest_nda_json(json_obj, sender_addr, sock=None)
+      return False
+
+    now_mono = time.monotonic()
+    with self.lock:
+      self.carrot_remote_addr = sender_addr
+      self.carrot_rx_packets += 1
+      self.carrot_last_rx_mono = now_mono
+      self.carrot_last_remote_ip = str(sender_addr[0])
+      self.carrot_last_error_msg = ""
+      self.carrot_active = NAVI_ACTIVE_EXTERNAL_NDA
+      self.carrot_last_updated_active = now_mono
+
+      if road_limit_in is not None:
+        self.carrot_json_road_limit = road_limit_in
+        self.carrot_last_updated = now_mono
+      if traffic_signal_in is not None:
+        self.carrot_json_traffic_signal = traffic_signal_in
+        self.carrot_last_updated = now_mono
+
+      if has_external_navi_data(self.carrot_json_road_limit, self.carrot_json_traffic_signal):
+        self.carrot_last_valid_data_mono = now_mono
+    return True
+
   def udp_recv(self, sock):
+    return self.udp_recv_nda(sock)
+
+  def udp_recv_nda(self, sock, wait_timeout: float = 1.0):
     ret = False
     try:
-      ready = select.select([sock], [], [], 1.)
-      ret = bool(ready[0])
+      if wait_timeout is not None:
+        ready = select.select([sock], [], [], wait_timeout)
+        ret = bool(ready[0])
+      else:
+        ret = True
       if ret:
         data, sender_addr = sock.recvfrom(8192)
         json_obj = json.loads(data.decode("utf-8", errors="ignore"))
         if not isinstance(json_obj, dict):
           raise ValueError("non-dict NDA packet")
-
-        if 'request_gps' in json_obj:
-          try:
-            if _safe_int(json_obj['request_gps'], 0) == 1:
-              self.remote_gps_addr = sender_addr
-            else:
-              self.remote_gps_addr = None
-            ret = False
-          except Exception:
-            pass
-
-        if 'echo' in json_obj:
-          try:
-            echo = json.dumps(json_obj["echo"])
-            sock.sendto(echo.encode(), (sender_addr[0], Port.BROADCAST_PORT))
-            ret = False
-          except Exception:
-            pass
-
-        road_limit_in = extract_road_limit_dict(json_obj)
-        traffic_signal_in = json_obj.get('traffic_signal') if isinstance(json_obj.get('traffic_signal'), dict) else None
-        has_active_key = 'active' in json_obj
-        is_nda_pkt = has_active_key or (road_limit_in is not None) or (traffic_signal_in is not None)
-
-        now_mono = time.monotonic()
-        with self.lock:
-          if is_nda_pkt:
-            self.remote_addr = sender_addr
-            self.rx_packets += 1
-            self.last_rx_mono = now_mono
-            self.last_remote_ip = str(sender_addr[0])
-            self.last_error_msg = ""
-
-          explicit_inactive = False
-          if has_active_key:
-            try:
-              act_val = _safe_int(json_obj['active'], 0)
-              self.active = act_val
-              self.last_updated_active = now_mono
-              if act_val <= 0:
-                explicit_inactive = True
-                self.json_road_limit = None
-                self.json_traffic_signal = None
-                self.last_valid_data_mono = 0.0
-            except Exception:
-              pass
-
-          if road_limit_in is not None and not explicit_inactive:
-            self.json_road_limit = road_limit_in
-            self.last_updated = now_mono
-            self.last_updated_active = now_mono
-
-          if traffic_signal_in is not None and not explicit_inactive:
-            self.json_traffic_signal = traffic_signal_in
-            self.last_updated = now_mono
-            self.last_updated_active = now_mono
-
-          if not explicit_inactive and has_external_navi_data(self.json_road_limit, self.json_traffic_signal):
-            if self.active <= 0:
-              self.active = NAVI_ACTIVE_EXTERNAL_NDA
-              self.last_updated_active = now_mono
-            if self.active in (NAVI_ACTIVE_EXTERNAL_NDA, NAVI_ACTIVE_EXTERNAL_HDA):
-              self.last_valid_data_mono = now_mono
-
+        # Auto-detect CarrotLink JSON even if sent to port 3843
+        if ('road_limit' not in json_obj and 'active' not in json_obj and
+            extract_road_limit_dict(json_obj) is None and
+            any(k in json_obj for k in CARROT_LINK_KEYS)):
+          ret = self._ingest_carrot_json(json_obj, sender_addr)
+        else:
+          ret = self._ingest_nda_json(json_obj, sender_addr, sock=sock)
     except Exception as e:
       with self.lock:
         self.rx_errors += 1
         self.last_error_msg = str(e)[:120]
+
+    return ret
+
+  def udp_recv_carrot(self, sock, wait_timeout: float = 0.0):
+    ret = False
+    try:
+      if wait_timeout is not None:
+        ready = select.select([sock], [], [], wait_timeout)
+        ret = bool(ready[0])
+      else:
+        ret = True
+      if ret:
+        data, sender_addr = sock.recvfrom(8192)
+        json_obj = json.loads(data.decode("utf-8", errors="ignore"))
+        if not isinstance(json_obj, dict):
+          raise ValueError("non-dict CarrotLink packet")
+        ret = self._ingest_carrot_json(json_obj, sender_addr)
+    except Exception as e:
+      with self.lock:
+        self.carrot_rx_errors += 1
+        self.carrot_last_error_msg = str(e)[:120]
 
     return ret
 
@@ -680,6 +1114,15 @@ class NaviServer:
         self.active = 0
         self.remote_addr = None
         self.last_valid_data_mono = 0.0
+
+      if now - self.carrot_last_updated > NDA_TIMEOUT_S:
+        self.carrot_json_road_limit = None
+        self.carrot_json_traffic_signal = None
+
+      if now - self.carrot_last_updated_active > NDA_TIMEOUT_S:
+        self.carrot_active = 0
+        self.carrot_remote_addr = None
+        self.carrot_last_valid_data_mono = 0.0
 
   def get_limit_val(self, key, default=None):
     return self.get_json_val(self.json_road_limit, key, default)
@@ -778,24 +1221,57 @@ def publish_thread(server):
         use_navi_auto_decel = params.get_bool("UseExternalNaviRoutes")
       except Exception:
         use_navi_auto_decel = True
+      try:
+        is_onroad_now = not bool(params.get_bool("IsOffroad"))
+      except Exception:
+        is_onroad_now = False
+      with server.lock:
+        server.is_onroad = is_onroad_now
 
     with server.lock:
-      road_limit = dict(server.json_road_limit) if isinstance(server.json_road_limit, dict) else None
-      traffic_signal = dict(server.json_traffic_signal) if isinstance(server.json_traffic_signal, dict) else None
-      ext_active = int(server.active)
-      last_updated = float(server.last_updated)
-      last_valid_data_mono = float(server.last_valid_data_mono)
+      nda_road_limit = dict(server.json_road_limit) if isinstance(server.json_road_limit, dict) else None
+      nda_traffic_signal = dict(server.json_traffic_signal) if isinstance(server.json_traffic_signal, dict) else None
+      nda_ext_active = int(server.active)
+      nda_last_updated = float(server.last_updated)
+      nda_last_valid_mono = float(server.last_valid_data_mono)
+      nda_rx_packets = int(server.rx_packets)
+      nda_rx_errors = int(server.rx_errors)
+      nda_last_rx_mono = float(server.last_rx_mono)
+      nda_last_remote_ip = str(server.last_remote_ip)
+      nda_last_error_msg = str(server.last_error_msg)
+
+      carrot_road_limit = dict(server.carrot_json_road_limit) if isinstance(server.carrot_json_road_limit, dict) else None
+      carrot_traffic_signal = dict(server.carrot_json_traffic_signal) if isinstance(server.carrot_json_traffic_signal, dict) else None
+      carrot_ext_active = int(server.carrot_active)
+      carrot_last_updated = float(server.carrot_last_updated)
+      carrot_last_valid_mono = float(server.carrot_last_valid_data_mono)
+      carrot_rx_packets = int(server.carrot_rx_packets)
+      carrot_rx_errors = int(server.carrot_rx_errors)
+      carrot_last_rx_mono = float(server.carrot_last_rx_mono)
+      carrot_last_remote_ip = str(server.carrot_last_remote_ip)
+      carrot_last_error_msg = str(server.carrot_last_error_msg)
+      carrot_broadcast_count = int(server.carrot_broadcast_count)
+
       v_ego_now = float(server.v_ego)
       car_nav_limit = int(server.car_nav_speed_limit)
-      rx_packets = int(server.rx_packets)
-      rx_errors = int(server.rx_errors)
-      last_rx_mono = float(server.last_rx_mono)
-      last_remote_ip = str(server.last_remote_ip)
-      last_error_msg = str(server.last_error_msg)
       broadcast_count = int(server.broadcast_count)
       broadcast_ifaces = list(server.broadcast_ifaces)
       broadcast_gateways = list(server.broadcast_gateways)
       broadcast_addrs = list(server.broadcast_addrs)
+
+    ext_protocol, ext_active, road_limit, traffic_signal, last_updated, last_valid_data_mono = resolve_external_protocol(
+      nda_active=nda_ext_active,
+      nda_road_limit=nda_road_limit,
+      nda_traffic_signal=nda_traffic_signal,
+      nda_last_updated=nda_last_updated,
+      nda_last_valid_mono=nda_last_valid_mono,
+      carrot_active=carrot_ext_active,
+      carrot_road_limit=carrot_road_limit,
+      carrot_traffic_signal=carrot_traffic_signal,
+      carrot_last_updated=carrot_last_updated,
+      carrot_last_valid_mono=carrot_last_valid_mono,
+      now=now,
+    )
 
     v_ego_q.append(v_ego_now)
     v_ego = mean(v_ego_q) if len(v_ego_q) > 0 else 0.0
@@ -932,17 +1408,36 @@ def publish_thread(server):
       send_obstacle(0, 0, 0.0, v_ego, NOBSD_CLEAR_DIST, server.nobsd_running)
 
     naviData.send(dat.to_bytes())
+    with server.lock:
+      server.pub_cam_dist_m = int(navi.camLimitSpeedLeftDist)
 
-    nda_linked = ext_active in (NAVI_ACTIVE_EXTERNAL_NDA, NAVI_ACTIVE_EXTERNAL_HDA)
+    nda_connected_live = nda_ext_active in (NAVI_ACTIVE_EXTERNAL_NDA, NAVI_ACTIVE_EXTERNAL_HDA)
+    carrot_connected_live = carrot_ext_active in (NAVI_ACTIVE_EXTERNAL_NDA, NAVI_ACTIVE_EXTERNAL_HDA)
+    any_ext_linked = ext_active in (NAVI_ACTIVE_EXTERNAL_NDA, NAVI_ACTIVE_EXTERNAL_HDA)
+    if ext_protocol == "carrotlink":
+      last_remote_ip = carrot_last_remote_ip or nda_last_remote_ip
+      last_rx_mono = carrot_last_rx_mono
+      last_error_msg = carrot_last_error_msg or nda_last_error_msg
+    elif ext_protocol == "nda":
+      last_remote_ip = nda_last_remote_ip or carrot_last_remote_ip
+      last_rx_mono = nda_last_rx_mono
+      last_error_msg = nda_last_error_msg or carrot_last_error_msg
+    else:
+      last_remote_ip = nda_last_remote_ip if nda_last_rx_mono >= carrot_last_rx_mono else carrot_last_remote_ip
+      last_rx_mono = max(nda_last_rx_mono, carrot_last_rx_mono)
+      last_error_msg = nda_last_error_msg or carrot_last_error_msg
+    rx_packets = nda_rx_packets + carrot_rx_packets
+    rx_errors = nda_rx_errors + carrot_rx_errors
+
     if source == "external":
       fb_reason = "ok"
     elif source == "external_standby":
-      fb_reason = "nda_connected_empty_data"
+      fb_reason = f"{ext_protocol}_connected_empty_data" if ext_protocol != "none" else "nda_connected_empty_data"
     elif source == "stock_adasis":
-      fb_reason = "nda_empty_fallback_stock" if nda_linked else "nda_no_udp_fallback_stock"
+      fb_reason = "ext_empty_fallback_stock" if any_ext_linked else "ext_no_udp_fallback_stock"
     else:
       fb_reason = "waiting_udp_and_stock"
-    status_sig = (source, eff_active, fb_reason, last_remote_ip, int(navi.roadLimitSpeed), int(navi.camLimitSpeed))
+    status_sig = (source, ext_protocol, eff_active, fb_reason, last_remote_ip, int(navi.roadLimitSpeed), int(navi.camLimitSpeed))
     if (now - last_status_shm_mono) >= 1.0 or status_sig != last_status_sig:
       last_status_shm_mono = now
       last_status_sig = status_sig
@@ -950,13 +1445,25 @@ def publish_thread(server):
       write_navi_nda_status_shm({
         "updated_wall": time.time(),
         "source": source,
+        "protocol": ext_protocol,
         "active": int(eff_active),
         "ext_active": int(ext_active),
-        "nda_connected": bool(nda_linked),
+        "nda_connected": bool(any_ext_linked),
+        "nda_connected_live": bool(nda_connected_live),
+        "carrot_connected": bool(carrot_connected_live),
         "fallback_reason": fb_reason,
         "remote_ip": last_remote_ip,
         "rx_packets": rx_packets,
         "rx_errors": rx_errors,
+        "nda_rx_packets": nda_rx_packets,
+        "nda_rx_errors": nda_rx_errors,
+        "nda_remote_ip": nda_last_remote_ip,
+        "nda_last_rx_age_s": round(max(0.0, now - nda_last_rx_mono), 1) if nda_last_rx_mono > 0.0 else None,
+        "carrot_rx_packets": carrot_rx_packets,
+        "carrot_rx_errors": carrot_rx_errors,
+        "carrot_remote_ip": carrot_last_remote_ip,
+        "carrot_last_rx_age_s": round(max(0.0, now - carrot_last_rx_mono), 1) if carrot_last_rx_mono > 0.0 else None,
+        "carrot_broadcast_count": carrot_broadcast_count,
         "last_rx_age_s": round(max(0.0, now - last_rx_mono), 1) if last_rx_mono > 0.0 else None,
         "last_valid_age_s": round(max(0.0, now - last_valid_data_mono), 1) if last_valid_data_mono > 0.0 else None,
         "last_error": last_error_msg,
@@ -996,15 +1503,53 @@ def main():
   navi_data = Thread(target=publish_thread, args=[server], daemon=True)
   navi_data.start()
 
-  with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+  sock_nda = None
+  sock_carrot = None
+  try:
+    sock_nda = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock_nda.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock_nda.bind(('0.0.0.0', Port.RECEIVE_PORT))
+    sock_nda.setblocking(False)
+
     try:
-      sock.bind(('0.0.0.0', Port.RECEIVE_PORT))
-      sock.setblocking(True)
-      while not terminate_flag.is_set():
-        server.udp_recv(sock)
-        server.send_sdp(sock)
+      sock_carrot = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+      sock_carrot.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+      sock_carrot.bind(('0.0.0.0', Port.CARROT_RECEIVE_PORT))
+      sock_carrot.setblocking(False)
     except Exception as e:
-      server.last_exception = e
+      with server.lock:
+        server.carrot_last_error_msg = f"bind7706:{e}"[:120]
+      if sock_carrot is not None:
+        try:
+          sock_carrot.close()
+        except Exception:
+          pass
+      sock_carrot = None
+
+    watch_socks = [s for s in (sock_nda, sock_carrot) if s is not None]
+    last_sdp_mono = 0.0
+    while not terminate_flag.is_set():
+      ready, _, _ = select.select(watch_socks, [], [], 1.0)
+      nda_got_pkt = False
+      for s in ready:
+        if s is sock_nda:
+          if server.udp_recv_nda(sock_nda, wait_timeout=None):
+            nda_got_pkt = True
+        elif s is sock_carrot:
+          server.udp_recv_carrot(sock_carrot, wait_timeout=None)
+      now_m = time.monotonic()
+      if nda_got_pkt or (now_m - last_sdp_mono) >= 1.0:
+        server.send_sdp(sock_nda)
+        last_sdp_mono = now_m
+  except Exception as e:
+    server.last_exception = e
+  finally:
+    for s in (sock_nda, sock_carrot):
+      if s is not None:
+        try:
+          s.close()
+        except Exception:
+          pass
 
 
 class SpeedLimiter:

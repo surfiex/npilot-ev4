@@ -437,6 +437,8 @@ class DriveSessionAccumulator:
     self.navi_nda_s = 0.0
     self.navi_stock_s = 0.0
     self.navi_nda_rx_packets = 0
+    self.navi_carrot_rx_packets = 0
+    self.navi_protocol = "none"
     self.navi_remote_ip = ""
 
     # Lead / radar
@@ -623,6 +625,15 @@ class DriveSessionAccumulator:
       rx_p = int(_finite(nda_status.get("rx_packets", 0), 0))
       if rx_p > self.navi_nda_rx_packets:
         self.navi_nda_rx_packets = rx_p
+      c_rx = int(_finite(nda_status.get("carrot_rx_packets", 0), 0))
+      if c_rx > self.navi_carrot_rx_packets:
+        self.navi_carrot_rx_packets = c_rx
+      proto = str(nda_status.get("protocol") or "").strip()
+      if proto in ("nda", "carrotlink"):
+        if self.navi_protocol in ("none", proto):
+          self.navi_protocol = proto
+        elif self.navi_protocol != "both":
+          self.navi_protocol = "both"
       rip = str(nda_status.get("remote_ip") or "").strip()
       if rip:
         self.navi_remote_ip = rip
@@ -1066,6 +1077,8 @@ class DriveSessionAccumulator:
         "navi_nda_s": _r(self.navi_nda_s, 1),
         "navi_stock_s": _r(self.navi_stock_s, 1),
         "navi_nda_rx_packets": int(self.navi_nda_rx_packets),
+        "navi_carrot_rx_packets": int(self.navi_carrot_rx_packets),
+        "navi_protocol": self.navi_protocol,
         "navi_remote_ip": self.navi_remote_ip,
         "lead_present_s": _r(self.lead_present_s, 1),
         "lead_radar_ratio": _r(radar_ratio, 3),
