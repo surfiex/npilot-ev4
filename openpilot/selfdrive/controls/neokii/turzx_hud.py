@@ -2999,17 +2999,17 @@ class TurzxHudRenderer:
     right_x0 = 1394
     right_key = (
       theme, bool(st.tpms_enabled),
-      int(round(st.tpms_fl)) if (st.tpms_enabled and st.tpms_fl > 0) else 0,
-      int(round(st.tpms_fr)) if (st.tpms_enabled and st.tpms_fr > 0) else 0,
-      int(round(st.tpms_rl)) if (st.tpms_enabled and st.tpms_rl > 0) else 0,
-      int(round(st.tpms_rr)) if (st.tpms_enabled and st.tpms_rr > 0) else 0,
+      (int(round(st.tpms_fl)), 0.0 < st.tpms_fl < 31.0) if (st.tpms_enabled and st.tpms_fl > 0) else (0, False),
+      (int(round(st.tpms_fr)), 0.0 < st.tpms_fr < 31.0) if (st.tpms_enabled and st.tpms_fr > 0) else (0, False),
+      (int(round(st.tpms_rl)), 0.0 < st.tpms_rl < 31.0) if (st.tpms_enabled and st.tpms_rl > 0) else (0, False),
+      (int(round(st.tpms_rr)), 0.0 < st.tpms_rr < 31.0) if (st.tpms_enabled and st.tpms_rr > 0) else (0, False),
       bool(st.left_blindspot), bool(st.left_blinker),
       bool(st.right_blindspot), bool(st.right_blinker),
       bool(st.lat_active), bool(st.long_active), bool(st.auto_hold),
-      int(round(st.batt_soc_pct)) if st.batt_soc_pct is not None else None,
+      (int(round(st.batt_soc_pct)), st.batt_soc_pct <= 15.0, st.batt_soc_pct < 30.0) if st.batt_soc_pct is not None else None,
       int(st.batt_dte_km) if (st.batt_dte_km is not None and st.batt_dte_km > 0) else None,
       round(float(st.batt_power_kw), 1) if st.batt_power_kw is not None else None,
-      st.device_ip or "", int(round(st.max_temp_c)),
+      st.device_ip or "", (int(round(st.max_temp_c)), st.max_temp_c >= 75.0, st.max_temp_c >= 85.0),
       round(float(st.aux_12v), 1) if (st.aux_12v is not None and st.aux_12v > 5.0) else None,
       st.car_name or "",
     )
@@ -5623,6 +5623,8 @@ class TurzxHudController:
     """Compute smart adaptive frame interval: max ACK-paced real-time while driving, ultra-low CPU at idle/high temp."""
     if in_park_grace:
       return 0.50, "주차 요약"
+    if not self.telemetry.onroad:
+      return 0.25, "오프로드 절전"
     if int(cfg["page"]) != 1 or show_park:
       return 0.20, "보조 페이지"
     if self.telemetry.standstill and self.telemetry.v_kph < 0.5:
