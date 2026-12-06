@@ -3064,9 +3064,69 @@ class TurzxHudRenderer:
     tbt_branch_side = 1 if st.tbt_dir in ("fork_right", "right") else (-1 if st.tbt_dir in ("fork_left", "left") else 0)
     tbt_branch_active = bool(tbt_show and tbt_branch_side != 0 and (st.tbt_dist_m == 0 or st.tbt_dist_m <= 1200) and not is_stop_hold)
 
-    # --- SEAMLESS 1PX-GRADIENT STAGE COMPOSITOR (zero horizontal banding, zero overlap seams!) ---
+    # --- LIGHTWEIGHT 1PX-GRADIENT STAGE COMPOSITOR (tight-bbox crop + merged multi-alpha masks!) ---
     stage_x0, stage_y0, stage_w, stage_h = 528, 106, 864, 356
     da = ImageDraw.Draw(im, "RGBA")
+
+    def _paste_vgrad_layers(
+      layers: list[tuple[list[tuple[float, float]], int]],
+      vgrad_key: tuple[Any, ...],
+      c_bot: tuple[int, int, int],
+      c_mid: tuple[int, int, int],
+      c_top: tuple[int, int, int],
+      a_bot: int,
+      mid_t: float = 0.52,
+      fade_start: float = 0.70,
+      fade_pow: float = 1.45,
+    ) -> None:
+      """Composite one or more (polygon, weight_0_255) layers in ONE tight-cropped pass."""
+      if not layers:
+        return
+      min_x, min_y = stage_w, stage_h
+      max_x, max_y = 0, 0
+      use_mult = False
+      local_layers: list[tuple[list[tuple[float, float]], int]] = []
+      for pts, wt in layers:
+        if len(pts) < 3 or wt <= 0:
+          continue
+        if wt < 255:
+          use_mult = True
+        lpts: list[tuple[float, float]] = []
+        for x, y in pts:
+          lx = x - stage_x0
+          ly = y - stage_y0
+          if lx < min_x:
+            min_x = lx
+          if lx > max_x:
+            max_x = lx
+          if ly < min_y:
+            min_y = ly
+          if ly > max_y:
+            max_y = ly
+          lpts.append((lx, ly))
+        local_layers.append((lpts, wt))
+      if not local_layers:
+        return
+      bx0 = max(0, int(math.floor(min_x)) - 1)
+      by0 = max(0, int(math.floor(min_y)) - 1)
+      bx1 = min(stage_w, int(math.ceil(max_x)) + 2)
+      by1 = min(stage_h, int(math.ceil(max_y)) + 2)
+      bw = bx1 - bx0
+      bh = by1 - by0
+      if bw <= 1 or bh <= 1:
+        return
+      m = Image.new("L", (bw, bh), 0)
+      dm = ImageDraw.Draw(m)
+      for lpts, wt in local_layers:
+        dm.polygon([(lx - bx0, ly - by0) for (lx, ly) in lpts], fill=wt)
+      grad_rgb, grad_a = self._get_stage_vgrad(
+        vgrad_key, stage_w, stage_h, stage_y0, horizon_y, bot_y,
+        c_bot, c_mid, c_top, a_bot, mid_t=mid_t, fade_start=fade_start, fade_pow=fade_pow,
+      )
+      box = (bx0, by0, bx1, by1)
+      ga_crop = grad_a.crop(box)
+      cm = ImageChops.multiply(m, ga_crop) if use_mult else ImageChops.darker(m, ga_crop)
+      im.paste(grad_rgb.crop(box), (stage_x0 + bx0, stage_y0 + by0), cm)
 
     def _paste_vgrad_polys(
       polys: list[list[tuple[float, float]]],
@@ -3079,18 +3139,11 @@ class TurzxHudRenderer:
       fade_start: float = 0.70,
       fade_pow: float = 1.45,
     ) -> None:
-      if not polys:
-        return
-      m = Image.new("L", (stage_w, stage_h), 0)
-      dm = ImageDraw.Draw(m)
-      for pts in polys:
-        if len(pts) >= 3:
-          dm.polygon([(x - stage_x0, y - stage_y0) for (x, y) in pts], fill=255)
-      grad_rgb, grad_a = self._get_stage_vgrad(
-        vgrad_key, stage_w, stage_h, stage_y0, horizon_y, bot_y,
-        c_bot, c_mid, c_top, a_bot, mid_t=mid_t, fade_start=fade_start, fade_pow=fade_pow,
+      _paste_vgrad_layers(
+        [(p, 255) for p in polys if len(p) >= 3],
+        vgrad_key, c_bot, c_mid, c_top, a_bot,
+        mid_t=mid_t, fade_start=fade_start, fade_pow=fade_pow,
       )
-      im.paste(grad_rgb, (stage_x0, stage_y0), ImageChops.darker(m, grad_a))
 
     # --- PRECOMPUTE ccNC 3D Y-SPLIT EXIT RAMP GEOMETRY (when TBT bifurcation is active) ---
     tbt_ramp_state: dict[str, Any] = {}
@@ -3144,31 +3197,25 @@ class TurzxHudRenderer:
         "main": ramp_main_pts,
       }
 
-    # --- LAYER 0: Unified Seamless 3D Shaded Asphalt Highway + Y-Branch Ramp Deck (ZERO seams!) ---
+    # --- LAYER 0: Unified Seamless 3D Shaded Asphalt Highway + Shoulders + Y-Branch Ramp (ONE merged mask!) ---
     if theme == "dark":
       deck_near, deck_mid, deck_far = (34, 46, 68), (23, 33, 51), (12, 18, 30)
-      shld_near, shld_far = (21, 30, 46), (11, 16, 27)
     else:
       deck_near, deck_mid, deck_far = (156, 170, 190), (186, 198, 214), (232, 240, 248)
-      shld_near, shld_far = (136, 150, 172), (224, 234, 244)
 
-    deck_n = 28
+    deck_n = 26
     deck_ys = [bot_y - (bot_y - horizon_y) * (k / deck_n) for k in range(deck_n + 1)]
-    # Outer shoulders (omit exit side when ccNC ramp branches off)
-    shld_polys: list[list[tuple[float, float]]] = []
+    deck_layers: list[tuple[list[tuple[float, float]], int]] = []
+    # Outer shoulders drawn into the SAME single mask at softer weight (eliminates a full extra composite pass!)
+    shld_wt = 128 if theme == "dark" else 168
     for s_side in (-1, 1):
       if tbt_branch_active and tbt_branch_side == s_side:
         continue
       s_in_pts = [(_lane_x(s_side * 405.0, y), y) for y in deck_ys]
       s_out_pts = [(_lane_x(s_side * 446.0, y), y) for y in deck_ys]
-      shld_polys.append(s_in_pts + list(reversed(s_out_pts)))
-    _paste_vgrad_polys(
-      shld_polys, ("shld", theme),
-      shld_near, _lerp_rgb(shld_near, shld_far, 0.55), shld_far,
-      175 if theme == "dark" else 165, mid_t=0.55, fade_start=0.68, fade_pow=1.45,
-    )
+      deck_layers.append((s_in_pts + list(reversed(s_out_pts)), shld_wt))
 
-    # Main highway deck polygon + Y-branch ramp polygon composited in ONE single mask (100% seamless!)
+    # Main highway deck + Y-branch ramp composited together in ONE single tight-cropped pass!
     main_l_pts: list[tuple[float, float]] = []
     main_r_pts: list[tuple[float, float]] = []
     y_nose_cut = float(tbt_ramp_state.get("y_nose", -999.0))
@@ -3180,11 +3227,11 @@ class TurzxHudRenderer:
         l_off, r_off = -405.0, 405.0
       main_l_pts.append((_lane_x(l_off, y), y))
       main_r_pts.append((_lane_x(r_off, y), y))
-    deck_polys = [main_l_pts + list(reversed(main_r_pts))]
+    deck_layers.append((main_l_pts + list(reversed(main_r_pts)), 255))
     if tbt_branch_active:
-      deck_polys.append(tbt_ramp_state["inner"] + list(reversed(tbt_ramp_state["outer"])))
-    _paste_vgrad_polys(
-      deck_polys, ("deck", theme),
+      deck_layers.append((tbt_ramp_state["inner"] + list(reversed(tbt_ramp_state["outer"])), 255))
+    _paste_vgrad_layers(
+      deck_layers, ("deck", theme),
       deck_near, deck_mid, deck_far,
       244 if theme == "dark" else 238, mid_t=0.52, fade_start=0.72, fade_pow=1.45,
     )
@@ -3280,7 +3327,7 @@ class TurzxHudRenderer:
           z += stride
         return
 
-      steps = 26
+      steps = 22
       pts_l: list[tuple[float, float]] = []
       pts_r: list[tuple[float, float]] = []
       for k in range(steps + 1):
@@ -3291,12 +3338,15 @@ class TurzxHudRenderer:
         pts_l.append((xk - hwk, yk))
         pts_r.append((xk + hwk, yk))
       if not dashed:
-        _paste_vgrad_polys(
-          [pts_l + list(reversed(pts_r))],
-          ("lane_solid", col, theme),
-          rgb_l, rgb_l, rgb_l,
-          232 if theme == "dark" else 242, mid_t=0.5, fade_start=0.68, fade_pow=1.4,
-        )
+        # Fast zero-mask solid tapered lane: single crisp polygon for 0..70% + 5 faded segments toward horizon!
+        cut_k = int(steps * 0.70)
+        base_a = 232 if theme == "dark" else 242
+        da.polygon(pts_l[: cut_k + 1] + list(reversed(pts_r[: cut_k + 1])), fill=(*rgb_l, base_a))
+        for k in range(cut_k, steps):
+          tm = (k + 0.5) / steps
+          al = int(round(base_a * (1.0 - max(0.0, (tm - 0.68) / 0.32) ** 1.35)))
+          if al > 12:
+            da.polygon([pts_l[k], pts_r[k], pts_r[k + 1], pts_l[k + 1]], fill=(*rgb_l, al))
       else:
         for k in range(0, steps, 2):
           tm = (k + 0.5) / steps
@@ -3460,35 +3510,22 @@ class TurzxHudRenderer:
           rp.append((xc + hw_eff, yc))
         return lp + list(reversed(rp))
 
-      # 1) Soft coral-pink atmospheric bloom around both ribbons (single smooth mask!)
-      _paste_vgrad_polys(
-        [_build_ribbon_poly(rib1_c, 1.32), _build_ribbon_poly(rib2_c, 1.18)],
-        ("pink_glow", theme),
-        (255, 76, 122), (255, 64, 112), (220, 48, 96),
-        86 if theme == "dark" else 62, mid_t=0.5, fade_start=0.68, fade_pow=1.4,
+      # 1) Single merged tight-cropped pass for bloom + companion ribbon + hero ribbon (3x fewer pixels, ZERO double-blend!)
+      _paste_vgrad_layers(
+        [
+          (_build_ribbon_poly(rib1_c, 1.32), 92 if theme == "dark" else 68),
+          (_build_ribbon_poly(rib2_c, 1.18), 84 if theme == "dark" else 62),
+          (_build_ribbon_poly(rib2_c, 0.96), 196 if theme == "dark" else 190),
+          (_build_ribbon_poly(rib1_c, 1.00), 255),
+        ],
+        ("pink_merged", theme),
+        (255, 134, 158), (255, 94, 130), (232, 62, 108),
+        240 if theme == "dark" else 234, mid_t=0.50, fade_start=0.71, fade_pow=1.4,
       )
-
-      # 2) Companion Outer Exit Ribbon (rich Genesis coral-pink, slightly softer alpha so Hero leads!)
-      _paste_vgrad_polys(
-        [_build_ribbon_poly(rib2_c, 0.96)],
-        ("pink_aux", theme),
-        (255, 118, 146), (248, 86, 124), (224, 62, 104),
-        186 if theme == "dark" else 178, mid_t=0.52, fade_start=0.70, fade_pow=1.4,
-      )
-
-      # 3) Hero Inner Exit Ribbon (vibrant Genesis ccNC coral-pink S-ribbon + glossy center highlight!)
-      _paste_vgrad_polys(
-        [_build_ribbon_poly(rib1_c, 1.0)],
-        ("pink_hero", theme),
-        (255, 134, 158), (255, 96, 132), (236, 68, 112),
-        238 if theme == "dark" else 232, mid_t=0.50, fade_start=0.72, fade_pow=1.4,
-      )
-      _paste_vgrad_polys(
-        [_build_ribbon_poly(rib1_c, 0.24)],
-        ("pink_sheen", theme),
-        (255, 224, 234), (255, 206, 222), (255, 180, 204),
-        142 if theme == "dark" else 135, mid_t=0.5, fade_start=0.66, fade_pow=1.4,
-      )
+      # 2) Fast zero-mask center specular sheen strip along Hero Ribbon 1 (tapers cleanly before horizon mist!)
+      sheen_end = int(rib_steps * 0.84)
+      sheen_pts = _build_ribbon_poly(rib1_c[: sheen_end + 1], 0.23)
+      da.polygon(sheen_pts, fill=(255, 224, 234, 128 if theme == "dark" else 120))
 
       # 4) Crisp speed-synced white dashed lane divider curving cleanly between the two pink ribbons!
       for k in range(rib_steps):
