@@ -7,9 +7,9 @@ from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.controls.lib.drive_helpers import (
   CONTROL_N,
   MAX_CURVATURE,
-  MAX_LATERAL_ACCEL_NO_ROLL,
   MAX_LATERAL_JERK,
   clamp,
+  max_lateral_accel_no_roll,
 )
 from openpilot.selfdrive.controls.ntune import ntune_common_get
 from openpilot.selfdrive.modeld.constants import ModelConstants
@@ -127,8 +127,9 @@ class LanePlanner:
                          anchor_curvature + max_curvature_rate * DT_MDL)
 
     roll_compensation = roll * ACCELERATION_DUE_TO_GRAVITY
-    max_lat_accel = MAX_LATERAL_ACCEL_NO_ROLL + roll_compensation
-    min_lat_accel = -MAX_LATERAL_ACCEL_NO_ROLL + roll_compensation
+    lat_accel_limit = max_lateral_accel_no_roll(v_ego_eff)
+    max_lat_accel = lat_accel_limit + roll_compensation
+    min_lat_accel = -lat_accel_limit + roll_compensation
     new_curvature, limited_accel = clamp(new_curvature, min_lat_accel / v_ego_eff ** 2, max_lat_accel / v_ego_eff ** 2)
 
     new_curvature, limited_max_curv = clamp(new_curvature, -MAX_CURVATURE, MAX_CURVATURE)

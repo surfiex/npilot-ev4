@@ -202,7 +202,7 @@ class Controls:
         CS.vEgo, lat_plan.psis, lat_plan.curvatures, lat_plan.distances, lp.roll,
         self.sm["lateralDelay"].lateralDelay, prev_curvature=self.desired_curvature, apply_path_factor=True,
       )
-      lane_tau = max(0.10, laneless_curvature_smooth_tau(CS.vEgo, scaled_target, self.desired_curvature))
+      lane_tau = laneless_curvature_smooth_tau(CS.vEgo, scaled_target, self.desired_curvature)
       new_desired_curvature = smooth_value(scaled_target, self.desired_curvature, lane_tau, dt=DT_CTRL)
     else:
       if self.sm.valid['lateralManeuverPlan']:

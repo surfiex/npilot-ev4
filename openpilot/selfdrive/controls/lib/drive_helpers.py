@@ -9,9 +9,19 @@ CONTROL_N = 17
 MAX_CURVATURE = 0.2
 MIN_STABLE_DELAY = 0.3
 
-# EU guidelines
+# EU guidelines (3.0 m/s^2 at highway speed; allow higher lateral accel at low/mid speed for IC ramps & tight turns)
 MAX_LATERAL_JERK = 5.0  # m/s^3
 MAX_LATERAL_ACCEL_NO_ROLL = 3.0  # m/s^2
+MAX_LATERAL_ACCEL_NO_ROLL_LOW_SPEED = 4.2  # m/s^2
+LATERAL_ACCEL_SPEED_BP_MS = (75.0 / 3.6, 120.0 / 3.6)
+
+
+def max_lateral_accel_no_roll(v_ego: float) -> float:
+  return float(np.interp(
+    float(v_ego),
+    LATERAL_ACCEL_SPEED_BP_MS,
+    [MAX_LATERAL_ACCEL_NO_ROLL_LOW_SPEED, MAX_LATERAL_ACCEL_NO_ROLL],
+  ))
 
 
 def should_stop(v_ego: float, a_target: float) -> bool:
@@ -26,22 +36,25 @@ def smooth_value(val, prev_val, tau, dt=DT_MDL):
   return alpha * val + (1 - alpha) * prev_val
 
 
-# Low-speed E2E curvature smoothing: keep mild baseline above 30 km/h and during real turns,
-# while adding gentle damping on straight/mild-curvature driving below 30 km/h where 1/v^2
-# amplifies model action noise into visible left-right steering ping-pong.
+# Low-speed E2E curvature smoothing: keep mild baseline above 30 km/h (and crisper turn-in on
+# real corners), while adding gentle damping on straight/mild-curvature driving below 30 km/h
+# where 1/v^2 amplifies model action noise into visible left-right steering ping-pong.
 LANELESS_CURVATURE_SMOOTH_TAU = 0.08
+LANELESS_CURVE_TURN_IN_TAU = 0.05
+LANELESS_TURN_IN_CURV_BP = (0.004, 0.010)
 LANELESS_LOW_SPEED_SMOOTH_EXTRA_TAU = 0.18
 LANELESS_LOW_SPEED_SMOOTH_BP_MS = (3.0, 30.0 / 3.6)  # ~11..30 km/h
 LANELESS_LOW_SPEED_CURV_BP = (0.006, 0.015)          # 1/m (R ~ 167..67 m): full damping straight, 0 on turns
 
 
 def laneless_curvature_smooth_tau(v_ego: float, target_curvature: float, prev_curvature: float) -> float:
+  curv_mag = max(abs(float(target_curvature)), abs(float(prev_curvature)))
+  base_tau = float(np.interp(curv_mag, LANELESS_TURN_IN_CURV_BP, [LANELESS_CURVATURE_SMOOTH_TAU, LANELESS_CURVE_TURN_IN_TAU]))
   speed_weight = float(np.interp(v_ego, LANELESS_LOW_SPEED_SMOOTH_BP_MS, [1.0, 0.0]))
   if speed_weight <= 0.0:
-    return LANELESS_CURVATURE_SMOOTH_TAU
-  curv_mag = max(abs(float(target_curvature)), abs(float(prev_curvature)))
+    return base_tau
   straight_weight = float(np.interp(curv_mag, LANELESS_LOW_SPEED_CURV_BP, [1.0, 0.0]))
-  return LANELESS_CURVATURE_SMOOTH_TAU + LANELESS_LOW_SPEED_SMOOTH_EXTRA_TAU * speed_weight * straight_weight
+  return base_tau + LANELESS_LOW_SPEED_SMOOTH_EXTRA_TAU * speed_weight * straight_weight
 
 def clip_curvature(v_ego, prev_curvature, new_curvature, roll, apply_path_factor: bool = True) -> tuple[float, bool]:
   # This function respects ISO lateral jerk and acceleration limits + a max curvature
@@ -53,8 +66,9 @@ def clip_curvature(v_ego, prev_curvature, new_curvature, roll, apply_path_factor
                           prev_curvature + max_curvature_rate * DT_CTRL)
 
   roll_compensation = roll * ACCELERATION_DUE_TO_GRAVITY
-  max_lat_accel = MAX_LATERAL_ACCEL_NO_ROLL + roll_compensation
-  min_lat_accel = -MAX_LATERAL_ACCEL_NO_ROLL + roll_compensation
+  lat_accel_limit = max_lateral_accel_no_roll(v_ego)
+  max_lat_accel = lat_accel_limit + roll_compensation
+  min_lat_accel = -lat_accel_limit + roll_compensation
   new_curvature, limited_accel = clamp(new_curvature, min_lat_accel / v_ego ** 2, max_lat_accel / v_ego ** 2)
 
   new_curvature, limited_max_curv = clamp(new_curvature, -MAX_CURVATURE, MAX_CURVATURE)

@@ -25,6 +25,61 @@ LANELINE_D_PROB_ON = 0.35
 LANELINE_D_PROB_OFF = 0.25
 LANELINE_CURV_V_DIV_MIN = 6.0           # m/s floor for MPC curvature division (prevents low-speed spike)
 
+# Sharp-curve / flattened-lane E2E fallback (hysteresis-gated to avoid LL<->E2E chatter):
+# openpilot 0.11.3 laneLines are projected along straight-ahead X_IDXS and flatten beyond ~15m
+# on tight IC ramps/curves, causing LateralMpc to understeer by 20-30 deg while E2E tracks accurately.
+CURVE_E2E_CURV_ON = 0.0080        # 1/m (R <= 125 m, ~18 deg EV4)
+CURVE_E2E_CURV_OFF = 0.0050       # 1/m (R >= 200 m)
+CURVE_E2E_LAT_ACCEL_ON = 1.35     # m/s^2 (catches 60 km/h IC merge; keeps <=1.2 m/s^2 highway bends in LL)
+CURVE_E2E_LAT_ACCEL_OFF = 0.90    # m/s^2
+CURVE_E2E_PATH_DIV_ON_M = 1.00    # m max |rel_dp - rel_py| over t=0.6..2.5s (idx 8..16)
+CURVE_E2E_PATH_DIV_OFF_M = 0.50   # m
+CURVE_E2E_PATH_MIN_CURVE_M = 0.60 # m require real lateral curve deflection before divergence trigger
+CURVE_E2E_RELEASE_FRAMES = int(0.5 / DT_MDL)
+
+
+def evaluate_curve_e2e_metrics(md, v_ego_car: float, v_plan, path_xyz, d_path_xyz) -> tuple[float, float, float]:
+  """Return (eff_curv, eff_lat_accel, path_div_m) for sharp-curve E2E fallback."""
+  e2e_curv = 0.0
+  action = getattr(md, 'action', None)
+  if action is not None:
+    val = float(getattr(action, 'desiredCurvature', 0.0))
+    if np.isfinite(val):
+      e2e_curv = abs(val)
+
+  preview_curv = 0.0
+  orient_rate = getattr(md, 'orientationRate', None)
+  yr = np.asarray(getattr(orient_rate, 'z', ()), dtype=float) if orient_rate is not None else np.empty(0)
+  vp = np.asarray(v_plan, dtype=float)
+  n_prev = min(15, len(yr), len(vp))
+  if n_prev >= 3:
+    valid_c = np.zeros(n_prev, dtype=float)
+    valid_m = np.isfinite(yr[:n_prev]) & np.isfinite(vp[:n_prev]) & (vp[:n_prev] >= 3.0)
+    valid_c[valid_m] = np.abs(yr[:n_prev][valid_m]) / vp[:n_prev][valid_m]
+    for i in range(n_prev - 2):
+      if valid_m[i] and valid_m[i + 1] and valid_m[i + 2]:
+        a, b, c = valid_c[i], valid_c[i + 1], valid_c[i + 2]
+        med = a + b + c - min(a, b, c) - max(a, b, c)
+        if med > preview_curv:
+          preview_curv = float(med)
+
+  eff_curv = max(e2e_curv, preview_curv)
+  eff_lat_accel = eff_curv * (max(float(v_ego_car), 0.0) ** 2)
+
+  path_div_m = 0.0
+  if path_xyz.shape[0] >= 17 and d_path_xyz.shape[0] >= 17:
+    py_slice = path_xyz[8:17, 1]
+    dp_slice = d_path_xyz[8:17, 1]
+    if (np.isfinite(path_xyz[0, 1]) and np.isfinite(d_path_xyz[0, 1]) and
+        np.all(np.isfinite(py_slice)) and np.all(np.isfinite(dp_slice))):
+      rel_py = py_slice - path_xyz[0, 1]
+      rel_dp = dp_slice - d_path_xyz[0, 1]
+      curve_mag = max(float(np.max(np.abs(rel_py))), float(np.max(np.abs(rel_dp))))
+      if curve_mag >= CURVE_E2E_PATH_MIN_CURVE_M:
+        path_div_m = float(np.max(np.abs(rel_dp - rel_py)))
+
+  return eff_curv, eff_lat_accel, path_div_m
+
 
 def _smooth_moving_avg(arr, window=5):
   if window < 2:
@@ -112,6 +167,8 @@ class LateralLanePlanner:
     self.lanelines_active = False
     self._speed_ok = False
     self._d_prob_ok = False
+    self._curve_e2e_fallback = False
+    self._curve_e2e_release_cnt = 0
     self._param_counter = 0
 
   def reset_mpc(self, x0=None):
@@ -164,10 +221,36 @@ class LateralLanePlanner:
     elif self.LP.d_prob < LANELINE_D_PROB_OFF:
       self._d_prob_ok = False
 
+    eff_curv, eff_lat_accel, path_div_m = evaluate_curve_e2e_metrics(
+      md, v_ego_car, self.v_plan, self.path_xyz, d_path_xyz,
+    )
+    sharp_on = (
+      eff_curv >= CURVE_E2E_CURV_ON
+      or eff_lat_accel >= CURVE_E2E_LAT_ACCEL_ON
+      or path_div_m >= CURVE_E2E_PATH_DIV_ON_M
+    )
+    sharp_clear = (
+      eff_curv <= CURVE_E2E_CURV_OFF
+      and eff_lat_accel <= CURVE_E2E_LAT_ACCEL_OFF
+      and path_div_m <= CURVE_E2E_PATH_DIV_OFF_M
+    )
+    if sharp_on:
+      self._curve_e2e_fallback = True
+      self._curve_e2e_release_cnt = 0
+    elif self._curve_e2e_fallback:
+      if sharp_clear:
+        self._curve_e2e_release_cnt += 1
+        if self._curve_e2e_release_cnt >= CURVE_E2E_RELEASE_FRAMES:
+          self._curve_e2e_fallback = False
+          self._curve_e2e_release_cnt = 0
+      else:
+        self._curve_e2e_release_cnt = 0
+
     self.lanelines_active = bool(
       self.use_lane_lines
       and self._speed_ok
       and self._d_prob_ok
+      and not self._curve_e2e_fallback
       and self.DH.desire == log.Desire.none
     )
 
@@ -185,7 +268,7 @@ class LateralLanePlanner:
     yaw_rate_pts = self.plan_yaw_rate[:LAT_MPC_N + 1]
     self.y_pts = y_pts
 
-    if not lat_active or cs.steeringPressed:
+    if not lat_active or cs.steeringPressed or not self.lanelines_active:
       self.x0[3] = measured_curvature * max(self.v_ego, MIN_SPEED)
 
     lateral_factor = np.clip(self.factor1 - (self.factor2 * self.v_plan ** 2), 0.0, np.inf)

@@ -34,13 +34,22 @@ OVERRIDE_COUNT_MIN_FRAMES = int(0.3 / DT_CTRL)
 HEAVY_OVERRIDE_RATIO = 1.65
 HEAVY_OVERRIDE_CONFIRM_FRAMES = 5
 HEAVY_OVERRIDE_INSTANT_RATIO = 2.20
+HEAVY_OVERRIDE_SAME_DIR_RATIO = 2.80
+COOP_ASSIST_MIN_ANGLE_DEG = 8.0
+COOP_YIELD_CLEAR_RATIO = 1.80
+COOP_RELEASE_TORQUE_RATIO = 1.45
+COOP_RECOVERY_RATIO_BP = (1.15, 1.75)
 OVERRIDE_RECOVERY_RATE_SCALE_CAP = 0.55
 LOW_SPEED_ANGLE_RATE_RAMP_SPEED = 15.0 * CV.KPH_TO_MS
 MID_SPEED_ANGLE_RATE_LIMIT_SPEED = 40.0 * CV.KPH_TO_MS
+LOW_SPEED_CORNER_ANGLE_BP = (15.0, 25.0)
+LOW_SPEED_CORNER_RATE_CAP = 1.8
+LARGE_ERROR_STRAIGHT_RATE_CAP = 1.0
+LARGE_ERROR_CORNER_RATE_CAP = 1.6
 LOW_SPEED_MAX_STEER_ANGLE_SPEED = 20.0 * CV.KPH_TO_MS
 HIGH_SPEED_MAX_STEER_ANGLE_SPEED = 25.0 * CV.KPH_TO_MS
 HIGH_SPEED_MAX_STEER_ANGLE_DEG = 180.0
-LARGE_ANGLE_UNWIND_RATE = 1.5
+LARGE_ANGLE_UNWIND_RATE = 1.8
 
 
 def process_hud_alert(enabled, fingerprint, hud_control):
@@ -74,14 +83,17 @@ def apply_steer_angle_limits_physics(desired_sw_deg: float,
                                      steer_sw_max_deg: float,
                                      model_v2=None,
                                      angle_rate_scale: float = 1.0) -> float:
+  scale = float(np.clip(angle_rate_scale, 0.5, 1.5))
   max_lat_accel = 8.5   # m/s^2
-  max_lat_jerk = 4.0    # m/s^3
+  # Align effective lateral jerk with EU guideline 5.0 m/s^3 (previously 4.0/1.2 = 3.33 m/s^3)
+  # and allow angleRateScale to gently tune mid/high-speed turn-in responsiveness.
+  max_lat_jerk = 5.0 * float(np.clip(scale, 0.6, 1.3))
   y_std_1s = 0.1
   if model_v2 is not None and hasattr(model_v2, "position") and len(model_v2.position.yStd) > 10:
     model_y_std_1s = float(model_v2.position.yStd[10])
     if np.isfinite(model_y_std_1s) and model_y_std_1s >= 0.0:
       y_std_1s = model_y_std_1s
-  max_sw_rate_deg_per_tick = float(np.interp(y_std_1s, [0.1, 0.2, 0.4], [2.0, 1.5, 0.8]))
+  max_sw_rate_deg_per_tick = float(np.interp(y_std_1s, [0.1, 0.25, 0.5], [2.2, 1.6, 1.0]))
   v = max(float(v_ego), 1.0)
 
   high_speed_sw_max_deg = min(float(steer_sw_max_deg), HIGH_SPEED_MAX_STEER_ANGLE_DEG)
@@ -92,10 +104,18 @@ def apply_steer_angle_limits_physics(desired_sw_deg: float,
   ))
   target_sw = float(np.clip(desired_sw_deg, -eff_sw_max_deg, eff_sw_max_deg))
   if v_ego < MID_SPEED_ANGLE_RATE_LIMIT_SPEED:
-    low_mid_speed_cap = float(np.interp(
+    # Keep straight/mild-angle low-speed rate damping intact to suppress ping-pong,
+    # while opening steering rate on real corners (> 15..25 deg).
+    straight_cap = float(np.interp(
       v_ego,
       [0.0, LOW_SPEED_ANGLE_RATE_RAMP_SPEED, MID_SPEED_ANGLE_RATE_LIMIT_SPEED],
       [0.8, 1.1, 0.8],
+    ))
+    corner_mag = max(abs(target_sw), abs(float(last_sw_deg)))
+    low_mid_speed_cap = float(np.interp(
+      corner_mag,
+      LOW_SPEED_CORNER_ANGLE_BP,
+      [straight_cap, LOW_SPEED_CORNER_RATE_CAP],
     ))
     max_sw_rate_deg_per_tick = min(max_sw_rate_deg_per_tick, low_mid_speed_cap)
 
@@ -105,14 +125,18 @@ def apply_steer_angle_limits_physics(desired_sw_deg: float,
   rw_max_rad = np.arctan((max_lat_accel * wheelbase_m) / (v * v))
   rw_max = float(np.degrees(rw_max_rad))
 
-  sec2 = 1.2
-  max_drw_dt = (max_lat_jerk * wheelbase_m) / (v * v * sec2)
+  max_drw_dt = (max_lat_jerk * wheelbase_m) / (v * v)
   max_drw_per_tick_deg = float(np.degrees(max_drw_dt * DT_CTRL))
 
   if abs(target_sw - last_sw_deg) > 20.0:
-    max_sw_rate_deg_per_tick = min(max_sw_rate_deg_per_tick, 1.0)
+    large_err_cap = float(np.interp(
+      abs(target_sw),
+      LOW_SPEED_CORNER_ANGLE_BP,
+      [LARGE_ERROR_STRAIGHT_RATE_CAP, LARGE_ERROR_CORNER_RATE_CAP],
+    ))
+    max_sw_rate_deg_per_tick = min(max_sw_rate_deg_per_tick, large_err_cap)
 
-  max_sw_rate_deg_per_tick *= float(np.clip(angle_rate_scale, 0.5, 1.5))
+  max_sw_rate_deg_per_tick *= scale
 
   unwinding_large_angle = abs(last_sw_deg) >= MAX_ANGLE and last_sw_deg * (target_sw - last_sw_deg) < 0.0
   if unwinding_large_angle:
@@ -161,24 +185,34 @@ class CarController(CarControllerBase):
     self.heavy_override_frames = 0
     self.angle_override_yield = False
     self.yield_recovering = False
+    self.coop_yield_clear_frames = 0
 
     self.param = Params()
     self.ldws_opt = self.param.get_bool('IsLdwsCar')
     self.stock_accel_weight = 0.0
 
   def _update_angle_authority(self, CC, CS) -> int:
+    torque_threshold = max(float(self.params.STEER_THRESHOLD), 1.0)
+    driver_torque = float(CS.out.steeringTorque)
+    driver_torque_abs = abs(driver_torque)
+    desired_angle_deg = float(getattr(CC.actuators, "steeringAngleDeg", 0.0)) if hasattr(CC, "actuators") else 0.0
+    if not np.isfinite(desired_angle_deg):
+      desired_angle_deg = 0.0
+    same_dir_assist = (
+      CC.latActive
+      and abs(desired_angle_deg) >= COOP_ASSIST_MIN_ANGLE_DEG
+      and (driver_torque * desired_angle_deg > 0.0)
+    )
+
     steering_pressed_rising = CS.out.steeringPressed and not self.steering_pressed_prev
     if steering_pressed_rising:
       self.recovering_from_override = True
-    self.steering_pressed_frames = self.steering_pressed_frames + 1 if (CS.out.steeringPressed and CC.latActive) else 0
+    self.steering_pressed_frames = self.steering_pressed_frames + 1 if (CS.out.steeringPressed and CC.latActive and not same_dir_assist) else 0
     if self.steering_pressed_frames == OVERRIDE_COUNT_MIN_FRAMES:
       if 0 < self.full_recovery_frames < int(5.0 / DT_CTRL):
         self.repeated_override_count = min(self.repeated_override_count + 1, 3)
       self.full_recovery_frames = 0
 
-    torque_threshold = max(float(self.params.STEER_THRESHOLD), 1.0)
-    driver_torque = float(CS.out.steeringTorque)
-    driver_torque_abs = abs(driver_torque)
     if not CC.latActive:
       self.driver_torque_filtered = driver_torque
       self.driver_torque_filtered_prev = driver_torque
@@ -187,6 +221,12 @@ class CarController(CarControllerBase):
       alpha = DT_CTRL / (DRIVER_TORQUE_FILTER_TAU + DT_CTRL)
       self.driver_torque_filtered_prev = self.driver_torque_filtered
       self.driver_torque_filtered += alpha * (driver_torque - self.driver_torque_filtered)
+
+    coop_corner_hold = (
+      CC.latActive
+      and abs(desired_angle_deg) >= COOP_ASSIST_MIN_ANGLE_DEG
+      and ((driver_torque * desired_angle_deg > 0.0) or (self.driver_torque_filtered * desired_angle_deg > 0.0))
+    )
 
     filtered_abs = abs(self.driver_torque_filtered)
     prev_abs = abs(self.driver_torque_filtered_prev)
@@ -198,6 +238,7 @@ class CarController(CarControllerBase):
     pre_override_candidate = (
       CC.latActive and
       not CS.out.steeringPressed and
+      not same_dir_assist and
       raw_ratio > PRE_OVERRIDE_RAW_MIN_RATIO and
       torque_ratio > PRE_OVERRIDE_FILTERED_MIN_RATIO and
       predicted_ratio > PRE_OVERRIDE_START_RATIO and
@@ -216,14 +257,28 @@ class CarController(CarControllerBase):
     angle_max_torque = float(np.clip(ntune_common_get('angleMaxTorque'), max(150.0, angle_min_torque), float(self.params.ANGLE_MAX_TORQUE)))
     self.angle_max_torque = angle_max_torque
 
-    heavy_override_candidate = CC.latActive and CS.out.steeringPressed and (driver_torque_abs >= torque_threshold * HEAVY_OVERRIDE_RATIO)
-    self.heavy_override_frames = self.heavy_override_frames + 1 if heavy_override_candidate else 0
-    heavy_override = (
-      self.heavy_override_frames >= HEAVY_OVERRIDE_CONFIRM_FRAMES
-      or (CC.latActive and CS.out.steeringPressed and driver_torque_abs >= torque_threshold * HEAVY_OVERRIDE_INSTANT_RATIO)
+    # Opposite-direction or straight override keeps strict instant yield so OP never fights the driver.
+    # Same-direction cornering assist only yields on extreme yank (>=2.8x) and clears once torque settles,
+    # preventing a 30+s aTq=0 deadlock while holding a long IC loop against rack self-centering torque.
+    heavy_override_candidate = (
+      CC.latActive and CS.out.steeringPressed and not same_dir_assist
+      and (driver_torque_abs >= torque_threshold * HEAVY_OVERRIDE_RATIO)
     )
+    self.heavy_override_frames = self.heavy_override_frames + 1 if heavy_override_candidate else 0
+    heavy_override_opposite = (
+      self.heavy_override_frames >= HEAVY_OVERRIDE_CONFIRM_FRAMES
+      or (CC.latActive and CS.out.steeringPressed and not same_dir_assist
+          and driver_torque_abs >= torque_threshold * HEAVY_OVERRIDE_INSTANT_RATIO)
+    )
+    heavy_override_same_dir = (
+      same_dir_assist and CS.out.steeringPressed
+      and driver_torque_abs >= torque_threshold * HEAVY_OVERRIDE_SAME_DIR_RATIO
+    )
+    heavy_override = heavy_override_opposite or heavy_override_same_dir
+
     recovery_allowed = False
     torque_delta = 0.0
+    release_ratio_lim = COOP_RELEASE_TORQUE_RATIO if coop_corner_hold else 0.6
     if CS.out.steeringPressed:
       self.override_latched = True
       self.override_release_frames = 0
@@ -233,7 +288,7 @@ class CarController(CarControllerBase):
     elif self.lkas_max_torque >= angle_max_torque:
       torque_delta = 0.0
     elif self.override_latched:
-      self.override_release_frames = self.override_release_frames + 1 if torque_ratio < 0.6 else 0
+      self.override_release_frames = self.override_release_frames + 1 if torque_ratio < release_ratio_lim else 0
       if self.override_release_frames >= int(0.2 / DT_CTRL):
         self.override_latched = False
         self.override_release_frames = 0
@@ -244,8 +299,23 @@ class CarController(CarControllerBase):
     if heavy_override or (CC.latActive and CS.out.steerFaultTemporary and self.override_latched):
       self.angle_override_yield = True
       self.yield_recovering = True
+      self.coop_yield_clear_frames = 0
     elif not self.override_latched:
       self.angle_override_yield = False
+      self.coop_yield_clear_frames = 0
+    elif self.angle_override_yield and same_dir_assist and not CS.out.steerFaultTemporary and driver_torque_abs < torque_threshold * COOP_YIELD_CLEAR_RATIO:
+      # Break the Catch-22 deadlock on long IC loops where rack self-centering torque keeps
+      # steeringPressed=True while aTq=0: gently re-enable authority from 0 -> angle_min_torque.
+      self.coop_yield_clear_frames += 1
+      if self.coop_yield_clear_frames >= int(0.2 / DT_CTRL):
+        self.angle_override_yield = False
+        self.coop_yield_clear_frames = 0
+    else:
+      self.coop_yield_clear_frames = 0
+
+    if self.yield_recovering and not self.angle_override_yield and same_dir_assist and CS.out.steeringPressed:
+      # Gently restore to angle_min_torque so rack holding load drops off the driver's hands.
+      torque_delta = max(torque_delta, (angle_min_torque * DT_CTRL) / 0.25)
 
     if recovery_allowed:
       y_std_1s = 0.2
@@ -257,7 +327,8 @@ class CarController(CarControllerBase):
       recovery_time = float(np.interp(y_std_1s, [0.1, 0.2, 0.3, 0.4], [0.5, 0.8, 1.5, 3.0]))
       recovery_time = max(recovery_time, float(np.interp(self.repeated_override_count, [0, 1, 2, 3], [0.1, 1.0, 2.0, 3.0])))
       base_rate_up = (angle_max_torque - angle_min_torque) * DT_CTRL / recovery_time
-      torque_delta = base_rate_up * float(np.interp(torque_ratio, [0.6, 0.8], [1.0, 0.0]))
+      ratio_bp = COOP_RECOVERY_RATIO_BP if coop_corner_hold else (0.6, 0.8)
+      torque_delta = base_rate_up * float(np.interp(torque_ratio, ratio_bp, [1.0, 0.0]))
 
     min_torque_floor = 0.0 if self.yield_recovering else angle_min_torque
     self.lkas_max_torque = float(np.clip(self.lkas_max_torque + torque_delta, min_torque_floor, angle_max_torque))
@@ -288,6 +359,7 @@ class CarController(CarControllerBase):
       self.heavy_override_frames = 0
       self.angle_override_yield = False
       self.yield_recovering = False
+      self.coop_yield_clear_frames = 0
 
     self.steering_pressed_prev = bool(CS.out.steeringPressed) if CC.latActive else False
     return int(round(self.lkas_max_torque)) if (CC.latActive and not self.angle_override_yield) else 0
