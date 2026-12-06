@@ -2790,7 +2790,13 @@ class TurzxHudRenderer:
       eff_cam_type = st.cam_type
       eff_sec_kph = st.section_limit_kph
       eff_sec_dist = st.section_dist_m
-      eff_road_lim = st.road_limit_kph
+      eff_road_lim = (
+        st.road_limit_kph if st.road_limit_kph > 0
+        else (
+          (st.adasis_speed_limit_kph if st.adasis_speed_limit_kph > 0 else st.car_nav_limit_kph)
+          if stock_backup_enabled else 0
+        )
+      )
     elif use_adasis_backup:
       if st.adasis_cam_kph > 0 and st.adasis_cam_dist_m > 0:
         eff_cam_kph = st.adasis_cam_kph
@@ -2835,7 +2841,7 @@ class TurzxHudRenderer:
       eff_sec_dist = 0
       eff_road_lim = st.road_limit_kph if st.road_limit_kph > 0 else st.car_nav_limit_kph
 
-    has_point_cam = eff_cam_kph > 0 and eff_cam_dist > 0
+    has_point_cam = (eff_cam_dist > 0) and (eff_cam_kph > 0 or eff_cam_type == 22)
     has_section_cam = eff_sec_kph > 0 and eff_sec_dist > 0
 
     d = ImageDraw.Draw(im)
