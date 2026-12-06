@@ -82,6 +82,62 @@ CARROT_LINK_KEYS = CARROT_ROAD_KEYS + (
   "latitude",
 )
 CARROT_POINT_CAM_TYPES = frozenset({0, 1, 2, 7, 8, 75, 76, 86, 87, 88, 89})
+CARROT_TBT_TURN_MAP = {
+  12: ("left", "좌회전"),
+  16: ("left", "급좌회전"),
+  13: ("right", "우회전"),
+  19: ("right", "급우회전"),
+  7: ("fork_left", "좌측 분기"),
+  17: ("fork_left", "좌측 분기"),
+  44: ("fork_left", "좌측 분기"),
+  75: ("fork_left", "좌측 분기"),
+  76: ("fork_left", "좌측 분기"),
+  102: ("fork_left", "좌측 진출"),
+  105: ("fork_left", "좌측 진출"),
+  112: ("fork_left", "좌측 진출"),
+  115: ("fork_left", "좌측 진출"),
+  118: ("fork_left", "좌측 분기"),
+  1000: ("fork_left", "좌측 방향"),
+  1002: ("fork_left", "좌측 분기"),
+  1006: ("fork_left", "좌측 진출"),
+  6: ("fork_right", "우측 분기"),
+  43: ("fork_right", "우측 분기"),
+  73: ("fork_right", "우측 분기"),
+  74: ("fork_right", "우측 분기"),
+  101: ("fork_right", "우측 진출"),
+  104: ("fork_right", "우측 진출"),
+  111: ("fork_right", "우측 진출"),
+  114: ("fork_right", "우측 진출"),
+  117: ("fork_right", "우측 분기"),
+  123: ("fork_right", "우측 분기"),
+  124: ("fork_right", "우측 분기"),
+  1001: ("fork_right", "우측 방향"),
+  1003: ("fork_right", "우측 분기"),
+  1007: ("fork_right", "우측 진출"),
+  14: ("uturn", "유턴"),
+  201: ("dest", "목적지 도착"),
+  153: ("toll", "톨게이트"),
+  154: ("toll", "톨게이트"),
+  249: ("toll", "톨게이트"),
+  11: ("straight", "직진"),
+  51: ("straight", "직진"),
+  52: ("straight", "직진"),
+  53: ("straight", "직진"),
+  54: ("straight", "직진"),
+  55: ("straight", "직진"),
+  131: ("rotary", "회전교차로"),
+  132: ("rotary", "회전교차로"),
+  133: ("rotary", "회전교차로"),
+  134: ("rotary", "회전교차로"),
+  135: ("rotary", "회전교차로"),
+  136: ("rotary", "회전교차로"),
+  137: ("rotary", "회전교차로"),
+  138: ("rotary", "회전교차로"),
+  139: ("rotary", "회전교차로"),
+  140: ("rotary", "회전교차로"),
+  141: ("rotary", "회전교차로"),
+  142: ("rotary", "회전교차로"),
+}
 terminate_flag = threading.Event()
 _NDA_SHM_CACHE_MTIME = None
 _NDA_SHM_CACHE_DATA = None
@@ -135,6 +191,45 @@ def extract_traffic_signal_dict(json_obj):
     "leftLightRemainTime": max(0, _safe_int(raw.get("leftLightRemainTime", 0))),
     "redLightRemainTime": max(0, _safe_int(raw.get("redLightRemainTime", 0))),
     "distance": max(0, _safe_int(raw.get("distance", 0))),
+  }
+
+
+def _clean_tbt_str(val) -> str:
+  s = str(val or "").strip()
+  return "" if s.lower() in ("null", "none") else s
+
+
+def extract_carrotlink_tbt(json_obj) -> dict | None:
+  """Extract structured TBT (turn direction, distance, destination text) from CarrotLink UDP 7706 JSON."""
+  if not isinstance(json_obj, dict):
+    return None
+  if not any(k in json_obj for k in ("nTBTTurnType", "nTBTDist", "szTBTMainText", "szNearDirName", "szFarDirName")):
+    return None
+  turn_type = _safe_int(json_obj.get("nTBTTurnType"), -1)
+  dist_m = max(0, _safe_int(json_obj.get("nTBTDist"), 0))
+  mapped = CARROT_TBT_TURN_MAP.get(turn_type)
+  if mapped is None or dist_m <= 0:
+    return {"active": False, "dir": "none", "dist_m": 0, "label": "", "next_dir": "none", "next_dist_m": 0, "source": "carrotlink"}
+  tbt_dir, default_lbl = mapped
+  near_txt = _clean_tbt_str(json_obj.get("szNearDirName"))
+  far_txt = _clean_tbt_str(json_obj.get("szFarDirName"))
+  main_txt = _clean_tbt_str(json_obj.get("szTBTMainText"))
+  if near_txt and far_txt and far_txt != near_txt:
+    label = f"{near_txt} ({far_txt})"
+  else:
+    label = near_txt or main_txt or far_txt or default_lbl
+  next_turn = _safe_int(json_obj.get("nTBTTurnTypeNext"), -1)
+  next_dist = max(0, _safe_int(json_obj.get("nTBTDistNext"), 0))
+  next_mapped = CARROT_TBT_TURN_MAP.get(next_turn)
+  next_dir = next_mapped[0] if (next_mapped is not None and next_dist > 0) else "none"
+  return {
+    "active": True,
+    "dir": tbt_dir,
+    "dist_m": dist_m,
+    "label": label[:44],
+    "next_dir": next_dir,
+    "next_dist_m": next_dist if next_dir != "none" else 0,
+    "source": "carrotlink",
   }
 
 
@@ -651,6 +746,7 @@ class NaviServer:
     # CarrotLink (UDP 7705 / 7706) state
     self.carrot_json_road_limit = None
     self.carrot_json_traffic_signal = None
+    self.carrot_tbt = None
     self.carrot_active = 0
     self.carrot_last_updated = 0.0
     self.carrot_last_updated_active = 0.0
@@ -1025,7 +1121,8 @@ class NaviServer:
 
   def _ingest_carrot_json(self, json_obj: dict, sender_addr) -> bool:
     road_limit_in, traffic_signal_in, is_carrot_pkt = convert_carrotlink_to_nda(json_obj)
-    if not is_carrot_pkt:
+    tbt_in = extract_carrotlink_tbt(json_obj)
+    if not is_carrot_pkt and tbt_in is None:
       # Fallback: if an app sends standard Neokii NDA JSON to port 7706, accept it cleanly too.
       if extract_road_limit_dict(json_obj) is not None or 'active' in json_obj:
         return self._ingest_nda_json(json_obj, sender_addr, sock=None)
@@ -1046,6 +1143,9 @@ class NaviServer:
         self.carrot_last_updated = now_mono
       if traffic_signal_in is not None:
         self.carrot_json_traffic_signal = traffic_signal_in
+        self.carrot_last_updated = now_mono
+      if tbt_in is not None:
+        self.carrot_tbt = tbt_in if tbt_in.get("active") else None
         self.carrot_last_updated = now_mono
 
       if has_external_navi_data(self.carrot_json_road_limit, self.carrot_json_traffic_signal):
@@ -1118,11 +1218,13 @@ class NaviServer:
       if now - self.carrot_last_updated > NDA_TIMEOUT_S:
         self.carrot_json_road_limit = None
         self.carrot_json_traffic_signal = None
+        self.carrot_tbt = None
 
       if now - self.carrot_last_updated_active > NDA_TIMEOUT_S:
         self.carrot_active = 0
         self.carrot_remote_addr = None
         self.carrot_last_valid_data_mono = 0.0
+        self.carrot_tbt = None
 
   def get_limit_val(self, key, default=None):
     return self.get_json_val(self.json_road_limit, key, default)
@@ -1242,6 +1344,7 @@ def publish_thread(server):
 
       carrot_road_limit = dict(server.carrot_json_road_limit) if isinstance(server.carrot_json_road_limit, dict) else None
       carrot_traffic_signal = dict(server.carrot_json_traffic_signal) if isinstance(server.carrot_json_traffic_signal, dict) else None
+      carrot_tbt = dict(server.carrot_tbt) if isinstance(server.carrot_tbt, dict) else None
       carrot_ext_active = int(server.carrot_active)
       carrot_last_updated = float(server.carrot_last_updated)
       carrot_last_valid_mono = float(server.carrot_last_valid_data_mono)
@@ -1481,6 +1584,7 @@ def publish_thread(server):
         "pub_cam_kph": int(navi.camLimitSpeed),
         "pub_cam_dist_m": int(navi.camLimitSpeedLeftDist),
         "pub_cam_type": int(navi.camType),
+        "tbt": carrot_tbt if isinstance(carrot_tbt, dict) else {"active": False, "dir": "none", "dist_m": 0, "label": ""},
       })
 
     rk.keep_time()

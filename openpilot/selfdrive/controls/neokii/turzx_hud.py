@@ -735,6 +735,10 @@ class HudTelemetryState:
     self.tbt_label: str = ""
     self.tbt_dir: str = "none"
     self.tbt_mode: str = ""
+    self.tbt_dist_m: int = 0
+    self.tbt_next_dir: str = "none"
+    self.tbt_next_dist_m: int = 0
+    self.tbt_source: str = ""
 
     # 10s rolling buffers (sampled ~10 Hz -> 100 pts)
     self.trace_des_angle: deque[float] = deque(maxlen=100)
@@ -813,6 +817,27 @@ class HudTelemetryState:
     self.tbt_label = str(tbt.get("label") or "")
     self.tbt_dir = str(tbt.get("direction") or "none")
     self.tbt_mode = str(tbt.get("mode") or "")
+    self.tbt_dist_m = 0
+    self.tbt_next_dir = "none"
+    self.tbt_next_dist_m = 0
+    self.tbt_source = self.tbt_mode if self.tbt_active else ""
+
+  def apply_navi_tbt(self, nda_status: dict[str, Any] | None) -> None:
+    """Apply 1st-priority CarrotLink TBT (distance + direction + exit name) over stock 0x2A3 TBT when live."""
+    if not isinstance(nda_status, dict):
+      return
+    tbt = nda_status.get("tbt")
+    if isinstance(tbt, dict) and bool(tbt.get("active", False)):
+      tdir = str(tbt.get("dir") or "none")
+      if tdir and tdir != "none":
+        self.tbt_active = True
+        self.tbt_dir = tdir
+        self.tbt_dist_m = max(0, int(_finite(tbt.get("dist_m", 0), 0)))
+        self.tbt_label = str(tbt.get("label") or "")
+        self.tbt_next_dir = str(tbt.get("next_dir") or "none")
+        self.tbt_next_dist_m = max(0, int(_finite(tbt.get("next_dist_m", 0), 0)))
+        self.tbt_mode = "carrotlink"
+        self.tbt_source = "carrotlink"
 
   def notify_param_change(self, group: str, key: str, old_val: float, new_val: float) -> None:
     if abs(float(old_val) - float(new_val)) < 1e-6:
@@ -2071,6 +2096,120 @@ class TurzxHudRenderer:
     d.polygon([(bx + 21 * S, by + 7 * S), (bx + 26 * S, by + 4 * S), (bx + 26 * S, by + 16 * S), (bx + 21 * S, by + 13 * S)], fill=(255, 255, 255, 255))
     return im.resize((size + 18, size + 8), Image.Resampling.LANCZOS)
 
+  def _make_speed_bump_sign(self, size: int = 84) -> Image.Image:
+    # 2x supersampled Korean yellow diamond speed-bump warning sign
+    S = 2
+    W, H = (size + 16) * S, (size + 12) * S
+    im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    cx, cy = W // 2, H // 2
+    r = int(size * 0.48 * S)
+
+    # Subtle outer amber glow
+    g = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(g)
+    gd.polygon([(cx, cy - r - 2 * S), (cx + r + 2 * S, cy), (cx, cy + r + 2 * S), (cx - r - 2 * S, cy)], fill=(250, 204, 21, 130))
+    g = g.filter(ImageFilter.GaussianBlur(3 * S))
+    im.alpha_composite(g)
+
+    d = ImageDraw.Draw(im)
+    # Outer yellow diamond + dark road-sign border + inner bright yellow fill
+    outer_pts = [(cx, cy - r), (cx + r, cy), (cx, cy + r), (cx - r, cy)]
+    d.polygon(outer_pts, fill=(250, 204, 21, 255))
+    r_bd = r - 3 * S
+    bd_pts = [(cx, cy - r_bd), (cx + r_bd, cy), (cx, cy + r_bd), (cx - r_bd, cy)]
+    d.polygon(bd_pts, fill=(15, 23, 42, 255))
+    r_in = r - 7 * S
+    in_pts = [(cx, cy - r_in), (cx + r_in, cy), (cx, cy + r_in), (cx - r_in, cy)]
+    d.polygon(in_pts, fill=(253, 224, 71, 255))
+
+    # Crisp black speed-bump hump icon inside diamond
+    base_y = cy + int(11 * S)
+    hw_road = int(26 * S)
+    d.rounded_rectangle((cx - hw_road, base_y - 3 * S, cx + hw_road, base_y + 4 * S), radius=2 * S, fill=(15, 23, 42, 255))
+    hump_w = int(17 * S)
+    hump_h = int(16 * S)
+    d.pieslice((cx - hump_w, base_y - hump_h, cx + hump_w, base_y + hump_h), start=180, end=360, fill=(15, 23, 42, 255))
+    # Subtle yellow accent stripe on hump + warning dot above
+    d.pieslice((cx - hump_w + 5 * S, base_y - hump_h + 5 * S, cx + hump_w - 5 * S, base_y + hump_h - 5 * S), start=210, end=330, fill=(250, 204, 21, 190))
+    d.polygon([(cx, cy - 23 * S), (cx + 4 * S, cy - 15 * S), (cx - 4 * S, cy - 15 * S)], fill=(180, 83, 9, 255))
+    return im.resize((size + 16, size + 12), Image.Resampling.LANCZOS)
+
+  def _make_tbt_arrow_sprite(self, tbt_dir: str, theme: str, size: int = 58) -> Image.Image:
+    # 2x supersampled glowing ccNC-style 3D cyan turn/fork arrow
+    S = 2
+    W, H = size * S, size * S
+    im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    fg = (72, 245, 255, 255) if theme == "dark" else (2, 132, 199, 255)
+    hi = (204, 253, 255, 220) if theme == "dark" else (186, 230, 253, 210)
+    dim = (100, 116, 139, 145) if theme == "dark" else (148, 163, 184, 175)
+    glow_c = (34, 211, 238, 180) if theme == "dark" else (14, 165, 233, 90)
+
+    def _draw_shape(target_im: Image.Image, col: tuple[int, int, int, int], with_aux: bool = True) -> None:
+      dd = ImageDraw.Draw(target_im)
+      cx, cy = W // 2, H // 2
+      if tbt_dir in ("fork_right", "fork_left"):
+        sgn = 1 if tbt_dir == "fork_right" else -1
+        # Faint straight stem for highway main line
+        if with_aux:
+          sx = cx - sgn * 8 * S
+          dd.rounded_rectangle((sx - 3 * S, 11 * S, sx + 3 * S, H - 8 * S), radius=2 * S, fill=dim)
+        # Bold sweeping cyan fork stem + curved ramp + arrowhead (matches ccNC HUD!)
+        pts = []
+        for i in range(13):
+          u = i / 12.0
+          px = (cx - sgn * 8 * S) + sgn * (22 * S) * (u ** 1.45)
+          py = (H - 9 * S) - (H - 25 * S) * u
+          pts.append((px, py))
+        for i in range(len(pts) - 1):
+          dd.line((pts[i], pts[i + 1]), fill=col, width=9 * S)
+          dd.ellipse((pts[i][0] - 4.5 * S, pts[i][1] - 4.5 * S, pts[i][0] + 4.5 * S, pts[i][1] + 4.5 * S), fill=col)
+        tx, ty = pts[-1]
+        tip = (tx + sgn * 6 * S, ty - 6 * S)
+        w1 = (tx - sgn * 10 * S, ty - 4 * S)
+        w2 = (tx + sgn * 4 * S, ty + 10 * S)
+        dd.polygon([tip, w1, w2], fill=col)
+      elif tbt_dir in ("right", "left"):
+        sgn = 1 if tbt_dir == "right" else -1
+        sx = cx - sgn * 9 * S
+        ey = cy - 4 * S
+        dd.line((sx, H - 8 * S, sx, ey + 6 * S), fill=col, width=9 * S)
+        dd.ellipse((sx - 4.5 * S, ey + 1.5 * S, sx + 4.5 * S, ey + 10.5 * S), fill=col)
+        dd.line((sx, ey + 4 * S, cx + sgn * 9 * S, ey + 4 * S), fill=col, width=9 * S)
+        tip = (cx + sgn * 20 * S, ey + 4 * S)
+        w1 = (cx + sgn * 6 * S, ey - 8 * S)
+        w2 = (cx + sgn * 6 * S, ey + 16 * S)
+        dd.polygon([tip, w1, w2], fill=col)
+      elif tbt_dir == "uturn":
+        dd.arc((cx - 14 * S, 10 * S, cx + 14 * S, 36 * S), start=180, end=360, fill=col, width=8 * S)
+        dd.line((cx + 10 * S, 23 * S, cx + 10 * S, H - 8 * S), fill=col, width=8 * S)
+        dd.line((cx - 10 * S, 23 * S, cx - 10 * S, H - 18 * S), fill=col, width=8 * S)
+        dd.polygon([(cx - 10 * S, H - 6 * S), (cx - 20 * S, H - 20 * S), (cx, H - 20 * S)], fill=col)
+      elif tbt_dir == "rotary":
+        dd.ellipse((cx - 14 * S, cy - 12 * S, cx + 14 * S, cy + 16 * S), outline=col, width=7 * S)
+        dd.polygon([(cx + 18 * S, cy - 16 * S), (cx + 4 * S, cy - 14 * S), (cx + 14 * S, cy - 2 * S)], fill=col)
+      elif tbt_dir == "toll":
+        dd.rounded_rectangle((8 * S, 12 * S, W - 8 * S, H - 12 * S), radius=8 * S, outline=col, width=4 * S)
+        fo = self._font(20 * S, bold=True, kind="eb")
+        dd.text((cx, cy), "TG", fill=col, font=fo, anchor="mm")
+      elif tbt_dir == "dest":
+        dd.ellipse((cx - 13 * S, 10 * S, cx + 13 * S, 36 * S), fill=col)
+        dd.polygon([(cx - 11 * S, 27 * S), (cx + 11 * S, 27 * S), (cx, H - 8 * S)], fill=col)
+        dd.ellipse((cx - 5 * S, 18 * S, cx + 5 * S, 28 * S), fill=(15, 23, 42, 255))
+      else:
+        dd.line((cx, H - 8 * S, cx, 18 * S), fill=col, width=9 * S)
+        dd.polygon([(cx, 7 * S), (cx - 13 * S, 22 * S), (cx + 13 * S, 22 * S)], fill=col)
+
+    g = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    _draw_shape(g, glow_c, with_aux=False)
+    g = g.filter(ImageFilter.GaussianBlur(4 * S))
+    im.alpha_composite(g)
+    _draw_shape(im, fg, with_aux=True)
+    # Subtle top rim sheen
+    if tbt_dir in ("fork_right", "fork_left"):
+      sgn = 1 if tbt_dir == "fork_right" else -1
+      ImageDraw.Draw(im).line((W // 2 - sgn * 2 * S, H // 2, W // 2 + sgn * 10 * S, 18 * S), fill=hi, width=2 * S)
+    return im.resize((size, size), Image.Resampling.LANCZOS)
+
   def _make_top_amber_glow(self) -> Image.Image:
     # Subtle glowing amber top bar (1920x20 RGBA) for active camera alert
     gw, gh = 240, 20
@@ -2686,11 +2825,13 @@ class TurzxHudRenderer:
       g_col = pal["green"] if gear_str == "D" else (pal["amber"] if gear_str == "P" else pal["text"])
       self._text(d, (x + 18, 50), gear_str, fill=g_col, size=46, bold=True, anchor="mm")
 
-    # Hero speed readout
+    # Hero speed readout (auto-scale >=100 km/h so leftmost '1' never clips left bezel)
     spd_int = max(0, int(round(st.v_kph)))
     is_stop_hold = st.standstill and st.auto_hold
-    self._text(d, (260, 176), f"{spd_int}", fill=pal["text"], size=158, bold=True, anchor="rm")
-    self._text(d, (260, 272), "km/h", fill=pal["sub"], size=29, bold=True, anchor="rm")
+    spd_size = 132 if spd_int >= 100 else 156
+    spd_x = 266 if spd_int >= 100 else 262
+    self._text(d, (spd_x, 178), f"{spd_int}", fill=pal["text"], size=spd_size, bold=True, anchor="rm")
+    self._text(d, (spd_x, 272), "km/h", fill=pal["sub"], size=29, bold=True, anchor="rm")
 
     if is_stop_hold:
       # Auto-hold stop mode: glowing emerald AUTO HOLD capsule cleanly alongside/under speed
@@ -2721,10 +2862,13 @@ class TurzxHudRenderer:
       crv_val = f"{int(round(disp_crv_kph))}" if crv_on else "--"
       self._text(d, (cx0 + cw - 20, 231), crv_val, fill=pal["text"] if crv_on else pal["muted"], size=40, bold=True, anchor="rm")
 
-    # Bottom-left: Point Speed Camera OR Section Speed Camera (구간단속) OR Road / Status Info
+    # Bottom-left: Point Speed Camera / Speed Bump OR Section Speed Camera (구간단속) OR Road / Status Info
     if has_point_cam:
-      sign = self._sprite(("cam_sign", int(eff_cam_kph), 84), lambda: self._make_speed_cam_sign(int(eff_cam_kph), 84))
-      im.paste(sign, (36, 336), sign)
+      if eff_cam_type == 22:
+        sign = self._sprite(("bump_sign", 84), lambda: self._make_speed_bump_sign(84))
+      else:
+        sign = self._sprite(("cam_sign", int(eff_cam_kph), 84), lambda: self._make_speed_cam_sign(int(eff_cam_kph), 84))
+      im.paste(sign, (36, 334), sign)
       dist_txt = _fmt_cam_dist(int(eff_cam_dist))
       cam_lbl = _camera_type_title(eff_cam_type, False, st.cam_rear_passed)
       arrow_x = 150
@@ -2776,33 +2920,25 @@ class TurzxHudRenderer:
       self._text(d, (tx, 354), rd_title, fill=pal["muted"], size=20, bold=True, anchor="lm")
       self._text(d, (tx, 396), rd_txt, fill=pal["green"] if (is_stop_hold or st.enabled) else pal["sub"], size=30, bold=True, anchor="lm")
 
-    # 0x2A3 Stock Navi / CarPlay TBT Pill (upper-left of center road zone, clear of traffic signal)
-    if st.tbt_active and st.tbt_label:
-      tbt_arrows = {
-        "left": "←", "right": "→", "fork_left": "↖", "fork_right": "↗",
-        "uturn": "↺", "toll": "TG", "straight": "↑", "dest": "★",
-      }
-      tbt_ico = tbt_arrows.get(st.tbt_dir, "→")
-      tbt_txt = f"{tbt_ico} {st.tbt_label}"
-      self._pill(d, 554, 26, tbt_txt, pal["accent_soft"], pal["accent"], pal["accent"], size=22, pad_x=14, pad_y=6, radius=12, border_w=2, min_h=44)
-
-    # --- CENTER ZONE (x: 540 ~ 1380): Overhead Traffic Signal, 2.5D Road, Path, Vehicles ---
+    # --- CENTER ZONE (x: 540 ~ 1380): Overhead TBT / Traffic Signal, 2.5D Road, Curves, Bifurcation, Bump, Vehicles ---
     cx_mid = 960.0
     horizon_y = 114.0
     bot_y = 458.0
 
     ts_visible = st.ts_distance > 0 and (st.ts_red or st.ts_left or st.ts_green)
+    tbt_show = bool(st.tbt_active and (st.tbt_label or (st.tbt_dir and st.tbt_dir != "none")))
     if ts_visible:
       # Overhead C-ITS Traffic Light Capsule floating cleanly in sky above road
-      ts_x0, ts_y0, ts_x1, ts_y1 = 780, 18, 1140, 78
+      ts_x0, ts_y0, ts_x1, ts_y1 = (986, 18, 1346, 78) if tbt_show else (780, 18, 1140, 78)
+      ts_off = ts_x0 - 780
       ts_bg = "#0E1729" if theme == "dark" else "#0F172A"
       ts_bd = "#293C5E" if theme == "dark" else "#334155"
       d.rounded_rectangle((ts_x0, ts_y0, ts_x1, ts_y1), radius=30, fill=ts_bg, outline=ts_bd, width=2)
       ts_cy = (ts_y0 + ts_y1) // 2
-      for l_kind, l_on, l_cx in (("red", st.ts_red, 816), ("left", st.ts_left, 860), ("green", st.ts_green, 904)):
+      for l_kind, l_on, l_cx in (("red", st.ts_red, 816 + ts_off), ("left", st.ts_left, 860 + ts_off), ("green", st.ts_green, 904 + ts_off)):
         lspr = self._sprite(("ts_lamp", l_kind, l_on), lambda k=l_kind, o=l_on: self._make_ts_lamp_sprite(k, o))
         im.paste(lspr, (l_cx - lspr.width // 2, ts_cy - lspr.height // 2), lspr)
-      d.line((938, ts_y0 + 12, 938, ts_y1 - 12), fill="#334155", width=2)
+      d.line((938 + ts_off, ts_y0 + 12, 938 + ts_off, ts_y1 - 12), fill="#334155", width=2)
 
       rem_s = max(
         st.ts_green_s if st.ts_green else 0,
@@ -2812,20 +2948,24 @@ class TurzxHudRenderer:
       red_only = st.ts_red and not st.ts_green and not st.ts_left
       if rem_s > 0:
         t_col = "#FF5A6E" if red_only else "#22E89B"
-        self._text(d, (956, ts_cy), f"{rem_s}s", fill=t_col, size=32, bold=True, anchor="lm")
-        self._text(d, (1120, ts_cy), f"{st.ts_distance}m", fill="#CBD5E1", size=24, bold=True, anchor="rm")
+        self._text(d, (956 + ts_off, ts_cy), f"{rem_s}s", fill=t_col, size=32, bold=True, anchor="lm")
+        self._text(d, (1120 + ts_off, ts_cy), f"{st.ts_distance}m", fill="#CBD5E1", size=24, bold=True, anchor="rm")
       else:
         t_col = "#FF5A6E" if red_only else "#22E89B"
-        self._text(d, (1038, ts_cy), f"{st.ts_distance}m", fill=t_col, size=30, bold=True, anchor="mm")
+        self._text(d, (1038 + ts_off, ts_cy), f"{st.ts_distance}m", fill=t_col, size=30, bold=True, anchor="mm")
 
+    # Progressive + Sharp + S-Curve 2.5D Road Geometry:
+    # Uses live drivingModelData.path.yCoefficients (0~4.2s lookahead trajectory) blended with
+    # instantaneous curvature so approaching corners grow progressively and sharp IC/S-curves sweep vividly!
     c_val = st.desired_curvature if abs(st.desired_curvature) > 1e-5 else st.curvature
-    curve_shift = max(-200.0, min(200.0, -c_val * 6200.0))
+    yc = st.path_y_coeffs if isinstance(st.path_y_coeffs, list) else []
+    c1_p = float(yc[1]) if len(yc) > 1 else 0.0
+    c2_p = float(yc[2]) if len(yc) > 2 else 0.0
+    c3_p = float(yc[3]) if len(yc) > 3 else 0.0
+    has_model_path = (abs(c1_p) > 0.02) or (abs(c2_p) > 0.004) or (abs(c3_p) > 0.0008)
 
-    # Single unified 2.5D road geometry:
-    # Curvature begins smoothly at Ego EV4's front wheels (y_bend = 356) so Ego EV4,
-    # Lead Car, Path Ribbon, and Lane Lines ALL share the exact same centerline _road_center_x(y).
     ego_tire_y = 384.0
-    y_bend = 356.0
+    y_bend = 362.0
     ego_lane_hw = 188.0
 
     def _road_t(y: float) -> float:
@@ -2840,13 +2980,29 @@ class TurzxHudRenderer:
       if y >= y_bend:
         return cx_mid
       u = max(0.0, min(1.0, (y_bend - y) / (y_bend - horizon_y)))
-      return cx_mid + curve_shift * (u ** 1.75)
+      px_curv = -c_val * 24000.0 * (u ** 1.62)
+      if has_model_path:
+        t_ahead = u * 4.2
+        y_ahead_m = c1_p * t_ahead + c2_p * (t_ahead ** 2) + c3_p * (t_ahead ** 3)
+        px_model = y_ahead_m * 16.5
+        raw = 0.78 * px_model + 0.22 * px_curv
+      else:
+        raw = px_curv
+      # Smooth non-linear saturation up to ±315px so sharp IC corners fill the viewport cleanly
+      shift = 315.0 * math.tanh(raw / 315.0)
+      return cx_mid + shift
 
     def _lane_x(lane_offset_w: float, y: float) -> float:
       return _road_center_x(y) + lane_offset_w * _road_persp(y)
 
+    far_shift = _road_center_x(horizon_y + 10.0) - cx_mid
+    mid_shift = _road_center_x(230.0) - cx_mid
+    curve_mag = max(abs(far_shift), abs(mid_shift) * 1.45)
+    disp_crv_kph = st.curve_kph if st.curve_kph > 0 else (st.adasis_curve_kph if st.adasis_curve_kph > 0 else 0.0)
+    is_sharp_curve = (curve_mag >= 150.0) or (disp_crv_kph > 0.0)
+
     def _draw_tapered_lane(lane_offset_w: float, col: str, w_near: float, w_far: float, dashed: bool = False) -> None:
-      steps = 18
+      steps = 22
       for k in range(steps):
         if dashed and (k % 2 == 1):
           continue
@@ -2860,10 +3016,211 @@ class TurzxHudRenderer:
         hw1 = (w_near * (1.0 - t1) + w_far * t1) * 0.5
         d.polygon([(x0 - hw0, y0), (x0 + hw0, y0), (x1 + hw1, y1), (x1 - hw1, y1)], fill=col)
 
+    # Subtle 3D asphalt deck under ego + adjacent lanes on sharp curves/bifurcation for depth
+    tbt_branch_side = 1 if st.tbt_dir in ("fork_right", "right") else (-1 if st.tbt_dir in ("fork_left", "left") else 0)
+    tbt_branch_active = bool(tbt_show and tbt_branch_side != 0 and (st.tbt_dist_m == 0 or st.tbt_dist_m <= 1200) and not is_stop_hold)
+
     # Outer adjacent-lane boundary lines (clean 3-lane highway framing)
     outer_col = "#1B2E4B" if theme == "dark" else "#B4C4D8"
     _draw_tapered_lane(-405.0, outer_col, 3.8, 1.2)
     _draw_tapered_lane(405.0, outer_col, 3.8, 1.2)
+
+    # Dynamic Outer-Edge Corner Guide Chevrons (>>> / <<<) on genuine medium-to-sharp curves!
+    if curve_mag >= 115.0 and not is_stop_hold:
+      turn_sgn = 1 if (far_shift if abs(far_shift) >= abs(mid_shift) else mid_shift) >= 0 else -1
+      outer_lane_off = -turn_sgn * 428.0
+      chev_col = (
+        ("#FB7185" if curve_mag >= 210.0 else "#F59E0B") if is_sharp_curve
+        else ("#38BDF8" if theme == "dark" else "#0284C7")
+      )
+      chev_bg = "#23121A" if (is_sharp_curve and theme == "dark") else ("#0F1E33" if theme == "dark" else ("#FEF3C7" if is_sharp_curve else "#E0F2FE"))
+      for ci in range(5):
+        yc_p = 316.0 - ci * 42.0
+        persp_c = _road_persp(yc_p)
+        cx_c = _lane_x(outer_lane_off, yc_p)
+        if not (554.0 <= cx_c <= 1366.0):
+          continue
+        sz_w = max(16.0, 38.0 * persp_c)
+        sz_h = max(13.0, 29.0 * persp_c)
+        d.rounded_rectangle(
+          (cx_c - sz_w * 0.65, yc_p - sz_h * 0.62, cx_c + sz_w * 0.65, yc_p + sz_h * 0.62),
+          radius=max(3, int(6 * persp_c)),
+          fill=chev_bg, outline=chev_col, width=max(2, int(3.0 * persp_c)),
+        )
+        # Double chevron (>>) on sharp IC corners, single bold chevron (>) on medium curves
+        offsets = (-0.22, 0.14) if curve_mag >= 175.0 else (0.0,)
+        for ox_f in offsets:
+          ox = cx_c + turn_sgn * sz_w * ox_f
+          d.line([
+            (ox - turn_sgn * sz_w * 0.20, yc_p - sz_h * 0.34),
+            (ox + turn_sgn * sz_w * 0.18, yc_p),
+            (ox - turn_sgn * sz_w * 0.20, yc_p + sz_h * 0.34),
+          ], fill=chev_col, width=max(2, int(5.0 * persp_c)))
+
+    # ccNC AR HUD Style 3D Branching Exit Ramp Road (Layer 1: Asphalt Deck) & Glowing Pink Guidance Ribbon (Layer 2: On top of lane!)
+    tbt_ramp_state: dict[str, Any] = {}
+
+    def _draw_tbt_ramp_deck() -> None:
+      if not tbt_branch_active:
+        return
+      sgn = tbt_branch_side
+      is_90 = st.tbt_dir in ("right", "left")
+      if st.tbt_dist_m > 0:
+        t_app = max(0.0, min(1.0, (st.tbt_dist_m - 40.0) / 960.0))
+        y_split = 310.0 - (310.0 - (horizon_y + 46.0)) * (t_app ** 0.72)
+      else:
+        y_split = 224.0
+
+      da = ImageDraw.Draw(im, "RGBA")
+      ramp_steps = 22
+      y_ramp_start = bot_y
+      y_ramp_end = max(horizon_y + 18.0, y_split - (22.0 if is_90 else 68.0))
+      ramp_outer_pts: list[tuple[float, float]] = []
+      ramp_inner_pts: list[tuple[float, float]] = []
+      ramp_mid_pts: list[tuple[float, float]] = []
+
+      sweep_max = 365.0 if is_90 else 330.0
+      for rk in range(ramp_steps + 1):
+        u = rk / ramp_steps
+        yr = y_ramp_start - (y_ramp_start - y_ramp_end) * u
+        p_r = _road_persp(yr)
+        # Smooth ramp peel-off: stays flush beside ego lane near bottom, then flares gracefully outward above y_split!
+        peel = max(0.0, (y_split + 85.0 - yr) / max(1.0, (y_split + 85.0 - y_ramp_end)))
+        out_ease = (peel ** 1.55) * sweep_max + (22.0 * math.sin(peel * math.pi))
+        base_inner = _lane_x(sgn * ego_lane_hw, yr)
+        cx_inner = max(546.0, min(1374.0, base_inner + sgn * (out_ease * 0.76)))
+        ramp_w = (205.0 * p_r) * (0.85 + 0.30 * peel)
+        cx_outer = max(546.0, min(1374.0, cx_inner + sgn * ramp_w))
+        cx_mid_r = 0.5 * (cx_inner + cx_outer)
+        ramp_inner_pts.append((cx_inner, yr))
+        ramp_outer_pts.append((cx_outer, yr))
+        ramp_mid_pts.append((cx_mid_r, yr))
+
+      ramp_poly = ramp_inner_pts + list(reversed(ramp_outer_pts))
+      ramp_fill = (24, 34, 52, 236) if theme == "dark" else (82, 97, 118, 224)
+      da.polygon(ramp_poly, fill=ramp_fill)
+      edge_rgba = (226, 232, 240, 215) if theme == "dark" else (255, 255, 255, 235)
+      for rk in range(ramp_steps):
+        w_b = max(2, int(4.5 * (1.0 - rk / ramp_steps * 0.52)))
+        da.line((ramp_inner_pts[rk], ramp_inner_pts[rk + 1]), fill=edge_rgba, width=w_b)
+        da.line((ramp_outer_pts[rk], ramp_outer_pts[rk + 1]), fill=edge_rgba, width=w_b)
+        if rk % 2 == 0 and rk >= 2:
+          da.line((ramp_mid_pts[rk], ramp_mid_pts[rk + 1]), fill=(241, 245, 249, 185), width=max(1, w_b - 1))
+
+      tbt_ramp_state["mid"] = ramp_mid_pts
+      tbt_ramp_state["steps"] = ramp_steps
+      tbt_ramp_state["y_end"] = y_ramp_end
+      tbt_ramp_state["y_split"] = y_split
+
+    def _draw_tbt_pink_ribbon() -> None:
+      if not tbt_branch_active or "mid" not in tbt_ramp_state:
+        return
+      ramp_mid_pts = tbt_ramp_state["mid"]
+      ramp_steps = tbt_ramp_state["steps"]
+      y_ramp_end = tbt_ramp_state["y_end"]
+      da = ImageDraw.Draw(im, "RGBA")
+
+      rib_steps = 26
+      y_rib_bot = 368.0
+      glow_rgba = (255, 76, 122, 92) if theme == "dark" else (244, 63, 94, 72)
+      core_rgba = (255, 108, 140, 228) if theme == "dark" else (232, 64, 114, 224)
+      sheen_rgba = (255, 218, 228, 190) if theme == "dark" else (255, 232, 240, 185)
+
+      rib_centers: list[tuple[float, float, float]] = []
+      for rk in range(rib_steps + 1):
+        u = rk / rib_steps
+        yr = y_rib_bot - (y_rib_bot - y_ramp_end) * (u ** 0.96)
+        p_r = _road_persp(yr)
+        # Smooth ccNC S-curve transitioning right out of Ego EV4 lane into the branching ramp!
+        s_blend = 3.0 * (u ** 2) - 2.0 * (u ** 3)
+        x_ego_c = _road_center_x(yr)
+        # Sample ramp_mid_pts at matching yr
+        u_ramp = max(0.0, min(1.0, (bot_y - yr) / max(1.0, (bot_y - y_ramp_end))))
+        idx_f = u_ramp * ramp_steps
+        i0 = min(ramp_steps - 1, int(idx_f))
+        frac = idx_f - i0
+        x_ramp_c = ramp_mid_pts[i0][0] * (1.0 - frac) + ramp_mid_pts[i0 + 1][0] * frac
+        x_rib = x_ego_c * (1.0 - s_blend) + x_ramp_c * s_blend
+        x_rib = max(552.0, min(1368.0, x_rib))
+        hw_rib = max(9.0, 48.0 * p_r * (1.0 - 0.14 * u))
+        rib_centers.append((x_rib, yr, hw_rib))
+
+      for k in range(rib_steps):
+        x0, y0, hw0 = rib_centers[k]
+        x1, y1, hw1 = rib_centers[k + 1]
+        y0_ov = y0 + 1.0
+        da.polygon([
+          (x0 - hw0 * 1.38, y0_ov), (x0 + hw0 * 1.38, y0_ov),
+          (x1 + hw1 * 1.38, y1), (x1 - hw1 * 1.38, y1),
+        ], fill=glow_rgba)
+        da.polygon([
+          (x0 - hw0, y0_ov), (x0 + hw0, y0_ov),
+          (x1 + hw1, y1), (x1 - hw1, y1),
+        ], fill=core_rgba)
+        da.polygon([
+          (x0 - hw0 * 0.24, y0_ov), (x0 + hw0 * 0.24, y0_ov),
+          (x1 + hw1 * 0.24, y1), (x1 - hw1 * 0.24, y1),
+        ], fill=sheen_rgba)
+
+      for k in (5, 11, 17, 22):
+        xc, yc_r, hw = rib_centers[k]
+        xn, yn_r, _ = rib_centers[min(rib_steps, k + 2)]
+        dx_r, dy_r = xn - xc, yn_r - yc_r
+        mag = math.hypot(dx_r, dy_r) or 1.0
+        ux, uy = dx_r / mag, dy_r / mag
+        px_n, py_n = -uy, ux
+        tip = (xc + ux * hw * 0.45, yc_r + uy * hw * 0.45)
+        lpt = (xc - ux * hw * 0.25 + px_n * hw * 0.54, yc_r - uy * hw * 0.25 + py_n * hw * 0.54)
+        rpt = (xc - ux * hw * 0.25 - px_n * hw * 0.54, yc_r - uy * hw * 0.25 - py_n * hw * 0.54)
+        da.line([lpt, tip, rpt], fill=(255, 255, 255, 240), width=max(2, int(hw * 0.14)))
+
+    # 3D Approaching Speed Bump on the 2.5D Road Surface (cam_type == 22, 0 < dist <= 150m)
+    def _draw_road_speed_bump() -> None:
+      if eff_cam_type != 22 or eff_cam_dist <= 0 or eff_cam_dist > 150 or is_stop_hold:
+        return
+      t_b = min(1.0, max(0.0, (eff_cam_dist / 145.0) ** 0.62))
+      by = 324.0 - (324.0 - (horizon_y + 34.0)) * t_b
+      persp_b = _road_persp(by)
+      cx_b = _road_center_x(by)
+      hw_b = ego_lane_hw * 0.88 * persp_b
+      h_b = max(7.0, 24.0 * persp_b)
+      da = ImageDraw.Draw(im, "RGBA")
+      # Ground drop shadow
+      da.rounded_rectangle(
+        (cx_b - hw_b - 3, by - h_b * 0.25, cx_b + hw_b + 3, by + h_b * 0.78),
+        radius=max(3, int(h_b * 0.45)),
+        fill=(0, 0, 0, 125 if theme == "dark" else 90),
+      )
+      # Raised yellow speed-bump bar
+      bx0, by0, bx1, by1 = cx_b - hw_b, by - h_b * 0.55, cx_b + hw_b, by + h_b * 0.45
+      y_fill = (250, 204, 21, 245) if theme == "dark" else (234, 179, 8, 248)
+      da.rounded_rectangle((bx0, by0, bx1, by1), radius=max(3, int(h_b * 0.42)), fill=y_fill, outline=(15, 23, 42, 230), width=max(1, int(2 * persp_b)))
+      # Crisp black diagonal hazard stripes across the speed bump
+      n_stripes = 7
+      step_w = (bx1 - bx0) / n_stripes
+      skew = h_b * 0.52
+      for si in range(n_stripes):
+        sx0 = bx0 + si * step_w + step_w * 0.18
+        sx1 = sx0 + step_w * 0.46
+        p_stripe = [
+          (min(bx1 - 2, sx0 + skew), by0 + 1),
+          (min(bx1 - 2, sx1 + skew), by0 + 1),
+          (max(bx0 + 2, sx1), by1 - 1),
+          (max(bx0 + 2, sx0), by1 - 1),
+        ]
+        da.polygon(p_stripe, fill=(15, 23, 42, 235))
+      # Specular top ridge highlight for 3D embossed feel
+      da.line((bx0 + 6, by0 + 2, bx1 - 6, by0 + 2), fill=(254, 249, 195, 210), width=max(1, int(2.5 * persp_b)))
+      # Compact floating distance tag right beside bump (clear of center lead car)
+      b_tag = f"방지턱 {int(eff_cam_dist)}m"
+      fo_bt, _ = self._smart_font(b_tag, 19, bold=True)
+      btw = d.textbbox((0, 0), b_tag, font=fo_bt)[2] + 20
+      tx_b = int(min(1360 - btw, cx_b + hw_b + 12))
+      ty_b = int(max(92, min(330, by - 16)))
+      self._pill(d, tx_b, ty_b, b_tag, pal["amber_soft"], pal["amber"], pal["amber"], size=19, pad_x=10, pad_y=3, radius=9, border_w=2, min_h=32)
+
+    # Render ccNC 3D Branching Exit Ramp Deck behind lanes/path
+    _draw_tbt_ramp_deck()
 
     # Option 1 (BSD/BCW): Smoothly faded adjacent-lane warning glow when blindspot is occupied
     if st.left_blindspot or st.right_blindspot:
@@ -3022,7 +3379,14 @@ class TurzxHudRenderer:
         p_near, p_mid, p_far = _hex_rgb("#F59E0B"), _hex_rgb("#FBBF24"), _hex_rgb(pal["road_top"])
         edge_near, edge_far = _hex_rgb("#FDE68A"), _hex_rgb(pal["road_top"])
       elif st.lat_active:
-        if theme == "dark":
+        if is_sharp_curve:
+          if theme == "dark":
+            p_near, p_mid, p_far = (16, 224, 146), (245, 158, 11), (110, 34, 24)
+            edge_near, edge_far = (130, 255, 214), (251, 146, 60)
+          else:
+            p_near, p_mid, p_far = (20, 204, 132), (245, 158, 11), (253, 215, 170)
+            edge_near, edge_far = (12, 168, 108), (217, 119, 6)
+        elif theme == "dark":
           p_near, p_mid, p_far = (16, 224, 146), (14, 198, 224), (13, 38, 56)
           edge_near, edge_far = (130, 255, 214), (24, 118, 148)
         else:
@@ -3063,6 +3427,12 @@ class TurzxHudRenderer:
         d.line((left_edge_pts[k], left_edge_pts[k + 1]), fill=ec, width=w_e)
         d.line((right_edge_pts[k], right_edge_pts[k + 1]), fill=ec, width=w_e)
 
+      # ccNC Glowing Pink/Coral Guidance Ribbon drawn cleanly OVER ego path & UNDER vehicles!
+      _draw_tbt_pink_ribbon()
+
+      # 3D approaching speed bump bar on road surface (drawn over path ribbon, under vehicles)
+      _draw_road_speed_bump()
+
       # Adjacent-lane multi-radar vehicles + BSD blindspot waves & cars
       _draw_side_vehicles_and_bsd()
 
@@ -3098,7 +3468,7 @@ class TurzxHudRenderer:
           fo_b, _ = self._smart_font(b_txt, 26, bold=True)
           bw = (d.textbbox((0, 0), b_txt, font=fo_b)[2]) + 36
           bx = int(max(570, min(1350 - bw, lx - bw // 2)))
-          by_box = max(82 if ts_visible else 24, car_top - 54)
+          by_box = max(88 if (ts_visible or tbt_show) else 24, car_top - 54)
           self._pill(d, bx, by_box, b_txt, b_bg, b_fg, None, size=26, pad_x=18, pad_y=6, radius=15, min_h=46)
         else:
           b_txt = f"{st.lead_d_rel:.0f}m · {st.lead_v_kph:.0f}"
@@ -3113,7 +3483,7 @@ class TurzxHudRenderer:
           tag_w = 32
           bw = 10 + tag_w + 10 + tw_main + 18
           bx = int(max(570, min(1350 - bw, lx - bw // 2)))
-          by_box = max(82 if ts_visible else 24, car_top - 54)
+          by_box = max(88 if (ts_visible or tbt_show) else 24, car_top - 54)
           d.rounded_rectangle((bx, by_box, bx + bw, by_box + 46), radius=15, fill=b_bg)
           # Crisp R (Radar) / V (Vision) mini sensor chip inside bubble
           rv_ch = "R" if st.lead_radar else "V"
@@ -3133,6 +3503,55 @@ class TurzxHudRenderer:
       ego_spr = self._sprite(("ev4_rear_sc", theme, ego_braking, ew), lambda: ego_base.resize((ew, eh), Image.Resampling.LANCZOS))
       ex = _road_center_x(ego_tire_y)
       im.paste(ego_spr, (int(round(ex - ew / 2.0)), int(round(ego_tire_y - eh * 0.881))), ego_spr)
+
+    # Overhead ccNC AR Style TBT Banner (Glowing Cyan Arrow + 600m | 안산, 과천, 수원 + Mini Lane Chips)
+    if tbt_show:
+      arr_spr = self._sprite(("tbt_arr", st.tbt_dir, theme, 54), lambda td=st.tbt_dir, th=theme: self._make_tbt_arrow_sprite(td, th, 54))
+      dist_part = _fmt_cam_dist(int(st.tbt_dist_m)) if st.tbt_dist_m > 0 else ""
+      lbl_part = (st.tbt_label or "")[:24]
+      if ts_visible:
+        # Compact left-aligned TBT banner clear of C-ITS traffic signal on the right
+        bx0, by0, bx1, by1 = 548, 16, 974, 80
+      else:
+        # Hero centered ccNC banner spanning cleanly across sky above 2.5D road
+        fo_d, _ = self._smart_font(dist_part or "600m", 32, bold=True)
+        fo_l, _ = self._smart_font(lbl_part or "분기 안내", 27, bold=True)
+        w_d = (d.textbbox((0, 0), dist_part, font=fo_d)[2] + 22) if dist_part else 0
+        w_l = (d.textbbox((0, 0), lbl_part, font=fo_l)[2] + 18) if lbl_part else 0
+        lane_w = 104 if tbt_branch_side != 0 else 0
+        total_w = max(310, min(790, 74 + w_d + w_l + lane_w + 20))
+        bx0 = int(round(cx_mid - total_w / 2.0))
+        bx1 = bx0 + total_w
+        by0, by1 = 16, 82
+
+      tbt_bg = "#0C1526" if theme == "dark" else "#0F172A"
+      tbt_bd = "#FB7185" if tbt_branch_active else ("#38BDF8" if theme == "dark" else "#0284C7")
+      d.rounded_rectangle((bx0, by0, bx1, by1), radius=18, fill=tbt_bg, outline=tbt_bd, width=2)
+      bcy = (by0 + by1) // 2
+      im.paste(arr_spr, (bx0 + 10, bcy - arr_spr.height // 2), arr_spr)
+      tx_cur = bx0 + 72
+      if dist_part:
+        fo_d, _ = self._smart_font(dist_part, 30 if ts_visible else 34, bold=True)
+        d_col = "#38F5FF" if theme == "dark" else "#38BDF8"
+        self._text(d, (tx_cur, bcy), dist_part, fill=d_col, size=30 if ts_visible else 34, bold=True, anchor="lm")
+        tx_cur += d.textbbox((0, 0), dist_part, font=fo_d)[2] + 12
+        if lbl_part:
+          d.line((tx_cur, by0 + 16, tx_cur, by1 - 16), fill="#475569", width=2)
+          tx_cur += 12
+      if lbl_part:
+        max_lbl = lbl_part[:13] if ts_visible else lbl_part[:22]
+        self._text(d, (tx_cur, bcy), max_lbl, fill="#F8FAFC", size=24 if ts_visible else 28, bold=True, anchor="lm")
+
+      # Mini 3-lane guidance chips inside right end of hero banner (↑ | ↑ | ↗ highlighted in coral/cyan!)
+      if (not ts_visible) and tbt_branch_side != 0 and (bx1 - bx0) >= 340:
+        chips = [("↖", True), ("↑", False), ("↑", False)] if tbt_branch_side < 0 else [("↑", False), ("↑", False), ("↗", True)]
+        cx_chip = bx1 - 102
+        for ci, (ch, hi_c) in enumerate(chips):
+          x_c = cx_chip + ci * 30
+          c_bg = "#BE123C" if hi_c else "#1E293B"
+          c_fg = "#FFFFFF" if hi_c else "#64748B"
+          d.rounded_rectangle((x_c, bcy - 16, x_c + 26, bcy + 16), radius=6, fill=c_bg, outline="#FB7185" if hi_c else "#334155", width=1)
+          self._text(d, (x_c + 13, bcy), ch, fill=c_fg, size=18, bold=True, anchor="mm")
 
     # Bottom Center Floating Telemetry Dock (GAP bars + Rotating Steering Wheel + Angle)
     dock_x0, dock_y0, dock_x1, dock_y1 = 646, 390, 1274, 448
@@ -4587,6 +5006,7 @@ class TurzxHudController:
       self._batt_monitor.sync_from_shm(now, min_interval=0.2)
       self._batt_monitor.apply_to_telemetry(self.telemetry)
       self.telemetry.apply_ev4_adas_navi(read_ev4_adas_navi_shm())
+      self.telemetry.apply_navi_tbt(read_navi_nda_status_shm())
       telemetry = self.telemetry
       show_park = bool(cfg.get("auto_park_summary", True)) and telemetry.gear == "P" and telemetry.onroad
       renderer = self._get_renderer()
@@ -4786,6 +5206,7 @@ class TurzxHudController:
           self._batt_monitor.sync_from_shm(now, min_interval=0.4)
           self._batt_monitor.apply_to_telemetry(self.telemetry)
           self.telemetry.apply_ev4_adas_navi(read_ev4_adas_navi_shm())
+          self.telemetry.apply_navi_tbt(read_navi_nda_status_shm())
           if decode_side_radar:
             curv_live = self.telemetry.curvature if abs(self.telemetry.curvature) > 1e-5 else self.telemetry.desired_curvature
             self.telemetry.side_vehicles = self._side_tracker.get_side_vehicles(
