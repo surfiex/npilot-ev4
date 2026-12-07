@@ -39,6 +39,14 @@ COOP_ASSIST_MIN_ANGLE_DEG = 8.0
 COOP_YIELD_CLEAR_RATIO = 1.80
 COOP_RELEASE_TORQUE_RATIO = 1.45
 COOP_RECOVERY_RATIO_BP = (1.15, 1.75)
+# On EV4 sharp corners (>=18 deg), hands-free MDPS torsion-bar reaction naturally reaches
+# 0.55~0.80 of STEER_THRESHOLD (140~200). Keep active steeringPressed yield instant, while
+# preventing override_latched / pre_override from starving aTq at angleMinTorque after release.
+CORNER_REACTION_MIN_ANGLE_DEG = 18.0
+CORNER_PRE_OVERRIDE_RAW_MIN_RATIO = 0.88
+CORNER_RELEASE_TORQUE_RATIO = 0.88
+CORNER_RECOVERY_RATIO_BP = (0.85, 1.05)
+CORNER_RECOVERY_MAX_TIME_S = 1.2
 OVERRIDE_RECOVERY_RATE_SCALE_CAP = 0.55
 LOW_SPEED_ANGLE_RATE_RAMP_SPEED = 15.0 * CV.KPH_TO_MS
 MID_SPEED_ANGLE_RATE_LIMIT_SPEED = 40.0 * CV.KPH_TO_MS
@@ -235,11 +243,17 @@ class CarController(CarControllerBase):
     raw_ratio = driver_torque_abs / torque_threshold
     predicted_ratio = (filtered_abs + torque_rate * PRE_OVERRIDE_PREDICTION_TIME) / torque_threshold
 
+    in_corner_no_override = (
+      CC.latActive
+      and not CS.out.steeringPressed
+      and abs(desired_angle_deg) >= CORNER_REACTION_MIN_ANGLE_DEG
+    )
+    pre_override_raw_lim = CORNER_PRE_OVERRIDE_RAW_MIN_RATIO if in_corner_no_override else PRE_OVERRIDE_RAW_MIN_RATIO
     pre_override_candidate = (
       CC.latActive and
       not CS.out.steeringPressed and
       not same_dir_assist and
-      raw_ratio > PRE_OVERRIDE_RAW_MIN_RATIO and
+      raw_ratio > pre_override_raw_lim and
       torque_ratio > PRE_OVERRIDE_FILTERED_MIN_RATIO and
       predicted_ratio > PRE_OVERRIDE_START_RATIO and
       torque_rate > torque_threshold * PRE_OVERRIDE_MIN_RATE_RATIO
@@ -278,7 +292,12 @@ class CarController(CarControllerBase):
 
     recovery_allowed = False
     torque_delta = 0.0
-    release_ratio_lim = COOP_RELEASE_TORQUE_RATIO if coop_corner_hold else 0.6
+    if coop_corner_hold:
+      release_ratio_lim = COOP_RELEASE_TORQUE_RATIO
+    elif in_corner_no_override:
+      release_ratio_lim = CORNER_RELEASE_TORQUE_RATIO
+    else:
+      release_ratio_lim = 0.6
     if CS.out.steeringPressed:
       self.override_latched = True
       self.override_release_frames = 0
@@ -326,8 +345,15 @@ class CarController(CarControllerBase):
           y_std_1s = val
       recovery_time = float(np.interp(y_std_1s, [0.1, 0.2, 0.3, 0.4], [0.5, 0.8, 1.5, 3.0]))
       recovery_time = max(recovery_time, float(np.interp(self.repeated_override_count, [0, 1, 2, 3], [0.1, 1.0, 2.0, 3.0])))
+      if in_corner_no_override:
+        recovery_time = min(recovery_time, CORNER_RECOVERY_MAX_TIME_S)
       base_rate_up = (angle_max_torque - angle_min_torque) * DT_CTRL / recovery_time
-      ratio_bp = COOP_RECOVERY_RATIO_BP if coop_corner_hold else (0.6, 0.8)
+      if coop_corner_hold:
+        ratio_bp = COOP_RECOVERY_RATIO_BP
+      elif in_corner_no_override:
+        ratio_bp = CORNER_RECOVERY_RATIO_BP
+      else:
+        ratio_bp = (0.6, 0.8)
       torque_delta = base_rate_up * float(np.interp(torque_ratio, ratio_bp, [1.0, 0.0]))
 
     min_torque_floor = 0.0 if self.yield_recovering else angle_min_torque

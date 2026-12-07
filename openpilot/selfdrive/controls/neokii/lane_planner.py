@@ -71,10 +71,10 @@ class LanePlanner:
     l_prob *= mod
     r_prob *= mod
 
-    # openpilot 0.11.3 modelV2 outputs urban laneLineStds around 0.25~0.55 even when
-    # laneLineProbs are 0.75~0.94; keep genuinely noisy/missing lines (>0.75) rejected.
-    l_std_mod = interp(self.lll_std, [0.30, 0.75], [1.0, 0.0])
-    r_std_mod = interp(self.rll_std, [0.30, 0.75], [1.0, 0.0])
+    # openpilot 0.11.3 modelV2 outputs urban laneLineStds around 0.20~0.45 even when
+    # laneLineProbs are 0.75~0.94; reject genuinely noisy/missing lines (>0.60, e.g. tight curves).
+    l_std_mod = interp(self.lll_std, [0.25, 0.60], [1.0, 0.0])
+    r_std_mod = interp(self.rll_std, [0.25, 0.60], [1.0, 0.0])
     l_prob *= l_std_mod
     r_prob *= r_std_mod
 
@@ -97,10 +97,27 @@ class LanePlanner:
       self.d_prob = min(self.d_prob * 1.3, 1.0)
 
     lane_path_y = (l_prob * path_from_left_lane + r_prob * path_from_right_lane) / (l_prob + r_prob + 0.0001)
-    safe_idxs = np.isfinite(self.ll_t)
-    if safe_idxs[0]:
-      lane_path_y_interp = np.interp(path_t, self.ll_t[safe_idxs], lane_path_y[safe_idxs])
+    ll_x = np.asarray(self.ll_x, dtype=np.float64)
+    if (len(ll_x) == len(lane_path_y) and len(ll_x) >= 2 and
+        np.all(np.isfinite(ll_x)) and np.all(np.isfinite(lane_path_y)) and
+        float(ll_x[-1]) > float(ll_x[0]) + 1.0):
+      # Interpolate lane path directly against forward X (ModelConstants.X_IDXS) instead of
+      # ll_t, which saturates to 10.0s during braking/low-speed and teleports d_path_xyz[-1]
+      # to 192m ahead (3~42m cliff). Clamping plan_x monotonically also prevents stop-noise rollback.
+      plan_x = np.asarray(path_xyz[:, 0], dtype=np.float64)
+      plan_x_mono = np.maximum.accumulate(np.maximum(np.where(np.isfinite(plan_x), plan_x, 0.0), 0.0))
+      lane_path_y_interp = np.interp(plan_x_mono, ll_x, lane_path_y)
       path_xyz[:, 1] = self.d_prob * lane_path_y_interp + (1.0 - self.d_prob) * path_xyz[:, 1]
+    else:
+      safe_idxs = np.isfinite(self.ll_t)
+      if safe_idxs[0]:
+        t_valid = self.ll_t[safe_idxs]
+        y_valid = lane_path_y[safe_idxs]
+        keep = np.ones(len(t_valid), dtype=bool)
+        if len(t_valid) > 1:
+          keep[1:] = np.diff(t_valid) > 1e-4
+        lane_path_y_interp = np.interp(path_t, t_valid[keep], y_valid[keep])
+        path_xyz[:, 1] = self.d_prob * lane_path_y_interp + (1.0 - self.d_prob) * path_xyz[:, 1]
     return path_xyz
 
   @staticmethod
