@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import math
 import os
@@ -12,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import zlib
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -46,11 +48,167 @@ _SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 
 _CSP_HEADER = (
   "default-src 'self'; "
-  "script-src 'unsafe-inline'; "
+  "script-src 'self' 'unsafe-inline'; "
   "style-src 'unsafe-inline'; "
   "img-src 'self' data:; "
-  "connect-src 'self'"
+  "connect-src 'self'; "
+  "manifest-src 'self'; "
+  "worker-src 'self'"
 )
+
+_PWA_MANIFEST: dict[str, Any] = {
+  "id": "/",
+  "name": "nPilot EV4 제어 센터",
+  "short_name": "nPilot",
+  "description": "콤마4 EV4 nTune · TURZX HUD · 배터리 · 주행 리포트",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f4f6fa",
+  "theme_color": "#2563eb",
+  "lang": "ko",
+  "icons": [
+    {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+    {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+    {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"},
+  ],
+}
+
+_PWA_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2563eb"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <circle cx="256" cy="240" r="134" fill="none" stroke="#ffffff" stroke-width="28" opacity="0.96"/>
+  <circle cx="256" cy="240" r="34" fill="#38bdf8"/>
+  <path d="M126 240h96M290 240h96M256 274v98" stroke="#ffffff" stroke-width="26" stroke-linecap="round"/>
+  <path d="M266 196l-28 46h22l-8 42 30-48h-22z" fill="#0f172a"/>
+  <text x="256" y="454" text-anchor="middle" font-family="system-ui,sans-serif" font-size="64" font-weight="800" fill="#e2e8f0" letter-spacing="2">nPilot</text>
+</svg>
+"""
+
+_PWA_SW_JS = r"""const CACHE_NAME = 'npilot-web-v1';
+const SHELL_URLS = ['/', '/manifest.json', '/icon.svg', '/icon-192.png'];
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_URLS)).catch(() => {})
+  );
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.keys().then((keys) =>
+      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+    )
+  );
+  self.clients.claim();
+});
+
+self.addEventListener('fetch', (event) => {
+  const url = new URL(event.request.url);
+  if (event.request.method !== 'GET' || url.pathname.startsWith('/api/')) {
+    return;
+  }
+  event.respondWith(
+    fetch(event.request)
+      .then((resp) => {
+        if (resp && resp.ok && url.origin === self.location.origin) {
+          const copy = resp.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy)).catch(() => {});
+        }
+        return resp;
+      })
+      .catch(() => caches.match(event.request).then((cached) => cached || caches.match('/')))
+  );
+});
+"""
+
+_PWA_ICON_PNG_CACHE: dict[int, bytes] = {}
+
+
+def _make_minimal_png(size: int) -> bytes:
+  """Pure-Python fallback solid blue PNG with white steering ring when Pillow is unavailable."""
+  w = h = int(size)
+  cx = cy = (w - 1) * 0.5
+  r_outer = w * 0.30
+  r_inner = w * 0.21
+  r_hub = w * 0.08
+  rows = bytearray()
+  for y in range(h):
+    rows.append(0)
+    dy = y - cy
+    for x in range(w):
+      dx = x - cx
+      d = math.hypot(dx, dy)
+      if r_inner <= d <= r_outer or (abs(dy) < w * 0.04 and d <= r_inner) or (dy > 0 and abs(dx) < w * 0.04 and d <= r_inner):
+        rows.extend((255, 255, 255, 255))
+      elif d <= r_hub:
+        rows.extend((56, 189, 248, 255))
+      else:
+        t = (x + y) / max(1.0, 2.0 * w)
+        r = int(37 * (1.0 - t) + 15 * t)
+        g = int(99 * (1.0 - t) + 23 * t)
+        b = int(235 * (1.0 - t) + 42 * t)
+        rows.extend((r, g, b, 255))
+
+  def _chunk(tag: bytes, data: bytes) -> bytes:
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+  ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+  return (
+    b"\x89PNG\r\n\x1a\n"
+    + _chunk(b"IHDR", ihdr)
+    + _chunk(b"IDAT", zlib.compress(bytes(rows), 6))
+    + _chunk(b"IEND", b"")
+  )
+
+
+def _get_pwa_icon_png(size: int) -> bytes:
+  cached = _PWA_ICON_PNG_CACHE.get(size)
+  if cached is not None:
+    return cached
+  try:
+    from PIL import Image, ImageDraw
+    s = size * 2
+    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    for y in range(s):
+      t = y / max(1, s - 1)
+      col = (
+        int(37 * (1.0 - t) + 15 * t),
+        int(99 * (1.0 - t) + 23 * t),
+        int(235 * (1.0 - t) + 42 * t),
+        255,
+      )
+      draw.line([(0, y), (s, y)], fill=col)
+    mask = Image.new("L", (s, s), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, s - 1, s - 1], radius=int(s * 0.22), fill=255)
+    img.putalpha(mask)
+    draw = ImageDraw.Draw(img)
+    cx, cy = s // 2, int(s * 0.48)
+    r = int(s * 0.27)
+    sw = max(4, int(s * 0.055))
+    draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(255, 255, 255, 245), width=sw)
+    hr = int(s * 0.08)
+    draw.line([(cx - r + sw // 2, cy), (cx - hr, cy)], fill=(255, 255, 255, 245), width=sw)
+    draw.line([(cx + hr, cy), (cx + r - sw // 2, cy)], fill=(255, 255, 255, 245), width=sw)
+    draw.line([(cx, cy + hr), (cx, cy + r - sw // 2)], fill=(255, 255, 255, 245), width=sw)
+    draw.ellipse([cx - hr, cy - hr, cx + hr, cy + hr], fill=(56, 189, 248, 255))
+    resample = getattr(Image, "Resampling", Image).LANCZOS
+    img = img.resize((size, size), resample)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    data = buf.getvalue()
+  except Exception:
+    data = _make_minimal_png(size)
+  _PWA_ICON_PNG_CACHE[size] = data
+  return data
 
 _CAR_OPTIONS_CACHE: list[str] | None = None
 
@@ -1135,7 +1293,15 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="ko">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#2563eb">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="nPilot">
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="apple-touch-icon" sizes="192x192" href="/icon-192.png">
 <title>nPilot 제어 센터</title>
 <style>
 :root{
@@ -1148,8 +1314,8 @@ _HTML_PAGE = r"""<!DOCTYPE html>
   --shadow:0 1px 3px rgba(15,23,42,.06),0 1px 2px rgba(15,23,42,.04);
 }
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
-body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Noto Sans KR","Segoe UI",sans-serif;font-size:15px;line-height:1.45;padding-bottom:84px;word-break:keep-all;overflow-wrap:break-word;}
-header{position:sticky;top:0;z-index:30;background:rgba(255,255,255,.94);backdrop-filter:blur(10px);border-bottom:1px solid var(--border);box-shadow:0 1px 2px rgba(15,23,42,.04);}
+body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Noto Sans KR","Segoe UI",sans-serif;font-size:15px;line-height:1.45;padding-bottom:calc(84px + env(safe-area-inset-bottom,0px));overscroll-behavior-y:contain;word-break:keep-all;overflow-wrap:break-word;}
+header{position:sticky;top:0;z-index:30;background:rgba(255,255,255,.94);backdrop-filter:blur(10px);border-bottom:1px solid var(--border);box-shadow:0 1px 2px rgba(15,23,42,.04);padding-top:env(safe-area-inset-top,0px);}
 .header-inner{max-width:1140px;margin:0 auto;padding:12px 16px 10px;}
 .top-row{display:flex;align-items:center;justify-content:space-between;gap:10px;}
 .brand{display:flex;align-items:center;gap:10px;}
@@ -1169,7 +1335,7 @@ header{position:sticky;top:0;z-index:30;background:rgba(255,255,255,.94);backdro
 .btn.warn{background:var(--warn-soft);border-color:var(--warn-border);color:#92400e;}
 .btn.danger{background:var(--danger-soft);border-color:var(--danger-border);color:var(--danger);}
 .layout{max-width:1140px;margin:0 auto;padding:0 14px;}
-.nav-wrap{position:sticky;top:86px;z-index:20;background:var(--bg);padding:10px 0 8px;}
+.nav-wrap{position:sticky;top:calc(86px + env(safe-area-inset-top,0px));z-index:20;background:var(--bg);padding:10px 0 8px;}
 .nav-list{display:flex;gap:6px;overflow-x:auto;scrollbar-width:none;padding-bottom:2px;}
 .nav-list::-webkit-scrollbar{display:none;}
 .nav-btn{flex:0 0 auto;display:flex;align-items:center;gap:8px;padding:9px 14px;border-radius:11px;background:var(--surface);border:1px solid var(--border);color:var(--text-sub);font-weight:700;font-size:13px;cursor:pointer;box-shadow:var(--shadow);white-space:nowrap;}
@@ -1278,7 +1444,10 @@ select{min-height:44px;font-weight:600;}
         <span class="brand-dot"></span>
         <div class="title">nPilot 제어 센터</div>
       </div>
-      <button class="btn" onclick="loadState(true)">새로고침</button>
+      <div style="display:flex;align-items:center;gap:6px">
+        <button class="btn primary" id="btn-pwa-install" style="display:none" onclick="triggerPwaInstall()">앱 설치</button>
+        <button class="btn" onclick="loadState(true)">새로고침</button>
+      </div>
     </div>
     <div class="meta">
       <span id="status-pill" class="pill offroad">상태 확인중</span>
@@ -2882,6 +3051,40 @@ function renderBody(){
   }
 }
 
+let deferredPwaPrompt = null;
+const isStandalonePwa = (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) || window.navigator.standalone === true;
+if(!isStandalonePwa){
+  const installBtn = document.getElementById("btn-pwa-install");
+  window.addEventListener("beforeinstallprompt", (e) => {
+    e.preventDefault();
+    deferredPwaPrompt = e;
+    if(installBtn) installBtn.style.display = "inline-flex";
+  });
+  window.addEventListener("appinstalled", () => {
+    deferredPwaPrompt = null;
+    if(installBtn) installBtn.style.display = "none";
+    showToast("홈 화면 앱으로 설치되었습니다", "ok");
+  });
+  if(installBtn && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)){
+    installBtn.style.display = "inline-flex";
+  }
+}
+async function triggerPwaInstall(){
+  if(deferredPwaPrompt){
+    deferredPwaPrompt.prompt();
+    try{ await deferredPwaPrompt.userChoice; }catch(_){}
+    deferredPwaPrompt = null;
+    const btn = document.getElementById("btn-pwa-install");
+    if(btn) btn.style.display = "none";
+    return;
+  }
+  const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+  showToast(isIOS ? "Safari 하단 공유 버튼 → '홈 화면에 추가'를 누르세요" : "브라우저 메뉴(⋮) → '홈 화면에 추가' 또는 '앱 설치'를 누르세요", "ok");
+}
+if("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")){
+  navigator.serviceWorker.register("/sw.js").catch(() => {});
+}
+
 loadState(false);
 </script>
 </body>
@@ -2990,10 +3193,38 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       raise ValueError("JSON body must be an object")
     return data
 
+  def _send_bytes(self, status: int, content_type: str, data: bytes, *, cache_control: str = "no-store", extra_headers: dict[str, str] | None = None, send_body: bool = True) -> None:
+    self.send_response(status)
+    self.send_header("Content-Type", content_type)
+    self.send_header("Content-Length", str(len(data)))
+    self.send_header("Cache-Control", cache_control)
+    self.send_header("X-Content-Type-Options", "nosniff")
+    self.send_header("Content-Security-Policy", _CSP_HEADER)
+    if extra_headers:
+      for k, v in extra_headers.items():
+        self.send_header(k, v)
+    self.end_headers()
+    if send_body:
+      self.wfile.write(data)
+
   def do_HEAD(self) -> None:
     path = urlparse(self.path).path
     if path in ("/", "/index.html"):
       self._send_html(200, _HTML_PAGE, send_body=False)
+      return
+    if path == "/manifest.json":
+      body = json.dumps(_PWA_MANIFEST, ensure_ascii=False).encode("utf-8")
+      self._send_bytes(200, "application/manifest+json; charset=utf-8", body, cache_control="no-cache", send_body=False)
+      return
+    if path == "/sw.js":
+      self._send_bytes(200, "application/javascript; charset=utf-8", _PWA_SW_JS.encode("utf-8"), cache_control="no-cache", extra_headers={"Service-Worker-Allowed": "/"}, send_body=False)
+      return
+    if path == "/icon.svg":
+      self._send_bytes(200, "image/svg+xml; charset=utf-8", _PWA_ICON_SVG.encode("utf-8"), cache_control="public, max-age=86400", send_body=False)
+      return
+    if path in ("/icon-192.png", "/icon-512.png", "/favicon.ico"):
+      sz = 512 if "512" in path else 192
+      self._send_bytes(200, "image/png", _get_pwa_icon_png(sz), cache_control="public, max-age=86400", send_body=False)
       return
     if path == "/api/health":
       body = json.dumps({"ok": True}).encode("utf-8")
@@ -3012,10 +3243,22 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
     if path in ("/", "/index.html"):
       self._send_html(200, _HTML_PAGE)
       return
+    if path == "/manifest.json":
+      body = json.dumps(_PWA_MANIFEST, ensure_ascii=False).encode("utf-8")
+      self._send_bytes(200, "application/manifest+json; charset=utf-8", body, cache_control="no-cache")
+      return
+    if path == "/sw.js":
+      self._send_bytes(200, "application/javascript; charset=utf-8", _PWA_SW_JS.encode("utf-8"), cache_control="no-cache", extra_headers={"Service-Worker-Allowed": "/"})
+      return
+    if path == "/icon.svg":
+      self._send_bytes(200, "image/svg+xml; charset=utf-8", _PWA_ICON_SVG.encode("utf-8"), cache_control="public, max-age=86400")
+      return
+    if path in ("/icon-192.png", "/icon-512.png"):
+      sz = 192 if "192" in path else 512
+      self._send_bytes(200, "image/png", _get_pwa_icon_png(sz), cache_control="public, max-age=86400")
+      return
     if path == "/favicon.ico":
-      self.send_response(204)
-      self._send_common_headers("image/x-icon", 0)
-      self.end_headers()
+      self._send_bytes(200, "image/png", _get_pwa_icon_png(192), cache_control="public, max-age=86400")
       return
     if path == "/api/health":
       self._send_json(200, {"ok": True})
