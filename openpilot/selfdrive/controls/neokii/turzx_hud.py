@@ -732,6 +732,47 @@ class HudTelemetryState:
     self.adasis_curve_kph: float = 0.0
     self.adasis_curve_is_ramp: bool = False
     self.adasis_frw_info: int = 0
+    self.adasis_tunnel_active: bool = False
+
+    # EV4 CAN Upgrades (#1 Lane Cam, #2 TSR + 0x380, #3 Ambient/Tunnel Dark, #4 Front-Corner Radar, #5 Chassis)
+    self.lane_left_style: str = "none"
+    self.lane_right_style: str = "none"
+    self.lane_left_solid: bool = False
+    self.lane_right_solid: bool = False
+    self.lane_left_yellow: bool = False
+    self.lane_right_yellow: bool = False
+    self.hba_icon: int = 0
+
+    self.tsr_available: bool = False
+    self.tsr_speed_limit_kph: int = 0
+    self.tsr_aux_label: str = ""
+    self.tsr_school_zone: bool = False
+    self.tsr_weather_label: str = ""
+    self.tsr_overspeed_flash: bool = False
+    self.tsr_icy_warn: bool = False
+    self.tsr_fault_das: int = 0
+    self.tsr_section_alert: bool = False
+    self.tsr_section_limit_kph: int = 0
+    self._bus1_380_until: float = 0.0
+    self._bus1_380_section: bool = False
+    self._bus1_380_limit: int = 0
+
+    self.front_left_blocking: bool = False
+    self.front_left_dist_m: float = 0.0
+    self.front_right_blocking: bool = False
+    self.front_right_dist_m: float = 0.0
+
+    self.chassis_available: bool = False
+    self.chassis_imu_available: bool = False
+    self.chassis_lat_g: float = 0.0
+    self.chassis_long_g: float = 0.0
+    self.chassis_brake_bar: float = 0.0
+    self.chassis_axle_slip_pct: float = 0.0
+    self.chassis_slip_active: bool = False
+
+    self.screen_brightness_pct: int | None = None
+    self._auto_dark_latched: bool = False
+
     self.tbt_active: bool = False
     self.tbt_label: str = ""
     self.tbt_dir: str = "none"
@@ -785,6 +826,35 @@ class HudTelemetryState:
       self.adasis_curve_kph = 0.0
       self.adasis_curve_is_ramp = False
       self.adasis_frw_info = 0
+      self.adasis_tunnel_active = False
+      self.lane_left_style = "none"
+      self.lane_right_style = "none"
+      self.lane_left_solid = False
+      self.lane_right_solid = False
+      self.lane_left_yellow = False
+      self.lane_right_yellow = False
+      self.hba_icon = 0
+      self.tsr_available = False
+      self.tsr_speed_limit_kph = 0
+      self.tsr_aux_label = ""
+      self.tsr_school_zone = False
+      self.tsr_weather_label = ""
+      self.tsr_overspeed_flash = False
+      self.tsr_icy_warn = False
+      self.tsr_fault_das = 0
+      self.tsr_section_alert = False
+      self.tsr_section_limit_kph = 0
+      self.front_left_blocking = False
+      self.front_left_dist_m = 0.0
+      self.front_right_blocking = False
+      self.front_right_dist_m = 0.0
+      self.chassis_available = False
+      self.chassis_imu_available = False
+      self.chassis_lat_g = 0.0
+      self.chassis_long_g = 0.0
+      self.chassis_brake_bar = 0.0
+      self.chassis_axle_slip_pct = 0.0
+      self.chassis_slip_active = False
       self.tbt_active = False
       self.tbt_label = ""
       self.tbt_dir = "none"
@@ -794,10 +864,16 @@ class HudTelemetryState:
     rr = data.get("rear_radar") if isinstance(data.get("rear_radar"), dict) else {}
     left_rr = rr.get("left") if isinstance(rr.get("left"), dict) else {}
     right_rr = rr.get("right") if isinstance(rr.get("right"), dict) else {}
+    fl_rr = rr.get("front_left") if isinstance(rr.get("front_left"), dict) else {}
+    fr_rr = rr.get("front_right") if isinstance(rr.get("front_right"), dict) else {}
     self.left_far_rear = bool(left_rr.get("far_approach", False))
     self.right_far_rear = bool(right_rr.get("far_approach", False))
     self.left_rear_dist_m = _finite(left_rr.get("dist_m", 0.0), 0.0)
     self.right_rear_dist_m = _finite(right_rr.get("dist_m", 0.0), 0.0)
+    self.front_left_blocking = bool(fl_rr.get("blocking", False))
+    self.front_left_dist_m = _finite(fl_rr.get("dist_m", 0.0), 0.0)
+    self.front_right_blocking = bool(fr_rr.get("blocking", False))
+    self.front_right_dist_m = _finite(fr_rr.get("dist_m", 0.0), 0.0)
 
     ad = data.get("adasis") if isinstance(data.get("adasis"), dict) else {}
     self.adasis_available = bool(ad.get("available", False))
@@ -812,6 +888,49 @@ class HudTelemetryState:
     self.adasis_curve_kph = max(0.0, _finite(ad.get("curve_preview_kph", 0.0), 0.0))
     self.adasis_curve_is_ramp = bool(ad.get("curve_is_ramp", False))
     self.adasis_frw_info = max(0, int(_finite(ad.get("frw_info", 0), 0)))
+    self.adasis_tunnel_active = bool(ad.get("tunnel_active", False))
+
+    lc = data.get("lane_cam") if isinstance(data.get("lane_cam"), dict) else {}
+    if lc.get("available"):
+      self.lane_left_style = str(lc.get("left_style") or "none")
+      self.lane_right_style = str(lc.get("right_style") or "none")
+      self.lane_left_solid = bool(lc.get("left_solid", False))
+      self.lane_right_solid = bool(lc.get("right_solid", False))
+      self.lane_left_yellow = bool(lc.get("left_yellow", False))
+      self.lane_right_yellow = bool(lc.get("right_yellow", False))
+      self.hba_icon = max(0, int(_finite(lc.get("hba_icon", 0), 0)))
+    else:
+      self.lane_left_style = "none"
+      self.lane_right_style = "none"
+      self.lane_left_solid = False
+      self.lane_right_solid = False
+      self.lane_left_yellow = False
+      self.lane_right_yellow = False
+      self.hba_icon = 0
+
+    tsr = data.get("tsr") if isinstance(data.get("tsr"), dict) else {}
+    self.tsr_available = bool(tsr.get("available", False))
+    self.tsr_speed_limit_kph = max(0, int(_finite(tsr.get("speed_limit_kph", 0), 0)))
+    self.tsr_aux_label = str(tsr.get("aux_sign_label") or "")
+    self.tsr_school_zone = bool(tsr.get("school_zone", False))
+    self.tsr_weather_label = str(tsr.get("weather_label") or "")
+    self.tsr_overspeed_flash = bool(tsr.get("overspeed_flash", False))
+    self.tsr_icy_warn = bool(tsr.get("icy_warn", False))
+    self.tsr_fault_das = max(0, int(_finite(tsr.get("fault_das", 0), 0)))
+    now_m = time.monotonic()
+    b1_380_fresh = now_m < self._bus1_380_until
+    self.tsr_section_alert = bool(tsr.get("section_alert", False)) or (b1_380_fresh and self._bus1_380_section)
+    lim_380_shm = max(0, int(_finite(tsr.get("section_limit_380", 0), 0)))
+    self.tsr_section_limit_kph = lim_380_shm if lim_380_shm > 0 else (self._bus1_380_limit if b1_380_fresh else 0)
+
+    ch = data.get("chassis") if isinstance(data.get("chassis"), dict) else {}
+    self.chassis_available = bool(ch.get("available", False))
+    self.chassis_imu_available = bool(ch.get("imu_available", False))
+    self.chassis_lat_g = _finite(ch.get("lat_g", 0.0), 0.0)
+    self.chassis_long_g = _finite(ch.get("long_g", 0.0), 0.0)
+    self.chassis_brake_bar = max(0.0, _finite(ch.get("brake_bar", 0.0), 0.0))
+    self.chassis_axle_slip_pct = max(0.0, _finite(ch.get("axle_slip_pct", 0.0), 0.0))
+    self.chassis_slip_active = bool(ch.get("slip_active", False))
 
     tbt = data.get("tbt") if isinstance(data.get("tbt"), dict) else {}
     self.tbt_active = bool(tbt.get("active", False))
@@ -1055,6 +1174,13 @@ class HudTelemetryState:
 
     if device_state is not None:
       self.max_temp_c = _finite(getattr(device_state, "maxTempC", 0.0), 0.0)
+      sb = _finite_or_none(getattr(device_state, "screenBrightnessPercent", None))
+      if sb is not None and 0.0 <= sb <= 100.0:
+        self.screen_brightness_pct = int(round(sb))
+        if self.screen_brightness_pct <= 35:
+          self._auto_dark_latched = True
+        elif self.screen_brightness_pct >= 52:
+          self._auto_dark_latched = False
 
     if peripheral_state is not None:
       v_mv = _finite(getattr(peripheral_state, "voltage", 0.0), 0.0)
@@ -1326,9 +1452,16 @@ class TurzxHudRenderer:
     d.text(xy, text, **kwargs)
 
   @staticmethod
-  def resolve_theme(theme_cfg: str) -> str:
+  def resolve_theme(theme_cfg: str, st: HudTelemetryState | None = None) -> str:
     if theme_cfg in ("dark", "light"):
       return theme_cfg
+    if st is not None:
+      # Priority 1: EV4 0x364 TunnelExist == 1 -> instant dark mode in tunnels!
+      if bool(getattr(st, "adasis_tunnel_active", False)):
+        return "dark"
+      # Priority 2: comma 4 ambient light sensor hysteresis (underground garage / dark overcast / night)
+      if getattr(st, "screen_brightness_pct", None) is not None and bool(getattr(st, "_auto_dark_latched", False)):
+        return "dark"
     hour = datetime.now().hour
     return "light" if 7 <= hour < 19 else "dark"
 
@@ -2750,7 +2883,8 @@ class TurzxHudRenderer:
     *,
     show_park_summary: bool = False,
   ) -> Image.Image:
-    theme = self.resolve_theme(str(config.get("theme", "auto")))
+    theme_cfg = str(config.get("theme", "auto"))
+    theme = self.resolve_theme(theme_cfg, st)
     pal = self._palette(theme)
 
     if show_park_summary and bool(config.get("auto_park_summary", True)):
@@ -2768,13 +2902,34 @@ class TurzxHudRenderer:
     if page == 6:
       return self._render_page6_cells(st, pal, theme)
 
-    stock_backup_enabled = float((ntune_all or {}).get("scc_v3", {}).get("ev4StockAdasisLimit", 1.0)) >= 0.5
-    return self._render_page1(st, pal, theme, stock_backup_enabled=stock_backup_enabled)
+    scc_nt = (ntune_all or {}).get("scc_v3", {})
+    com_nt = (ntune_all or {}).get("common", {})
+    stock_backup_enabled = float(scc_nt.get("ev4StockAdasisLimit", 1.0)) >= 0.5
+    camera_tsr_enabled = float(scc_nt.get("ev4CameraTsrLimit", 1.0)) >= 0.5
+    solid_block_enabled = float(com_nt.get("ev4SolidLineBlock", 1.0)) >= 0.5
+    auto_theme_mode = theme_cfg not in ("dark", "light")
+    return self._render_page1(
+      st, pal, theme,
+      stock_backup_enabled=stock_backup_enabled,
+      camera_tsr_enabled=camera_tsr_enabled,
+      solid_block_enabled=solid_block_enabled,
+      auto_theme_mode=auto_theme_mode,
+    )
 
   # ------------------------------------------------------------------
   # PAGE 1: Real-time Driving HUD (Borderless 3-Zone Kia EV4 Cluster)
   # ------------------------------------------------------------------
-  def _render_page1(self, st: HudTelemetryState, pal: dict[str, str], theme: str, *, stock_backup_enabled: bool = True) -> Image.Image:
+  def _render_page1(
+    self,
+    st: HudTelemetryState,
+    pal: dict[str, str],
+    theme: str,
+    *,
+    stock_backup_enabled: bool = True,
+    camera_tsr_enabled: bool = True,
+    solid_block_enabled: bool = True,
+    auto_theme_mode: bool = False,
+  ) -> Image.Image:
     im = self._cached_base("p1", theme, self._build_p1_base)
 
     # Priority 1: External NDA/HDA (navi_active in 1, 2)
@@ -2841,6 +2996,17 @@ class TurzxHudRenderer:
       eff_sec_dist = 0
       eff_road_lim = st.road_limit_kph if st.road_limit_kph > 0 else st.car_nav_limit_kph
 
+    # Priority 3: EV4 Front Camera TSR (0x1FA / 0x162) fallback & school-zone override
+    use_tsr_backup = False
+    tsr_lim = int(st.tsr_speed_limit_kph) if (camera_tsr_enabled and st.tsr_available) else 0
+    if tsr_lim > 0:
+      if eff_road_lim <= 0:
+        eff_road_lim = tsr_lim
+        use_tsr_backup = True
+      elif not ext_active and st.tsr_school_zone and tsr_lim <= 30:
+        eff_road_lim = tsr_lim
+        use_tsr_backup = True
+    tsr_aux_tag = st.tsr_aux_label or st.tsr_weather_label if (camera_tsr_enabled and st.tsr_available) else ""
     has_point_cam = (eff_cam_dist > 0) and (eff_cam_kph > 0 or eff_cam_type == 22)
     has_section_cam = eff_sec_kph > 0 and eff_sec_dist > 0
 
@@ -2863,7 +3029,8 @@ class TurzxHudRenderer:
     sec_t_txt = _fmt_sec_time(int(_finite(st.section_left_s, 0.0))) if has_section_cam else ""
     road_name_s = str(st.road_name or "")
     left_key = (
-      theme, st.navi_active, st.is_nda2, use_adasis_backup, st.is_e2e, int(st.scc_bus),
+      theme, st.navi_active, st.is_nda2, use_adasis_backup, use_tsr_backup, tsr_aux_tag, st.tsr_school_zone,
+      st.is_e2e, int(st.scc_bus),
       st.gear or "-", is_3digit, is_stop_hold, st.enabled,
       int(round(set_kph_safe)) if set_kph_safe > 0 else 0,
       int(round(disp_crv_kph)) if disp_crv_kph > 0 else 0, crv_lbl,
@@ -2885,6 +3052,11 @@ class TurzxHudRenderer:
       elif st.navi_active == 2:
         nda_txt = "HDA2" if st.is_nda2 else "HDA"
         nda_bg = "#6366F1" if theme == "dark" else "#4F46E5"
+        nda_fg = "#FFFFFF"
+        nda_bd = None
+      elif use_tsr_backup and not use_adasis_backup:
+        nda_txt = "CAM TSR"
+        nda_bg = "#0D9488"
         nda_fg = "#FFFFFF"
         nda_bd = None
       elif use_adasis_backup:
@@ -2989,16 +3161,38 @@ class TurzxHudRenderer:
         self._text(dl, (150, 354), "도로 제한속도", fill=pal["muted"], size=21, bold=True, anchor="lm")
         self._text(dl, (150, 398), f"{eff_cam_kph} km/h", fill=pal["amber"], size=38, bold=True, anchor="lm")
       else:
-        if eff_road_lim > 0:
-          dl.ellipse((38, 344, 108, 414), fill="#FFFFFF", outline=pal["red"], width=6)
-          self._text(dl, (73, 379), str(eff_road_lim), fill="#0F172A", size=31, bold=True, anchor="mm")
-          tx = 124
+        if eff_road_lim > 0 and (use_tsr_backup or tsr_aux_tag):
+          # Front Camera TSR Sign + Yellow Auxiliary Sub-Sign (0x1FA / 0x162)
+          sx, sy, sr = 78, 366, 38
+          dl.ellipse((sx - sr, sy - sr, sx + sr, sy + sr), fill="#DC2626")
+          dl.ellipse((sx - sr + 8, sy - sr + 8, sx + sr - 8, sy + sr - 8), fill="#FFFFFF")
+          self._text(dl, (sx, sy + 1), str(eff_road_lim), fill="#0F172A", size=34, bold=True, anchor="mm")
+          if tsr_aux_tag:
+            dl.rounded_rectangle((34, 408, 122, 436), radius=6, fill="#FACC15", outline="#CA8A04", width=2)
+            self._text(dl, (78, 422), tsr_aux_tag[:5], fill="#0F172A", size=15, bold=True, anchor="mm")
+          tx = 136
+          if use_tsr_backup:
+            self._pill(dl, tx, 330, "전방카메라 TSR", "#0D9488", "#FFFFFF", None, size=17, pad_x=10, pad_y=2, radius=8, min_h=28)
+            sub_msg = f"스쿨존 {eff_road_lim} km/h" if st.tsr_school_zone else f"표지판 {eff_road_lim} km/h"
+            self._text(dl, (tx, 382), sub_msg, fill=pal["amber"] if st.tsr_school_zone else pal["text"], size=28, bold=True, anchor="lm")
+            if tsr_aux_tag:
+              self._text(dl, (tx, 418), f"보조표지: {tsr_aux_tag}", fill=pal["sub"], size=18, bold=True, anchor="lm")
+          else:
+            rd_title = "현재 도로" if road_name_s else ("순정 내비 제한" if use_adasis_backup else "카메라 표지판")
+            rd_txt = road_name_s[:13] if road_name_s else ("오토홀드 정차 중" if is_stop_hold else ("오토파일럿 활성" if st.enabled else "주행 보조 대기"))
+            self._text(dl, (tx, 354), rd_title, fill=pal["muted"], size=20, bold=True, anchor="lm")
+            self._text(dl, (tx, 396), rd_txt, fill=pal["green"] if (is_stop_hold or st.enabled) else pal["sub"], size=28, bold=True, anchor="lm")
         else:
-          tx = 40
-        rd_title = "현재 도로" if road_name_s else ("순정 내비 제한" if (use_adasis_backup and eff_road_lim > 0) else "주행 상태")
-        rd_txt = road_name_s[:14] if road_name_s else ("오토홀드 정차 중" if is_stop_hold else ("오토파일럿 활성" if st.enabled else "주행 보조 대기"))
-        self._text(dl, (tx, 354), rd_title, fill=pal["muted"], size=20, bold=True, anchor="lm")
-        self._text(dl, (tx, 396), rd_txt, fill=pal["green"] if (is_stop_hold or st.enabled) else pal["sub"], size=30, bold=True, anchor="lm")
+          if eff_road_lim > 0:
+            dl.ellipse((38, 344, 108, 414), fill="#FFFFFF", outline=pal["red"], width=6)
+            self._text(dl, (73, 379), str(eff_road_lim), fill="#0F172A", size=31, bold=True, anchor="mm")
+            tx = 124
+          else:
+            tx = 40
+          rd_title = "현재 도로" if road_name_s else ("순정 내비 제한" if (use_adasis_backup and eff_road_lim > 0) else "주행 상태")
+          rd_txt = road_name_s[:14] if road_name_s else ("오토홀드 정차 중" if is_stop_hold else ("오토파일럿 활성" if st.enabled else "주행 보조 대기"))
+          self._text(dl, (tx, 354), rd_title, fill=pal["muted"], size=20, bold=True, anchor="lm")
+          self._text(dl, (tx, 396), rd_txt, fill=pal["green"] if (is_stop_hold or st.enabled) else pal["sub"], size=30, bold=True, anchor="lm")
       self._p1_left_cache = (left_key, left_tile)
 
     im.paste(left_tile, (0, 0))
@@ -3824,21 +4018,42 @@ class TurzxHudRenderer:
           rgb_w, rgb_w, rgb_w, a_max, mid_t=0.30, fade_start=0.05, fade_pow=2.1,
         )
 
-    # Primary left & right ego lanes (speed-synced scrolling dashes on asphalt deck; omit straight line across TBT exit!)
+    # Primary left & right ego lanes: reflect true EV4 0x161 solid/yellow/dashed lane types!
     ego_lane_white = "#F1F5F9" if theme == "dark" else "#FFFFFF"
+    yellow_lane_col = "#F59E0B"
     if st.left_blindspot:
       left_c = pal["red"] if st.left_blinker else pal["amber"]
       _draw_tapered_lane(-ego_lane_hw, left_c, 8.5, 2.2, dashed=False)
     elif not (tbt_branch_active and tbt_branch_side < 0):
-      left_c = ego_lane_white if st.lane_left_prob > 0.38 else pal["lane_dim"]
-      _draw_tapered_lane(-ego_lane_hw, left_c, 6.8, 1.8, dashed=True, scrolling=True)
+      if st.lane_left_style == "solid_yellow":
+        _draw_tapered_lane(-ego_lane_hw - 7.0, yellow_lane_col, 4.6, 1.4, dashed=False)
+        _draw_tapered_lane(-ego_lane_hw + 7.0, yellow_lane_col, 4.6, 1.4, dashed=False)
+        if solid_block_enabled and st.left_blinker:
+          _draw_tapered_lane(-ego_lane_hw + 18.0, "#EF4444", 6.0, 1.5, dashed=False)
+      elif st.lane_left_style == "solid_white":
+        _draw_tapered_lane(-ego_lane_hw, ego_lane_white, 7.2, 2.0, dashed=False)
+        if solid_block_enabled and st.left_blinker:
+          _draw_tapered_lane(-ego_lane_hw + 14.0, "#F59E0B", 5.5, 1.4, dashed=False)
+      else:
+        left_c = ego_lane_white if st.lane_left_prob > 0.38 else pal["lane_dim"]
+        _draw_tapered_lane(-ego_lane_hw, left_c, 6.8, 1.8, dashed=True, scrolling=True)
 
     if st.right_blindspot:
       right_c = pal["red"] if st.right_blinker else pal["amber"]
       _draw_tapered_lane(ego_lane_hw, right_c, 8.5, 2.2, dashed=False)
     elif not (tbt_branch_active and tbt_branch_side > 0):
-      right_c = ego_lane_white if st.lane_right_prob > 0.38 else pal["lane_dim"]
-      _draw_tapered_lane(ego_lane_hw, right_c, 6.8, 1.8, dashed=True, scrolling=True)
+      if st.lane_right_style == "solid_yellow":
+        _draw_tapered_lane(ego_lane_hw - 7.0, yellow_lane_col, 4.6, 1.4, dashed=False)
+        _draw_tapered_lane(ego_lane_hw + 7.0, yellow_lane_col, 4.6, 1.4, dashed=False)
+        if solid_block_enabled and st.right_blinker:
+          _draw_tapered_lane(ego_lane_hw - 18.0, "#EF4444", 6.0, 1.5, dashed=False)
+      elif st.lane_right_style == "solid_white":
+        _draw_tapered_lane(ego_lane_hw, ego_lane_white, 7.2, 2.0, dashed=False)
+        if solid_block_enabled and st.right_blinker:
+          _draw_tapered_lane(ego_lane_hw - 14.0, "#F59E0B", 5.5, 1.4, dashed=False)
+      else:
+        right_c = ego_lane_white if st.lane_right_prob > 0.38 else pal["lane_dim"]
+        _draw_tapered_lane(ego_lane_hw, right_c, 6.8, 1.8, dashed=True, scrolling=True)
 
     # Option 2 (Bus 1 Multi-Radar) + Option 1 (BSD) helper to draw adjacent-lane vehicles cleanly
     adj_lane_mid_offset = 296.0
@@ -4209,6 +4424,85 @@ class TurzxHudRenderer:
     if st.steer_pressed:
       self._pill(d, 1180, dock_cy - 16, "개입", pal["amber_soft"], pal["amber"], pal["amber"], size=19, pad_x=11, pad_y=2, min_h=32)
 
+    # --- EV4 CAN Overhead Status / Safety Capsule (strictly when overhead sky is free of TBT & C-ITS signals) ---
+    blk_left_fc = solid_block_enabled and st.left_blinker and not st.right_blinker and st.front_left_blocking
+    blk_right_fc = solid_block_enabled and st.right_blinker and not st.left_blinker and st.front_right_blocking
+    blk_left_solid = solid_block_enabled and st.left_blinker and not st.right_blinker and st.lane_left_solid
+    blk_right_solid = solid_block_enabled and st.right_blinker and not st.left_blinker and st.lane_right_solid
+
+    if blk_left_fc or blk_right_fc:
+      fc_is_l = blk_left_fc
+      fc_d = int(round(st.front_left_dist_m if fc_is_l else st.front_right_dist_m))
+      bx0 = 556 if fc_is_l else 1138
+      bx1 = bx0 + 226
+      da.rounded_rectangle((bx0, 232, bx1, 314), radius=14, fill=(105, 20, 28, 236), outline=(248, 113, 113, 255), width=2)
+      self._text(d, ((bx0 + bx1) // 2, 258), f"{'좌측' if fc_is_l else '우측'} 전측방 {fc_d}m", fill="#FEE2E2", size=21, bold=True, anchor="mm")
+      self._text(d, ((bx0 + bx1) // 2, 290), "자동 변경 보류 (0x1EA)", fill="#FCA5A5", size=16, bold=True, anchor="mm")
+
+    if not ts_visible and not tbt_show:
+      if blk_left_fc or blk_right_fc:
+        fc_side_txt = "좌측" if blk_left_fc else "우측"
+        fc_d = int(round(st.front_left_dist_m if blk_left_fc else st.front_right_dist_m))
+        cx0, cy0, cx1, cy1 = 626, 18, 1294, 76
+        da.rounded_rectangle((cx0, cy0, cx1, cy1), radius=29, fill=(28, 16, 26, 240), outline=(248, 113, 113, 255), width=3)
+        self._pill(d, cx0 + 14, cy0 + 12, "전측방 감지", "#E11D48", "#FFFFFF", None, size=19, pad_x=12, pad_y=3, radius=14, min_h=34)
+        self._text(d, (cx0 + 150, (cy0 + cy1) // 2), f"{fc_side_txt} {fc_d}m 차량 · 자동 차선변경 보류", fill="#FFE4E6", size=24, bold=True, anchor="lm")
+      elif blk_left_solid or blk_right_solid:
+        sl_is_l = blk_left_solid
+        sl_yellow = st.lane_left_yellow if sl_is_l else st.lane_right_yellow
+        sl_txt = f"{'좌측' if sl_is_l else '우측'} {'황색' if sl_yellow else '흰'} 실선 · 자동 차선변경 차단"
+        cx0, cy0, cx1, cy1 = 636, 18, 1284, 76
+        da.rounded_rectangle((cx0, cy0, cx1, cy1), radius=29, fill=(15, 23, 42, 240), outline=(245, 158, 11, 255), width=3)
+        da.ellipse((cx0 + 14, cy0 + 11, cx0 + 50, cy0 + 47), fill=(245, 158, 11, 255))
+        self._text(d, (cx0 + 32, cy0 + 29), "!", fill="#0F172A", size=26, bold=True, anchor="mm")
+        self._text(d, (cx0 + 64, (cy0 + cy1) // 2), sl_txt, fill="#FEF3C7", size=25, bold=True, anchor="lm")
+        da.rounded_rectangle((cx1 - 102, cy0 + 13, cx1 - 14, cy0 + 45), radius=15, fill=(120, 53, 15, 255), outline=(251, 191, 36, 255), width=1)
+        self._text(d, (cx1 - 58, (cy0 + cy1) // 2), "0x161", fill="#FDE68A", size=17, bold=True, anchor="mm", prefer_mono=True)
+      elif st.chassis_slip_active or st.tsr_icy_warn or st.tsr_overspeed_flash or st.tsr_fault_das > 0:
+        cx0, cy0, cx1, cy1 = 588, 18, 1332, 76
+        is_slip = st.chassis_slip_active or st.tsr_icy_warn
+        bd_col = (244, 63, 94, 255) if is_slip else (245, 158, 11, 255)
+        da.rounded_rectangle((cx0, cy0, cx1, cy1), radius=29, fill=(24, 16, 28, 242), outline=bd_col, width=2)
+        tx_cur = cx0 + 14
+        if is_slip:
+          pw = self._pill(d, tx_cur, cy0 + 12, "노면 슬립 주의", "#E11D48", "#FFFFFF", None, size=19, pad_x=12, pad_y=3, radius=14, min_h=34)
+          tx_cur += pw + 12
+          msg_s = "결빙 주의 · 커브 감속 보수화" if st.tsr_icy_warn else f"4륜 편차 {st.chassis_axle_slip_pct:.1f}% · 커브 보수 감속"
+          self._text(d, (tx_cur, (cy0 + cy1) // 2), msg_s, fill="#FFE4E6", size=21, bold=True, anchor="lm")
+        elif st.tsr_fault_das > 0:
+          pw = self._pill(d, tx_cur, cy0 + 12, "전방센서 점검", "#D97706", "#FFFFFF", None, size=19, pad_x=12, pad_y=3, radius=14, min_h=34)
+          tx_cur += pw + 12
+          f_msg = "카메라 가림 주의" if st.tsr_fault_das == 2 else ("레이더 가림 주의" if st.tsr_fault_das == 3 else "순정 ADAS 점검 (0x162)")
+          self._text(d, (tx_cur, (cy0 + cy1) // 2), f_msg, fill="#FEF3C7", size=22, bold=True, anchor="lm")
+        else:
+          pw = self._pill(d, tx_cur, cy0 + 12, "과속 주의 점멸", "#D97706", "#FFFFFF", None, size=19, pad_x=12, pad_y=3, radius=14, min_h=34)
+          tx_cur += pw + 12
+          lim_s = f"제한 {st.tsr_speed_limit_kph} km/h 초과 감지" if st.tsr_speed_limit_kph > 0 else "순정 제한속도 초과 경고"
+          self._text(d, (tx_cur, (cy0 + cy1) // 2), lim_s, fill="#FEF3C7", size=22, bold=True, anchor="lm")
+        if is_slip and st.tsr_overspeed_flash:
+          da.rounded_rectangle((cx1 - 178, cy0 + 12, cx1 - 14, cy0 + 46), radius=15, fill=(69, 26, 3, 255), outline=(245, 158, 11, 255), width=2)
+          self._text(d, (cx1 - 96, (cy0 + cy1) // 2), "과속 점멸", fill="#FDE68A", size=18, bold=True, anchor="mm")
+      elif st.adasis_tunnel_active:
+        tx0, ty0, tx1, ty1 = 648, 18, 1272, 76
+        da.rounded_rectangle((tx0, ty0, tx1, ty1), radius=29, fill=(14, 23, 41, 242), outline=(56, 189, 248, 255), width=2)
+        ax, ay = tx0 + 36, ty0 + 44
+        da.pieslice((ax - 16, ay - 28, ax + 16, ay + 4), 180, 360, fill=(245, 158, 11, 255))
+        da.rectangle((ax - 16, ay - 12, ax + 16, ay), fill=(245, 158, 11, 255))
+        da.pieslice((ax - 9, ay - 20, ax + 9, ay + 2), 180, 360, fill=(14, 23, 41, 255))
+        da.rectangle((ax - 9, ay - 9, ax + 9, ay), fill=(14, 23, 41, 255))
+        t_lbl = "터널 진입 · 자동 다크모드" if auto_theme_mode else "터널 주행 구간"
+        self._text(d, (tx0 + 64, (ty0 + ty1) // 2), t_lbl, fill="#F8FAFC", size=24, bold=True, anchor="lm")
+        da.rounded_rectangle((tx1 - 134, ty0 + 13, tx1 - 14, ty0 + 45), radius=14, fill=(13, 46, 38, 255), outline=(52, 211, 153, 255), width=1)
+        self._text(d, (tx1 - 74, (ty0 + ty1) // 2), "AUTO DARK" if auto_theme_mode else "TUNNEL", fill="#34D399", size=16, bold=True, anchor="mm", prefer_mono=True)
+      elif st.tsr_section_alert and (has_section_cam or st.tsr_section_limit_kph > 0):
+        sx0, sy0, sx1, sy1 = 668, 18, 1252, 74
+        da.rounded_rectangle((sx0, sy0, sx1, sy1), radius=28, fill=(15, 23, 42, 238), outline=(56, 189, 248, 255), width=2)
+        self._pill(d, sx0 + 14, sy0 + 11, "구간단속 확인", "#0284C7", "#FFFFFF", None, size=19, pad_x=12, pad_y=3, radius=14, min_h=34)
+        s_txt = f"평균 {st.section_avg_kph} km/h · 잔여 {sec_dist_txt}" if (st.section_avg_kph > 0 and sec_dist_txt) else (f"제한 {eff_sec_kph or st.tsr_section_limit_kph} km/h · {sec_dist_txt}" if sec_dist_txt else f"제한 {eff_sec_kph or st.tsr_section_limit_kph} km/h 구간 주행")
+        self._text(d, (sx0 + 160, (sy0 + sy1) // 2), s_txt, fill="#E0F2FE", size=22, bold=True, anchor="lm")
+        da.rounded_rectangle((sx1 - 98, sy0 + 12, sx1 - 14, sy0 + 44), radius=14, fill=(12, 45, 72, 255), outline=(56, 189, 248, 240), width=1)
+        self._text(d, (sx1 - 56, (sy0 + sy1) // 2), "0x380", fill="#7DD3FC", size=17, bold=True, anchor="mm", prefer_mono=True)
+
     return im
 
   # ------------------------------------------------------------------
@@ -4423,17 +4717,68 @@ class TurzxHudRenderer:
       self._pill(d, rx_cur, top + (7 if compact else 9), ptxt, pbg, pfg, pbd, size=b_sz, pad_x=14, pad_y=4, min_h=b_h)
       rx_cur -= 10
 
-    # Giant Full-Height Accel/Decel Waveform
+    # Giant Full-Height Accel/Decel Waveform (splits cleanly beside EV4 Chassis CAN Telemetry dock when live!)
     c_y0 = top + (50 if compact else 60)
     c_y1 = bot - 66
+    show_chassis = bool(st.chassis_available)
+    chart_x1 = 1434 if show_chassis else 1886
     self._draw_big_trace_chart(
-      d, (920, c_y0, 1886, c_y1),
+      d, (920, c_y0, chart_x1, c_y1),
       list(st.trace_a_target), list(st.trace_a_ego), None,
       pal, scale_min=2.0, unit=" m/s²",
-      legend_des=f"목표 aTarget ({st.a_target:+.2f})",
-      legend_act=f"실제 aEgo ({st.a_ego:+.2f})",
+      legend_des=f"목표 ({st.a_target:+.2f})" if show_chassis else f"목표 aTarget ({st.a_target:+.2f})",
+      legend_act=f"실제 ({st.a_ego:+.2f})" if show_chassis else f"실제 aEgo ({st.a_ego:+.2f})",
       top_tag="가속 (+)", bot_tag="감속 (-)",
     )
+    if show_chassis:
+      px0, py0, px1, py1 = 1446, c_y0 + 18, 1882, c_y1 - 4
+      card_bg = "#0A1222" if theme == "dark" else "#F8FAFC"
+      card_bd = "#38BDF8" if theme == "dark" else "#0284C7"
+      d.rounded_rectangle((px0, py0, px1, py1), radius=16, fill=card_bg, outline=card_bd, width=2)
+      self._text(d, (px0 + 18, py0 + 25), "EV4 섀시 실측 (CAN)", fill=pal["accent"], size=19, bold=True, anchor="lm")
+      hz_bg = "#0C2D48" if theme == "dark" else "#E0F2FE"
+      d.rounded_rectangle((px1 - 92, py0 + 11, px1 - 14, py0 + 39), radius=10, fill=hz_bg, outline=card_bd, width=1)
+      self._text(d, (px1 - 53, py0 + 25), "100 Hz", fill=pal["accent"], size=15, bold=True, anchor="mm", prefer_mono=True)
+
+      # 1) 2D G-Force Ball (0x04A IMU_01)
+      gcx, gcy, gr = px0 + 84, py0 + 128, 58
+      g_ring_bg = "#0F172A" if theme == "dark" else "#FFFFFF"
+      g_ring_bd = "#334155" if theme == "dark" else "#CBD5E1"
+      d.ellipse((gcx - gr, gcy - gr, gcx + gr, gcy + gr), fill=g_ring_bg, outline=g_ring_bd, width=2)
+      d.ellipse((gcx - gr // 2, gcy - gr // 2, gcx + gr // 2, gcy + gr // 2), outline=pal["border"], width=1)
+      d.line((gcx - gr, gcy, gcx + gr, gcy), fill=g_ring_bd, width=1)
+      d.line((gcx, gcy - gr, gcx, gcy + gr), fill=g_ring_bd, width=1)
+      lat_g_c = max(-0.6, min(0.6, _finite(st.chassis_lat_g, 0.0)))
+      lng_g_c = max(-0.6, min(0.6, _finite(st.chassis_long_g, 0.0)))
+      gx = gcx + int((lat_g_c / 0.6) * (gr - 8))
+      gy = gcy - int((lng_g_c / 0.6) * (gr - 8))
+      d.line((gcx, gcy, gx, gy), fill=pal["accent"], width=3)
+      d.ellipse((gx - 8, gy - 8, gx + 8, gy + 8), fill=pal["green"], outline="#FFFFFF", width=2)
+      self._text(d, (gcx, gcy + gr + 18), "0x04A G-포스", fill=pal["sub"], size=15, bold=True, anchor="mm")
+
+      # 2) Right column: Lat/Long G + Brake Pressure (0x060) + 4-Wheel Axle Slip (0x0A0)
+      rx = px0 + 164
+      self._text(d, (rx, py0 + 68), f"횡G {st.chassis_lat_g:+.2f} · 종G {st.chassis_long_g:+.2f}", fill=pal["text"], size=18, bold=True, anchor="lm")
+
+      brk_bar = max(0.0, _finite(st.chassis_brake_bar, 0.0))
+      self._text(d, (rx, py0 + 104), "브레이크 (0x060)", fill=pal["sub"], size=15, bold=True, anchor="lm")
+      self._text(d, (px1 - 16, py0 + 104), f"{brk_bar:.0f} bar", fill=pal["red"] if brk_bar >= 10.0 else pal["text"], size=19, bold=True, anchor="rm")
+      bx0, by0, bx1, by1 = rx, py0 + 123, px1 - 16, py0 + 141
+      d.rounded_rectangle((bx0, by0, bx1, by1), radius=9, fill=pal["track"])
+      fill_w = int((bx1 - bx0) * max(0.0, min(1.0, brk_bar / 100.0)))
+      if fill_w > 4:
+        d.rounded_rectangle((bx0, by0, bx0 + fill_w, by1), radius=9, fill=pal["red"])
+
+      slip_on = bool(st.chassis_slip_active)
+      s_bg = ("#3F1219" if theme == "dark" else "#FEE2E2") if slip_on else ("#0D2E26" if theme == "dark" else "#D1FAE5")
+      s_bd = pal["red"] if slip_on else pal["green"]
+      s_fg = "#FDA4AF" if (slip_on and theme == "dark") else (pal["red"] if slip_on else ("#34D399" if theme == "dark" else pal["green"]))
+      d.rounded_rectangle((rx, py0 + 160, px1 - 16, py0 + 218), radius=12, fill=s_bg, outline=s_bd, width=1)
+      self._text(d, (rx + 12, py0 + 178), "4륜 슬립 (0x0A0)", fill=pal["sub"], size=14, bold=True, anchor="lm")
+      s_txt = f"슬립 주의! ({st.chassis_axle_slip_pct:.1f}%)" if slip_on else f"편차 {st.chassis_axle_slip_pct:.1f}% · 정상"
+      self._text(d, (rx + 12, py0 + 202), s_txt, fill=s_fg, size=17, bold=True, anchor="lm")
+
+      self._text(d, (px0 + 18, py1 - 17), "피크 G·제동압·슬립 주행리포트 자동기록", fill=pal["muted"], size=14, bold=False, anchor="lm")
 
     # Bottom footer strip on Right Panel
     foot_cy = bot - 32
@@ -5848,6 +6193,12 @@ class TurzxHudController:
                     self._batt_monitor.feed_frame(0, msg.address, bytes(msg.dat), now)
                   elif decode_side_radar and msg.src == 1 and ((0x235 <= msg.address <= 0x248) or (0x3A5 <= msg.address <= 0x3C4)):
                     self._side_tracker.feed_frame(1, msg.address, bytes(msg.dat), now)
+                  elif msg.src == 1 and msg.address == 0x380 and len(msg.dat) >= 13:
+                    d380 = bytes(msg.dat)
+                    self.telemetry._bus1_380_section = bool((d380[10] >> 4) & 0x1)
+                    l380 = int(d380[12])
+                    self.telemetry._bus1_380_limit = l380 if (10 <= l380 <= 160) else 0
+                    self.telemetry._bus1_380_until = now + 2.5
               except Exception:
                 continue
           self._batt_monitor.sync_from_shm(now, min_interval=0.4)

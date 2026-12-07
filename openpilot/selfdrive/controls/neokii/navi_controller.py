@@ -659,6 +659,13 @@ def _is_stock_adasis_enabled() -> bool:
     return True
 
 
+def _is_camera_tsr_enabled() -> bool:
+  try:
+    return float(ntune_scc_get("ev4CameraTsrLimit")) >= 0.5
+  except Exception:
+    return True
+
+
 def _adasis_cam_type(cam_kind: int, is_rear: bool = False) -> int:
   """Map EV4 ADASIS camera kind/rear flag to openpilot naviData.camType."""
   if is_rear:
@@ -1381,8 +1388,14 @@ def publish_thread(server):
     v_ego = mean(v_ego_q) if len(v_ego_q) > 0 else 0.0
 
     stock_backup_enabled = _is_stock_adasis_enabled()
-    shm = read_ev4_adas_navi_shm() if stock_backup_enabled else None
-    adasis = shm.get("adasis") if isinstance(shm, dict) and isinstance(shm.get("adasis"), dict) else None
+    camera_tsr_enabled = _is_camera_tsr_enabled()
+    shm = read_ev4_adas_navi_shm() if (stock_backup_enabled or camera_tsr_enabled) else None
+    adasis = shm.get("adasis") if (stock_backup_enabled and isinstance(shm, dict) and isinstance(shm.get("adasis"), dict)) else None
+    tsr = shm.get("tsr") if (camera_tsr_enabled and isinstance(shm, dict) and isinstance(shm.get("tsr"), dict)) else None
+    tsr_lim = max(0, _safe_int((tsr or {}).get("speed_limit_kph", 0))) if (tsr and tsr.get("available")) else 0
+    tsr_school = bool((tsr or {}).get("school_zone", False)) if (tsr and tsr.get("available")) else False
+    tsr_sec_alert = bool((tsr or {}).get("section_alert", False)) if tsr else False
+    tsr_sec_lim = max(0, _safe_int((tsr or {}).get("section_limit_380", 0))) if tsr else 0
 
     source, eff_active = resolve_navi_source(
       ext_active=ext_active,
@@ -1411,7 +1424,13 @@ def publish_thread(server):
       sec_speed = max(0, _safe_int(adasis_d.get("section_speed_kph", 0)))
       sec_dist = max(0, min(32767, _safe_int(adasis_d.get("section_dist_m", 0))))
 
-      navi.roadLimitSpeed = adasis_lim if adasis_lim > 0 else max(0, car_nav_limit)
+      road_lim_eff = adasis_lim if adasis_lim > 0 else max(0, car_nav_limit)
+      if camera_tsr_enabled and tsr_lim > 0:
+        if road_lim_eff <= 0:
+          road_lim_eff = tsr_lim
+        elif tsr_school and tsr_lim <= 30 and not is_highway:
+          road_lim_eff = tsr_lim
+      navi.roadLimitSpeed = road_lim_eff
       navi.isHighway = is_highway
       if cam_speed > 0 and cam_dist > 0:
         navi.camType = _adasis_cam_type(cam_kind, cam_is_rear)
@@ -1426,7 +1445,9 @@ def publish_thread(server):
         navi.camLimitSpeed = 0
         navi.camLimitSpeedLeftDist = 0
 
-      navi.sectionLimitSpeed = sec_speed if (sec_speed > 0 and sec_dist > 0) else 0
+      if sec_speed <= 0 and tsr_sec_alert and tsr_sec_lim > 0:
+        sec_speed = tsr_sec_lim
+      navi.sectionLimitSpeed = sec_speed if (sec_speed > 0 and (sec_dist > 0 or tsr_sec_alert)) else 0
       navi.sectionLeftDist = sec_dist if (sec_speed > 0 and sec_dist > 0) else 0
       navi.sectionAvgSpeed = 0
       navi.sectionLeftTime = 0
@@ -1469,6 +1490,10 @@ def publish_thread(server):
           navi.roadLimitSpeed = adasis_lim_fb
         elif (eff_active == NAVI_ACTIVE_NONE or stock_backup_enabled) and car_nav_limit > 0:
           navi.roadLimitSpeed = int(car_nav_limit)
+        elif camera_tsr_enabled and tsr_lim > 0:
+          navi.roadLimitSpeed = tsr_lim
+      elif source != "external" and camera_tsr_enabled and tsr_school and 0 < tsr_lim <= 30 and not bool(rl_d.get("is_highway", False)):
+        navi.roadLimitSpeed = tsr_lim
       navi.isHighway = bool(rl_d.get("is_highway", False))
       navi.camType = _safe_int(rl_d.get("cam_type", 0))
       navi.camLimitSpeed = _safe_int(rl_d.get("cam_limit_speed", 0))

@@ -81,6 +81,10 @@ NTUNE_SCHEMA: dict[str, list[dict]] = {
      "desc": "ON: 1순위 외부 내비(NDA·티맵·네이버지도) 미인식·무응답 시 2순위 EV4 순정 내비(ADASIS 0x364·0x093) 과속카메라·방지턱·구간단속으로 자동 전환합니다 (실시간 반영)"},
     {"key": "ev4AdasisCurveDecel", "label": "EV4 순정 지도(ADASIS) 램프·급커브 사전 감속", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
      "desc": "ON: 고속도로·IC/JC 램프 진입 시 차량 지도 곡률(0x094·0x098)을 읽어 비전보다 먼저 부드럽게 감속합니다 (실시간 반영)"},
+    {"key": "ev4CameraTsrLimit", "label": "EV4 전방카메라 표지판(TSR) 3순위 백업", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
+     "desc": "ON: 외부 내비·순정 지도에 없는 30 km/h 스쿨존·공사구간·신규 표지판을 전방 카메라(0x1FA·0x162)로 즉시 보완 표시합니다 (실시간 반영)"},
+    {"key": "ev4SlipCurveGuard", "label": "EV4 4륜 슬립 감지 커브 보수 감속", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
+     "desc": "ON: 4륜 전·후축 속도 편차(0x0A0) 또는 결빙/TCS 개입 감지 시 HUD 경고와 함께 커브 진입 목표 속도를 15% 보수적으로 낮춥니다 (실시간 반영)"},
   ],
   GroupType.COMMON: [
     {"key": "useLiveSteerRatio", "label": "실시간 조향비 학습", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
@@ -109,6 +113,8 @@ NTUNE_SCHEMA: dict[str, list[dict]] = {
      "desc": "ON: 시속 30 km/h 이상에서 방향지시등을 켜고 후측방 경고가 없으면 핸들 토크 없이 자동 차선변경 (연속 2차로 방지·가드레일 차단·반대 조향 시 즉시 취소) / OFF: 기존처럼 핸들 토크 확인 후 변경 (실시간 반영)"},
     {"key": "autoLaneChangeDelay", "label": "자동 차선변경 지연시간", "min": 0.0, "max": 3.0, "default": 0.0, "step": 0.1, "unit": "s", "kind": "float",
      "desc": "방향지시등을 켠 뒤 자동 차선변경을 시작하기까지의 대기 시간 (0.0s = 즉시, 0.3~0.5s 설정 시 깜빡이 1~2회 점멸 후 진입, 실시간 반영)"},
+    {"key": "ev4SolidLineBlock", "label": "자동 차선변경 실선·전측방 차단 (0x161·0x1EA)", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
+     "desc": "ON: 깜빡이 자동 차선변경 시 순정 카메라 실선/황색선(0x161) 또는 옆 차로 전측방 차량(0x1EA, 18m 이내)이 감지되면 자동 진입을 보류합니다 (수동 핸들 토크로는 진입 가능, 실시간 반영)"},
   ],
   GroupType.TORQUE: [
     {"key": "latAccelFactor", "label": "횡가속 계수 (latAccelFactor)", "min": 0.5, "max": 4.5, "default": 2.7, "step": 0.05, "unit": "", "kind": "float",

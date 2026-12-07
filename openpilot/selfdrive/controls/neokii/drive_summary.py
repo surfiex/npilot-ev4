@@ -22,6 +22,12 @@ except Exception:
     return None
 
 try:
+  from openpilot.selfdrive.controls.neokii.ev4_adas_navi import read_ev4_adas_navi_shm
+except Exception:
+  def read_ev4_adas_navi_shm(*_args: Any, **_kwargs: Any) -> dict[str, Any] | None:  # type: ignore[misc]
+    return None
+
+try:
   from openpilot.selfdrive.controls.neokii.navi_controller import read_navi_nda_status_shm
 except Exception:
   def read_navi_nda_status_shm(*_args: Any, **_kwargs: Any) -> dict[str, Any] | None:  # type: ignore[misc]
@@ -506,6 +512,17 @@ class DriveSessionAccumulator:
     self._prev_long_active = False
     self._prev_event_names: set[str] = set()
 
+    # EV4 Chassis CAN telemetry peaks (0x04A IMU G-force, 0x060 Brake Pressure, 0x0A0 4W Slip)
+    self._chassis_poll_accum_s = 0.0
+    self.chassis_available = False
+    self.chassis_peak_lat_g = 0.0
+    self.chassis_peak_brake_g = 0.0
+    self.chassis_peak_accel_g = 0.0
+    self.chassis_peak_brake_bar = 0.0
+    self.chassis_max_slip_pct = 0.0
+    self.chassis_slip_events = 0
+    self._prev_chassis_slip = False
+
   def feed(
     self,
     dt: float,
@@ -942,6 +959,32 @@ class DriveSessionAccumulator:
         if self.batt_aux_12v_min is None or v12_shm < self.batt_aux_12v_min:
           self.batt_aux_12v_min = v12_shm
 
+    self._chassis_poll_accum_s += dt
+    if self._chassis_poll_accum_s >= 0.25:
+      self._chassis_poll_accum_s = 0.0
+      ev4_shm = read_ev4_adas_navi_shm()
+      ch = ev4_shm.get("chassis") if isinstance(ev4_shm, dict) and isinstance(ev4_shm.get("chassis"), dict) else None
+      if isinstance(ch, dict) and ch.get("available"):
+        self.chassis_available = True
+        lat_g = abs(_finite(ch.get("lat_g", 0.0), 0.0))
+        long_g = _finite(ch.get("long_g", 0.0), 0.0)
+        brk_bar = max(0.0, _finite(ch.get("brake_bar", 0.0), 0.0))
+        slip_pct = max(0.0, _finite(ch.get("axle_slip_pct", 0.0), 0.0))
+        slip_now = bool(ch.get("slip_active", False))
+        if lat_g > self.chassis_peak_lat_g:
+          self.chassis_peak_lat_g = lat_g
+        if long_g < 0.0 and (-long_g) > self.chassis_peak_brake_g:
+          self.chassis_peak_brake_g = -long_g
+        if long_g > self.chassis_peak_accel_g:
+          self.chassis_peak_accel_g = long_g
+        if brk_bar > self.chassis_peak_brake_bar:
+          self.chassis_peak_brake_bar = brk_bar
+        if slip_pct > self.chassis_max_slip_pct:
+          self.chassis_max_slip_pct = slip_pct
+        if slip_now and not self._prev_chassis_slip:
+          self.chassis_slip_events += 1
+        self._prev_chassis_slip = slip_now
+
   def build_diagnostics(self) -> list[str]:
     hints: list[str] = []
     low = self.bands["low_0_30"]
@@ -961,6 +1004,9 @@ class DriveSessionAccumulator:
 
     if self.driver_steer_overrides >= 4:
       hints.append("운전자 조향 개입 잦음 -> common.angleMinTorque 하향(40~45) 또는 pathFactor 조정 검토")
+
+    if self.chassis_slip_events >= 1:
+      hints.append(f"4륜 노면 슬립 {self.chassis_slip_events}회 감지 (최대 편차 {self.chassis_max_slip_pct:.1f}%) -> 빗길·결빙 노면 주의 및 커브 감속 유지")
 
     avg_pre_stop_jerk = (self.pre_stop_jerk_sum / self.stop_total_count) if self.stop_total_count > 0 else 0.0
     if self.pre_stop_jerk_max >= 3.0 or avg_pre_stop_jerk >= 2.2:
@@ -1106,6 +1152,15 @@ class DriveSessionAccumulator:
         "max_mem_pct": _r(self.max_mem_pct, 1),
       },
       "battery": batt_obj,
+      "chassis": {
+        "available": bool(self.chassis_available),
+        "peak_lat_g": _r(self.chassis_peak_lat_g, 2),
+        "peak_brake_g": _r(self.chassis_peak_brake_g, 2),
+        "peak_accel_g": _r(self.chassis_peak_accel_g, 2),
+        "peak_brake_bar": _r(self.chassis_peak_brake_bar, 1),
+        "max_slip_pct": _r(self.chassis_max_slip_pct, 2),
+        "slip_events": int(self.chassis_slip_events),
+      },
       "diagnostics": self.build_diagnostics(),
     }
 

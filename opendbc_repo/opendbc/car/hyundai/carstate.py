@@ -18,8 +18,13 @@ except Exception:
   Ev4BatteryDecoder = None
 
 try:
-  from openpilot.selfdrive.controls.neokii.ev4_adas_navi import EV4_NAVI_BUS0_ADDRS, Ev4AdasNaviManager
+  from openpilot.selfdrive.controls.neokii.ev4_adas_navi import (
+    EV4_EXTRA_BUS0_ADDRS,
+    EV4_NAVI_BUS0_ADDRS,
+    Ev4AdasNaviManager,
+  )
 except Exception:
+  EV4_EXTRA_BUS0_ADDRS = ()
   EV4_NAVI_BUS0_ADDRS = ()
   Ev4AdasNaviManager = None
 
@@ -603,6 +608,10 @@ class CarState(CarStateBase):
       right_color = (lane_raw[6] >> 4) & 0x0F
       self.left_lane_dashed = bool(left_color > 0 and left_type in (0, 5))
       self.right_lane_dashed = bool(right_color > 0 and right_type in (0, 5))
+    elif self.ccnc_0x161 is not None:
+      # Kia EV4 CAN-FD: 0x362 is on Bus 1, so fall back to CCNC_0x161 (Bus 2) where 2/6 = dashed
+      self.left_lane_dashed = int(self.ccnc_0x161.get("LANELINE_LEFT", 0)) in (2, 6)
+      self.right_lane_dashed = int(self.ccnc_0x161.get("LANELINE_RIGHT", 0)) in (2, 6)
     else:
       self.left_lane_dashed = False
       self.right_lane_dashed = False
@@ -682,13 +691,14 @@ class CarState(CarStateBase):
     mgr = self._ev4_adas_navi
     if mgr is None:
       return
+    bus0_addrs = EV4_NAVI_BUS0_ADDRS + EV4_EXTRA_BUS0_ADDRS
     if not self._ev4_adas_navi_registered:
-      if EV4_NAVI_BUS0_ADDRS:
-        self._register_raw_tap(cp, EV4_NAVI_BUS0_ADDRS, "EV4_NAVI")
+      if bus0_addrs:
+        self._register_raw_tap(cp, bus0_addrs, "EV4_NAVI")
       self._register_raw_tap(cp_cam, (0x1E5,), "EV4_FBSD")
       self._ev4_adas_navi_registered = True
 
-    # 1) Front-corner BSD (0x1E5) + Rear corner distance saturation (0x1EA + 0x162)
+    # 1) Front-corner BSD (0x1E5) + 4-corner radar (0x1EA + 0x162) + CCNC lane/TSR (0x161 + 0x162)
     cam_dat = getattr(cp_cam, "dat", None)
     cam_states = getattr(cp_cam, "message_states", None)
     if isinstance(cam_dat, dict):
@@ -709,10 +719,46 @@ class CarState(CarStateBase):
 
     lr_1ea = self.adrv_0x1ea.get("LR_DETECT_DISTANCE") if self.adrv_0x1ea is not None else None
     rr_1ea = self.adrv_0x1ea.get("RR_DETECT_DISTANCE") if self.adrv_0x1ea is not None else None
+    lf_det = self.adrv_0x1ea.get("LF_DETECT") if self.adrv_0x1ea is not None else None
+    lf_dist = self.adrv_0x1ea.get("LF_DETECT_DISTANCE") if self.adrv_0x1ea is not None else None
+    lf_lat = self.adrv_0x1ea.get("LF_DETECT_LATERAL") if self.adrv_0x1ea is not None else None
+    rf_det = self.adrv_0x1ea.get("RF_DETECT") if self.adrv_0x1ea is not None else None
+    rf_dist = self.adrv_0x1ea.get("RF_DETECT_DISTANCE") if self.adrv_0x1ea is not None else None
+    rf_lat = self.adrv_0x1ea.get("RF_DETECT_LATERAL") if self.adrv_0x1ea is not None else None
     lr_162 = self.ccnc_0x162.get("LEAD_LEFT_REAR_DISTANCE") if self.ccnc_0x162 is not None else None
     rr_162 = self.ccnc_0x162.get("LEAD_RIGHT_REAR_DISTANCE") if self.ccnc_0x162 is not None else None
-    if lr_1ea is not None or lr_162 is not None:
-      mgr.rear_radar.update_from_decoded(lr_1ea=lr_1ea, rr_1ea=rr_1ea, lr_162=lr_162, rr_162=rr_162)
+    if lr_1ea is not None or lr_162 is not None or lf_det is not None:
+      mgr.rear_radar.update_from_decoded(
+        lr_1ea=lr_1ea,
+        rr_1ea=rr_1ea,
+        lr_162=lr_162,
+        rr_162=rr_162,
+        lf_detect=int(lf_det) if lf_det is not None else None,
+        lf_dist_m=float(lf_dist) if lf_dist is not None else None,
+        lf_lat_m=float(lf_lat) if lf_lat is not None else None,
+        rf_detect=int(rf_det) if rf_det is not None else None,
+        rf_dist_m=float(rf_dist) if rf_dist is not None else None,
+        rf_lat_m=float(rf_lat) if rf_lat is not None else None,
+      )
+      mgr._dirty = True
+
+    if self.ccnc_0x161 is not None:
+      mgr.lane_cam.update_161_decoded(
+        left_raw=int(self.ccnc_0x161.get("LANELINE_LEFT", 0)),
+        right_raw=int(self.ccnc_0x161.get("LANELINE_RIGHT", 0)),
+        centerline=int(self.ccnc_0x161.get("CENTERLINE", 0)),
+        hba_icon=int(self.ccnc_0x161.get("HBA_ICON", 0)),
+      )
+      mgr._dirty = True
+
+    if self.ccnc_0x162 is not None:
+      mgr.tsr.update_162_decoded(
+        speed_limit=int(self.ccnc_0x162.get("SPEEDLIMIT", 0)),
+        flash=int(self.ccnc_0x162.get("SPEEDLIMIT_FLASH", 0)),
+        signs=int(self.ccnc_0x162.get("SIGNS", 0)),
+        weather=int(self.ccnc_0x162.get("SPEEDLIMIT_WEATHER", 0)),
+        fault_das=int(self.ccnc_0x162.get("FAULT_DAS", 0)),
+      )
       mgr._dirty = True
 
     mgr.update_vehicle_state(
@@ -721,6 +767,7 @@ class CarState(CarStateBase):
       right_blinker=bool(getattr(ret, "rightBlinker", False)),
       left_bsd_oem=bool(ret.leftBlindspot),
       right_bsd_oem=bool(ret.rightBlindspot),
+      steer_deg=float(getattr(ret, "steeringAngleDeg", 0.0)),
     )
 
     if ntune_common_enabled("ev4FarBsdBlock"):
@@ -731,11 +778,11 @@ class CarState(CarStateBase):
       if mgr.rear_radar.right.is_far_approach_active(now_m):
         ret.rightBlindspot = True
 
-    # 2) Bus 0 ADASIS + 0x2A3 TBT frames
+    # 2) Bus 0 ADASIS + 0x2A3 TBT + 0x1FA TSR + 0x1B5 LaneQual + 0x04A/0x060/0x0A0 Chassis
     pt_dat = getattr(cp, "dat", None)
     pt_states = getattr(cp, "message_states", None)
     if isinstance(pt_dat, dict):
-      for addr in EV4_NAVI_BUS0_ADDRS:
+      for addr in bus0_addrs:
         raw = pt_dat.get(addr)
         if raw is None:
           continue
@@ -747,7 +794,7 @@ class CarState(CarStateBase):
           self._ev4_adas_navi_ts[(0, addr)] = ts
         mgr.feed_frame(0, addr, raw)
 
-    mgr.maybe_write_shm(min_interval=0.25)
+    mgr.maybe_write_shm(min_interval=0.15)
 
   def get_can_parsers_canfd(self, CP):
     msgs = []

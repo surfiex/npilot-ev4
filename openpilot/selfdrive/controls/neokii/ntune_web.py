@@ -1925,7 +1925,7 @@ const SCC_SUBGROUPS = [
   {title: "커브 자동 감속", keys: ["curveSpeedFactor", "curveMinSpeedKph"]},
   {title: "크루즈 버튼 단위 · 반응", keys: ["cruiseStepShort", "cruiseStepLong", "cruiseLongPressSec"]},
   {title: "MAD · 오토회생제동", keys: ["stockAutoRegenPass", "madDecelAssist", "madAutoEngage", "madAutoGasTok"]},
-  {title: "EV4 순정 내비 (ADASIS)", keys: ["ev4StockAdasisLimit", "ev4AdasisCurveDecel"]},
+  {title: "EV4 순정 내비 · 카메라 TSR · 슬립 가드", keys: ["ev4StockAdasisLimit", "ev4AdasisCurveDecel", "ev4CameraTsrLimit", "ev4SlipCurveGuard"]},
 ];
 
 function renderGroupGrid(root, groupId, title){

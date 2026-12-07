@@ -161,8 +161,8 @@ class SpeedController:
     self._cal_curve_speed(sm, CS)
     min_curve_ms = float(ntune_scc_get('curveMinSpeedKph')) * CV.KPH_TO_MS
     eff_curve_ms = self.curve_speed_ms
+    shm = read_ev4_adas_navi_shm() if self.slow_on_curves else None
     if self.slow_on_curves and float(ntune_scc_get('ev4AdasisCurveDecel')) >= 0.5:
-      shm = read_ev4_adas_navi_shm()
       adasis = shm.get("adasis") if isinstance(shm, dict) else None
       if isinstance(adasis, dict) and adasis.get("available"):
         adasis_crv_kph = float(adasis.get("curve_preview_kph") or 0.0)
@@ -170,6 +170,10 @@ class SpeedController:
           adasis_crv_ms = max(min_curve_ms, adasis_crv_kph * CV.KPH_TO_MS)
           if adasis_crv_ms < eff_curve_ms:
             eff_curve_ms = adasis_crv_ms
+    if self.slow_on_curves and eff_curve_ms < 250.0 and float(ntune_scc_get('ev4SlipCurveGuard')) >= 0.5:
+      chassis = shm.get("chassis") if isinstance(shm, dict) else None
+      if isinstance(chassis, dict) and bool(chassis.get("slip_active", False)):
+        eff_curve_ms = max(min_curve_ms, eff_curve_ms * 0.85)
     if self.slow_on_curves and min_curve_ms <= eff_curve_ms < 250.0:
       max_speed_clu = min(v_cruise_kph * CV.KPH_TO_MS, eff_curve_ms) * self.speed_conv_to_clu
       curv_limit = int(max_speed_clu)

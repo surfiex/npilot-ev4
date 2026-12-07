@@ -5,6 +5,12 @@ from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.controls.ntune import ntune_common_enabled, ntune_common_get
 
+try:
+  from openpilot.selfdrive.controls.neokii.ev4_adas_navi import read_ev4_adas_navi_shm
+except Exception:
+  def read_ev4_adas_navi_shm(*_args, **_kwargs):
+    return None
+
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
 
@@ -112,6 +118,27 @@ class DesireHelper:
     opening_lane_ok = (dist_edge_near >= AUTO_LANE_OPENING_NEAR_M) and (dist_edge_far >= AUTO_LANE_OPENING_FAR_M)
     return bool(lane_ok or edge_ok or opening_lane_ok)
 
+  def _ev4_auto_lc_blocked(self, direction) -> bool:
+    """Block ONLY automatic lane change when EV4 OEM camera sees solid/yellow line (0x161) or front-corner vehicle (0x1EA)."""
+    if direction not in (LaneChangeDirection.left, LaneChangeDirection.right):
+      return False
+    if not ntune_common_enabled('ev4SolidLineBlock'):
+      return False
+    shm = read_ev4_adas_navi_shm(max_age_s=1.5)
+    if not isinstance(shm, dict):
+      return False
+    is_left = direction == LaneChangeDirection.left
+    lane_cam = shm.get("lane_cam")
+    if isinstance(lane_cam, dict) and lane_cam.get("available"):
+      if bool(lane_cam.get("left_solid" if is_left else "right_solid", False)):
+        return True
+    rr = shm.get("rear_radar")
+    if isinstance(rr, dict):
+      fc = rr.get("front_left" if is_left else "front_right")
+      if isinstance(fc, dict) and bool(fc.get("blocking", False)):
+        return True
+    return False
+
   def _reset_to_off(self):
     self.lane_change_state = LaneChangeState.off
     self.lane_change_direction = LaneChangeDirection.none
@@ -207,6 +234,7 @@ class DesireHelper:
             (self.right_bsd_hold > 0 and self.lane_change_direction == LaneChangeDirection.right)
           )
           geom_available = self._side_geom_available(modeldata, self.lane_change_direction)
+          ev4_blocked = self._ev4_auto_lc_blocked(self.lane_change_direction) if auto_lane_change else False
 
           auto_ready = (
             auto_lane_change
@@ -214,6 +242,7 @@ class DesireHelper:
             and not blindspot_detected
             and not bsd_hold_active
             and geom_available
+            and not ev4_blocked
             and (self.lane_change_delay_timer + 1e-6 >= auto_delay)
           )
           manual_ready = torque_applied and not blindspot_detected

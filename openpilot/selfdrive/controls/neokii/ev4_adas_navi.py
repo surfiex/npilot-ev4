@@ -7,8 +7,56 @@ import time
 from typing import Any
 
 EV4_NAVI_BUS0_ADDRS = (0x093, 0x094, 0x098, 0x099, 0x09A, 0x2A3, 0x364)
-EV4_RADAR_BUS2_ADDRS = (0x1EA, 0x162, 0x1BA, 0x1E5)
+EV4_EXTRA_BUS0_ADDRS = (0x04A, 0x060, 0x0A0, 0x1B5, 0x1FA, 0x380)
+EV4_RADAR_BUS2_ADDRS = (0x1EA, 0x161, 0x162, 0x1BA, 0x1E5)
 EV4_ADAS_NAVI_SHM_PATH = "/dev/shm/ev4_adas_navi.json"
+
+# Front-corner adjacent vehicle auto lane change safety guard thresholds (0x1EA LF/RF)
+FRONT_CORNER_BLOCK_MAX_DIST_M = 18.0
+FRONT_CORNER_BLOCK_MIN_DIST_M = 0.5
+FRONT_CORNER_BLOCK_MIN_LAT_M = 0.5
+FRONT_CORNER_BLOCK_MAX_LAT_M = 4.2
+FRONT_CORNER_HOLD_S = 0.6
+
+# 4-wheel front-vs-rear axle slip detection thresholds (0x0A0 + 0x060 + 0x1FA)
+# Calibrated against real Kia EV4 dry driving & sharp corners (max dry straight p99=1.46%, sharp corner spike <=4.6%).
+SLIP_MIN_SPEED_KPH = 15.0
+SLIP_STRAIGHT_PCT = 6.0      # Front-vs-rear axle diff >= 6.0% when |steer| < 25 deg
+SLIP_CORNER_PCT = 8.5        # Higher threshold during sharp cornering
+SLIP_SUSTAIN_S = 0.25        # Must persist >= 0.25s to reject 1-frame road bumps
+SLIP_LATCH_HOLD_S = 5.0      # Hold warning & conservative curve speed for 5.0s after slip clears
+
+# Verified 0x161 CCNC_0x161 lane-line code -> canonical lane style
+# Validated against Kia EV4 live logs (0x161@b2 vs 0x362@b1):
+#   2 = white dashed, 6 = green dashed, 8 = white solid, 10 = yellow solid, 4 = orange solid
+CCNC_LANE_STYLE_MAP: dict[int, str] = {
+  2: "dashed",
+  6: "dashed",
+  8: "solid_white",
+  4: "solid_white",
+  10: "solid_yellow",
+}
+
+# Verified 0x1FA ISLA_AddtnlSign / 0x162 SIGNS -> Korean HUD label
+TSR_AUX_SIGN_MAP: dict[int, str] = {
+  1: "보행자주의",
+  2: "어린이보호",
+  8: "일시정지",
+  9: "양보",
+  16: "추월금지",
+  19: "진입금지",
+  24: "회전교차로",
+  26: "우측커브",
+  27: "좌측커브",
+  28: "굽은도로",
+  29: "굽은도로",
+}
+
+TSR_WEATHER_MAP: dict[int, str] = {
+  1: "우천주의",
+  2: "결빙·적설",
+  3: "우천·적설",
+}
 
 # Empirical Kia EV4 rear corner radar saturation thresholds:
 # LR_DETECT_DISTANCE plateaus at 25.0 m (raw 250), RR_DETECT_DISTANCE plateaus at 24.9 m (raw 249).
@@ -70,6 +118,25 @@ _SHM_CACHE_DATA: dict[str, Any] | None = None
 
 def _is_ff_padding(chunk: bytes) -> bool:
   return all(b == 0xFF for b in chunk)
+
+
+def _extract_be_uint(dat: bytes, start_bit: int, length: int) -> int:
+  """Extract Motorola (big-endian, DBC @0+) unsigned integer matching opendbc CANParser."""
+  val = 0
+  byte_idx = start_bit // 8
+  bit_in_byte = start_bit % 8
+  for _ in range(length):
+    if 0 <= byte_idx < len(dat):
+      bit = (dat[byte_idx] >> bit_in_byte) & 1
+    else:
+      bit = 0
+    val = (val << 1) | bit
+    if bit_in_byte == 0:
+      byte_idx += 1
+      bit_in_byte = 7
+    else:
+      bit_in_byte -= 1
+  return val
 
 
 class _SideRearState:
@@ -143,7 +210,7 @@ class _SideRearState:
 
 
 class Ev4RearRadarTracker:
-  """Combines 0x1EA, 0x162, 0x1BA, and 0x1E5 for EV4 long-range (25~88m) rear approach detection."""
+  """Combines 0x1EA, 0x162, 0x1BA, and 0x1E5 for EV4 rear (25~88m) & front-corner (0x1EA LF/RF) detection."""
 
   def __init__(self) -> None:
     self.left = _SideRearState()
@@ -155,6 +222,44 @@ class Ev4RearRadarTracker:
     self._ts_1ea: float = 0.0
     self._ts_162: float = 0.0
     self._ts_1e5: float = 0.0
+    # Front-corner radar (0x1EA LF/RF_DETECT, DISTANCE, LATERAL)
+    self._lf_detect: int = 0
+    self._lf_dist_m: float = 0.0
+    self._lf_lat_m: float = 0.0
+    self._lf_block_until: float = 0.0
+    self._rf_detect: int = 0
+    self._rf_dist_m: float = 0.0
+    self._rf_lat_m: float = 0.0
+    self._rf_block_until: float = 0.0
+
+  @staticmethod
+  def _front_corner_blocks(detect: int, dist_m: float, lat_m: float) -> bool:
+    if detect <= 0:
+      return False
+    if not (FRONT_CORNER_BLOCK_MIN_DIST_M <= dist_m <= FRONT_CORNER_BLOCK_MAX_DIST_M):
+      return False
+    # If lateral is reported (>0), verify it is in an adjacent lane (0.5~4.2m); if 0.0, still guard close dist <= 12m
+    if lat_m > 0.05:
+      return FRONT_CORNER_BLOCK_MIN_LAT_M <= lat_m <= FRONT_CORNER_BLOCK_MAX_LAT_M
+    return dist_m <= 12.0
+
+  def _update_front_corner(
+    self,
+    lf_det: int, lf_dist: float, lf_lat: float,
+    rf_det: int, rf_dist: float, rf_lat: float,
+    now: float,
+  ) -> None:
+    self._lf_detect = int(lf_det)
+    self._lf_dist_m = round(max(0.0, float(lf_dist)), 1)
+    self._lf_lat_m = round(max(0.0, float(lf_lat)), 1)
+    if self._front_corner_blocks(self._lf_detect, self._lf_dist_m, self._lf_lat_m):
+      self._lf_block_until = now + FRONT_CORNER_HOLD_S
+
+    self._rf_detect = int(rf_det)
+    self._rf_dist_m = round(max(0.0, float(rf_dist)), 1)
+    self._rf_lat_m = round(max(0.0, float(rf_lat)), 1)
+    if self._front_corner_blocks(self._rf_detect, self._rf_dist_m, self._rf_lat_m):
+      self._rf_block_until = now + FRONT_CORNER_HOLD_S
 
   @staticmethod
   def _combine_dist(d_a: float, fresh_a: bool, d_b: float, fresh_b: bool) -> float:
@@ -190,12 +295,29 @@ class Ev4RearRadarTracker:
     rr_1ea: float | None = None,
     lr_162: float | None = None,
     rr_162: float | None = None,
+    lf_detect: int | None = None,
+    lf_dist_m: float | None = None,
+    lf_lat_m: float | None = None,
+    rf_detect: int | None = None,
+    rf_dist_m: float | None = None,
+    rf_lat_m: float | None = None,
     now: float | None = None,
   ) -> None:
     t = time.monotonic() if now is None else float(now)
     if lr_1ea is not None and rr_1ea is not None:
       self._lr_1ea = max(0.0, float(lr_1ea))
       self._rr_1ea = max(0.0, float(rr_1ea))
+      self._ts_1ea = t
+    if lf_detect is not None and rf_detect is not None:
+      self._update_front_corner(
+        int(lf_detect),
+        float(lf_dist_m or 0.0),
+        float(lf_lat_m or 0.0),
+        int(rf_detect),
+        float(rf_dist_m or 0.0),
+        float(rf_lat_m or 0.0),
+        t,
+      )
       self._ts_1ea = t
     if lr_162 is not None and rr_162 is not None:
       self._lr_162 = max(0.0, float(lr_162))
@@ -212,6 +334,13 @@ class Ev4RearRadarTracker:
       val = int.from_bytes(dat[:24], "little")
       self._lr_1ea = ((val >> 139) & 0xFF) * 0.1
       self._rr_1ea = ((val >> 163) & 0xFF) * 0.1
+      lf_dist = ((val >> 46) & 0x7FF) * 0.1
+      rf_dist = ((val >> 75) & 0x7FF) * 0.1
+      lf_lat = _extract_be_uint(dat, 70, 7) * 0.1
+      lf_det = _extract_be_uint(dat, 74, 3)
+      rf_lat = _extract_be_uint(dat, 94, 7) * 0.1
+      rf_det = _extract_be_uint(dat, 98, 3)
+      self._update_front_corner(lf_det, lf_dist, lf_lat, rf_det, rf_dist, rf_lat, t)
       self._ts_1ea = t
       self._recompute(t)
       return True
@@ -239,9 +368,24 @@ class Ev4RearRadarTracker:
     return self.left.front_bsd, self.right.front_bsd
 
   def to_dict(self, now: float) -> dict[str, Any]:
+    fresh_1ea = self._ts_1ea > 0.0 and (now - self._ts_1ea) <= 1.0
+    lf_blk = fresh_1ea and now < self._lf_block_until
+    rf_blk = fresh_1ea and now < self._rf_block_until
     return {
       "left": self.left.to_dict(now),
       "right": self.right.to_dict(now),
+      "front_left": {
+        "detect": self._lf_detect if fresh_1ea else 0,
+        "dist_m": self._lf_dist_m if fresh_1ea else 0.0,
+        "lat_m": self._lf_lat_m if fresh_1ea else 0.0,
+        "blocking": bool(lf_blk),
+      },
+      "front_right": {
+        "detect": self._rf_detect if fresh_1ea else 0,
+        "dist_m": self._rf_dist_m if fresh_1ea else 0.0,
+        "lat_m": self._rf_lat_m if fresh_1ea else 0.0,
+        "blocking": bool(rf_blk),
+      },
       "available": (self._ts_1ea > 0.0 or self._ts_162 > 0.0),
     }
 
@@ -727,6 +871,7 @@ class Ev4AdasisDecoder:
       "frw_info": self.frw_info if fresh_364 else 0,
       "toll_exist": self.toll_exist if fresh_364 else 0,
       "tunnel_exist": self.tunnel_exist if fresh_364 else 0,
+      "tunnel_active": bool(fresh_364 and self.tunnel_exist == 1),
       "country_code": self.country_code if fresh_364 else 0,
       "map_source": self.map_source if fresh_364 else 0,
       "route_state": self.route_state,
@@ -815,13 +960,313 @@ class Ev4TbtDecoder:
     }
 
 
+class Ev4LaneCamDecoder:
+  """Decodes EV4 OEM camera lane-line types (0x161 Bus 2) & lane quality/departure (0x1B5 Bus 0)."""
+
+  def __init__(self) -> None:
+    self.left_raw: int = 0
+    self.right_raw: int = 0
+    self.left_style: str = "none"   # "none" | "dashed" | "solid_white" | "solid_yellow"
+    self.right_style: str = "none"
+    self.centerline: int = 0
+    self.hba_icon: int = 0
+    self.left_qual: int = 0
+    self.right_qual: int = 0
+    self.left_depart: int = 0
+    self.right_depart: int = 0
+    self._ts_161: float = 0.0
+    self._ts_1b5: float = 0.0
+
+  def update_161_decoded(
+    self,
+    *,
+    left_raw: int,
+    right_raw: int,
+    centerline: int = 0,
+    hba_icon: int = 0,
+    now: float | None = None,
+  ) -> None:
+    t = time.monotonic() if now is None else float(now)
+    self.left_raw = int(left_raw)
+    self.right_raw = int(right_raw)
+    self.left_style = CCNC_LANE_STYLE_MAP.get(self.left_raw, "none")
+    self.right_style = CCNC_LANE_STYLE_MAP.get(self.right_raw, "none")
+    self.centerline = int(centerline)
+    self.hba_icon = int(hba_icon)
+    self._ts_161 = t
+
+  def feed_frame(self, src: int, addr: int, dat: bytes, now: float | None = None) -> bool:
+    t = time.monotonic() if now is None else float(now)
+    n = len(dat)
+    if addr == 0x161 and src in (0, 2) and n >= 16:
+      val = int.from_bytes(dat[:16], "little")
+      hba = (val >> 33) & 0x7
+      cl = (val >> 64) & 0x3
+      ll = (val >> 80) & 0xF
+      lr = (val >> 90) & 0xF
+      self.update_161_decoded(left_raw=ll, right_raw=lr, centerline=cl, hba_icon=hba, now=t)
+      return True
+    if addr == 0x1B5 and src == 0 and n >= 16:
+      self.left_qual = dat[3] & 0x7
+      self.left_depart = (dat[3] >> 3) & 0x3
+      self.right_qual = dat[12] & 0x7
+      self.right_depart = (dat[12] >> 3) & 0x3
+      self._ts_1b5 = t
+      return True
+    return False
+
+  def to_dict(self, now: float) -> dict[str, Any]:
+    fresh_161 = self._ts_161 > 0.0 and (now - self._ts_161) <= 1.2
+    fresh_1b5 = self._ts_1b5 > 0.0 and (now - self._ts_1b5) <= 1.2
+    ls = self.left_style if fresh_161 else "none"
+    rs = self.right_style if fresh_161 else "none"
+    return {
+      "available": bool(fresh_161 or fresh_1b5),
+      "left_style": ls,
+      "right_style": rs,
+      "left_solid": ls in ("solid_white", "solid_yellow"),
+      "right_solid": rs in ("solid_white", "solid_yellow"),
+      "left_yellow": ls == "solid_yellow",
+      "right_yellow": rs == "solid_yellow",
+      "left_raw": self.left_raw if fresh_161 else 0,
+      "right_raw": self.right_raw if fresh_161 else 0,
+      "centerline": self.centerline if fresh_161 else 0,
+      "hba_icon": self.hba_icon if fresh_161 else 0,
+      "left_qual": self.left_qual if fresh_1b5 else 0,
+      "right_qual": self.right_qual if fresh_1b5 else 0,
+      "left_depart": self.left_depart if fresh_1b5 else 0,
+      "right_depart": self.right_depart if fresh_1b5 else 0,
+    }
+
+
+class Ev4TsrDecoder:
+  """Decodes EV4 Front Camera TSR (0x1FA Bus 0), CCNC Speed/Signs/Faults (0x162 Bus 2), and 0x380 Section Alert."""
+
+  def __init__(self) -> None:
+    self.speed_limit_1fa: int = 0
+    self.speed_limit_162: int = 0
+    self.aux_sign_1fa: int = 0
+    self.aux_sign_162: int = 0
+    self.school_zone_1fa: bool = False
+    self.spd_warn_1fa: bool = False
+    self.sym_flash_1fa: int = 0
+    self.icy_warn_1fa: bool = False
+    self.sub_cond_1fa: int = 0
+    self.flash_162: int = 0          # 4 = RED overspeed flash
+    self.weather_162: int = 0        # 1=RAIN, 2=SNOW, 3=RAIN+SNOW
+    self.fault_das_162: int = 0
+    self.section_alert_380: bool = False
+    self.speed_limit_380: int = 0
+    self._ts_1fa: float = 0.0
+    self._ts_162: float = 0.0
+    self._ts_380: float = 0.0
+
+  @staticmethod
+  def _clean_limit(raw: int) -> int:
+    return int(raw) if (10 <= int(raw) <= 160) else 0
+
+  def update_162_decoded(
+    self,
+    *,
+    speed_limit: int = 0,
+    flash: int = 0,
+    signs: int = 0,
+    weather: int = 0,
+    fault_das: int = 0,
+    now: float | None = None,
+  ) -> None:
+    t = time.monotonic() if now is None else float(now)
+    self.speed_limit_162 = self._clean_limit(speed_limit)
+    self.flash_162 = int(flash)
+    self.aux_sign_162 = int(signs)
+    self.weather_162 = int(weather)
+    self.fault_das_162 = int(fault_das)
+    self._ts_162 = t
+
+  def feed_frame(self, src: int, addr: int, dat: bytes, now: float | None = None) -> bool:
+    t = time.monotonic() if now is None else float(now)
+    n = len(dat)
+    if addr == 0x1FA and src == 0 and n >= 21:
+      val = int.from_bytes(dat[:21], "little")
+      self.speed_limit_1fa = self._clean_limit((val >> 33) & 0xFF)
+      self.sub_cond_1fa = (val >> 49) & 0xF
+      self.spd_warn_1fa = ((val >> 124) & 0x3) == 1
+      self.icy_warn_1fa = ((val >> 126) & 0x3) == 1
+      self.sym_flash_1fa = (val >> 128) & 0x7
+      self.aux_sign_1fa = (val >> 149) & 0x1F
+      self.school_zone_1fa = ((val >> 154) & 0x3) == 1
+      self._ts_1fa = t
+      return True
+    if addr == 0x162 and src in (0, 2) and n >= 32:
+      val = int.from_bytes(dat[:32], "little")
+      self.update_162_decoded(
+        speed_limit=(val >> 32) & 0xFF,
+        flash=(val >> 28) & 0xF,
+        signs=(val >> 40) & 0xFF,
+        weather=(val >> 48) & 0xF,
+        fault_das=(val >> 246) & 0x7,
+        now=t,
+      )
+      return True
+    if addr == 0x380 and src in (0, 1) and n >= 13:
+      self.section_alert_380 = bool((dat[10] >> 4) & 0x1)
+      self.speed_limit_380 = self._clean_limit(dat[12])
+      self._ts_380 = t
+      return True
+    return False
+
+  def to_dict(self, now: float) -> dict[str, Any]:
+    fresh_1fa = self._ts_1fa > 0.0 and (now - self._ts_1fa) <= 2.5
+    fresh_162 = self._ts_162 > 0.0 and (now - self._ts_162) <= 2.5
+    fresh_380 = self._ts_380 > 0.0 and (now - self._ts_380) <= 2.5
+    lim_1fa = self.speed_limit_1fa if fresh_1fa else 0
+    lim_162 = self.speed_limit_162 if fresh_162 else 0
+    eff_limit = lim_1fa if lim_1fa > 0 else lim_162
+    aux_code = (self.aux_sign_1fa if (fresh_1fa and self.aux_sign_1fa > 0) else (self.aux_sign_162 if fresh_162 else 0))
+    school_zone = bool((fresh_1fa and self.school_zone_1fa) or aux_code == 2)
+    aux_label = "어린이보호" if school_zone else TSR_AUX_SIGN_MAP.get(aux_code, "")
+    weather_code = (self.weather_162 if (fresh_162 and self.weather_162 > 0) else (self.sub_cond_1fa if (fresh_1fa and self.sub_cond_1fa in (1, 2, 3)) else 0))
+    weather_label = TSR_WEATHER_MAP.get(weather_code, "")
+    overspeed_flash = bool((fresh_162 and self.flash_162 == 4) or (fresh_1fa and (self.spd_warn_1fa or self.sym_flash_1fa == 1)))
+    return {
+      "available": bool(fresh_1fa or fresh_162),
+      "speed_limit_kph": eff_limit,
+      "aux_sign_code": int(aux_code),
+      "aux_sign_label": aux_label,
+      "school_zone": school_zone,
+      "weather_code": int(weather_code),
+      "weather_label": weather_label,
+      "overspeed_flash": overspeed_flash,
+      "icy_warn": bool(fresh_1fa and self.icy_warn_1fa),
+      "fault_das": int(self.fault_das_162) if fresh_162 else 0,
+      "section_alert": bool(fresh_380 and self.section_alert_380),
+      "section_limit_380": self.speed_limit_380 if fresh_380 else 0,
+    }
+
+
+class Ev4ChassisMonitor:
+  """Decodes EV4 100 Hz IMU G-force (0x04A), ESP brake pressure & TCS (0x060), and 4-wheel axle slip (0x0A0)."""
+
+  def __init__(self) -> None:
+    self.lat_g: float = 0.0
+    self.long_g: float = 0.0
+    self.yaw_rate_dps: float = 0.0
+    self.roll_rate_dps: float = 0.0
+    self.brake_pressure_bar: float = 0.0
+    self.tcs_state: int = 0           # 0=On, 1=Off, 5=Limited
+    self.whl_fl_kph: float = 0.0
+    self.whl_fr_kph: float = 0.0
+    self.whl_rl_kph: float = 0.0
+    self.whl_rr_kph: float = 0.0
+    self.axle_slip_pct: float = 0.0
+    self._steer_deg: float = 0.0
+    self._icy_warn: bool = False
+    self._slip_start_mono: float = 0.0
+    self._slip_hold_until: float = 0.0
+    self.slip_event_count: int = 0
+    self._prev_slip_active: bool = False
+    self._ts_04a: float = 0.0
+    self._ts_060: float = 0.0
+    self._ts_0a0: float = 0.0
+
+  def update_context(self, *, steer_deg: float = 0.0, icy_warn: bool = False) -> None:
+    self._steer_deg = float(steer_deg)
+    self._icy_warn = bool(icy_warn)
+
+  def _eval_slip(self, now: float) -> None:
+    front_avg = 0.5 * (self.whl_fl_kph + self.whl_fr_kph)
+    rear_avg = 0.5 * (self.whl_rl_kph + self.whl_rr_kph)
+    if rear_avg >= SLIP_MIN_SPEED_KPH:
+      pct = abs(front_avg - rear_avg) / rear_avg * 100.0
+    else:
+      pct = 0.0
+    self.axle_slip_pct = round(pct, 2)
+    thresh = SLIP_STRAIGHT_PCT if abs(self._steer_deg) < 25.0 else SLIP_CORNER_PCT
+    raw_slip = (pct >= thresh) or (self.tcs_state == 5)
+    if raw_slip:
+      if self._slip_start_mono <= 0.0:
+        self._slip_start_mono = now
+      if (now - self._slip_start_mono) >= SLIP_SUSTAIN_S or self.tcs_state == 5:
+        self._slip_hold_until = now + SLIP_LATCH_HOLD_S
+    else:
+      self._slip_start_mono = 0.0
+
+    active = (now < self._slip_hold_until) or self._icy_warn
+    if active and not self._prev_slip_active:
+      self.slip_event_count += 1
+    self._prev_slip_active = active
+
+  def feed_frame(self, src: int, addr: int, dat: bytes, now: float | None = None) -> bool:
+    if src != 0:
+      return False
+    t = time.monotonic() if now is None else float(now)
+    n = len(dat)
+    if addr == 0x04A and n >= 26:
+      # IMU_01_10ms: YawRt@64(16), LatAccel@80(16), LongAccel@96(16), RollRt@192(16)
+      yaw_raw = int.from_bytes(dat[8:10], "little")
+      lat_raw = int.from_bytes(dat[10:12], "little")
+      lng_raw = int.from_bytes(dat[12:14], "little")
+      rol_raw = int.from_bytes(dat[24:26], "little")
+      yaw = yaw_raw * 0.005 - 163.84
+      lat = lat_raw * 0.000127465 - 4.17677312
+      lng = lng_raw * 0.000127465 - 4.17677312
+      rol = rol_raw * 0.005 - 163.84
+      # Light EMA (alpha=0.25 at 100 Hz -> ~25ms settling, silky smooth for HUD & telemetry)
+      if self._ts_04a <= 0.0 or (t - self._ts_04a) > 0.5:
+        self.lat_g, self.long_g, self.yaw_rate_dps, self.roll_rate_dps = lat, lng, yaw, rol
+      else:
+        self.lat_g += 0.25 * (lat - self.lat_g)
+        self.long_g += 0.25 * (lng - self.long_g)
+        self.yaw_rate_dps += 0.25 * (yaw - self.yaw_rate_dps)
+        self.roll_rate_dps += 0.25 * (rol - self.roll_rate_dps)
+      self._ts_04a = t
+      return True
+    if addr == 0x060 and n >= 18:
+      val = int.from_bytes(dat[:18], "little")
+      self.tcs_state = (val >> 42) & 0x7
+      self.brake_pressure_bar = float((val >> 128) & 0x7FF)
+      self._ts_060 = t
+      return True
+    if addr == 0x0A0 and n >= 16:
+      self.whl_fl_kph = (int.from_bytes(dat[8:10], "little") & 0x3FFF) * 0.03125
+      self.whl_fr_kph = (int.from_bytes(dat[10:12], "little") & 0x3FFF) * 0.03125
+      self.whl_rl_kph = (int.from_bytes(dat[12:14], "little") & 0x3FFF) * 0.03125
+      self.whl_rr_kph = (int.from_bytes(dat[14:16], "little") & 0x3FFF) * 0.03125
+      self._ts_0a0 = t
+      self._eval_slip(t)
+      return True
+    return False
+
+  def to_dict(self, now: float) -> dict[str, Any]:
+    fresh_imu = self._ts_04a > 0.0 and (now - self._ts_04a) <= 1.0
+    fresh_esp = self._ts_060 > 0.0 and (now - self._ts_060) <= 1.0
+    fresh_whl = self._ts_0a0 > 0.0 and (now - self._ts_0a0) <= 1.0
+    slip_active = bool((fresh_whl and now < self._slip_hold_until) or self._icy_warn)
+    return {
+      "available": bool(fresh_imu or fresh_esp or fresh_whl),
+      "imu_available": fresh_imu,
+      "lat_g": round(self.lat_g, 3) if fresh_imu else 0.0,
+      "long_g": round(self.long_g, 3) if fresh_imu else 0.0,
+      "yaw_rate_dps": round(self.yaw_rate_dps, 2) if fresh_imu else 0.0,
+      "roll_rate_dps": round(self.roll_rate_dps, 2) if fresh_imu else 0.0,
+      "brake_bar": round(self.brake_pressure_bar, 1) if fresh_esp else 0.0,
+      "tcs_state": self.tcs_state if fresh_esp else 0,
+      "axle_slip_pct": self.axle_slip_pct if fresh_whl else 0.0,
+      "slip_active": slip_active,
+      "slip_events": self.slip_event_count,
+    }
+
+
 class Ev4AdasNaviManager:
-  """Unified manager owning rear radar, ADASIS, and 0x2A3 TBT decoders + atomic /dev/shm IPC."""
+  """Unified manager owning EV4 radar, ADASIS, TBT, lane-cam, TSR, and chassis decoders + atomic /dev/shm IPC."""
 
   def __init__(self) -> None:
     self.rear_radar = Ev4RearRadarTracker()
     self.adasis = Ev4AdasisDecoder()
     self.tbt = Ev4TbtDecoder()
+    self.lane_cam = Ev4LaneCamDecoder()
+    self.tsr = Ev4TsrDecoder()
+    self.chassis = Ev4ChassisMonitor()
     self._last_odo_mono: float = 0.0
     self._last_shm_write_mono: float = 0.0
     self._dirty: bool = False
@@ -836,6 +1281,7 @@ class Ev4AdasNaviManager:
     right_blinker: bool,
     left_bsd_oem: bool,
     right_bsd_oem: bool,
+    steer_deg: float = 0.0,
     now: float | None = None,
   ) -> None:
     t = time.monotonic() if now is None else float(now)
@@ -847,12 +1293,25 @@ class Ev4AdasNaviManager:
     if v_ego_ms > 0.1 and (self.adasis.events or self.adasis.cam_status_speed > 0 or self.adasis.section is not None):
       self._dirty = True
     self.rear_radar.update_oem_bsd(left_bsd_oem, right_bsd_oem)
+    self.chassis.update_context(steer_deg=steer_deg, icy_warn=self.tsr.icy_warn_1fa)
 
   def feed_frame(self, src: int, addr: int, dat: bytes, now: float | None = None) -> bool:
     t = time.monotonic() if now is None else float(now)
     hit = False
-    if addr in EV4_RADAR_BUS2_ADDRS:
+    if addr == 0x161:
+      hit = self.lane_cam.feed_frame(src, addr, dat, t)
+    elif addr == 0x162:
+      h1 = self.rear_radar.feed_frame(src, addr, dat, t)
+      h2 = self.tsr.feed_frame(src, addr, dat, t)
+      hit = h1 or h2
+    elif addr in (0x1EA, 0x1BA, 0x1E5):
       hit = self.rear_radar.feed_frame(src, addr, dat, t)
+    elif addr == 0x1B5:
+      hit = self.lane_cam.feed_frame(src, addr, dat, t)
+    elif addr in (0x1FA, 0x380):
+      hit = self.tsr.feed_frame(src, addr, dat, t)
+    elif addr in (0x04A, 0x060, 0x0A0):
+      hit = self.chassis.feed_frame(src, addr, dat, t)
     elif addr == 0x2A3:
       hit = self.tbt.feed_frame(src, addr, dat, t)
     elif addr in EV4_NAVI_BUS0_ADDRS:
@@ -868,6 +1327,9 @@ class Ev4AdasNaviManager:
       "rear_radar": self.rear_radar.to_dict(t),
       "adasis": self.adasis.to_dict(t, left_blinker=self._left_blinker, right_blinker=self._right_blinker),
       "tbt": self.tbt.to_dict(t),
+      "lane_cam": self.lane_cam.to_dict(t),
+      "tsr": self.tsr.to_dict(t),
+      "chassis": self.chassis.to_dict(t),
     }
 
   def maybe_write_shm(
