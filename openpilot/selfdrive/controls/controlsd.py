@@ -202,6 +202,16 @@ class Controls:
         CS.vEgo, lat_plan.psis, lat_plan.curvatures, lat_plan.distances, lp.roll,
         self.sm["lateralDelay"].lateralDelay, prev_curvature=self.desired_curvature, apply_path_factor=True,
       )
+      # Hard bounded-correction envelope around E2E: LaneLines may apply smooth lane-centering
+      # correction, but can NEVER diverge violently from E2E (+-6.9 deg low speed .. +-4.1 deg highway).
+      e2e_raw = float(model_v2.action.desiredCurvature)
+      if math.isfinite(e2e_raw):
+        e2e_ref = e2e_raw * path_factor
+        if not math.isfinite(scaled_target):
+          scaled_target = e2e_ref
+        v_t = max(0.0, min(1.0, (float(CS.vEgo) - (30.0 / 3.6)) / (40.0 / 3.6)))
+        max_ll_delta_curv = 0.0030 + (0.0018 - 0.0030) * v_t
+        scaled_target = max(e2e_ref - max_ll_delta_curv, min(e2e_ref + max_ll_delta_curv, float(scaled_target)))
       lane_tau = laneless_curvature_smooth_tau(CS.vEgo, scaled_target, self.desired_curvature)
       new_desired_curvature = smooth_value(scaled_target, self.desired_curvature, lane_tau, dt=DT_CTRL)
     else:
