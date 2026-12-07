@@ -114,7 +114,7 @@ NTUNE_SCHEMA: dict[str, list[dict]] = {
     {"key": "autoLaneChangeDelay", "label": "자동 차선변경 지연시간", "min": 0.0, "max": 3.0, "default": 0.0, "step": 0.1, "unit": "s", "kind": "float",
      "desc": "방향지시등을 켠 뒤 자동 차선변경을 시작하기까지의 대기 시간 (0.0s = 즉시, 0.3~0.5s 설정 시 깜빡이 1~2회 점멸 후 진입, 실시간 반영)"},
     {"key": "ev4SolidLineBlock", "label": "자동 차선변경 실선·전측방 차단 (0x161·0x1EA)", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
-     "desc": "ON: 깜빡이 자동 차선변경 시 순정 카메라 실선/황색선(0x161) 또는 옆 차로 전측방 차량(0x1EA, 18m 이내)이 감지되면 자동 진입을 보류합니다 (수동 핸들 토크로는 진입 가능, 실시간 반영)"},
+     "desc": "ON: 깜빡이 자동 차선변경 시 순정 카메라 실선/황색선(0x161) 또는 옆 차로 근접 전측방 차량(0x1EA, 9m 이내)이 감지되면 자동 진입을 보류합니다 (수동 핸들 토크로는 진입 가능, 실시간 반영)"},
   ],
   GroupType.TORQUE: [
     {"key": "latAccelFactor", "label": "횡가속 계수 (latAccelFactor)", "min": 0.5, "max": 4.5, "default": 2.7, "step": 0.05, "unit": "", "kind": "float",

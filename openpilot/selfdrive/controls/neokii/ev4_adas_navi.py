@@ -7,16 +7,25 @@ import time
 from typing import Any
 
 EV4_NAVI_BUS0_ADDRS = (0x093, 0x094, 0x098, 0x099, 0x09A, 0x2A3, 0x364)
-EV4_EXTRA_BUS0_ADDRS = (0x04A, 0x060, 0x0A0, 0x1B5, 0x1FA, 0x380)
+EV4_EXTRA_BUS0_ADDRS = (0x04A, 0x060, 0x0A0, 0x175, 0x1B5, 0x1FA, 0x2BA, 0x380)
 EV4_RADAR_BUS2_ADDRS = (0x1EA, 0x161, 0x162, 0x1BA, 0x1E5)
 EV4_ADAS_NAVI_SHM_PATH = "/dev/shm/ev4_adas_navi.json"
 
 # Front-corner adjacent vehicle auto lane change safety guard thresholds (0x1EA LF/RF)
-FRONT_CORNER_BLOCK_MAX_DIST_M = 18.0
-FRONT_CORNER_BLOCK_MIN_DIST_M = 0.5
-FRONT_CORNER_BLOCK_MIN_LAT_M = 0.5
+# Calibrated against full-day EV4 logs (0000052c): require valid adjacent-lane lateral offset (1.5..4.2m)
+# and close side-bumper range (1.0..9.0m) to eliminate lat=0.0 guardrail ghosts and distant 12..18m next-lane cars.
+FRONT_CORNER_BLOCK_MIN_DIST_M = 1.0
+FRONT_CORNER_BLOCK_MAX_DIST_M = 9.0
+FRONT_CORNER_BLOCK_MIN_LAT_M = 1.5
 FRONT_CORNER_BLOCK_MAX_LAT_M = 4.2
-FRONT_CORNER_HOLD_S = 0.6
+FRONT_CORNER_HOLD_S = 0.4
+
+ADASIS_ROAD_TYPE_MAP: dict[int, str] = {
+  1: "고속도로",
+  2: "IC·JC 램프",
+  3: "자동차전용",
+  4: "간선도로",
+}
 
 # 4-wheel front-vs-rear axle slip detection thresholds (0x0A0 + 0x060 + 0x1FA)
 # Calibrated against real Kia EV4 dry driving & sharp corners (max dry straight p99=1.46%, sharp corner spike <=4.6%).
@@ -236,12 +245,10 @@ class Ev4RearRadarTracker:
   def _front_corner_blocks(detect: int, dist_m: float, lat_m: float) -> bool:
     if detect <= 0:
       return False
-    if not (FRONT_CORNER_BLOCK_MIN_DIST_M <= dist_m <= FRONT_CORNER_BLOCK_MAX_DIST_M):
-      return False
-    # If lateral is reported (>0), verify it is in an adjacent lane (0.5~4.2m); if 0.0, still guard close dist <= 12m
-    if lat_m > 0.05:
-      return FRONT_CORNER_BLOCK_MIN_LAT_M <= lat_m <= FRONT_CORNER_BLOCK_MAX_LAT_M
-    return dist_m <= 12.0
+    return (
+      FRONT_CORNER_BLOCK_MIN_DIST_M <= dist_m <= FRONT_CORNER_BLOCK_MAX_DIST_M
+      and FRONT_CORNER_BLOCK_MIN_LAT_M <= lat_m <= FRONT_CORNER_BLOCK_MAX_LAT_M
+    )
 
   def _update_front_corner(
     self,
@@ -868,8 +875,10 @@ class Ev4AdasisDecoder:
       "available": fresh_364 or (self.last_rx_mono > 0.0 and (now - self.last_rx_mono) <= 5.0),
       "speed_limit_kph": self.speed_limit_kph if fresh_364 else 0,
       "link_class": self.link_class if fresh_364 else 0,
+      "road_type_label": ADASIS_ROAD_TYPE_MAP.get(self.link_class, "") if fresh_364 else "",
       "frw_info": self.frw_info if fresh_364 else 0,
       "toll_exist": self.toll_exist if fresh_364 else 0,
+      "toll_active": bool(fresh_364 and self.toll_exist == 1),
       "tunnel_exist": self.tunnel_exist if fresh_364 else 0,
       "tunnel_active": bool(fresh_364 and self.tunnel_exist == 1),
       "country_code": self.country_code if fresh_364 else 0,
@@ -1139,6 +1148,7 @@ class Ev4TsrDecoder:
       "overspeed_flash": overspeed_flash,
       "icy_warn": bool(fresh_1fa and self.icy_warn_1fa),
       "fault_das": int(self.fault_das_162) if fresh_162 else 0,
+      "sensor_blocked": bool(fresh_162 and self.fault_das_162 in (2, 3, 4)),
       "section_alert": bool(fresh_380 and self.section_alert_380),
       "section_limit_380": self.speed_limit_380 if fresh_380 else 0,
     }
@@ -1154,6 +1164,9 @@ class Ev4ChassisMonitor:
     self.roll_rate_dps: float = 0.0
     self.brake_pressure_bar: float = 0.0
     self.tcs_state: int = 0           # 0=On, 1=Off, 5=Limited
+    self.brake_light: bool = False    # 0x175 TCS.BrakeLight (includes regen decel lights!)
+    self.epb_active: bool = False     # 0x175 TCS.ESC_PrkBrkActvSta (Electronic Parking Brake)
+    self.ambient_dark: bool = False   # 0x2BA FR_CMR_04_40ms.IFSref_ILLAmbtSta (>=1 = night/dark)
     self.whl_fl_kph: float = 0.0
     self.whl_fr_kph: float = 0.0
     self.whl_rl_kph: float = 0.0
@@ -1168,6 +1181,8 @@ class Ev4ChassisMonitor:
     self._ts_04a: float = 0.0
     self._ts_060: float = 0.0
     self._ts_0a0: float = 0.0
+    self._ts_175: float = 0.0
+    self._ts_2ba: float = 0.0
 
   def update_context(self, *, steer_deg: float = 0.0, icy_warn: bool = False) -> None:
     self._steer_deg = float(steer_deg)
@@ -1224,8 +1239,20 @@ class Ev4ChassisMonitor:
     if addr == 0x060 and n >= 18:
       val = int.from_bytes(dat[:18], "little")
       self.tcs_state = (val >> 42) & 0x7
-      self.brake_pressure_bar = float((val >> 128) & 0x7FF)
+      # Calibrated against Kia EV4 logs: raw ESP_STATUS.BRAKE_PRESSURE is 0.1 bar/LSB (AVH ~12.1 bar, hard brake ~33.7 bar)
+      self.brake_pressure_bar = ((val >> 128) & 0x7FF) * 0.1
       self._ts_060 = t
+      return True
+    if addr == 0x175 and n >= 11:
+      # TCS: BrakeLight@74(2), ESC_PrkBrkActvSta@86(2)
+      self.brake_light = ((dat[9] >> 2) & 0x3) == 1
+      self.epb_active = ((dat[10] >> 6) & 0x3) == 1
+      self._ts_175 = t
+      return True
+    if addr == 0x2BA and n >= 4:
+      # FR_CMR_04_40ms: IFSref_ILLAmbtSta@30(2) -> 0=daylight, >=1=night/dark ambient (OEM IFS sensor)
+      self.ambient_dark = ((dat[3] >> 6) & 0x3) >= 1
+      self._ts_2ba = t
       return True
     if addr == 0x0A0 and n >= 16:
       self.whl_fl_kph = (int.from_bytes(dat[8:10], "little") & 0x3FFF) * 0.03125
@@ -1241,9 +1268,11 @@ class Ev4ChassisMonitor:
     fresh_imu = self._ts_04a > 0.0 and (now - self._ts_04a) <= 1.0
     fresh_esp = self._ts_060 > 0.0 and (now - self._ts_060) <= 1.0
     fresh_whl = self._ts_0a0 > 0.0 and (now - self._ts_0a0) <= 1.0
+    fresh_tcs = self._ts_175 > 0.0 and (now - self._ts_175) <= 1.0
+    fresh_2ba = self._ts_2ba > 0.0 and (now - self._ts_2ba) <= 2.0
     slip_active = bool((fresh_whl and now < self._slip_hold_until) or self._icy_warn)
     return {
-      "available": bool(fresh_imu or fresh_esp or fresh_whl),
+      "available": bool(fresh_imu or fresh_esp or fresh_whl or fresh_tcs),
       "imu_available": fresh_imu,
       "lat_g": round(self.lat_g, 3) if fresh_imu else 0.0,
       "long_g": round(self.long_g, 3) if fresh_imu else 0.0,
@@ -1251,6 +1280,11 @@ class Ev4ChassisMonitor:
       "roll_rate_dps": round(self.roll_rate_dps, 2) if fresh_imu else 0.0,
       "brake_bar": round(self.brake_pressure_bar, 1) if fresh_esp else 0.0,
       "tcs_state": self.tcs_state if fresh_esp else 0,
+      "tcs_available": fresh_tcs,
+      "brake_light": bool(fresh_tcs and self.brake_light),
+      "epb_active": bool(fresh_tcs and self.epb_active),
+      "ambient_dark_available": fresh_2ba,
+      "ambient_dark": bool(fresh_2ba and self.ambient_dark),
       "axle_slip_pct": self.axle_slip_pct if fresh_whl else 0.0,
       "slip_active": slip_active,
       "slip_events": self.slip_event_count,
@@ -1310,7 +1344,7 @@ class Ev4AdasNaviManager:
       hit = self.lane_cam.feed_frame(src, addr, dat, t)
     elif addr in (0x1FA, 0x380):
       hit = self.tsr.feed_frame(src, addr, dat, t)
-    elif addr in (0x04A, 0x060, 0x0A0):
+    elif addr in (0x04A, 0x060, 0x0A0, 0x175, 0x2BA):
       hit = self.chassis.feed_frame(src, addr, dat, t)
     elif addr == 0x2A3:
       hit = self.tbt.feed_frame(src, addr, dat, t)
