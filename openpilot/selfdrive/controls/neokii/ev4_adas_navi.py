@@ -871,12 +871,20 @@ class Ev4AdasisDecoder:
     crv_kph, crv_dist, crv_ramp = self.compute_curve_preview(
       left_blinker=left_blinker, right_blinker=right_blinker, now=now,
     )
+    stub_dist = 0.0
+    if self.stub_target_dist_m is not None:
+      rem_stub = self.stub_target_dist_m - d
+      if 0.0 < rem_stub <= 1200.0:
+        stub_dist = round(rem_stub, 1)
+    highway_exit_active = bool(fresh_364 and self.link_class in ADASIS_ALLOWED_LINK_CLASSES and self.frw_info in ADASIS_RAMP_FRWINFO_VALUES)
     return {
       "available": fresh_364 or (self.last_rx_mono > 0.0 and (now - self.last_rx_mono) <= 5.0),
       "speed_limit_kph": self.speed_limit_kph if fresh_364 else 0,
       "link_class": self.link_class if fresh_364 else 0,
       "road_type_label": ADASIS_ROAD_TYPE_MAP.get(self.link_class, "") if fresh_364 else "",
       "frw_info": self.frw_info if fresh_364 else 0,
+      "highway_exit_active": highway_exit_active,
+      "stub_dist_m": stub_dist,
       "toll_exist": self.toll_exist if fresh_364 else 0,
       "toll_active": bool(fresh_364 and self.toll_exist == 1),
       "tunnel_exist": self.tunnel_exist if fresh_364 else 0,

@@ -732,6 +732,8 @@ class HudTelemetryState:
     self.adasis_curve_kph: float = 0.0
     self.adasis_curve_is_ramp: bool = False
     self.adasis_frw_info: int = 0
+    self.adasis_highway_exit: bool = False
+    self.adasis_stub_dist_m: int = 0
     self.adasis_tunnel_active: bool = False
     self.adasis_toll_active: bool = False
     self.adasis_road_type: str = ""
@@ -834,6 +836,8 @@ class HudTelemetryState:
       self.adasis_curve_kph = 0.0
       self.adasis_curve_is_ramp = False
       self.adasis_frw_info = 0
+      self.adasis_highway_exit = False
+      self.adasis_stub_dist_m = 0
       self.adasis_tunnel_active = False
       self.adasis_toll_active = False
       self.adasis_road_type = ""
@@ -904,6 +908,8 @@ class HudTelemetryState:
     self.adasis_curve_kph = max(0.0, _finite(ad.get("curve_preview_kph", 0.0), 0.0))
     self.adasis_curve_is_ramp = bool(ad.get("curve_is_ramp", False))
     self.adasis_frw_info = max(0, int(_finite(ad.get("frw_info", 0), 0)))
+    self.adasis_highway_exit = bool(ad.get("highway_exit_active", False))
+    self.adasis_stub_dist_m = max(0, int(round(_finite(ad.get("stub_dist_m", 0.0), 0.0))))
     self.adasis_tunnel_active = bool(ad.get("tunnel_active", False))
     self.adasis_toll_active = bool(ad.get("toll_active", False))
     self.adasis_road_type = str(ad.get("road_type_label") or "")
@@ -3451,8 +3457,29 @@ class TurzxHudRenderer:
       frac = 12.0 / max(12.0, z_m)
       return horizon_y - 22.0 + frac * (bot_y - horizon_y + 22.0)
 
-    tbt_branch_side = 1 if st.tbt_dir in ("fork_right", "right") else (-1 if st.tbt_dir in ("fork_left", "left") else 0)
-    tbt_branch_active = bool(tbt_show and tbt_branch_side != 0 and (st.tbt_dist_m == 0 or st.tbt_dist_m <= 1200) and not is_stop_hold)
+    adasis_exit_active = bool((not tbt_show) and st.adasis_highway_exit and not is_stop_hold)
+    adasis_exit_side = -1 if (st.left_blinker and not st.right_blinker) else 1
+    adasis_exit_pink = bool(
+      adasis_exit_active and (
+        (adasis_exit_side > 0 and st.right_blinker) or
+        (adasis_exit_side < 0 and st.left_blinker) or
+        st.adasis_curve_is_ramp
+      )
+    )
+    if tbt_show:
+      tbt_branch_side = 1 if st.tbt_dir in ("fork_right", "right") else (-1 if st.tbt_dir in ("fork_left", "left") else 0)
+      tbt_branch_active = bool(tbt_branch_side != 0 and (st.tbt_dist_m == 0 or st.tbt_dist_m <= 1200) and not is_stop_hold)
+      branch_dist_m = st.tbt_dist_m
+    elif adasis_exit_active:
+      tbt_branch_side = adasis_exit_side
+      tbt_branch_active = True
+      branch_dist_m = st.adasis_stub_dist_m
+    else:
+      tbt_branch_side = 0
+      tbt_branch_active = False
+      branch_dist_m = 0
+    pink_ribbon_active = bool((tbt_show and tbt_branch_active) or adasis_exit_pink)
+    toll_arch_active = bool((st.adasis_toll_active or (tbt_show and st.tbt_dir == "toll")) and not is_stop_hold)
 
     # --- LIGHTWEIGHT 1PX-GRADIENT STAGE COMPOSITOR (tight-bbox crop + merged multi-alpha masks!) ---
     stage_x0, stage_y0, stage_w, stage_h = 528, 106, 864, 356
@@ -3539,9 +3566,9 @@ class TurzxHudRenderer:
     tbt_ramp_state: dict[str, Any] = {}
     if tbt_branch_active:
       sgn = tbt_branch_side
-      is_90 = st.tbt_dir in ("right", "left")
-      if st.tbt_dist_m > 0:
-        t_app = max(0.0, min(1.0, (st.tbt_dist_m - 40.0) / 860.0))
+      is_90 = bool(tbt_show and st.tbt_dir in ("right", "left"))
+      if branch_dist_m > 0:
+        t_app = max(0.0, min(1.0, (branch_dist_m - 40.0) / 860.0))
         y_nose = 296.0 - (296.0 - (horizon_y + 72.0)) * (t_app ** 0.72)
       else:
         y_nose = 225.0
@@ -3836,7 +3863,7 @@ class TurzxHudRenderer:
 
     # --- LAYER 4 HELPER: Hero Genesis/ccNC Twin Coral-Pink S-Curve Guidance Ribbons (100% Seamless!) ---
     def _draw_tbt_pink_ribbon() -> None:
-      if not tbt_branch_active or "mid" not in tbt_ramp_state:
+      if not pink_ribbon_active or "mid" not in tbt_ramp_state:
         return
       r_mid = tbt_ramp_state["mid"]
       r_in = tbt_ramp_state["inner"]
@@ -4032,6 +4059,74 @@ class TurzxHudRenderer:
         tx_b = int(min(1360 - btw, cx_b + hw_b + 14))
         ty_b = int(max(92, min(318, by - 16)))
         self._pill(d, tx_b, ty_b, b_tag, pal["amber_soft"], pal["amber"], pal["amber"], size=19, pad_x=10, pad_y=3, radius=9, border_w=2, min_h=32)
+
+    def _draw_road_tollgate_arch() -> None:
+      """3D Perspective Korean Expressway Hi-Pass Tollgate Gantry Arch across 2.5D highway."""
+      if not toll_arch_active:
+        return
+      y_base = 196.0
+      p_g = _road_persp(y_base)
+      x_left = max(558.0, _lane_x(-428.0, y_base))
+      x_right = min(1362.0, _lane_x(428.0, y_base))
+      if x_right - x_left < 200.0:
+        return
+
+      # 1) Blue Korean Hi-Pass lane guide carpet painted on ego lane asphalt approaching gate
+      hp_steps = 12
+      hp_l: list[tuple[float, float]] = []
+      hp_r: list[tuple[float, float]] = []
+      for hk in range(hp_steps + 1):
+        yh = 374.0 - (374.0 - y_base) * (hk / hp_steps)
+        xh = _road_center_x(yh)
+        hwh = 64.0 * _road_persp(yh)
+        hp_l.append((xh - hwh, yh))
+        hp_r.append((xh + hwh, yh))
+      da.polygon(hp_l + list(reversed(hp_r)), fill=(14, 165, 233, 58 if theme == "dark" else 48))
+
+      # 2) Left & right 3D metallic concrete-base gantry pillars + lane divider booths
+      y_beam_bot = 122.0
+      y_beam_top = 86.0
+      pil_w = max(12.0, 22.0 * p_g)
+      pil_fill = (30, 41, 59, 242) if theme == "dark" else (51, 65, 85, 238)
+      pil_hi = (100, 116, 139, 220) if theme == "dark" else (148, 163, 184, 220)
+      for px in (x_left, x_right):
+        da.ellipse((px - pil_w * 0.9, y_base - 5, px + pil_w * 0.9, y_base + 7), fill=(0, 0, 0, 120))
+        da.rectangle((px - pil_w * 0.5, y_beam_bot - 4, px + pil_w * 0.5, y_base), fill=pil_fill)
+        da.line((px - pil_w * 0.25, y_beam_bot, px - pil_w * 0.25, y_base - 2), fill=pil_hi, width=2)
+        # Yellow/black safety bumper stripes at pillar base
+        da.rectangle((px - pil_w * 0.62, y_base - 18, px + pil_w * 0.62, y_base), fill=(245, 158, 11, 240))
+        da.rectangle((px - pil_w * 0.62, y_base - 10, px + pil_w * 0.62, y_base - 4), fill=(15, 23, 42, 230))
+
+      # Compact toll island divider bollards at ego lane edges (y_base)
+      for off_i in (-ego_lane_hw, ego_lane_hw):
+        ix = _lane_x(off_i, y_base)
+        da.rounded_rectangle((ix - 7, y_base - 22, ix + 7, y_base + 2), radius=3, fill=(245, 158, 11, 235), outline=(15, 23, 42, 220), width=1)
+        da.line((ix, y_beam_bot, ix, y_base - 22), fill=(71, 85, 105, 145), width=3)
+
+      # 3) Sweeping Hi-Pass Overhead Canopy Beam across all 3 lanes (y=86..122, clear of both overhead pill & lead bubble!)
+      bx0, bx1 = x_left - 24.0, x_right + 24.0
+      da.rectangle((bx0 + 8, y_beam_bot, bx1 - 8, y_beam_bot + 7), fill=(14, 165, 233, 62))
+      da.rounded_rectangle((bx0, y_beam_top, bx1, y_beam_bot), radius=8, fill=(15, 23, 42, 246), outline=(56, 189, 248, 235), width=2)
+      da.rectangle((bx0 + 3, y_beam_top + 6, bx1 - 3, y_beam_bot - 5), fill=(2, 132, 199, 242))
+      da.line((bx0 + 4, y_beam_bot - 4, bx1 - 4, y_beam_bot - 4), fill=(125, 211, 252, 255), width=3)
+
+      # 4) 3 Overhead Lane Portal Signs (Left / Center Ego Hi-Pass / Right)
+      cy_sign = int((y_beam_top + y_beam_bot) * 0.5)
+      portals = (
+        (_lane_x(-296.0, y_base), "hi-pass", True),
+        (_road_center_x(y_base), "hi-pass", True),
+        (_lane_x(296.0, y_base), "일반", False),
+      )
+      for scx, slbl, is_hp in portals:
+        if not (bx0 + 46 <= scx <= bx1 - 46):
+          continue
+        sw_p = 94 if is_hp else 62
+        p_bg = (3, 105, 161, 255) if is_hp else (180, 83, 9, 255)
+        p_bd = (186, 230, 253, 255) if is_hp else (253, 224, 71, 255)
+        da.rounded_rectangle((scx - sw_p * 0.5, y_beam_top + 5, scx + sw_p * 0.5, y_beam_bot - 5), radius=6, fill=p_bg, outline=p_bd, width=2)
+        self._text(d, (scx, cy_sign - 1), slbl, fill="#FFFFFF", size=16 if is_hp else 15, bold=True, anchor="mm")
+        if is_hp and abs(scx - _road_center_x(y_base)) < 40:
+          da.polygon([(scx - 7, y_beam_bot + 1), (scx + 7, y_beam_bot + 1), (scx, y_beam_bot + 9)], fill=(56, 239, 175, 255))
 
     # Option 1 (BSD/BCW): Smooth 1px-gradient adjacent-lane warning glow when blindspot is occupied
     if st.left_blindspot or st.right_blindspot:
@@ -4239,7 +4334,7 @@ class TurzxHudRenderer:
         right_edge_pts.append((cxk + hwk, yk))
 
       # When ccNC branching pink ribbon is active, dim straight ego path cleanly so pink ribbon leads!
-      if not tbt_branch_active:
+      if not pink_ribbon_active:
         path_alpha = 204 if theme == "dark" else 192
         _paste_vgrad_polys(
           [left_edge_pts + list(reversed(right_edge_pts))],
@@ -4263,7 +4358,7 @@ class TurzxHudRenderer:
         )
 
       # Animated speed-synced glowing forward chevrons gliding inside the 3D driving path ribbon!
-      if st.lat_active and not tbt_branch_active:
+      if st.lat_active and not pink_ribbon_active:
         chev_stride = 16.0
         z_c = 15.0 + (phase_m % chev_stride)
         while z_c < 98.0:
@@ -4287,6 +4382,9 @@ class TurzxHudRenderer:
 
       # 3D approaching speed bump bar on road surface (drawn over path ribbon, under vehicles)
       _draw_road_speed_bump()
+
+      # 3D Korean Expressway Hi-Pass Tollgate Gantry Arch (drawn over road/ribbon, under lead & ego cars)
+      _draw_road_tollgate_arch()
 
       # Adjacent-lane multi-radar vehicles + BSD blindspot waves & cars
       _draw_side_vehicles_and_bsd()
@@ -4323,7 +4421,8 @@ class TurzxHudRenderer:
           fo_b, _ = self._smart_font(b_txt, 26, bold=True)
           bw = (d.textbbox((0, 0), b_txt, font=fo_b)[2]) + 36
           bx = int(max(570, min(1350 - bw, lx - bw // 2)))
-          by_box = max(88 if (ts_visible or tbt_show) else 24, car_top - 54)
+          min_by = 132 if toll_arch_active else (88 if (ts_visible or tbt_show) else 24)
+          by_box = max(min_by, car_top - 54)
           self._pill(d, bx, by_box, b_txt, b_bg, b_fg, None, size=26, pad_x=18, pad_y=6, radius=15, min_h=46)
         else:
           b_txt = f"{st.lead_d_rel:.0f}m · {st.lead_v_kph:.0f}"
@@ -4338,7 +4437,8 @@ class TurzxHudRenderer:
           tag_w = 32
           bw = 10 + tag_w + 10 + tw_main + 18
           bx = int(max(570, min(1350 - bw, lx - bw // 2)))
-          by_box = max(88 if (ts_visible or tbt_show) else 24, car_top - 54)
+          min_by = 132 if toll_arch_active else (88 if (ts_visible or tbt_show) else 24)
+          by_box = max(min_by, car_top - 54)
           d.rounded_rectangle((bx, by_box, bx + bw, by_box + 46), radius=15, fill=b_bg)
           # Crisp R (Radar) / V (Vision) mini sensor chip inside bubble
           rv_ch = "R" if st.lead_radar else "V"
@@ -4526,10 +4626,31 @@ class TurzxHudRenderer:
         da.rounded_rectangle((tx1 - 134, ty0 + 13, tx1 - 14, ty0 + 45), radius=14, fill=(13, 46, 38, 255), outline=(52, 211, 153, 255), width=1)
         self._text(d, (tx1 - 74, (ty0 + ty1) // 2), "AUTO DARK" if auto_theme_mode else "TUNNEL", fill="#34D399", size=16, bold=True, anchor="mm", prefer_mono=True)
       elif st.adasis_toll_active:
-        tx0, ty0, tx1, ty1 = 708, 18, 1212, 74
-        da.rounded_rectangle((tx0, ty0, tx1, ty1), radius=28, fill=(15, 23, 42, 238), outline=(245, 158, 11, 255), width=2)
-        self._pill(d, tx0 + 14, ty0 + 11, "톨게이트", "#D97706", "#FFFFFF", None, size=19, pad_x=12, pad_y=3, radius=14, min_h=34)
-        self._text(d, (tx0 + 130, (ty0 + ty1) // 2), "하이패스 · 요금소 진입 주의", fill="#FEF3C7", size=22, bold=True, anchor="lm")
+        tx0, ty0, tx1, ty1 = 684, 18, 1236, 74
+        da.rounded_rectangle((tx0, ty0, tx1, ty1), radius=28, fill=(11, 24, 46, 242), outline=(56, 189, 248, 255), width=2)
+        self._pill(d, tx0 + 14, ty0 + 11, "hi-pass 톨게이트", "#0284C7", "#FFFFFF", None, size=19, pad_x=12, pad_y=3, radius=14, min_h=34)
+        self._text(d, (tx0 + 188, (ty0 + ty1) // 2), "요금소 진입 · 감속 주의", fill="#E0F2FE", size=22, bold=True, anchor="lm")
+      elif adasis_exit_active:
+        ex0, ey0, ex1, ey1 = 640, 18, 1280, 74
+        is_ex_pink = bool(pink_ribbon_active)
+        e_bd = (244, 63, 94, 255) if is_ex_pink else (56, 189, 248, 255)
+        e_pill_bg = "#BE123C" if is_ex_pink else "#0284C7"
+        da.rounded_rectangle((ex0, ey0, ex1, ey1), radius=28, fill=(14, 23, 41, 242), outline=e_bd, width=2)
+        e_badge = "IC·JC 진출" if is_ex_pink else "IC·JC 분기"
+        pw_e = self._pill(d, ex0 + 14, ey0 + 11, e_badge, e_pill_bg, "#FFFFFF", None, size=19, pad_x=12, pad_y=3, radius=14, min_h=34)
+        dist_e_s = f"{st.adasis_stub_dist_m}m · " if st.adasis_stub_dist_m > 0 else ""
+        dir_e_s = "좌측 진출 램프" if adasis_exit_side < 0 else "우측 진출 램프"
+        self._text(d, (ex0 + 26 + pw_e, (ey0 + ey1) // 2), f"{dist_e_s}{dir_e_s}", fill="#F8FAFC", size=23, bold=True, anchor="lm")
+        chips_e = [("↖", True), ("↑", False), ("↑", False)] if adasis_exit_side < 0 else [("↑", False), ("↑", False), ("↗", True)]
+        cx_ce = ex1 - 106
+        ecy = (ey0 + ey1) // 2
+        for ci, (ch_e, hi_e) in enumerate(chips_e):
+          xc_e = cx_ce + ci * 30
+          c_bg = ("#BE123C" if is_ex_pink else "#0284C7") if hi_e else "#1E293B"
+          c_fg = "#FFFFFF" if hi_e else "#64748B"
+          c_bd = ("#FB7185" if is_ex_pink else "#38BDF8") if hi_e else "#334155"
+          d.rounded_rectangle((xc_e, ecy - 16, xc_e + 26, ecy + 16), radius=6, fill=c_bg, outline=c_bd, width=1)
+          self._text(d, (xc_e + 13, ecy), ch_e, fill=c_fg, size=18, bold=True, anchor="mm")
       elif st.tsr_section_alert and (has_section_cam or st.tsr_section_limit_kph > 0):
         sx0, sy0, sx1, sy1 = 668, 18, 1252, 74
         da.rounded_rectangle((sx0, sy0, sx1, sy1), radius=28, fill=(15, 23, 42, 238), outline=(56, 189, 248, 255), width=2)
