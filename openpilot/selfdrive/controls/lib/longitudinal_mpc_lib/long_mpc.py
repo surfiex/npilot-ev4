@@ -343,7 +343,7 @@ class LongitudinalMpc:
     x_lead_traj = x_lead + np.cumsum(T_DIFFS * v_lead_traj)
     return np.column_stack((x_lead_traj, v_lead_traj))
 
-  def process_lead(self, model_lead, radar_lead):
+  def process_lead(self, model_lead, radar_lead, stop_distance=STOP_DISTANCE):
     v_ego = self.x0[1]
     if radar_lead is not None and radar_lead.present:
       x_lead = radar_lead.dRel
@@ -377,7 +377,7 @@ class LongitudinalMpc:
 
       # smoothly fall back to the more pessimistic radar trajectory when radar requires hard braking
       x_obs_radar = radar_xv[0, 0] + get_stopped_equivalence_factor(radar_xv[0, 1], brake=max(-ACCEL_MIN, -a_lead))
-      d_hi, d_lo = (STOP_DISTANCE + get_stopped_equivalence_factor(v_ego, brake=a) for a in LEAD_FALLBACK_RANGE)
+      d_hi, d_lo = (stop_distance + get_stopped_equivalence_factor(v_ego, brake=a) for a in LEAD_FALLBACK_RANGE)
       w = np.interp(x_obs_radar, [d_lo, d_hi + 0.5], [1.0, 0.0])
 
       x_obs_fused_comfort = lead_xv[:, 0] + get_stopped_equivalence_factor(lead_xv[:, 1])
@@ -399,8 +399,8 @@ class LongitudinalMpc:
     stop_distance = ntune_scc_get('stopDistance')
     comfort_brake = ntune_scc_get('comportBrake')
 
-    lead_xv_0 = self.process_lead(modelV2.leadsV3[0] if modelV2 is not None else None, radarstate.leadOne)
-    lead_xv_1 = self.process_lead(modelV2.leadsV3[1] if modelV2 is not None else None, radarstate.leadTwo)
+    lead_xv_0 = self.process_lead(modelV2.leadsV3[0] if modelV2 is not None else None, radarstate.leadOne, stop_distance=stop_distance)
+    lead_xv_1 = self.process_lead(modelV2.leadsV3[1] if modelV2 is not None else None, radarstate.leadTwo, stop_distance=stop_distance)
 
     # To estimate a safe distance from a moving lead, we calculate how much stopping
     # distance that lead needs as a minimum. We can add that to the current distance

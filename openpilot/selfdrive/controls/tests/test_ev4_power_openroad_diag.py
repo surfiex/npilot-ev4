@@ -273,3 +273,19 @@ class TestNaviControllerCompatibilityAndDiag:
     # Empty NDA packet increments nda_empty_packets for live Naver Map debugging
     assert srv._ingest_nda_json({"active": 1, "road_limit": {"road_limit_speed": 0, "cam_type": 0}}, ("192.168.77.1", 50000)) is True
     assert srv.nda_empty_packets == 1
+
+
+class TestLongMpcStopDistanceFallback:
+  def test_process_lead_uses_ntune_stop_distance_for_radar_fallback(self):
+    import numpy as np
+    from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc
+    mpc = LongitudinalMpc.__new__(LongitudinalMpc)
+    mpc.x0 = np.array([0.0, 15.0, 0.0])  # v_ego = 15 m/s (54 kph)
+    # Radar says lead braking hard (-3.0), model is optimistic (+0.5); x_obs_radar sits inside [d_lo, d_hi]
+    radar_lead = SimpleNamespace(present=True, dRel=30.0, vLead=10.0, aLeadK=-3.0, aLeadTau=1.5, modelProb=0.9)
+    model_lead = SimpleNamespace(a=[0.5, 0.5, 0.5, 0.5, 0.5, 0.5])
+    xv_short = mpc.process_lead(model_lead, radar_lead, stop_distance=4.0)
+    xv_ev4 = mpc.process_lead(model_lead, radar_lead, stop_distance=5.6)
+    # Larger stop_distance triggers earlier/stronger fallback to more pessimistic radar trajectory
+    assert xv_ev4[-1, 0] < xv_short[-1, 0]
+
