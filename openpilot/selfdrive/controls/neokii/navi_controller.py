@@ -58,6 +58,21 @@ FLAT_NDA_ROAD_KEYS = (
   "is_highway",
   "is_nda2",
 )
+CAMEL_NDA_KEY_ALIASES = {
+  "roadLimitSpeed": "road_limit_speed",
+  "camLimitSpeed": "cam_limit_speed",
+  "camLimitSpeedLeftDist": "cam_limit_speed_left_dist",
+  "camType": "cam_type",
+  "sectionLimitSpeed": "section_limit_speed",
+  "sectionLeftDist": "section_left_dist",
+  "sectionAvgSpeed": "section_avg_speed",
+  "sectionLeftTime": "section_left_time",
+  "sectionAdjustSpeed": "section_adjust_speed",
+  "camSpeedFactor": "cam_speed_factor",
+  "currentRoadName": "current_road_name",
+  "isHighway": "is_highway",
+  "isNda2": "is_nda2",
+}
 CARROT_ROAD_KEYS = (
   "nRoadLimitSpeed",
   "nSdiType",
@@ -159,15 +174,54 @@ def _safe_float(val, default=0.0):
     return default
 
 
+def _normalize_nda_road_dict(raw: dict) -> dict:
+  if not any(k in raw for k in CAMEL_NDA_KEY_ALIASES):
+    return raw
+  out = dict(raw)
+  for camel_k, snake_k in CAMEL_NDA_KEY_ALIASES.items():
+    if camel_k in raw and snake_k not in out:
+      out[snake_k] = raw[camel_k]
+  return out
+
+
+def _summarize_raw_packet(json_obj: dict) -> tuple[list[str], str]:
+  """Return compact key summary and sanitized preview string (<=180 chars) for live NDA/Naver diagnostics."""
+  keys: list[str] = []
+  for k in json_obj.keys():
+    ks = str(k)
+    if ks not in keys:
+      keys.append(ks)
+    if len(keys) >= 12:
+      break
+  rl = json_obj.get("road_limit")
+  if isinstance(rl, dict):
+    for k in rl.keys():
+      ks = f"rl.{k}"
+      if ks not in keys:
+        keys.append(ks)
+      if len(keys) >= 18:
+        break
+  try:
+    preview = json.dumps(json_obj, separators=(",", ":"), ensure_ascii=False)
+  except Exception:
+    preview = str(keys)
+  if len(preview) > 180:
+    preview = preview[:177] + "..."
+  return keys, preview
+
+
 def extract_road_limit_dict(json_obj):
-  """Extract road_limit payload from either nested {'road_limit': {...}} or flat NDA JSON."""
+  """Extract road_limit payload from nested {'road_limit': {...}} or flat/CamelCase NDA JSON."""
   if not isinstance(json_obj, dict):
     return None
   rl = json_obj.get("road_limit")
   if isinstance(rl, dict):
-    return rl
-  if any(k in json_obj for k in FLAT_NDA_ROAD_KEYS):
-    return json_obj
+    return _normalize_nda_road_dict(rl)
+  rl_camel = json_obj.get("roadLimit")
+  if isinstance(rl_camel, dict):
+    return _normalize_nda_road_dict(rl_camel)
+  if any(k in json_obj for k in FLAT_NDA_ROAD_KEYS) or any(k in json_obj for k in CAMEL_NDA_KEY_ALIASES):
+    return _normalize_nda_road_dict(json_obj)
   return None
 
 
@@ -789,9 +843,13 @@ class NaviServer:
     # NDA live reception & discovery diagnostics
     self.rx_packets = 0
     self.rx_errors = 0
+    self.nda_empty_packets = 0
     self.last_rx_mono = 0.0
     self.last_remote_ip = ""
     self.last_error_msg = ""
+    self.last_raw_keys: list[str] = []
+    self.last_raw_preview = ""
+    self.last_raw_active: int | None = None
     self.broadcast_count = 0
     self.broadcast_ifaces: list[str] = []
     self.broadcast_gateways: list[str] = []
@@ -1085,9 +1143,12 @@ class NaviServer:
     traffic_signal_in = extract_traffic_signal_dict(json_obj)
     has_active_key = 'active' in json_obj
     is_nda_pkt = has_active_key or (road_limit_in is not None) or (traffic_signal_in is not None)
+    raw_keys, raw_preview = _summarize_raw_packet(json_obj)
 
     now_mono = time.monotonic()
     with self.lock:
+      self.last_raw_keys = raw_keys
+      self.last_raw_preview = raw_preview
       if is_nda_pkt:
         self.remote_addr = sender_addr
         self.rx_packets += 1
@@ -1098,14 +1159,19 @@ class NaviServer:
       explicit_inactive = False
       if has_active_key:
         try:
-          act_val = _safe_int(json_obj['active'], 0)
-          self.active = act_val
-          self.last_updated_active = now_mono
-          if act_val <= 0:
+          act_raw = _safe_int(json_obj['active'], 0)
+          self.last_raw_active = act_raw
+          if act_raw <= 0:
+            self.active = 0
+            self.last_updated_active = now_mono
             explicit_inactive = True
             self.json_road_limit = None
             self.json_traffic_signal = None
             self.last_valid_data_mono = 0.0
+          else:
+            # Normalize any positive external active (>=1) into NDA(1) or HDA(2) so non-standard app codes (e.g. 3/4) are never dropped.
+            self.active = NAVI_ACTIVE_EXTERNAL_HDA if act_raw == NAVI_ACTIVE_EXTERNAL_HDA else NAVI_ACTIVE_EXTERNAL_NDA
+            self.last_updated_active = now_mono
         except Exception:
           pass
 
@@ -1125,6 +1191,8 @@ class NaviServer:
           self.last_updated_active = now_mono
         if self.active in (NAVI_ACTIVE_EXTERNAL_NDA, NAVI_ACTIVE_EXTERNAL_HDA):
           self.last_valid_data_mono = now_mono
+      elif is_nda_pkt and not explicit_inactive:
+        self.nda_empty_packets += 1
     return ret
 
   def _ingest_carrot_json(self, json_obj: dict, sender_addr) -> bool:
@@ -1137,7 +1205,10 @@ class NaviServer:
       return False
 
     now_mono = time.monotonic()
+    raw_keys, raw_preview = _summarize_raw_packet(json_obj)
     with self.lock:
+      self.last_raw_keys = raw_keys
+      self.last_raw_preview = raw_preview
       self.carrot_remote_addr = sender_addr
       self.carrot_rx_packets += 1
       self.carrot_last_rx_mono = now_mono
@@ -1346,9 +1417,13 @@ def publish_thread(server):
       nda_last_valid_mono = float(server.last_valid_data_mono)
       nda_rx_packets = int(server.rx_packets)
       nda_rx_errors = int(server.rx_errors)
+      nda_empty_packets = int(server.nda_empty_packets)
       nda_last_rx_mono = float(server.last_rx_mono)
       nda_last_remote_ip = str(server.last_remote_ip)
       nda_last_error_msg = str(server.last_error_msg)
+      last_raw_keys = list(server.last_raw_keys)
+      last_raw_preview = str(server.last_raw_preview)
+      last_raw_active = server.last_raw_active
 
       carrot_road_limit = dict(server.carrot_json_road_limit) if isinstance(server.carrot_json_road_limit, dict) else None
       carrot_traffic_signal = dict(server.carrot_json_traffic_signal) if isinstance(server.carrot_json_traffic_signal, dict) else None
@@ -1586,7 +1661,11 @@ def publish_thread(server):
         "rx_errors": rx_errors,
         "nda_rx_packets": nda_rx_packets,
         "nda_rx_errors": nda_rx_errors,
+        "nda_empty_packets": nda_empty_packets,
         "nda_remote_ip": nda_last_remote_ip,
+        "last_raw_keys": last_raw_keys,
+        "last_raw_preview": last_raw_preview,
+        "last_raw_active": last_raw_active,
         "nda_last_rx_age_s": round(max(0.0, now - nda_last_rx_mono), 1) if nda_last_rx_mono > 0.0 else None,
         "carrot_rx_packets": carrot_rx_packets,
         "carrot_rx_errors": carrot_rx_errors,

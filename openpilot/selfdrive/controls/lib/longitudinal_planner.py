@@ -30,6 +30,86 @@ LEAD_LAUNCH_RELEASE_V_EGO = 2.2
 LEAD_LAUNCH_CONFIRM_FRAMES = 3
 LEAD_LAUNCH_MAX_HOLD_S = 5.0
 
+OPEN_ROAD_MIN_V_EGO = 13.89          # 50 km/h activate floor (protects city intersections)
+OPEN_ROAD_RELEASE_V_EGO = 12.5       # 45 km/h hysteresis release
+OPEN_ROAD_GAP_ON_MS = 1.4            # ~5 km/h below v_cruise to activate
+OPEN_ROAD_GAP_OFF_MS = 0.25          # ~0.9 km/h below v_cruise to release
+OPEN_ROAD_E2E_BRAKE_GUARD = -0.18    # Release immediately if E2E wants braking
+OPEN_ROAD_PLAN_BRAKE_GUARD = -3.0    # Release if 10s E2E plan predicts >11 km/h slowdown ahead
+OPEN_ROAD_CURVE_OFFSET_GUARD = -0.05 # Release on any CurveSpeed decel
+OPEN_ROAD_MAX_CURV = 0.0025          # R < 400m curve -> keep full E2E
+OPEN_ROAD_MIN_LEAD_D_M = 55.0        # Require clear road ahead
+OPEN_ROAD_MIN_LEAD_TIME_S = 2.5
+OPEN_ROAD_CONFIRM_FRAMES = 6         # 0.30s confirmation at 20Hz
+OPEN_ROAD_RAMP_S = 0.8               # Smooth ramp-in duration
+
+
+class OpenRoadCruiseGuard:
+  """Relaxes conservative E2E speed capping on clear highway/open-road cruise while preserving braking/lead/curve safety."""
+
+  def __init__(self):
+    self.active = False
+    self.confirm_frames = 0
+    self.alpha = 0.0
+
+  def reset(self):
+    self.active = False
+    self.confirm_frames = 0
+    self.alpha = 0.0
+
+  @staticmethod
+  def _lead_too_close(lead, min_dist: float) -> bool:
+    if lead is None or not getattr(lead, 'present', False):
+      return False
+    d_rel = float(getattr(lead, 'dRel', 0.0))
+    return (not math.isfinite(d_rel)) or (d_rel < min_dist)
+
+  def update(self, *, enabled: bool, reset: bool, v_cruise_initialized: bool, force_decel: bool,
+             v_ego: float, v_cruise: float, lead_one, lead_two,
+             a_target_mpc: float, should_stop_mpc: bool,
+             a_target_e2e: float, should_stop_e2e: bool,
+             a_cruise: float, cruise_should_stop: bool,
+             curve_offset: float, desired_curvature: float, plan_ahead: float, dt: float) -> float:
+    if (not enabled or reset or not v_cruise_initialized or force_decel
+        or should_stop_e2e or should_stop_mpc or cruise_should_stop):
+      self.reset()
+      return 0.0
+
+    min_v = OPEN_ROAD_RELEASE_V_EGO if self.active else OPEN_ROAD_MIN_V_EGO
+    min_gap = OPEN_ROAD_GAP_OFF_MS if self.active else OPEN_ROAD_GAP_ON_MS
+    v_gap = v_cruise - v_ego
+    min_lead_dist = max(OPEN_ROAD_MIN_LEAD_D_M, v_ego * OPEN_ROAD_MIN_LEAD_TIME_S)
+
+    clear_road = (
+      v_ego >= min_v
+      and v_gap >= min_gap
+      and a_cruise > a_target_e2e + 0.02
+      and a_cruise > 0.05
+      and a_target_mpc > 0.05
+      and a_target_e2e >= OPEN_ROAD_E2E_BRAKE_GUARD
+      and plan_ahead >= OPEN_ROAD_PLAN_BRAKE_GUARD
+      and curve_offset >= OPEN_ROAD_CURVE_OFFSET_GUARD
+      and abs(desired_curvature) <= OPEN_ROAD_MAX_CURV
+      and not self._lead_too_close(lead_one, min_lead_dist)
+      and not self._lead_too_close(lead_two, min_lead_dist)
+    )
+
+    if not clear_road:
+      self.reset()
+      return 0.0
+
+    if not self.active:
+      self.confirm_frames += 1
+      if self.confirm_frames >= OPEN_ROAD_CONFIRM_FRAMES:
+        self.active = True
+        self.alpha = min(1.0, dt / OPEN_ROAD_RAMP_S)
+      else:
+        return 0.0
+    else:
+      self.alpha = min(1.0, self.alpha + dt / OPEN_ROAD_RAMP_S)
+
+    return self.alpha
+
 
 class StandstillLeadLaunchGuard:
   """Releases E2E standstill hold when a confirmed radar lead pulls away while MPC is clear."""
@@ -133,6 +213,7 @@ class LongitudinalPlanner:
     self.accel_boost = AccelBoost()
     self.curve_speed = CurveSpeed(dt)
     self.lead_launch_guard = StandstillLeadLaunchGuard()
+    self.open_road_guard = OpenRoadCruiseGuard()
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
@@ -170,6 +251,7 @@ class LongitudinalPlanner:
       self.a_cruise = self.output_a_target
       self.accel_boost.reset()
       self.curve_speed.reset()
+      self.open_road_guard.reset()
 
     # Prevent divergence, smooth in current v_ego
     self.v_desired_filter.x = max(0.0, self.v_desired_filter.update(v_ego))
@@ -227,9 +309,43 @@ class LongitudinalPlanner:
       dt=self.dt,
     )
 
+    pos = sm['modelV2'].position
+    plan_ahead = (float(pos.x[-1]) / float(pos.t[-1]) - max(v_ego, 1.0)) if (len(pos.x) and len(pos.t) and pos.t[-1] > 0.1) else 0.0
+    desired_curv = float(sm['modelV2'].action.desiredCurvature)
+    try:
+      open_road_enabled = float(ntune_scc_get('openRoadCruiseBoost')) >= 0.5
+    except Exception:
+      open_road_enabled = True
+
+    open_road_alpha = self.open_road_guard.update(
+      enabled=open_road_enabled,
+      reset=reset_state,
+      v_cruise_initialized=v_cruise_initialized,
+      force_decel=bool(sm['controlsState'].forceDecel),
+      v_ego=v_ego,
+      v_cruise=v_cruise,
+      lead_one=sm['radarState'].leadOne,
+      lead_two=sm['radarState'].leadTwo,
+      a_target_mpc=output_a_target_mpc,
+      should_stop_mpc=output_should_stop_mpc,
+      a_target_e2e=output_a_target_e2e,
+      should_stop_e2e=output_should_stop_e2e,
+      a_cruise=self.a_cruise,
+      cruise_should_stop=cruise_should_stop,
+      curve_offset=curve_offset,
+      desired_curvature=desired_curv,
+      plan_ahead=plan_ahead,
+      dt=self.dt,
+    )
+
     if lead_launch_override:
       candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                     (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
+    elif open_road_alpha > 0.0:
+      a_open_road = output_a_target_e2e + open_road_alpha * max(0.0, self.a_cruise - output_a_target_e2e)
+      candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
+                    (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),
+                    (a_open_road, LongitudinalPlanSource.cruise, False)]
     else:
       candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                     (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),

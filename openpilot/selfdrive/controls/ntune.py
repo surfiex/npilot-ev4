@@ -85,6 +85,8 @@ NTUNE_SCHEMA: dict[str, list[dict]] = {
      "desc": "ON: 외부 내비·순정 지도에 없는 30 km/h 스쿨존·공사구간·신규 표지판을 전방 카메라(0x1FA·0x162)로 즉시 보완 표시합니다 (실시간 반영)"},
     {"key": "ev4SlipCurveGuard", "label": "EV4 4륜 슬립 감지 커브 보수 감속", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
      "desc": "ON: 4륜 전·후축 속도 편차(0x0A0) 또는 결빙/TCS 개입 감지 시 HUD 경고와 함께 커브 진입 목표 속도를 15% 보수적으로 낮춥니다 (실시간 반영)"},
+    {"key": "openRoadCruiseBoost", "label": "고속·개방도로 E2E 속도제한 완화", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
+     "desc": "ON: 시속 50 km/h 이상 직선·개방도로(앞차·커브·제동 의도 없음)에서 E2E 모델이 크루즈 설정속도 아래로 속도를 묶을 때 설정속도까지 부드럽게 가속합니다 (신호등·앞차·커브·카메라 감속은 그대로 유지, 실시간 반영)"},
   ],
   GroupType.COMMON: [
     {"key": "useLiveSteerRatio", "label": "실시간 조향비 학습", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",

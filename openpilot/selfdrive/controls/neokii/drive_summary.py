@@ -54,6 +54,7 @@ COLLECTOR_SERVICES = [
   "onroadEvents",
   "vehicleParameters",
   "deviceState",
+  "peripheralState",
   "naviData",
 ]
 
@@ -70,7 +71,22 @@ _NON_FAULT_EVENTS = frozenset({
   "parkBrake",
   "speedTooLow",
   "belowSteerSpeed",
+  "belowEngageSpeed",
   "resumeRequired",
+  "laneChange",
+  "preLaneChangeLeft",
+  "preLaneChangeRight",
+  "laneChangeBlocked",
+  "wrongGear",
+  "wrongCarMode",
+  "reverseGear",
+  "selfdriveInitializing",
+  "slowingDownSpeed",
+  "noTarget",
+  "doorOpen",
+  "seatbeltNotLatched",
+  "stockAeb",
+  "stockFcw",
 })
 
 _FAULT_NAME_KEYWORDS = (
@@ -501,6 +517,8 @@ class DriveSessionAccumulator:
 
     # Rising-edge trackers
     self._prev_a_ego: float | None = None
+    self._a_ego_lpf: float | None = None
+    self._prev_a_ego_lpf: float | None = None
     self._prev_steer_pressed = False
     self._prev_steer_fault_temp = False
     self._prev_steer_fault_perm = False
@@ -545,10 +563,25 @@ class DriveSessionAccumulator:
     if not math.isfinite(dt) or dt <= 0.0 or dt > 1.0:
       dt = 0.1
 
-    self.duration_s += dt
-
     v_ego = max(0.0, _finite(getattr(car_state, "vEgo", 0.0), 0.0))
     a_ego = _finite(getattr(car_state, "aEgo", 0.0), 0.0)
+    enabled = (
+      bool(getattr(car_control, "enabled", False))
+      if car_control is not None
+      else bool(getattr(selfdrive_state, "enabled", False))
+    )
+    can_valid = bool(getattr(car_state, "canValid", True)) if car_state is not None else True
+
+    # Ignore parked/charging CAN-sleep frames (e.g. EV4 ghost ignition before offroad) so metrics stay accurate.
+    if not can_valid and v_ego < 0.3 and not enabled:
+      if peripheral_state is not None:
+        v12 = _finite(getattr(peripheral_state, "voltage", 0.0), 0.0) / 1000.0
+        if 5.0 <= v12 <= 18.0:
+          if self.batt_aux_12v_min is None or v12 < self.batt_aux_12v_min:
+            self.batt_aux_12v_min = v12
+      return
+
+    self.duration_s += dt
     v_kph = v_ego * 3.6
     self.distance_m += v_ego * dt
     if v_kph > self.max_speed_kph:
@@ -559,11 +592,6 @@ class DriveSessionAccumulator:
       if pers is not None:
         self.personality_last = str(pers)
 
-    enabled = (
-      bool(getattr(car_control, "enabled", False))
-      if car_control is not None
-      else bool(getattr(selfdrive_state, "enabled", False))
-    )
     lat_active = (
       bool(getattr(car_control, "latActive", False))
       if car_control is not None
@@ -699,10 +727,17 @@ class DriveSessionAccumulator:
         if tq_out > self.max_torque_output_can:
           self.max_torque_output_can = tq_out
 
-    # --- Longitudinal & Jerk ---
+    # --- Longitudinal & Jerk (LPF a_ego to reject 10ms CAN quantization spikes) ---
     da_dt = 0.0
-    if self._prev_a_ego is not None:
-      da_dt = (a_ego - self._prev_a_ego) / dt
+    if self._a_ego_lpf is None:
+      self._a_ego_lpf = a_ego
+      self._prev_a_ego_lpf = a_ego
+    else:
+      alpha_a = dt / (0.25 + dt)
+      self._a_ego_lpf += alpha_a * (a_ego - self._a_ego_lpf)
+      if self._prev_a_ego_lpf is not None and dt >= 0.02:
+        da_dt = (self._a_ego_lpf - self._prev_a_ego_lpf) / dt
+      self._prev_a_ego_lpf = self._a_ego_lpf
     self._prev_a_ego = a_ego
 
     if v_ego > 3.5:
@@ -1328,6 +1363,7 @@ class DriveSummaryCollector:
         if new_name != old_name:
           old_path_to_unlink = _safe_summary_path(self.summary_dir, old_name)
           sess.filename = new_name
+          sess.id = os.path.splitext(new_name)[0]
       payload = sess.to_dict(ended_ts=now_ts, live=not clear)
       name = sess.filename
       path = _safe_summary_path(self.summary_dir, name)
@@ -1462,6 +1498,7 @@ class DriveSummaryCollector:
                 onroad_events=sm["onroadEvents"] if sm.updated["onroadEvents"] else None,
                 vehicle_params=sm["vehicleParameters"] if sm.alive["vehicleParameters"] else None,
                 device_state=sm["deviceState"] if sm.alive["deviceState"] else None,
+                peripheral_state=sm["peripheralState"] if sm.alive["peripheralState"] else None,
                 navi_data=sm["naviData"] if sm.alive["naviData"] else None,
                 nda_status=read_navi_nda_status_shm(),
               )

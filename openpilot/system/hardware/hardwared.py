@@ -40,6 +40,85 @@ DISCONNECT_TIMEOUT = 5.  # wait 5 seconds before going offroad after disconnect 
 PANDA_STATES_TIMEOUT = round(1000 / SERVICE_LIST['pandaStates'].frequency * 1.5)  # 1.5x the expected pandaState frequency
 ONROAD_CYCLE_TIME = 1  # seconds to wait offroad after requesting an onroad cycle
 
+CAN_SILENT_OFFROAD_S = 45.0
+CAN_WAKE_MIN_DELTA = 50
+CAN_WAKE_CONFIRM_TICKS = 2
+
+
+class CanSilentIgnitionGuard:
+  """Prevents ghost onroad drain when vehicle harness ignitionLine stays HIGH after CAN bus sleeps (e.g. EV4 parked/charging)."""
+
+  def __init__(self, silent_offroad_s: float = CAN_SILENT_OFFROAD_S,
+               wake_min_delta: int = CAN_WAKE_MIN_DELTA,
+               wake_confirm_ticks: int = CAN_WAKE_CONFIRM_TICKS):
+    self.silent_offroad_s = float(silent_offroad_s)
+    self.wake_min_delta = int(wake_min_delta)
+    self.wake_confirm_ticks = int(wake_confirm_ticks)
+    self.suppressed = False
+    self._prev_rx_total: int | None = None
+    self._rx_progress_total = 0
+    self._last_rx_activity_ts: float | None = None
+    self._wake_ticks = 0
+    self._saw_bus01_traffic = False
+    self._saw_can_invalid_onroad = False
+
+  def update(self, *, now: float, raw_ignition: bool, ignition_can: bool, in_car: bool,
+             bus01_rx_total: int, started: bool, can_valid: bool | None, v_ego: float = 0.0) -> bool:
+    if self._last_rx_activity_ts is None:
+      self._last_rx_activity_ts = now
+
+    delta_rx = 0
+    if self._prev_rx_total is not None:
+      if bus01_rx_total >= self._prev_rx_total:
+        delta_rx = bus01_rx_total - self._prev_rx_total
+      else:
+        # Counter reset (panda reconnect/reboot)
+        delta_rx = bus01_rx_total
+    self._prev_rx_total = bus01_rx_total
+
+    if delta_rx > 0:
+      self._last_rx_activity_ts = now
+      self._rx_progress_total += delta_rx
+      if self._rx_progress_total >= 20:
+        self._saw_bus01_traffic = True
+
+    if started and can_valid is False and v_ego < 0.3:
+      self._saw_can_invalid_onroad = True
+    elif can_valid is True:
+      self._saw_can_invalid_onroad = False
+
+    if not raw_ignition or not in_car:
+      self.suppressed = False
+      self._wake_ticks = 0
+      return raw_ignition
+
+    if ignition_can:
+      self.suppressed = False
+      self._wake_ticks = 0
+      return True
+
+    if self.suppressed:
+      if delta_rx >= self.wake_min_delta:
+        self._wake_ticks += 1
+        if self._wake_ticks >= self.wake_confirm_ticks:
+          self.suppressed = False
+          self._wake_ticks = 0
+          return True
+      else:
+        self._wake_ticks = 0
+      return False
+
+    silent_s = max(0.0, now - self._last_rx_activity_ts)
+    car_stopped = (v_ego < 0.3)
+    can_sleep_confirmed = (can_valid is False) if (can_valid is not None) else True
+    armed = self._saw_bus01_traffic or self._saw_can_invalid_onroad
+    if armed and car_stopped and can_sleep_confirmed and silent_s >= self.silent_offroad_s:
+      self.suppressed = True
+      self._wake_ticks = 0
+      return False
+
+    return True
+
 class Chestnut:
   # flash before going onroad, modeld ignores chestnut until the product string matches
   MAX_ATTEMPTS = 3
@@ -202,7 +281,8 @@ def hw_state_thread(end_event, hw_queue):
 def hardware_thread(end_event, hw_queue) -> None:
   system_stats = LinuxSystemStats() if sys.platform == "linux" else None
   pm = messaging.PubMaster(['deviceState'])
-  sm = messaging.SubMaster(["peripheralState", "gpsLocationExternal", "selfdriveState", "pandaStates", "chestnutState"], poll="pandaStates")
+  sm = messaging.SubMaster(["peripheralState", "gpsLocationExternal", "selfdriveState", "pandaStates", "chestnutState", "carState"], poll="pandaStates")
+  can_ign_guard = CanSilentIgnitionGuard()
 
   count = 0
 
@@ -269,11 +349,36 @@ def hardware_thread(end_event, hw_queue) -> None:
     if sm.updated['pandaStates'] and len(pandaStates) > 0:
 
       # Set ignition based on any panda connected
-      onroad_conditions["ignition"] = any(ps.ignitionLine or ps.ignitionCan for ps in pandaStates if ps.pandaType != log.PandaState.PandaType.unknown)
+      valid_pandas = [ps for ps in pandaStates if ps.pandaType != log.PandaState.PandaType.unknown]
+      raw_ignition = any(ps.ignitionLine or ps.ignitionCan for ps in valid_pandas)
+      ignition_can = any(ps.ignitionCan for ps in valid_pandas)
+      bus01_rx_total = sum(
+        int(ps.canState0.totalRxCnt) + int(ps.canState1.totalRxCnt)
+        for ps in valid_pandas
+      )
 
       pandaState = pandaStates[0]
 
       in_car = pandaState.harnessStatus != log.PandaState.HarnessStatus.notConnected
+
+      cs_alive = sm.alive['carState'] and (started_ts is not None)
+      can_valid = bool(sm['carState'].canValid) if cs_alive else None
+      v_ego = float(sm['carState'].vEgo) if cs_alive else 0.0
+      prev_suppressed = can_ign_guard.suppressed
+      onroad_conditions["ignition"] = can_ign_guard.update(
+        now=time.monotonic(),
+        raw_ignition=raw_ignition,
+        ignition_can=ignition_can,
+        in_car=in_car,
+        bus01_rx_total=bus01_rx_total,
+        started=started_ts is not None,
+        can_valid=can_valid,
+        v_ego=v_ego,
+      )
+      if can_ign_guard.suppressed != prev_suppressed:
+        cloudlog.warning(
+          f"CanSilentIgnitionGuard {'suppressed ghost ignition (CAN bus 0/1 silent -> offroad)' if can_ign_guard.suppressed else 'cleared (CAN resumed)'}"
+        )
 
     elif (time.monotonic() - sm.recv_time['pandaStates']) > DISCONNECT_TIMEOUT:
       if onroad_conditions["ignition"]:

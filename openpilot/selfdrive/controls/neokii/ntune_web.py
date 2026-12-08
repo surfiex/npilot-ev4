@@ -2863,12 +2863,14 @@ function renderHudTab(root){
   const ndaGwTxt = (ns.broadcast_gateways && ns.broadcast_gateways.length) ? (" / GW " + ns.broadcast_gateways.join(",")) : "";
   const ndaProtoTag = ns.protocol === "carrotlink" ? "CarrotLink" : (ns.protocol === "nda" ? "NDA" : "외부내비");
   const dualCntTxt = "NDA " + (ns.nda_rx_packets || 0) + " / Carrot " + (ns.carrot_rx_packets || 0) + "패킷";
+  const emptyTag = (ns.nda_empty_packets || 0) > 0 ? (" · 빈패킷 " + ns.nda_empty_packets) : "";
   const ndaDiagLine = ns.nda_connected
-    ? ("외부내비 수신중 [" + ndaProtoTag + "]: " + (ns.remote_ip || "-") + " · " + dualCntTxt
+    ? ("외부내비 수신중 [" + ndaProtoTag + "]: " + (ns.remote_ip || "-") + " · " + dualCntTxt + emptyTag
       + (ns.last_rx_age_s != null ? (" (" + ns.last_rx_age_s + "s 전)") : "")
       + (ns.ext_road_name ? (" · " + ns.ext_road_name) : "")
       + (ns.fallback_reason && ns.fallback_reason !== "ok" ? (" · " + ns.fallback_reason) : ""))
-    : ("외부내비 대기 (" + dualCntTxt + " · 2899/3843·7705/7706 · 탐색 " + ndaIfTxt + ndaGwTxt + ")");
+    : ("외부내비 대기 (" + dualCntTxt + emptyTag + " · 2899/3843·7705/7706 · 탐색 " + ndaIfTxt + ndaGwTxt + ")");
+  const ndaRawLine = ns.last_raw_preview ? ("최근 수신 패킷: " + ns.last_raw_preview) : "";
   const fmtSide = (s) => s.far_approach ? "25m+접근!" : (s.receding ? "추월멀어짐" : (s.dist_m > 0 ? s.dist_m + "m" : "안전"));
   const adasCamTxt = eaAd.cam_speed_kph
     ? (" · 카메라 " + eaAd.cam_speed_kph + "km/h " + Math.round(eaAd.cam_dist_m || 0) + "m" + (eaAd.cam_is_rear ? "(후방)" : "") + (eaAd.cam_confirmed ? "(순정확인)" : ""))
@@ -2886,6 +2888,7 @@ function renderHudTab(root){
       ${battLine ? '<div class="card-key" style="color:var(--accent)">' + escHtml(battLine) + "</div>" : ""}
       <div class="card-key" style="color:var(--ok)">${escHtml(naviLine)}</div>
       <div class="card-key" style="color:var(--text-sub)">${escHtml(ndaDiagLine)}</div>
+      ${ndaRawLine ? '<div class="card-key" style="color:var(--text-sub);font-family:monospace;font-size:11px;word-break:break-all">' + escHtml(ndaRawLine) + "</div>" : ""}
       <div class="card-key" style="color:var(--text-sub)">${escHtml(adasLine)}</div>
       <div class="card-desc">초경량 2.5D 벡터 렌더러 · 리틀 코어 고정 · OFF/미연결 시 CPU 0% · 오프로드 30초 후 자동 절전</div>
     </div>
