@@ -17,6 +17,9 @@ function agnos_init {
   # TODO: move this to agnos
   sudo rm -f /data/etc/NetworkManager/system-connections/*.nmmeta
   rm -f /data/scons_cache/config.lock
+  sudo mkdir -p /data/tmp
+  sudo chown comma:comma /data/tmp
+  sudo chmod 1777 /data/tmp
 
   # set success flag for current boot slot
   sudo abctl --set_success
