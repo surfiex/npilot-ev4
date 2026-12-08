@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import math
 import numpy as np
 
 import openpilot.cereal.messaging as messaging
@@ -22,6 +23,97 @@ J_CRUISE_BP = [0., 10.0, 25., 40.]
 A_CRUISE_MIN = -0.5
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 
+LEAD_LAUNCH_MIN_D_MAX_M = 15.0
+LEAD_LAUNCH_SAFE_D_MIN_M = 3.0
+LEAD_LAUNCH_E2E_BRAKE_GUARD = -0.30
+LEAD_LAUNCH_RELEASE_V_EGO = 2.2
+LEAD_LAUNCH_CONFIRM_FRAMES = 3
+LEAD_LAUNCH_MAX_HOLD_S = 5.0
+
+
+class StandstillLeadLaunchGuard:
+  """Releases E2E standstill hold when a confirmed radar lead pulls away while MPC is clear."""
+
+  def __init__(self):
+    self.min_d: float | None = None
+    self.confirm_frames = 0
+    self.hold_time = 0.0
+    self.active = False
+
+  def reset(self):
+    self.min_d = None
+    self.confirm_frames = 0
+    self.hold_time = 0.0
+    self.active = False
+
+  def update(self, reset: bool, v_ego: float, standstill: bool, lead_one,
+             a_target_mpc: float, should_stop_mpc: bool, a_target_e2e: float,
+             cruise_should_stop: bool, v_cruise: float, force_decel: bool, dt: float) -> bool:
+    lead_present = bool(lead_one is not None and getattr(lead_one, 'present', False) and getattr(lead_one, 'radar', False))
+    d_rel = float(getattr(lead_one, 'dRel', -1.0)) if lead_present else -1.0
+    v_lead = float(getattr(lead_one, 'vLead', 0.0)) if lead_present else 0.0
+    lead_radar_ok = lead_present and math.isfinite(d_rel) and math.isfinite(v_lead) and d_rel > 0.5
+
+    if reset or force_decel or v_cruise <= 1.0 or not lead_radar_ok or a_target_e2e < LEAD_LAUNCH_E2E_BRAKE_GUARD or v_ego >= LEAD_LAUNCH_RELEASE_V_EGO:
+      self.active = False
+      self.confirm_frames = 0
+      self.hold_time = 0.0
+      if reset or v_ego >= 1.0 or not lead_radar_ok:
+        self.min_d = None
+      return False
+
+    stopped = (v_ego < 0.4) or standstill
+    if stopped and d_rel <= LEAD_LAUNCH_MIN_D_MAX_M:
+      if self.min_d is None:
+        if v_lead < 0.8 or d_rel < 10.0:
+          self.min_d = d_rel
+      elif d_rel < self.min_d:
+        self.min_d = d_rel
+
+    if self.active:
+      if v_ego < 0.3:
+        self.hold_time += dt
+      else:
+        self.hold_time = 0.0
+      still_needed = (
+        d_rel >= LEAD_LAUNCH_SAFE_D_MIN_M
+        and a_target_mpc > 0.05
+        and not should_stop_mpc
+        and not cruise_should_stop
+        and a_target_e2e < a_target_mpc
+        and self.hold_time < LEAD_LAUNCH_MAX_HOLD_S
+      )
+      if not still_needed:
+        self.active = False
+        self.confirm_frames = 0
+        self.hold_time = 0.0
+      return self.active
+
+    if stopped and self.min_d is not None:
+      delta_d = d_rel - self.min_d
+      departing = (
+        (v_lead >= 0.9 and delta_d >= 0.45)
+        or (v_lead >= 0.5 and delta_d >= 1.1)
+        or (delta_d >= 1.8 and v_lead >= 0.15)
+      )
+      safe_mpc = (
+        d_rel >= LEAD_LAUNCH_SAFE_D_MIN_M
+        and a_target_mpc >= 0.15
+        and not should_stop_mpc
+        and not cruise_should_stop
+      )
+      if departing and safe_mpc:
+        self.confirm_frames += 1
+        if self.confirm_frames >= LEAD_LAUNCH_CONFIRM_FRAMES:
+          self.active = True
+          self.hold_time = 0.0
+      else:
+        self.confirm_frames = 0
+    else:
+      self.confirm_frames = 0
+
+    return self.active
+
 
 def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt):
   target_accel = smooth_value(v_cruise - v_ego, a_cruise_prev, tau=1.0, dt=dt)
@@ -40,6 +132,7 @@ class LongitudinalPlanner:
     self.dt = dt
     self.accel_boost = AccelBoost()
     self.curve_speed = CurveSpeed(dt)
+    self.lead_launch_guard = StandstillLeadLaunchGuard()
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
@@ -117,10 +210,30 @@ class LongitudinalPlanner:
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
     output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
+    # Re-evaluate E2E stop state after AccelBoost so green-light / lead-launch boost isn't locked by pre-boost shouldStop.
+    output_should_stop_e2e = bool(output_should_stop_e2e) and should_stop(v_ego, output_a_target_e2e)
 
-    candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
-                  (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),
-                  (output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e)]
+    lead_launch_override = self.lead_launch_guard.update(
+      reset=reset_state,
+      v_ego=v_ego,
+      standstill=bool(sm['carState'].standstill),
+      lead_one=sm['radarState'].leadOne,
+      a_target_mpc=output_a_target_mpc,
+      should_stop_mpc=output_should_stop_mpc,
+      a_target_e2e=output_a_target_e2e,
+      cruise_should_stop=cruise_should_stop,
+      v_cruise=v_cruise,
+      force_decel=bool(sm['controlsState'].forceDecel),
+      dt=self.dt,
+    )
+
+    if lead_launch_override:
+      candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
+                    (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
+    else:
+      candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
+                    (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),
+                    (output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e)]
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)

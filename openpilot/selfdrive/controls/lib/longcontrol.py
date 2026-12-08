@@ -7,6 +7,11 @@ from openpilot.selfdrive.controls.ntune import ntune_scc_get
 from openpilot.selfdrive.modeld.constants import ModelConstants
 
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
+LAUNCH_BOOST_MAX_ACCEL = 0.55
+LAUNCH_BOOST_RAMP_TIME = 0.25
+LAUNCH_BOOST_MAX_TIME = 1.2
+LAUNCH_BOOST_MIN_TARGET_ACCEL = 0.10
+LAUNCH_BOOST_V_EGO_BP = (0.25, 0.80)
 
 LongCtrlState = car.CarControl.Actuators.LongControlState
 
@@ -43,9 +48,13 @@ class LongControl:
     self.pid = PIDController(0.0, (CP.longitudinalTuning.kiBP, CP.longitudinalTuning.kiV),
                              rate=1 / DT_CTRL)
     self.last_output_accel = 0.0
+    self.launch_boost_armed = False
+    self.launch_boost_timer = 0.0
 
   def reset(self):
     self.pid.reset()
+    self.launch_boost_armed = False
+    self.launch_boost_timer = 0.0
 
   def update(self, active, CS, a_target, should_stop, accel_limits):
     """Update longitudinal control. This updates the state machine and runs a PID loop"""
@@ -68,13 +77,28 @@ class LongControl:
                             [m_accel - 0.5, m_accel, m_accel + 0.5],
                             [stopping_decel_rate, 0.05, stopping_decel_rate])
         output_accel -= d_accel * DT_CTRL
-      self.reset()
+      self.pid.reset()
+      self.launch_boost_armed = True
+      self.launch_boost_timer = 0.0
 
     else:  # LongCtrlState.pid
       error = a_target - CS.aEgo
       a_target_factor = ntune_scc_get('accelTargetFactor') if a_target > 0 else ntune_scc_get('decelTargetFactor')
       output_accel = self.pid.update(error, speed=CS.vEgo,
                                      feedforward=a_target * a_target_factor)
+      # Smooth standstill breakout floor to overcome EV4 StopReq release deadband (~0.5 m/s^2) without PID windup.
+      if self.launch_boost_armed:
+        if (CS.vEgo >= LAUNCH_BOOST_V_EGO_BP[1]
+            or a_target < LAUNCH_BOOST_MIN_TARGET_ACCEL
+            or self.launch_boost_timer >= LAUNCH_BOOST_MAX_TIME):
+          self.launch_boost_armed = False
+          self.launch_boost_timer = 0.0
+        else:
+          self.launch_boost_timer += DT_CTRL
+          ramp = min(1.0, self.launch_boost_timer / LAUNCH_BOOST_RAMP_TIME)
+          speed_scale = float(np.interp(CS.vEgo, LAUNCH_BOOST_V_EGO_BP, [1.0, 0.0]))
+          breakout_floor = LAUNCH_BOOST_MAX_ACCEL * ramp * speed_scale
+          output_accel = max(output_accel, breakout_floor)
 
     self.last_output_accel = np.clip(output_accel, accel_limits[0], accel_limits[1])
     return self.last_output_accel

@@ -1,9 +1,10 @@
+import math
 import numpy as np
 from openpilot.cereal import log
 from openpilot.common.constants import ACCELERATION_DUE_TO_GRAVITY
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.numpy_fast import clip, interp, mean
-from openpilot.common.realtime import DT_MDL
+from openpilot.common.realtime import DT_CTRL, DT_MDL
 from openpilot.selfdrive.controls.lib.drive_helpers import (
   CONTROL_N,
   MAX_CURVATURE,
@@ -151,3 +152,163 @@ class LanePlanner:
 
     new_curvature, limited_max_curv = clamp(new_curvature, -MAX_CURVATURE, MAX_CURVATURE)
     return float(new_curvature), limited_accel or limited_max_curv
+
+
+class CornerLaneCenterGuard:
+  """Near-field (x=0) lane-center and road-edge curvature guard for E2E curves.
+
+  On IC loops and tight curves where UseLanelines falls back to E2E (LL=0), the small
+  on-device E2E model cuts toward the inside lane/wall by 0.8~1.5 m even while near-field
+  laneLines[1,2].y[0] report the exact lateral offset with high confidence. Using x=0 avoids
+  far-field X_IDXS curve flattening while keeping the car centered and off walls.
+  """
+
+  MIN_SPEED_MS = 5.0                     # ~18 km/h
+  CURVE_ACTIVATE_CURV = 0.0040           # 1/m (R <= 250 m)
+  CURVE_DEADZONE_M = 0.12                # m soft deadzone on curves
+  STRAIGHT_DEADZONE_M = 0.35             # m deadzone on straight E2E (no straight interference)
+  LINE_PROB_BP = (0.35, 0.70)
+  LINE_STD_BP = (0.25, 0.65)
+  WIDTH_VALID_BP = (2.2, 2.5, 4.5, 5.2)
+  LINE_BARRIER_M = 1.25                  # m from car center (~0.32 m outside EV4 0.93 m half-width)
+  EDGE_MARGIN_M = 1.55                   # m from car center (~0.62 m mirror clearance to wall/curb)
+  EDGE_STD_MAX = 1.2
+  EDGE_MIN_SPAN_M = 2.8
+  K_P = 1.25                             # (m/s^2)/m lateral centering stiffness
+  K_D = 0.55                             # (m/s^2)/(m/s) gentle damping (never reverses sign of P)
+  MAX_CURV_SPEED_BP = (8.0, 15.0, 25.0)
+  MAX_CURV_VALS = (0.0055, 0.0042, 0.0020)
+
+  def __init__(self, dt: float = DT_CTRL):
+    self.dt = dt
+    self.est_lane_width = FirstOrderFilter(3.4, 5.0, dt)
+    self.err_filter = FirstOrderFilter(0.0, 0.18, dt)
+    self.derr_filter = FirstOrderFilter(0.0, 0.15, dt)
+    self.out_filter = FirstOrderFilter(0.0, 0.12, dt)
+    self._prev_err = 0.0
+
+  def reset(self):
+    self.err_filter.x = 0.0
+    self.derr_filter.x = 0.0
+    self.out_filter.x = 0.0
+    self._prev_err = 0.0
+
+  def _decay(self) -> float:
+    self.err_filter.update(0.0)
+    self.derr_filter.update(0.0)
+    self._prev_err = float(self.err_filter.x)
+    return float(self.out_filter.update(0.0))
+
+  def update(self, active: bool, v_ego: float, e2e_curv: float, model_v2,
+             lane_changing: bool = False, camera_offset: float | None = None) -> float:
+    if not active or lane_changing or v_ego < self.MIN_SPEED_MS or not math.isfinite(e2e_curv):
+      if not active:
+        self.reset()
+        return 0.0
+      return self._decay()
+
+    lane_lines = getattr(model_v2, 'laneLines', None)
+    lane_probs = getattr(model_v2, 'laneLineProbs', None)
+    lane_stds = getattr(model_v2, 'laneLineStds', None)
+    if not lane_lines or len(lane_lines) < 3 or not lane_probs or len(lane_probs) < 3 or not lane_stds or len(lane_stds) < 3:
+      return self._decay()
+    if len(lane_lines[1].y) < 1 or len(lane_lines[2].y) < 1:
+      return self._decay()
+
+    cam_off = float(ntune_common_get('cameraOffset')) if camera_offset is None else float(camera_offset)
+    l_y0 = float(lane_lines[1].y[0]) + cam_off
+    r_y0 = float(lane_lines[2].y[0]) + cam_off
+    l_p = float(lane_probs[1])
+    r_p = float(lane_probs[2])
+    l_std = float(lane_stds[1])
+    r_std = float(lane_stds[2])
+
+    if not all(math.isfinite(val) for val in (l_y0, r_y0, l_p, r_p, l_std, r_std)):
+      return self._decay()
+
+    w_l = float(interp(l_p, self.LINE_PROB_BP, [0.0, 1.0]) * interp(l_std, self.LINE_STD_BP, [1.0, 0.0]))
+    w_r = float(interp(r_p, self.LINE_PROB_BP, [0.0, 1.0]) * interp(r_std, self.LINE_STD_BP, [1.0, 0.0]))
+
+    w0 = r_y0 - l_y0
+    if w_l > 0.7 and w_r > 0.7 and 2.7 <= w0 <= 4.0:
+      self.est_lane_width.update(w0)
+    est_w = float(clip(self.est_lane_width.x, 2.8, 3.8))
+
+    lane_err = 0.0
+    lane_conf = 0.0
+    if w_l > 0.25 and w_r > 0.25:
+      w_width = float(interp(w0, self.WIDTH_VALID_BP, [0.0, 1.0, 1.0, 0.0]))
+      if w_width > 0.0:
+        lane_err = 0.5 * (l_y0 + r_y0)
+        lane_conf = min(1.0, 0.5 * (w_l + w_r) + 0.25) * w_width
+    elif max(w_l, w_r) > 0.35:
+      # Single strong line (common on tight IC loops where inside line stays P=0.7..0.99 while outer fades)
+      if w_r >= w_l:
+        lane_err = r_y0 - 0.5 * est_w
+        lane_conf = 0.85 * w_r
+      else:
+        lane_err = l_y0 + 0.5 * est_w
+        lane_conf = 0.85 * w_l
+
+    # Extra lane-boundary barrier when car approaches within LINE_BARRIER_M of a confident lane line
+    barrier_err = 0.0
+    if w_r > 0.35 and r_y0 < self.LINE_BARRIER_M and r_y0 > -0.8:
+      barrier_err -= (self.LINE_BARRIER_M - r_y0) * w_r
+    if w_l > 0.35 and l_y0 > -self.LINE_BARRIER_M and l_y0 < 0.8:
+      barrier_err += (self.LINE_BARRIER_M + l_y0) * w_l
+
+    # Road-edge / wall repulsion (works even when lane paint fades on sharp IC loops)
+    edge_err = 0.0
+    road_edges = getattr(model_v2, 'roadEdges', None)
+    edge_stds = getattr(model_v2, 'roadEdgeStds', None)
+    if road_edges and len(road_edges) >= 2 and edge_stds and len(edge_stds) >= 2:
+      if len(road_edges[0].y) >= 1 and len(road_edges[1].y) >= 1:
+        re_l0 = float(road_edges[0].y[0]) + cam_off
+        re_r0 = float(road_edges[1].y[0]) + cam_off
+        re_l_std = float(edge_stds[0])
+        re_r_std = float(edge_stds[1])
+        if all(math.isfinite(val) for val in (re_l0, re_r0, re_l_std, re_r_std)) and (re_r0 - re_l0) >= self.EDGE_MIN_SPAN_M:
+          if re_l_std < self.EDGE_STD_MAX and re_l0 > -self.EDGE_MARGIN_M:
+            edge_err += (re_l0 + self.EDGE_MARGIN_M) * 0.85
+          if re_r_std < self.EDGE_STD_MAX and re_r0 < self.EDGE_MARGIN_M:
+            edge_err += (re_r0 - self.EDGE_MARGIN_M) * 0.85
+
+    in_curve = abs(e2e_curv) >= self.CURVE_ACTIVATE_CURV
+    deadzone = self.CURVE_DEADZONE_M if in_curve else self.STRAIGHT_DEADZONE_M
+    raw_center = lane_err * lane_conf
+    if abs(raw_center) <= deadzone:
+      center_eff = 0.0
+    else:
+      center_eff = math.copysign(abs(raw_center) - deadzone, raw_center)
+
+    total_err = float(clip(center_eff + 0.65 * barrier_err + edge_err, -1.6, 1.6))
+
+    err_filt = float(self.err_filter.update(total_err))
+    raw_derr = (err_filt - self._prev_err) / max(self.dt, 1e-3)
+    self._prev_err = err_filt
+    derr_filt = float(clip(self.derr_filter.update(raw_derr), -0.6, 0.6))
+
+    # Damping gently brakes return toward center without ever reversing P's sign on a lane-line jump.
+    if abs(err_filt) < 1e-3 or abs(total_err) < 1e-3:
+      raw_delta_curv = 0.0
+    else:
+      a_p = self.K_P * err_filt
+      a_d = self.K_D * derr_filt
+      if err_filt < 0.0:
+        a_lat_corr = min(0.0, a_p + a_d)
+      else:
+        a_lat_corr = max(0.0, a_p + a_d)
+      v_eff = max(float(v_ego), 6.0)
+      raw_delta_curv = a_lat_corr / (v_eff * v_eff)
+
+    max_curv = float(interp(v_ego, self.MAX_CURV_SPEED_BP, self.MAX_CURV_VALS))
+    raw_delta_curv = float(clip(raw_delta_curv, -max_curv, max_curv))
+
+    # Never flip the steering direction of a tight curve unless severe wall intrusion (>0.9 m)
+    if abs(e2e_curv) >= 0.006 and abs(total_err) < 0.9:
+      if e2e_curv > 0.0:
+        raw_delta_curv = max(raw_delta_curv, -0.65 * e2e_curv)
+      else:
+        raw_delta_curv = min(raw_delta_curv, -0.65 * e2e_curv)
+
+    return float(self.out_filter.update(raw_delta_curv))

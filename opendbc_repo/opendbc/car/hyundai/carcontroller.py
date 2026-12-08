@@ -34,19 +34,24 @@ OVERRIDE_COUNT_MIN_FRAMES = int(0.3 / DT_CTRL)
 HEAVY_OVERRIDE_RATIO = 1.65
 HEAVY_OVERRIDE_CONFIRM_FRAMES = 5
 HEAVY_OVERRIDE_INSTANT_RATIO = 2.20
-HEAVY_OVERRIDE_SAME_DIR_RATIO = 2.80
+HEAVY_OVERRIDE_INSTANT_CONFIRM_FRAMES = 3
+CORNER_HEAVY_OVERRIDE_RATIO = 2.10
+CORNER_HEAVY_OVERRIDE_CONFIRM_FRAMES = 8
+CORNER_HEAVY_OVERRIDE_INSTANT_RATIO = 2.70
 COOP_ASSIST_MIN_ANGLE_DEG = 8.0
 COOP_YIELD_CLEAR_RATIO = 1.80
 COOP_RELEASE_TORQUE_RATIO = 1.45
 COOP_RECOVERY_RATIO_BP = (1.15, 1.75)
+COOP_HELP_TARGET_TORQUE = 150.0
 # On EV4 sharp corners (>=18 deg), hands-free MDPS torsion-bar reaction naturally reaches
 # 0.55~0.80 of STEER_THRESHOLD (140~200). Keep active steeringPressed yield instant, while
 # preventing override_latched / pre_override from starving aTq at angleMinTorque after release.
 CORNER_REACTION_MIN_ANGLE_DEG = 18.0
 CORNER_PRE_OVERRIDE_RAW_MIN_RATIO = 0.88
 CORNER_RELEASE_TORQUE_RATIO = 0.88
+CORNER_OVERRIDE_RELEASE_FRAMES = int(0.08 / DT_CTRL)
 CORNER_RECOVERY_RATIO_BP = (0.85, 1.05)
-CORNER_RECOVERY_MAX_TIME_S = 1.2
+CORNER_RECOVERY_MAX_TIME_S = 0.7
 OVERRIDE_RECOVERY_RATE_SCALE_CAP = 0.55
 LOW_SPEED_ANGLE_RATE_RAMP_SPEED = 15.0 * CV.KPH_TO_MS
 MID_SPEED_ANGLE_RATE_LIMIT_SPEED = 40.0 * CV.KPH_TO_MS
@@ -191,6 +196,7 @@ class CarController(CarControllerBase):
     self.driver_torque_filtered_prev = 0.0
     self.pre_override_frames = 0
     self.heavy_override_frames = 0
+    self.heavy_override_instant_frames = 0
     self.angle_override_yield = False
     self.yield_recovering = False
     self.coop_yield_clear_frames = 0
@@ -271,24 +277,38 @@ class CarController(CarControllerBase):
     angle_max_torque = float(np.clip(ntune_common_get('angleMaxTorque'), max(150.0, angle_min_torque), float(self.params.ANGLE_MAX_TORQUE)))
     self.angle_max_torque = angle_max_torque
 
-    # Opposite-direction or straight override keeps strict instant yield so OP never fights the driver.
-    # Same-direction cornering assist only yields on extreme yank (>=2.8x) and clears once torque settles,
-    # preventing a 30+s aTq=0 deadlock while holding a long IC loop against rack self-centering torque.
+    # Opposite-direction or straight override keeps strict yield so OP never fights the driver,
+    # while requiring multi-frame confirmation to reject 1-frame EV4 MDPS torsion-bar spikes
+    # that previously killed aTq=0 mid-corner and snapped the wheel 35~47 deg toward the outer wall.
+    # Same-direction cornering assist never cuts aTq=0 (eliminates IC loop Catch-22 deadlock).
+    in_sharp_corner = CC.latActive and abs(desired_angle_deg) >= CORNER_REACTION_MIN_ANGLE_DEG
+    heavy_ratio_lim = CORNER_HEAVY_OVERRIDE_RATIO if in_sharp_corner else HEAVY_OVERRIDE_RATIO
+    heavy_confirm_lim = CORNER_HEAVY_OVERRIDE_CONFIRM_FRAMES if in_sharp_corner else HEAVY_OVERRIDE_CONFIRM_FRAMES
+    heavy_instant_lim = CORNER_HEAVY_OVERRIDE_INSTANT_RATIO if in_sharp_corner else HEAVY_OVERRIDE_INSTANT_RATIO
+
     heavy_override_candidate = (
       CC.latActive and CS.out.steeringPressed and not same_dir_assist
-      and (driver_torque_abs >= torque_threshold * HEAVY_OVERRIDE_RATIO)
+      and (driver_torque_abs >= torque_threshold * heavy_ratio_lim)
     )
     self.heavy_override_frames = self.heavy_override_frames + 1 if heavy_override_candidate else 0
-    heavy_override_opposite = (
-      self.heavy_override_frames >= HEAVY_OVERRIDE_CONFIRM_FRAMES
-      or (CC.latActive and CS.out.steeringPressed and not same_dir_assist
-          and driver_torque_abs >= torque_threshold * HEAVY_OVERRIDE_INSTANT_RATIO)
+    heavy_instant_candidate = (
+      CC.latActive and CS.out.steeringPressed and not same_dir_assist
+      and (driver_torque_abs >= torque_threshold * heavy_instant_lim)
     )
-    heavy_override_same_dir = (
-      same_dir_assist and CS.out.steeringPressed
-      and driver_torque_abs >= torque_threshold * HEAVY_OVERRIDE_SAME_DIR_RATIO
+    self.heavy_override_instant_frames = self.heavy_override_instant_frames + 1 if heavy_instant_candidate else 0
+    heavy_override = (
+      self.heavy_override_frames >= heavy_confirm_lim
+      or self.heavy_override_instant_frames >= HEAVY_OVERRIDE_INSTANT_CONFIRM_FRAMES
     )
-    heavy_override = heavy_override_opposite or heavy_override_same_dir
+
+    angle_err_deg = desired_angle_deg - float(CS.out.steeringAngleDeg)
+    same_dir_helping = (
+      in_sharp_corner
+      and same_dir_assist
+      and CS.out.steeringPressed
+      and (angle_err_deg * driver_torque > 0.0)
+      and abs(angle_err_deg) > 4.0
+    )
 
     recovery_allowed = False
     torque_delta = 0.0
@@ -298,7 +318,17 @@ class CarController(CarControllerBase):
       release_ratio_lim = CORNER_RELEASE_TORQUE_RATIO
     else:
       release_ratio_lim = 0.6
-    if CS.out.steeringPressed:
+    release_frames_lim = CORNER_OVERRIDE_RELEASE_FRAMES if in_corner_no_override else int(0.2 / DT_CTRL)
+    if same_dir_helping:
+      # Driver and OP both want deeper steering in the same direction: assist smoothly instead of starving at aTq=50.
+      self.override_latched = False
+      self.override_release_frames = 0
+      help_target = min(angle_max_torque, max(angle_min_torque, COOP_HELP_TARGET_TORQUE))
+      if self.lkas_max_torque < help_target:
+        torque_delta = (help_target - angle_min_torque) * DT_CTRL / 0.35
+      else:
+        torque_delta = 0.0
+    elif CS.out.steeringPressed:
       self.override_latched = True
       self.override_release_frames = 0
       torque_delta = -20.0
@@ -308,7 +338,7 @@ class CarController(CarControllerBase):
       torque_delta = 0.0
     elif self.override_latched:
       self.override_release_frames = self.override_release_frames + 1 if torque_ratio < release_ratio_lim else 0
-      if self.override_release_frames >= int(0.2 / DT_CTRL):
+      if self.override_release_frames >= release_frames_lim:
         self.override_latched = False
         self.override_release_frames = 0
         recovery_allowed = True
@@ -383,6 +413,7 @@ class CarController(CarControllerBase):
       self.driver_torque_filtered_prev = 0.0
       self.pre_override_frames = 0
       self.heavy_override_frames = 0
+      self.heavy_override_instant_frames = 0
       self.angle_override_yield = False
       self.yield_recovering = False
       self.coop_yield_clear_frames = 0

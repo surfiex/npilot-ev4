@@ -42,10 +42,10 @@ CURV_DIV_RELEASE_FRAMES = int(0.6 / DT_MDL)
 # Sharp-curve / flattened-lane E2E fallback (hysteresis-gated to avoid LL<->E2E chatter):
 # openpilot 0.11.3 laneLines are projected along straight-ahead X_IDXS and flatten beyond ~15m
 # on tight IC ramps/curves, causing LateralMpc to understeer by 20-30 deg while E2E tracks accurately.
-CURVE_E2E_CURV_ON = 0.0065        # 1/m (R <= 154 m, ~15 deg EV4)
-CURVE_E2E_CURV_OFF = 0.0040       # 1/m (R >= 250 m)
-CURVE_E2E_LAT_ACCEL_ON = 1.25     # m/s^2 (catches IC merge earlier; keeps highway bends in LL)
-CURVE_E2E_LAT_ACCEL_OFF = 0.85    # m/s^2
+CURVE_E2E_CURV_ON = 0.0085        # 1/m (R <= 118 m, ~20 deg EV4)
+CURVE_E2E_CURV_OFF = 0.0055       # 1/m (R >= 182 m)
+CURVE_E2E_LAT_ACCEL_ON = 1.65     # m/s^2 (keeps moderate IC/highway bends in LL when lanes are clear)
+CURVE_E2E_LAT_ACCEL_OFF = 1.15    # m/s^2
 CURVE_E2E_PATH_DIV_ON_M = 0.90    # m max |rel_dp - rel_py| over t=0.6..2.5s (idx 8..16)
 CURVE_E2E_PATH_DIV_OFF_M = 0.45   # m
 CURVE_E2E_PATH_MIN_CURVE_M = 0.60 # m require real lateral curve deflection before divergence trigger

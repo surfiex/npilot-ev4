@@ -22,7 +22,7 @@ from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.controls.ntune import ntune_common_enabled, ntune_common_get, ntune_scc_get
-from openpilot.selfdrive.controls.neokii.lane_planner import LanePlanner
+from openpilot.selfdrive.controls.neokii.lane_planner import CornerLaneCenterGuard, LanePlanner
 
 State = log.SelfdriveState.OpenpilotState
 LaneChangeState = log.LaneChangeState
@@ -59,6 +59,7 @@ class Controls:
 
     self.LoC = LongControl(self.CP)
     self.VM = VehicleModel(self.CP)
+    self.corner_lane_guard = CornerLaneCenterGuard(DT_CTRL)
     self.LaC: LatControl
     if self.CP.steerControlType == car.CarParams.SteerControlType.angle:
       self.LaC = LatControlAngle(self.CP, self.CI, DT_CTRL)
@@ -162,7 +163,7 @@ class Controls:
       and not CS.parkingBrake
     )
     plan_a_target = float(long_plan.aTarget) if math.isfinite(long_plan.aTarget) else 0.0
-    plan_lead_stop = bool(long_plan.shouldStop and long_plan.hasLead and CS.vEgo < 2.0)
+    plan_lead_stop = bool(long_plan.shouldStop and long_plan.hasLead and CS.vEgo < 2.0 and plan_a_target < 0.05)
     if not mad_decel_eligible:
       self.mad_decel_active = False
       self.mad_decel_req_frames = 0
@@ -196,8 +197,10 @@ class Controls:
     path_factor = float(ntune_common_get('pathFactor'))
     if not CC.latActive:
       # Reset desired curvature to current to avoid violating limits on engage
+      self.corner_lane_guard.reset()
       new_desired_curvature = self.curvature
     elif lat_plan.useLaneLines and len(lat_plan.curvatures) > 0:
+      self.corner_lane_guard.update(False, CS.vEgo, 0.0, model_v2, lane_changing=True)
       scaled_target, _ = LanePlanner.get_lag_adjusted_curvature(
         CS.vEgo, lat_plan.psis, lat_plan.curvatures, lat_plan.distances, lp.roll,
         self.sm["lateralDelay"].lateralDelay, prev_curvature=self.desired_curvature, apply_path_factor=True,
@@ -220,6 +223,20 @@ class Controls:
       else:
         target_curvature = model_v2.action.desiredCurvature
       scaled_target = target_curvature * path_factor
+      lane_changing = bool(
+        CS.leftBlinker
+        or CS.rightBlinker
+        or model_v2.meta.laneChangeState != LaneChangeState.off
+        or lat_plan.laneChangeState != LaneChangeState.off
+      )
+      guard_delta_curv = self.corner_lane_guard.update(
+        active=not CS.steeringPressed,
+        v_ego=CS.vEgo,
+        e2e_curv=float(scaled_target),
+        model_v2=model_v2,
+        lane_changing=lane_changing,
+      )
+      scaled_target = float(scaled_target) + guard_delta_curv
       laneless_tau = laneless_curvature_smooth_tau(CS.vEgo, scaled_target, self.desired_curvature)
       new_desired_curvature = smooth_value(scaled_target, self.desired_curvature, laneless_tau, dt=DT_CTRL)
     self.desired_curvature, curvature_limited = clip_curvature(
