@@ -59,6 +59,8 @@ class DesireHelper:
     self.next_lane_change = False
     self.left_bsd_hold = 0
     self.right_bsd_hold = 0
+    self.prev_steering_pressed = False
+    self.steering_pressed = False
     self.desire = log.Desire.none
 
   @staticmethod
@@ -176,6 +178,9 @@ class DesireHelper:
     auto_delay = max(0.0, min(3.0, auto_delay_raw)) if math.isfinite(auto_delay_raw) else 0.0
 
     steering_pressed = bool(getattr(carstate, 'steeringPressed', False))
+    # Only count steering presses that start after engaging for manual lane-change confirmation
+    self.steering_pressed = bool(lateral_active and steering_pressed and (self.steering_pressed or not self.prev_steering_pressed))
+    self.prev_steering_pressed = steering_pressed
     torque_raw = float(getattr(carstate, 'steeringTorque', 0.0))
     steering_torque = torque_raw if math.isfinite(torque_raw) else 0.0
     lc_prob_raw = float(lane_change_prob)
@@ -220,7 +225,7 @@ class DesireHelper:
 
           self.lane_change_delay_timer += DT_MDL
 
-          torque_applied = steering_pressed and (
+          torque_applied = self.steering_pressed and (
             (steering_torque > 0 and self.lane_change_direction == LaneChangeDirection.left) or
             (steering_torque < 0 and self.lane_change_direction == LaneChangeDirection.right)
           )
