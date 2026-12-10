@@ -352,10 +352,10 @@ class DesireHelper:
           atc_dec is not None
           and not one_blinker
           and atc_dec.active
-          and atc_dec.desire_type == "turn"
+          and (atc_dec.desire_type == "turn" or atc_dec.action in ("roundabout", "uturn"))
           and atc_dec.blinker_req in ("left", "right")
         ):
-          # Early city-turn pre-blinker before entering turn desire execution zone
+          # Early city-turn / U-turn / roundabout-exit assist blinker echo isolation
           self._local_kick_dir = atc_dec.blinker_req
           self._local_kick_until = t + 1.8
 
@@ -520,6 +520,12 @@ class DesireHelper:
         phase = "turn"
       elif atc_dec.desire_type == "turn" and atc_dec.blinker_req in ("left", "right"):
         phase = "pre_blink"
+      elif atc_dec.action in ("roundabout", "uturn") and atc_dec.blinker_req in ("left", "right"):
+        phase = "ready" if atc_dec.action == "roundabout" else "waiting"
+      elif atc_dec.action == "toll" and atc_dec.active:
+        atc_dec.blinker_req = "none"
+        atc_dec.blinker_req_id = 0
+        phase = "ready"
       else:
         atc_dec.blinker_req = "none"
         atc_dec.blinker_req_id = 0

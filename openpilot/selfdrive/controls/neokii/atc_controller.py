@@ -78,6 +78,31 @@ ATC_CANCEL_SUPPRESS_S = 15.0
 ATC_EARLIER_EXIT_GAP_M = 120.0
 ATC_EARLIER_EXIT_NEAR_M = 350.0
 
+# Special maneuver smooth pre-deceleration envelopes (roundabout / U-turn / Hi-Pass tollgate)
+ATC_ROUNDABOUT_MAX_DIST_M = 180.0
+ATC_ROUNDABOUT_TARGET_KPH = 28.0
+ATC_ROUNDABOUT_EXIT_BLINK_M = 35.0
+ATC_UTURN_PRE_LANE_MAX_M = 450.0
+ATC_UTURN_DECEL_MAX_DIST_M = 140.0
+ATC_UTURN_BLINK_DIST_M = 60.0
+ATC_UTURN_TARGET_KPH = 20.0
+ATC_TOLL_DECEL_MAX_DIST_M = 300.0
+ATC_TOLL_TARGET_KPH = 55.0
+
+
+def _compute_approach_speed_kph(
+  dist_m: float,
+  target_kph: float,
+  *,
+  decel_ms2: float = 1.0,
+  buffer_m: float = 18.0,
+) -> float:
+  """Smooth kinematic deceleration speed envelope reaching target_kph `buffer_m` before the maneuver."""
+  v_tgt_ms = max(4.0, float(target_kph) * CV.KPH_TO_MS)
+  eff_dist = max(0.0, float(dist_m) - float(buffer_m))
+  v_env_ms = math.sqrt(v_tgt_ms * v_tgt_ms + 2.0 * max(0.5, float(decel_ms2)) * eff_dist)
+  return round(v_env_ms * CV.MS_TO_KPH, 1)
+
 
 @dataclass
 class BlinkerClassification:
@@ -108,6 +133,7 @@ class AtcDecision:
   tbt_label: str = ""
   current_lane: int = 0
   lane_count: int = 0
+  target_speed_kph: float = 0.0
   blocked_reason: str = ""
   hud_badge: str = ""
 
@@ -464,10 +490,31 @@ class Ev4AtcController:
     )
 
     # Detect new TBT maneuver (direction changed or distance jumped forward by >150 m)
+    adasis_dict = ev4_data.get("adasis") if isinstance(ev4_data, dict) and isinstance(ev4_data.get("adasis"), dict) else {}
+    adasis_toll_active = bool(adasis_dict.get("toll_active", False))
+    stock_tbt_dict = ev4_data.get("tbt") if isinstance(ev4_data, dict) and isinstance(ev4_data.get("tbt"), dict) else {}
+    roundabout_exiting = bool(stock_tbt_dict.get("roundabout_exiting", False))
+
     if not tbt_active:
       self._last_tbt_dir = "none"
       self._last_tbt_dist_m = 0.0
       self._active_blinker_key = None
+      if adasis_toll_active:
+        dec = AtcDecision(
+          mode=mode,
+          active=True,
+          action="toll",
+          tbt_source="adasis",
+          tbt_dir="toll",
+          tbt_label="톨게이트",
+          current_lane=cur_lane,
+          lane_count=lane_cnt,
+          target_speed_kph=ATC_TOLL_TARGET_KPH if mode >= ATC_MODE_HIGHWAY else 0.0,
+          hud_badge="ATC 톨게이트 감속",
+        )
+        if publish_shm:
+          self.publish_status(dec, "ready", t)
+        return dec
       dec = AtcDecision(mode=mode, current_lane=cur_lane, lane_count=lane_cnt)
       if publish_shm:
         self.publish_status(dec, "idle", t)
@@ -491,6 +538,150 @@ class Ev4AtcController:
       lane_count=lane_cnt,
     )
 
+    # Basic vehicle readiness (needed by special maneuvers as well as lane-change/turn branches)
+    can_valid = bool(getattr(carstate, "canValid", True))
+    gear_str = str(getattr(carstate, "gearShifter", "drive"))
+    steering_pressed = bool(getattr(carstate, "steeringPressed", False))
+    steer_fault = bool(getattr(carstate, "steerFaultTemporary", False) or getattr(carstate, "steerFaultPermanent", False))
+    vehicle_ready = bool(lateral_active and can_valid and gear_str == "drive" and not steer_fault)
+
+    # ── Special Branch A: Roundabout / Rotary (smooth pre-deceleration + optional exit blinker assist) ──
+    if tbt_dir in ("roundabout", "rotary"):
+      if dist_m <= ATC_ROUNDABOUT_MAX_DIST_M:
+        dec.active = True
+        dec.action = "roundabout"
+        dec.desire_type = "none"
+        env_kph = _compute_approach_speed_kph(dist_m, ATC_ROUNDABOUT_TARGET_KPH, decel_ms2=1.05, buffer_m=18.0)
+        if mode >= ATC_MODE_HIGHWAY and env_kph < 95.0:
+          dec.target_speed_kph = env_kph
+        if (
+          roundabout_exiting
+          and dist_m <= ATC_ROUNDABOUT_EXIT_BLINK_M
+          and mode == ATC_MODE_FULL
+          and kick_on
+          and vehicle_ready
+          and not steering_pressed
+          and v_ego <= 38.0 * CV.KPH_TO_MS
+        ):
+          dec.side = "right"
+          dec.blinker_req = "right"
+          dec.blinker_req_id = self._next_blinker_id("roundabout_exit", "right")
+          dec.hud_badge = "ATC 회전교차로 탈출"
+          phase = "ready"
+        else:
+          dec.hud_badge = "ATC 회전교차로 주의" if dist_m <= 35.0 else "ATC 회전교차로 감속"
+          phase = "waiting"
+        if publish_shm:
+          self.publish_status(dec, phase, t)
+        return dec
+      if publish_shm:
+        self.publish_status(dec, "idle", t)
+      return dec
+
+    # ── Special Branch B: Hi-Pass / Expressway Tollgate (smooth 55 km/h entry pre-deceleration) ──
+    if tbt_dir == "toll" or (tbt_dir == "straight" and adasis_toll_active):
+      if tbt_dir == "toll" and dist_m <= ATC_TOLL_DECEL_MAX_DIST_M:
+        dec.active = True
+        dec.action = "toll"
+        dec.desire_type = "none"
+        env_kph = _compute_approach_speed_kph(dist_m, ATC_TOLL_TARGET_KPH, decel_ms2=0.95, buffer_m=25.0)
+        if mode >= ATC_MODE_HIGHWAY and env_kph < 120.0:
+          dec.target_speed_kph = env_kph
+        dec.hud_badge = "ATC 톨게이트 감속"
+        if publish_shm:
+          self.publish_status(dec, "ready", t)
+        return dec
+      if adasis_toll_active:
+        dec.active = True
+        dec.action = "toll"
+        dec.desire_type = "none"
+        if mode >= ATC_MODE_HIGHWAY:
+          dec.target_speed_kph = ATC_TOLL_TARGET_KPH
+        dec.hud_badge = "ATC 톨게이트 감속"
+        if publish_shm:
+          self.publish_status(dec, "ready", t)
+        return dec
+      if publish_shm:
+        self.publish_status(dec, "idle", t)
+      return dec
+
+    # ── Special Branch C: U-Turn (auto pre-move to Lane 1 at 100~450m + smooth 20 km/h decel + driver steer) ──
+    if tbt_dir == "uturn":
+      dec.side = "left"
+      if self._suppressed_key == maneuver_key and t < self._suppressed_until:
+        dec.blocked_reason = "운전자 취소"
+        if publish_shm:
+          self.publish_status(dec, "cancelled", t)
+        return dec
+      if dist_m <= ATC_UTURN_DECEL_MAX_DIST_M:
+        dec.active = True
+        dec.action = "uturn"
+        dec.desire_type = "none"
+        env_kph = _compute_approach_speed_kph(dist_m, ATC_UTURN_TARGET_KPH, decel_ms2=1.05, buffer_m=15.0)
+        if mode >= ATC_MODE_HIGHWAY and env_kph < 85.0:
+          dec.target_speed_kph = env_kph
+        if (
+          dist_m <= ATC_UTURN_BLINK_DIST_M
+          and mode == ATC_MODE_FULL
+          and kick_on
+          and vehicle_ready
+          and not steering_pressed
+          and not tunnel_active
+          and v_ego <= 45.0 * CV.KPH_TO_MS
+          and (not lane_pos_valid or cur_lane == 1)
+        ):
+          dec.blinker_req = "left"
+          dec.blinker_req_id = self._next_blinker_id("uturn", "left")
+        dec.hud_badge = "ATC 유턴 감속" if dist_m > ATC_UTURN_BLINK_DIST_M else "ATC 유턴 직접 조향"
+        if publish_shm:
+          self.publish_status(dec, "waiting", t)
+        return dec
+      if (
+        mode in (ATC_MODE_GUIDE_ONLY, ATC_MODE_FULL)
+        and pre_lane_on
+        and ATC_CITY_PRE_LANE_MIN_M < dist_m <= ATC_UTURN_PRE_LANE_MAX_M
+        and lane_pos_valid
+      ):
+        if cur_lane > 1:
+          dec.active = True
+          dec.action = "pre_lane_left"
+          dec.desire_type = "lane_change"
+          dec.should_execute = mode == ATC_MODE_FULL
+          dec.pre_blink_sec = ATC_PRE_BLINK_PRE_LANE_S if kick_on else 0.0
+          if not vehicle_ready:
+            dec.blocked_reason = "조향 비활성"
+          elif v_ego < ATC_PRE_LANE_MIN_SPEED_MS:
+            dec.blocked_reason = "저속 대기"
+          elif steering_pressed:
+            dec.blocked_reason = "운전자 조향"
+          elif t < self._cooldown_until:
+            dec.blocked_reason = "차로 안정화"
+          else:
+            dec.gates_clear, dec.blocked_reason = self._side_gates(
+              side="left",
+              is_pre_lane=True,
+              lane_cam_avail=lc_avail,
+              side_style=l_style,
+              bsd_active=bool(getattr(carstate, "leftBlindspot", False)),
+              bsd_hold_active=left_bsd_hold,
+              geom_available=left_geom_ok,
+              rear_radar=rear_radar,
+              tunnel_active=tunnel_active,
+              far_bsd_block=far_bsd_on,
+              now=t,
+            )
+          dec.hud_badge = "ATC 1차로 유턴 이동" if dec.gates_clear else f"ATC {dec.blocked_reason or '유턴 대기'}"
+          if dec.should_execute and dec.gates_clear:
+            dec.blinker_req = "left"
+            dec.blinker_req_id = self._next_blinker_id(dec.action, "left")
+          if publish_shm:
+            self.publish_status(dec, "ready" if dec.gates_clear else "waiting", t)
+          return dec
+        dec.hud_badge = "ATC 1차로 유턴 대기"
+      if publish_shm:
+        self.publish_status(dec, "idle", t)
+      return dec
+
     # Map TBT direction -> side + highway/urban class
     if tbt_dir == "fork_left":
       side, is_fork = "left", True
@@ -513,13 +704,6 @@ class Ev4AtcController:
       if publish_shm:
         self.publish_status(dec, "cancelled", t)
       return dec
-
-    # Basic vehicle readiness
-    can_valid = bool(getattr(carstate, "canValid", True))
-    gear_str = str(getattr(carstate, "gearShifter", "drive"))
-    steering_pressed = bool(getattr(carstate, "steeringPressed", False))
-    steer_fault = bool(getattr(carstate, "steerFaultTemporary", False) or getattr(carstate, "steerFaultPermanent", False))
-    vehicle_ready = bool(lateral_active and can_valid and gear_str == "drive" and not steer_fault)
 
     lanes_to_edge = (max(0, lane_cnt - cur_lane) if side == "right" else max(0, cur_lane - 1)) if lane_pos_valid else -1
     already_edge = lane_pos_valid and (lanes_to_edge == 0)
@@ -706,6 +890,7 @@ class Ev4AtcController:
       int(round(dec.tbt_dist_m / 10.0)),
       dec.current_lane,
       dec.lane_count,
+      int(round(dec.target_speed_kph)),
       dec.blocked_reason,
       dec.hud_badge,
     )
@@ -729,6 +914,7 @@ class Ev4AtcController:
       "tbt_label": dec.tbt_label,
       "current_lane": dec.current_lane,
       "lane_count": dec.lane_count,
+      "target_speed_kph": round(dec.target_speed_kph, 1),
       "blocked_reason": dec.blocked_reason,
       "hud_badge": dec.hud_badge,
     })

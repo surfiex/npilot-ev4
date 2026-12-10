@@ -834,6 +834,7 @@ class HudTelemetryState:
     self.atc_hud_badge: str = ""
     self.atc_blinker_req: str = "none"
     self.atc_blocked_reason: str = ""
+    self.atc_target_speed_kph: float = 0.0
     self.gps_valid: bool = False
     self.gps_lat: float = 0.0
     self.gps_lon: float = 0.0
@@ -1107,6 +1108,7 @@ class HudTelemetryState:
       self.atc_hud_badge = ""
       self.atc_blinker_req = "none"
       self.atc_blocked_reason = ""
+      self.atc_target_speed_kph = 0.0
       return
     self.atc_active = bool(atc.get("active", False))
     self.atc_mode = max(0, int(_finite(atc.get("mode", 0), 0)))
@@ -1115,6 +1117,7 @@ class HudTelemetryState:
     self.atc_hud_badge = str(atc.get("hud_badge") or "")
     self.atc_blinker_req = str(atc.get("blinker_req") or "none")
     self.atc_blocked_reason = str(atc.get("blocked_reason") or "")
+    self.atc_target_speed_kph = max(0.0, _finite(atc.get("target_speed_kph", 0.0), 0.0))
 
   def notify_param_change(self, group: str, key: str, old_val: float, new_val: float) -> None:
     if abs(float(old_val) - float(new_val)) < 1e-6:
@@ -3322,8 +3325,18 @@ class TurzxHudRenderer:
     spd_x = 266 if is_3digit else 262
     crv_kph_s = _finite(st.curve_kph, 0.0)
     ad_crv_s = _finite(st.adasis_curve_kph, 0.0)
-    disp_crv_kph = crv_kph_s if crv_kph_s > 0 else (ad_crv_s if ad_crv_s > 0 else 0.0)
-    crv_lbl = "RAMP" if (crv_kph_s <= 0 and ad_crv_s > 0 and st.adasis_curve_is_ramp) else "CURVE"
+    atc_crv_s = _finite(st.atc_target_speed_kph, 0.0)
+    disp_crv_kph = crv_kph_s if crv_kph_s > 0 else (ad_crv_s if ad_crv_s > 0 else (atc_crv_s if atc_crv_s > 0 else 0.0))
+    if crv_kph_s <= 0 and ad_crv_s > 0 and st.adasis_curve_is_ramp:
+      crv_lbl = "RAMP"
+    elif st.atc_action == "roundabout" and atc_crv_s > 0:
+      crv_lbl = "ROTARY"
+    elif st.atc_action == "uturn" and atc_crv_s > 0:
+      crv_lbl = "UTURN"
+    elif st.atc_action == "toll" and atc_crv_s > 0:
+      crv_lbl = "TOLL"
+    else:
+      crv_lbl = "CURVE"
     cam_dist_txt = _fmt_cam_dist(int(_finite(eff_cam_dist, 0.0))) if has_point_cam else ""
     sec_dist_txt = (_fmt_cam_dist(int(_finite(eff_sec_dist, 0.0))) if eff_sec_dist > 0 else "단속중") if has_section_cam else ""
     sec_t_txt = _fmt_sec_time(int(_finite(st.section_left_s, 0.0))) if has_section_cam else ""
@@ -3858,7 +3871,7 @@ class TurzxHudRenderer:
     far_shift = _road_center_x(horizon_y + 10.0) - cx_mid
     mid_shift = _road_center_x(230.0) - cx_mid
     curve_mag = max(abs(far_shift), abs(mid_shift) * 1.45)
-    disp_crv_kph = st.curve_kph if st.curve_kph > 0 else (st.adasis_curve_kph if st.adasis_curve_kph > 0 else 0.0)
+    disp_crv_kph = st.curve_kph if st.curve_kph > 0 else (st.adasis_curve_kph if st.adasis_curve_kph > 0 else (st.atc_target_speed_kph if st.atc_target_speed_kph > 0 else 0.0))
     is_sharp_curve = (curve_mag >= 145.0) or (disp_crv_kph > 0.0)
     phase_m = _finite(getattr(st, "road_phase_m", 0.0), 0.0) % 10000.0
 
@@ -3904,6 +3917,23 @@ class TurzxHudRenderer:
       tbt_branch_active = False
     pink_ribbon_active = bool(((tbt_show and tbt_branch_active) or adasis_exit_pink) and not atc_pre_or_turn_visual)
     toll_arch_active = bool((st.adasis_toll_active or (tbt_show and st.tbt_dir == "toll")) and not is_stop_hold)
+    roundabout_3d_active = bool(
+      tbt_show
+      and st.tbt_dir in ("roundabout", "rotary")
+      and (st.tbt_dist_m == 0 or st.tbt_dist_m <= 220)
+      and not is_stop_hold
+      and not toll_arch_active
+      and not st.adasis_tunnel_active
+    )
+    uturn_3d_active = bool(
+      tbt_show
+      and st.tbt_dir == "uturn"
+      and (st.tbt_dist_m == 0 or st.tbt_dist_m <= 160)
+      and not is_stop_hold
+      and not toll_arch_active
+      and not st.adasis_tunnel_active
+      and not atc_pre_or_turn_visual
+    )
 
     # --- REAL EGO LANE POSITION 3D LAYOUT (EV4 0x1EA + ADASIS + modelV2.roadEdges!) ---
     use_dyn_lanes = bool(
@@ -3941,9 +3971,9 @@ class TurzxHudRenderer:
     blk_lane_dir = -1 if (eff_left_blinker and not eff_right_blinker) else (1 if (eff_right_blinker and not eff_left_blinker) else 0)
     atc_action_dir = -1 if st.atc_action.endswith("_left") else (1 if st.atc_action.endswith("_right") else 0)
     atc_exit_edge_dir = (
-      -1 if (tbt_branch_side < 0 or st.tbt_dir in ("fork_left", "left") and st.atc_mode >= 2)
-      else (1 if (tbt_branch_side > 0 or st.tbt_dir in ("fork_right", "right") and st.atc_mode >= 2) else 0)
-    ) if (tbt_show and st.tbt_dir in ("fork_left", "fork_right", "left", "right")) else 0
+      -1 if (tbt_branch_side < 0 or st.tbt_dir == "uturn" or (st.tbt_dir in ("fork_left", "left") and st.atc_mode >= 2))
+      else (1 if (tbt_branch_side > 0 or (st.tbt_dir in ("fork_right", "right") and st.atc_mode >= 2)) else 0)
+    ) if (tbt_show and st.tbt_dir in ("fork_left", "fork_right", "left", "right", "uturn")) else 0
     lc_state = str(getattr(st, "lane_change_state", "off") or "off")
     lc_dir_raw = int(getattr(st, "lane_change_dir", 0) or 0)
     lc_dir = lc_dir_raw if lc_dir_raw in (-1, 1) else (blk_lane_dir if lc_state != "off" else 0)
@@ -5101,7 +5131,8 @@ class TurzxHudRenderer:
       """3D Perspective Korean Expressway Hi-Pass Tollgate Gantry Arch across 2.5D highway."""
       if not toll_arch_active:
         return
-      y_base = 196.0
+      toll_has_atc_pill = bool(tbt_show and st.atc_hud_badge)
+      y_base = 224.0 if toll_has_atc_pill else 196.0
       p_g = _road_persp(y_base)
       x_left = max(558.0, _lane_x(-428.0, y_base))
       x_right = min(1362.0, _lane_x(428.0, y_base))
@@ -5121,8 +5152,8 @@ class TurzxHudRenderer:
       da.polygon(hp_l + list(reversed(hp_r)), fill=(14, 165, 233, 58 if theme == "dark" else 48))
 
       # 2) Left & right 3D metallic concrete-base gantry pillars + lane divider booths
-      y_beam_bot = 122.0
-      y_beam_top = 86.0
+      y_beam_bot = 158.0 if toll_has_atc_pill else 122.0
+      y_beam_top = 124.0 if toll_has_atc_pill else 86.0
       pil_w = max(12.0, 22.0 * p_g)
       pil_fill = (30, 41, 59, 242) if theme == "dark" else (51, 65, 85, 238)
       pil_hi = (100, 116, 139, 220) if theme == "dark" else (148, 163, 184, 220)
@@ -5710,7 +5741,7 @@ class TurzxHudRenderer:
         and atc_action_dir in (-1, 1)
         and st.atc_phase in ("pre_blink", "lane_change", "turn")
       )
-      if not (pink_ribbon_active or atc_sweep_hero):
+      if not (pink_ribbon_active or atc_sweep_hero or roundabout_3d_active or uturn_3d_active):
         path_alpha = 166 if theme == "dark" else 164
         _paste_vgrad_polys(
           [left_edge_pts + list(reversed(right_edge_pts))],
@@ -5726,7 +5757,7 @@ class TurzxHudRenderer:
             da.line((left_edge_pts[k], left_edge_pts[k + 1]), fill=(*ec, al_e), width=w_e)
             da.line((right_edge_pts[k], right_edge_pts[k + 1]), fill=(*ec, al_e), width=w_e)
       else:
-        # Subtle muted straight-continuation hint under hero pink bifurcation or active 3D ATC sweep ribbon
+        # Subtle muted straight-continuation hint under hero pink bifurcation, 3D ATC sweep, roundabout, or U-turn
         _paste_vgrad_polys(
           [left_edge_pts + list(reversed(right_edge_pts))],
           ("ego_path", p_mode, theme, True),
@@ -5734,7 +5765,7 @@ class TurzxHudRenderer:
         )
 
       # Animated speed-synced glowing forward chevrons gliding inside the 3D driving path ribbon!
-      if st.lat_active and not (pink_ribbon_active or atc_sweep_hero):
+      if st.lat_active and not (pink_ribbon_active or atc_sweep_hero or roundabout_3d_active or uturn_3d_active):
         chev_stride = 16.0
         z_c = 15.0 + (phase_m % chev_stride)
         while z_c < 98.0:
@@ -5847,6 +5878,149 @@ class TurzxHudRenderer:
               (xc_a + ux_a * csz * 0.50, yc_a + uy_a * csz * 0.50),
               (xc_a - ux_a * csz * 0.22 - px_a * csz * 0.54, yc_a - uy_a * csz * 0.22 - py_a * csz * 0.54),
             ], fill=(255, 255, 255, 238), width=max(2, int(csz * 0.17)))
+
+      # 3D Roundabout (회전교차로) Center Island + Counter-Clockwise Guidance Ribbon
+      if roundabout_3d_active:
+        rb_dist = float(st.tbt_dist_m) if st.tbt_dist_m > 0 else 75.0
+        t_rb = max(0.0, min(1.0, (rb_dist - 15.0) / 185.0))
+        yc_rb = 246.0 - (246.0 - (horizon_y + 72.0)) * (t_rb ** 0.72)
+        xc_rb = _road_center_x(yc_rb)
+        sc_rb = max(0.42, min(0.95, _road_persp(yc_rb) * 1.15))
+        rx_out = 210.0 * sc_rb
+        ry_out = 54.0 * sc_rb
+        rx_mid = 152.0 * sc_rb
+        ry_mid = 39.0 * sc_rb
+        rx_in = 100.0 * sc_rb
+        ry_in = 26.0 * sc_rb
+        # Circular asphalt roundabout apron + outer crisp white edge
+        rb_asph = (24, 32, 46, 238) if theme == "dark" else (164, 174, 188, 236)
+        rb_rim = (226, 232, 240, 210) if theme == "dark" else (255, 255, 255, 235)
+        da.ellipse((xc_rb - rx_out, yc_rb - ry_out, xc_rb + rx_out, yc_rb + ry_out), fill=rb_asph, outline=rb_rim, width=max(2, int(3.5 * sc_rb)))
+        # Circulating dashed white lane ring
+        for di in range(16):
+          a0 = di * (2.0 * math.pi / 16.0)
+          a1 = a0 + (2.0 * math.pi / 32.0)
+          p_d0 = (xc_rb + rx_mid * math.cos(a0), yc_rb + ry_mid * math.sin(a0))
+          p_d1 = (xc_rb + rx_mid * math.cos(a1), yc_rb + ry_mid * math.sin(a1))
+          da.line([p_d0, p_d1], fill=(241, 245, 249, 175) if theme == "dark" else (255, 255, 255, 215), width=max(2, int(2.8 * sc_rb)))
+        # Counter-clockwise glowing entry + circulation guidance ribbon (from ego up into 6->3->12 o'clock arc!)
+        rb_pts: list[tuple[float, float]] = []
+        y_ent0 = ego_tire_y - 38.0
+        x_ent0 = _road_center_x(y_ent0)
+        y_ent1 = yc_rb + ry_mid * 0.96
+        x_ent1 = xc_rb + rx_mid * 0.28
+        for ei in range(8):
+          eu = ei / 8.0
+          su = eu * eu * (3.0 - 2.0 * eu)
+          rb_pts.append((x_ent0 + (x_ent1 - x_ent0) * su, y_ent0 + (y_ent1 - y_ent0) * eu))
+        is_rb_exit = (st.atc_blinker_req == "right")
+        arc_end_deg = 20.0 if is_rb_exit else -85.0
+        for ai in range(17):
+          ang_deg = 74.0 + (arc_end_deg - 74.0) * (ai / 16.0)
+          ang = math.radians(ang_deg)
+          rb_pts.append((xc_rb + rx_mid * math.cos(ang), yc_rb + ry_mid * math.sin(ang)))
+        if is_rb_exit:
+          lx_e, ly_e = rb_pts[-1]
+          for xi in range(1, 5):
+            rb_pts.append((lx_e + 22.0 * sc_rb * xi, ly_e - 4.0 * sc_rb * xi))
+        rb_gl = (56, 232, 255, 92) if theme == "dark" else (2, 132, 199, 82)
+        rb_core = (52, 235, 178, 228) if is_rb_exit else ((56, 232, 255, 230) if theme == "dark" else (2, 132, 199, 232))
+        da.line(rb_pts, fill=rb_gl, width=max(10, int(24.0 * sc_rb)), joint="curve")
+        da.line(rb_pts, fill=rb_core, width=max(5, int(11.0 * sc_rb)), joint="curve")
+        # Flowing white chevrons along counter-clockwise path
+        rb_flow = (phase_m * 0.38) % 6.0
+        for bk in (3.0, 10.0, 17.0):
+          kf = bk + rb_flow
+          ki = int(kf)
+          if 1 <= ki < len(rb_pts) - 2:
+            fr = kf - ki
+            xca = rb_pts[ki][0] * (1.0 - fr) + rb_pts[ki + 1][0] * fr
+            yca = rb_pts[ki][1] * (1.0 - fr) + rb_pts[ki + 1][1] * fr
+            xna, yna = rb_pts[min(len(rb_pts) - 1, ki + 2)]
+            mga = math.hypot(xna - xca, yna - yca) or 1.0
+            uxa, uya = (xna - xca) / mga, (yna - yca) / mga
+            pxa, pya = -uya, uxa
+            csz = max(6.0, 11.5 * sc_rb)
+            da.line([
+              (xca - uxa * csz * 0.25 + pxa * csz * 0.52, yca - uya * csz * 0.25 + pya * csz * 0.52),
+              (xca + uxa * csz * 0.50, yca + uya * csz * 0.50),
+              (xca - uxa * csz * 0.25 - pxa * csz * 0.52, yca - uya * csz * 0.25 - pya * csz * 0.52),
+            ], fill=(255, 255, 255, 240), width=max(2, int(2.4 * sc_rb)))
+        # Raised 3D Concrete Curb + Landscaped Emerald Center Island + Blue Roundabout Sign
+        curb_h = max(4.0, 8.0 * sc_rb)
+        da.ellipse((xc_rb - rx_in - 3, yc_rb - ry_in + curb_h * 0.4, xc_rb + rx_in + 3, yc_rb + ry_in + curb_h), fill=(15, 23, 42, 160))
+        da.ellipse((xc_rb - rx_in, yc_rb - ry_in + curb_h * 0.25, xc_rb + rx_in, yc_rb + ry_in + curb_h * 0.6), fill=(100, 116, 139, 240) if theme == "dark" else (148, 163, 184, 245))
+        da.ellipse((xc_rb - rx_in * 0.92, yc_rb - ry_in * 0.92, xc_rb + rx_in * 0.92, yc_rb + ry_in * 0.92), fill=(16, 82, 58, 248) if theme == "dark" else (22, 146, 88, 245), outline=(52, 211, 153, 215) if theme == "dark" else (255, 255, 255, 225), width=2)
+        # Korean blue circular roundabout directional sign standing on the island
+        sgn_r = max(9.0, 16.0 * sc_rb)
+        sgn_y = yc_rb - max(18.0, 30.0 * sc_rb)
+        da.line((xc_rb, yc_rb - ry_in * 0.15, xc_rb, sgn_y + sgn_r), fill=(148, 163, 184, 235), width=max(2, int(3.0 * sc_rb)))
+        da.ellipse((xc_rb - sgn_r, sgn_y - sgn_r, xc_rb + sgn_r, sgn_y + sgn_r), fill=(2, 132, 199, 252), outline=(248, 250, 252, 245), width=2)
+        da.arc((xc_rb - sgn_r * 0.56, sgn_y - sgn_r * 0.56, xc_rb + sgn_r * 0.56, sgn_y + sgn_r * 0.56), start=35, end=310, fill=(255, 255, 255, 245), width=max(2, int(2.4 * sc_rb)))
+
+      # 3D U-Turn (유턴) 180-Degree Hairpin Preview Ribbon across Left Median Gap
+      if uturn_3d_active:
+        ut_dist = float(st.tbt_dist_m) if st.tbt_dist_m > 0 else 65.0
+        t_ut = max(0.0, min(1.0, (ut_dist - 12.0) / 148.0))
+        y_apex = 232.0 - (232.0 - (horizon_y + 58.0)) * (t_ut ** 0.72)
+        sc_ut = max(0.45, min(0.95, _road_persp(y_apex) * 1.10))
+        x_start = _road_center_x(ego_tire_y - 38.0)
+        x_turn_r = _lane_x(0.0, y_apex + 26.0 * sc_ut)
+        x_turn_l = max(556.0, _lane_x(-1.18 * lane_pitch_w, y_apex + 26.0 * sc_ut))
+        xc_u = 0.5 * (x_turn_r + x_turn_l)
+        rx_u = max(36.0, 0.5 * (x_turn_r - x_turn_l))
+        ry_u = max(18.0, 30.0 * sc_ut)
+        yc_u = y_apex + ry_u
+        # Subtle road-plane U-turn zone glow ellipse under hairpin apex
+        da.ellipse((xc_u - rx_u * 1.10, y_apex - 6.0, xc_u + rx_u * 1.10, yc_u + ry_u * 1.35), fill=(245, 158, 11, 26))
+        ut_pts: list[tuple[float, float]] = []
+        # Leg 1: Straight approach up to turn apex
+        y0_u = ego_tire_y - 38.0
+        for li in range(8):
+          lu = li / 8.0
+          ut_pts.append((x_start + (x_turn_r - x_start) * lu, y0_u + (yc_u - y0_u) * lu))
+        # Leg 2: 180-degree hairpin semi-circle curving left (0 deg -> -180 deg)
+        for ai in range(15):
+          ang = math.radians(-180.0 * (ai / 14.0))
+          ut_pts.append((xc_u + rx_u * math.cos(ang), yc_u + ry_u * math.sin(ang)))
+        # Leg 3: Opposing return tail pointing back toward driver on left side
+        for ri in range(1, 7):
+          ru = ri / 6.0
+          ut_pts.append((x_turn_l - 14.0 * sc_ut * ru, yc_u + 58.0 * sc_ut * ru))
+        ut_gl = (245, 158, 11, 88) if theme == "dark" else (217, 119, 6, 78)
+        ut_core = (251, 191, 36, 232) if theme == "dark" else (217, 119, 6, 236)
+        da.line(ut_pts, fill=ut_gl, width=max(10, int(24.0 * sc_ut)), joint="curve")
+        da.line(ut_pts, fill=ut_core, width=max(5, int(11.0 * sc_ut)), joint="curve")
+        # Bold directional arrowhead at return leg tip
+        xtu, ytu = ut_pts[-1]
+        xpu, ypu = ut_pts[-3]
+        mgu = math.hypot(xtu - xpu, ytu - ypu) or 1.0
+        uxu, uyu = (xtu - xpu) / mgu, (ytu - ypu) / mgu
+        pxu, pyu = -uyu, uxu
+        da.polygon([
+          (xtu + uxu * 15, ytu + uyu * 15),
+          (xtu - uxu * 8 + pxu * 13, ytu - uyu * 8 + pyu * 13),
+          (xtu - uxu * 8 - pxu * 13, ytu - uyu * 8 - pyu * 13),
+        ], fill=(254, 240, 138, 245) if theme == "dark" else (180, 83, 9, 245))
+        # Flowing white chevrons along U-turn arc
+        ut_flow = (phase_m * 0.40) % 7.0
+        for bk in (3.0, 11.0, 19.0):
+          kf = bk + ut_flow
+          ki = int(kf)
+          if 1 <= ki < len(ut_pts) - 3:
+            fr = kf - ki
+            xca = ut_pts[ki][0] * (1.0 - fr) + ut_pts[ki + 1][0] * fr
+            yca = ut_pts[ki][1] * (1.0 - fr) + ut_pts[ki + 1][1] * fr
+            xna, yna = ut_pts[min(len(ut_pts) - 1, ki + 2)]
+            mga = math.hypot(xna - xca, yna - yca) or 1.0
+            uxa, uya = (xna - xca) / mga, (yna - yca) / mga
+            pxa, pya = -uya, uxa
+            csz = max(6.0, 11.0 * sc_ut)
+            da.line([
+              (xca - uxa * csz * 0.25 + pxa * csz * 0.50, yca - uya * csz * 0.25 + pya * csz * 0.50),
+              (xca + uxa * csz * 0.48, yca + uya * csz * 0.48),
+              (xca - uxa * csz * 0.25 - pxa * csz * 0.50, yca - uya * csz * 0.25 - pya * csz * 0.50),
+            ], fill=(255, 255, 255, 238), width=max(2, int(2.4 * sc_ut)))
 
       # 3D approaching speed bump bar on road surface (drawn over path ribbon, under vehicles)
       _draw_road_speed_bump()

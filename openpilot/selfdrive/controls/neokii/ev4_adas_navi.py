@@ -1354,6 +1354,7 @@ class Ev4TbtDecoder:
     self._carplay_ts: float = 0.0
     self._carplay_confirm_after: float = 0.0
     self._pending: bool = False
+    self.roundabout_exiting: bool = False
     self._total_dist_m: float = 0.0
     self._v_ego_ms: float = 0.0
 
@@ -1489,6 +1490,7 @@ class Ev4TbtDecoder:
       self._anchor_key = None
       self.dist_m = 0.0
       self.next_dist_m = 0.0
+      self.roundabout_exiting = False
       lbl, direction, ti = TBT_CODE_MAP.get(b8, ("", "none", 0))
       self.label, self.direction, self.turn_info = lbl, direction, ti
       return True
@@ -1531,6 +1533,7 @@ class Ev4TbtDecoder:
       prev = None
 
     # EV4 stock roundabout continuity: 0x60/0x69 -> short 0x43 inside roundabout keeps roundabout (10)
+    rb_exiting = False
     if not is_carplay and b8 == 0x43 and prev is not None and prev[0] == 10 and dist_valid:
       entering = (prev[1] in TBT_STOCK_ROUNDABOUT_TYPES
                   and prev[2] <= TBT_ROUNDABOUT_ENTRY_MAX_M
@@ -1538,6 +1541,8 @@ class Ev4TbtDecoder:
       exiting = prev[1] == 0x43 and raw_dist_m < prev[2] + TBT_ROUNDABOUT_NEW_TURN_JUMP_M
       if raw_dist_m <= TBT_ROUNDABOUT_EXIT_MAX_M and (entering or exiting):
         lbl, direction, ti = ("회전교차로", "roundabout", 10)
+        rb_exiting = True
+    self.roundabout_exiting = rb_exiting
 
     self.label = lbl
     self.direction = direction
@@ -1581,6 +1586,7 @@ class Ev4TbtDecoder:
       "next_dist_m": round(max(0.0, self.next_dist_m), 1) if (fresh and not self._pending) else 0.0,
       "mode": self.mode or ("stock" if self.rx_count > 0 else ""),
       "is_carplay": bool(self.is_carplay) if fresh else False,
+      "roundabout_exiting": bool(self.roundabout_exiting) if (fresh and not self._pending) else False,
       "turn_source": 1 if explicit_live else 0,
       "last_hex": self.last_hex,
     }

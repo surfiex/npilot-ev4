@@ -30,6 +30,12 @@ except Exception:
   def read_ev4_adas_navi_shm(*_args, **_kwargs):
     return None
 
+try:
+  from opendbc.car.hyundai.spas import read_ev4_atc_status_shm
+except Exception:
+  def read_ev4_atc_status_shm(*_args, **_kwargs):
+    return None
+
 SYNC_MARGIN = 3.
 CREEP_SPEED = 2.3
 
@@ -174,7 +180,18 @@ class SpeedController:
       chassis = shm.get("chassis") if isinstance(shm, dict) else None
       if isinstance(chassis, dict) and bool(chassis.get("slip_active", False)):
         eff_curve_ms = max(min_curve_ms, eff_curve_ms * 0.85)
-    if self.slow_on_curves and min_curve_ms <= eff_curve_ms < 250.0:
+    atc_decel_active = False
+    if self.slow_on_curves:
+      atc_shm = read_ev4_atc_status_shm(max_age_s=1.5)
+      if isinstance(atc_shm, dict) and int(atc_shm.get("mode", 0) or 0) >= 2:
+        atc_tgt_kph = float(atc_shm.get("target_speed_kph") or 0.0)
+        if 15.0 <= atc_tgt_kph < 150.0:
+          atc_tgt_ms = atc_tgt_kph * CV.KPH_TO_MS
+          if atc_tgt_ms < eff_curve_ms:
+            eff_curve_ms = atc_tgt_ms
+            atc_decel_active = True
+    eff_min_curve_ms = (15.0 * CV.KPH_TO_MS) if atc_decel_active else min_curve_ms
+    if self.slow_on_curves and eff_min_curve_ms <= eff_curve_ms < 250.0:
       max_speed_clu = min(v_cruise_kph * CV.KPH_TO_MS, eff_curve_ms) * self.speed_conv_to_clu
       curv_limit = int(max_speed_clu)
     else:
