@@ -155,43 +155,51 @@ class LanePlanner:
 
 
 class CornerLaneCenterGuard:
-  """Near-field (x=0) lane-center and road-edge curvature guard for E2E curves.
+  """Near-field (x=0 + short 0.45s preview) lane-center and road-edge curvature guard for E2E curves.
 
-  On IC loops and tight curves where UseLanelines falls back to E2E (LL=0), the small
-  on-device E2E model cuts toward the inside lane/wall by 0.8~1.5 m even while near-field
-  laneLines[1,2].y[0] report the exact lateral offset with high confidence. Using x=0 avoids
-  far-field X_IDXS curve flattening while keeping the car centered and off walls.
+  On IC loops and tight city curves where UseLanelines falls back to E2E (LL=0), the small
+  on-device E2E model cuts toward the inside lane/curb by 0.6~1.5 m even while near-field
+  laneLines[1,2] report the exact lateral offset with high confidence. Combining x=0 with
+  a short 3~8 m lookahead (lane_center - path_y) anticipates inside-curb cutting early
+  without far-field X_IDXS curve flattening, and soft-ramps after lane changes to avoid bounce.
   """
 
-  MIN_SPEED_MS = 5.0                     # ~18 km/h
-  CURVE_ACTIVATE_CURV = 0.0040           # 1/m (R <= 250 m)
-  CURVE_DEADZONE_M = 0.12                # m soft deadzone on curves
+  MIN_SPEED_MS = 2.2                     # ~8 km/h (covers slow city right/left turns next to curbs)
+  CURVE_ACTIVATE_CURV = 0.0030           # 1/m (R <= 333 m)
+  CURVE_DEADZONE_M = 0.10                # m soft deadzone on curves
   STRAIGHT_DEADZONE_M = 0.35             # m deadzone on straight E2E (no straight interference)
   LINE_PROB_BP = (0.35, 0.70)
   LINE_STD_BP = (0.25, 0.65)
   WIDTH_VALID_BP = (2.2, 2.5, 4.5, 5.2)
-  LINE_BARRIER_M = 1.25                  # m from car center (~0.32 m outside EV4 0.93 m half-width)
+  LINE_BARRIER_M = 1.32                  # m from car center (~0.39 m outside EV4 0.93 m half-width)
   EDGE_MARGIN_M = 1.55                   # m from car center (~0.62 m mirror clearance to wall/curb)
   EDGE_STD_MAX = 1.2
   EDGE_MIN_SPAN_M = 2.8
-  K_P = 1.25                             # (m/s^2)/m lateral centering stiffness
-  K_D = 0.55                             # (m/s^2)/(m/s) gentle damping (never reverses sign of P)
-  MAX_CURV_SPEED_BP = (8.0, 15.0, 25.0)
-  MAX_CURV_VALS = (0.0055, 0.0042, 0.0020)
+  LOOKAHEAD_TIME_S = 0.45                # s proactive lookahead on curves
+  LOOKAHEAD_MIN_X_M = 3.0                # m
+  LOOKAHEAD_MAX_X_M = 8.0                # m (short enough to avoid curve flattening)
+  LOOKAHEAD_WEIGHT = 0.35                # blend weight of proactive lookahead error
+  POST_LC_RAMP_S = 1.5                   # s smooth ramp after lane change to prevent overshoot ping-pong
+  K_P = 1.45                             # (m/s^2)/m lateral centering stiffness
+  K_D = 0.65                             # (m/s^2)/(m/s) gentle damping (never reverses sign of P)
+  MAX_CURV_SPEED_BP = (3.5, 10.0, 15.0, 25.0)
+  MAX_CURV_VALS = (0.0080, 0.0058, 0.0048, 0.0025)
 
   def __init__(self, dt: float = DT_CTRL):
     self.dt = dt
     self.est_lane_width = FirstOrderFilter(3.4, 5.0, dt)
-    self.err_filter = FirstOrderFilter(0.0, 0.18, dt)
-    self.derr_filter = FirstOrderFilter(0.0, 0.15, dt)
-    self.out_filter = FirstOrderFilter(0.0, 0.12, dt)
+    self.err_filter = FirstOrderFilter(0.0, 0.09, dt)
+    self.derr_filter = FirstOrderFilter(0.0, 0.10, dt)
+    self.out_filter = FirstOrderFilter(0.0, 0.06, dt)
     self._prev_err = 0.0
+    self._lc_ramp = 1.0
 
   def reset(self):
     self.err_filter.x = 0.0
     self.derr_filter.x = 0.0
     self.out_filter.x = 0.0
     self._prev_err = 0.0
+    self._lc_ramp = 1.0
 
   def _decay(self) -> float:
     self.err_filter.update(0.0)
@@ -201,11 +209,16 @@ class CornerLaneCenterGuard:
 
   def update(self, active: bool, v_ego: float, e2e_curv: float, model_v2,
              lane_changing: bool = False, camera_offset: float | None = None) -> float:
-    if not active or lane_changing or v_ego < self.MIN_SPEED_MS or not math.isfinite(e2e_curv):
+    if lane_changing:
+      self._lc_ramp = 0.0
+      return self._decay()
+    if not active or v_ego < self.MIN_SPEED_MS or not math.isfinite(e2e_curv):
       if not active:
         self.reset()
         return 0.0
       return self._decay()
+    if self._lc_ramp < 1.0:
+      self._lc_ramp = min(1.0, self._lc_ramp + self.dt / self.POST_LC_RAMP_S)
 
     lane_lines = getattr(model_v2, 'laneLines', None)
     lane_probs = getattr(model_v2, 'laneLineProbs', None)
@@ -250,6 +263,39 @@ class CornerLaneCenterGuard:
         lane_err = l_y0 + 0.5 * est_w
         lane_conf = 0.85 * w_l
 
+    in_curve = abs(e2e_curv) >= self.CURVE_ACTIVATE_CURV
+    if in_curve and lane_conf > 0.2:
+      pos = getattr(model_v2, 'position', None)
+      pos_x = getattr(pos, 'x', None) if pos is not None else None
+      pos_y = getattr(pos, 'y', None) if pos is not None else None
+      ll_x = getattr(lane_lines[1], 'x', None)
+      l_ys = getattr(lane_lines[1], 'y', None)
+      r_ys = getattr(lane_lines[2], 'y', None)
+      if (pos_x is not None and pos_y is not None and ll_x is not None and
+          len(pos_x) >= 12 and len(pos_y) == len(pos_x) and
+          len(ll_x) >= 12 and len(l_ys) == len(ll_x) and len(r_ys) == len(ll_x)):
+        x_look = float(clip(float(v_ego) * self.LOOKAHEAD_TIME_S, self.LOOKAHEAD_MIN_X_M, self.LOOKAHEAD_MAX_X_M))
+        px_arr = np.asarray(pos_x[:12], dtype=float)
+        py_arr = np.asarray(pos_y[:12], dtype=float)
+        lx_arr = np.asarray(ll_x[:12], dtype=float)
+        if np.all(np.isfinite(px_arr)) and np.all(np.isfinite(py_arr)) and np.all(np.isfinite(lx_arr)):
+          px_mono = np.maximum.accumulate(np.maximum(px_arr, 0.0))
+          lx_mono = np.maximum.accumulate(np.maximum(lx_arr, 0.0))
+          if float(px_mono[-1]) >= x_look and float(lx_mono[-1]) >= x_look:
+            path_y_a = float(np.interp(x_look, px_mono, py_arr))
+            l_ya = float(np.interp(x_look, lx_mono, np.asarray(l_ys[:12], dtype=float))) + cam_off
+            r_ya = float(np.interp(x_look, lx_mono, np.asarray(r_ys[:12], dtype=float))) + cam_off
+            if all(math.isfinite(val) for val in (path_y_a, l_ya, r_ya)):
+              wa = r_ya - l_ya
+              ahead_err = None
+              if w_l > 0.25 and w_r > 0.25 and 2.4 <= wa <= 4.6:
+                ahead_err = 0.5 * (l_ya + r_ya) - path_y_a
+              elif max(w_l, w_r) > 0.35:
+                lane_ctr_a = (r_ya - 0.5 * est_w) if w_r >= w_l else (l_ya + 0.5 * est_w)
+                ahead_err = lane_ctr_a - path_y_a
+              if ahead_err is not None and math.isfinite(ahead_err):
+                lane_err = (1.0 - self.LOOKAHEAD_WEIGHT) * lane_err + self.LOOKAHEAD_WEIGHT * ahead_err
+
     # Extra lane-boundary barrier when car approaches within LINE_BARRIER_M of a confident lane line
     barrier_err = 0.0
     if w_r > 0.35 and r_y0 < self.LINE_BARRIER_M and r_y0 > -0.8:
@@ -273,7 +319,6 @@ class CornerLaneCenterGuard:
           if re_r_std < self.EDGE_STD_MAX and re_r0 < self.EDGE_MARGIN_M:
             edge_err += (re_r0 - self.EDGE_MARGIN_M) * 0.85
 
-    in_curve = abs(e2e_curv) >= self.CURVE_ACTIVATE_CURV
     deadzone = self.CURVE_DEADZONE_M if in_curve else self.STRAIGHT_DEADZONE_M
     raw_center = lane_err * lane_conf
     if abs(raw_center) <= deadzone:
@@ -281,7 +326,7 @@ class CornerLaneCenterGuard:
     else:
       center_eff = math.copysign(abs(raw_center) - deadzone, raw_center)
 
-    total_err = float(clip(center_eff + 0.65 * barrier_err + edge_err, -1.6, 1.6))
+    total_err = float(clip(center_eff + 0.70 * barrier_err + edge_err, -1.6, 1.6))
 
     err_filt = float(self.err_filter.update(total_err))
     raw_derr = (err_filt - self._prev_err) / max(self.dt, 1e-3)
@@ -298,7 +343,7 @@ class CornerLaneCenterGuard:
         a_lat_corr = min(0.0, a_p + a_d)
       else:
         a_lat_corr = max(0.0, a_p + a_d)
-      v_eff = max(float(v_ego), 6.0)
+      v_eff = max(float(v_ego), 4.5)
       raw_delta_curv = a_lat_corr / (v_eff * v_eff)
 
     max_curv = float(interp(v_ego, self.MAX_CURV_SPEED_BP, self.MAX_CURV_VALS))
@@ -311,4 +356,4 @@ class CornerLaneCenterGuard:
       else:
         raw_delta_curv = min(raw_delta_curv, -0.65 * e2e_curv)
 
-    return float(self.out_filter.update(raw_delta_curv))
+    return float(self.out_filter.update(raw_delta_curv * self._lc_ramp))

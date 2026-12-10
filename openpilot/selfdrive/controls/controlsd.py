@@ -40,6 +40,13 @@ MAD_DECEL_CLOSE_LEAD_MIN_D = 60.0
 MAD_DECEL_CLOSE_LEAD_TIME_S = 2.5
 MAD_DECEL_STOP_LEAD_MAX_D = 15.0
 
+ANGLE_ENVELOPE_SUSPEND_PRESSED_DEG = 176.7
+ANGLE_ENVELOPE_SUSPEND_ABS_DEG = 185.0
+ANGLE_ENVELOPE_RESUME_DEG = 165.0
+ANGLE_ENVELOPE_RESUME_HOLD_S = 0.3
+LIVE_SR_CLAMP_LOW_FACTOR = 0.94
+LIVE_SR_CLAMP_HIGH_FACTOR = 1.04
+
 
 class MadDecelAssistGuard:
   """Engages MAD deceleration assist only on genuine lead/strong-E2E braking, preventing SCC chatter on EV regen coasting."""
@@ -112,6 +119,8 @@ class Controls:
     self.lat_suspend_active = False
     self.lat_suspend_enter_t = 0.0
     self.lat_suspend_hold_t = 0.0
+    self.angle_env_suspend = False
+    self.angle_env_resume_t = 0.0
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
@@ -145,6 +154,10 @@ class Controls:
     x = max(lp.stiffnessFactor, 0.1)
     if ntune_common_enabled('useLiveSteerRatio'):
       sr = max(lp.steerRatio, 0.1)
+      if self.CP.steerControlType == car.CarParams.SteerControlType.angle and self.CP.steerRatio > 1.0:
+        sr_lo = self.CP.steerRatio * LIVE_SR_CLAMP_LOW_FACTOR
+        sr_hi = self.CP.steerRatio * LIVE_SR_CLAMP_HIGH_FACTOR
+        sr = max(sr_lo, min(sr_hi, sr))
     else:
       sr = max(ntune_common_get('steerRatio'), 0.1)
     self.VM.update_params(x, sr)
@@ -191,6 +204,27 @@ class Controls:
           self.lat_suspend_enter_t = 0.0
         else:
           CC.latActive = False
+
+    # Automatic EV4 / CAN-FD angle-envelope protection: if driver steers beyond the 176.7 deg MDPS ACI Lv2
+    # hardware ceiling (e.g. U-turn / parking garage), suspend latActive cleanly to prevent MDPS AciFltSig_Lv2=2.
+    if self.CP.steerControlType == car.CarParams.SteerControlType.angle and self.sm['selfdriveState'].active:
+      abs_sw = abs(float(CS.steeringAngleDeg))
+      if (CS.steeringPressed and abs_sw > ANGLE_ENVELOPE_SUSPEND_PRESSED_DEG) or abs_sw > ANGLE_ENVELOPE_SUSPEND_ABS_DEG:
+        self.angle_env_suspend = True
+        self.angle_env_resume_t = 0.0
+      elif self.angle_env_suspend:
+        if abs_sw <= ANGLE_ENVELOPE_RESUME_DEG and not CS.steeringPressed:
+          self.angle_env_resume_t += DT_CTRL
+          if self.angle_env_resume_t >= ANGLE_ENVELOPE_RESUME_HOLD_S:
+            self.angle_env_suspend = False
+            self.angle_env_resume_t = 0.0
+        else:
+          self.angle_env_resume_t = 0.0
+      if self.angle_env_suspend:
+        CC.latActive = False
+    else:
+      self.angle_env_suspend = False
+      self.angle_env_resume_t = 0.0
     cruise_enabled = CS.cruiseState.enabled if self.CP.pcmCruise else CC.enabled
     CC.longActive = CC.enabled and not any(e.overrideLongitudinal for e in self.sm['onroadEvents']) and \
                     self.CP.openpilotLongitudinalControl and cruise_enabled

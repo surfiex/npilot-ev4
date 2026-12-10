@@ -1,15 +1,20 @@
 import math
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from opendbc.car import Bus
-from opendbc.car.hyundai.carcontroller import CarController
+from opendbc.car.hyundai.carcontroller import CarController, apply_steer_angle_limits_physics
 from opendbc.car.hyundai.values import CAR, HyundaiFlags
 from opendbc.car.structs import CarParams
+from openpilot.cereal import log
 from openpilot.common.realtime import DT_CTRL, DT_MDL
+from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+from openpilot.selfdrive.controls.lib.drive_helpers import laneless_curvature_smooth_tau
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl, LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_planner import StandstillLeadLaunchGuard
 from openpilot.selfdrive.controls.neokii.lane_planner import CornerLaneCenterGuard
+from openpilot.selfdrive.selfdrived.events import Events, ET, EventName, AudibleAlert, TEMP_STEER_WARNING_DELAY_FRAMES
 
 
 def _make_model_v2(l_y0=-1.7, r_y0=1.7, l_p=0.9, r_p=0.9, l_std=0.15, r_std=0.15,
@@ -171,6 +176,50 @@ class TestCornerLaneCenterGuard(unittest.TestCase):
       # Must NEVER flip positive (which would steer back into the right wall!)
       self.assertLessEqual(delta, 1e-6)
 
+  def test_low_speed_city_turn_curb_guard_active(self):
+    g = CornerLaneCenterGuard(DT_CTRL)
+    # 00000540--109 scenario: 16.2 km/h (4.5 m/s) right turn with rY=+0.67 m (curb cutting)
+    md = _make_model_v2(l_y0=-1.93, r_y0=0.67, l_p=0.85, r_p=0.92, l_std=0.2, r_std=0.18)
+    delta = 0.0
+    for _ in range(40):
+      delta = g.update(True, 4.5, 0.017, md, lane_changing=False, camera_offset=0.0)
+    self.assertLess(delta, -0.0030)
+
+  def test_proactive_lookahead_detects_inside_cutting_before_x0_hits_curb(self):
+    g = CornerLaneCenterGuard(DT_CTRL)
+    xs = [float(i) for i in range(15)]
+    # Car currently centered at x=0 (lY=-1.7, rY=+1.7), straight lane ahead, but E2E path cuts +0.8 m right at x=5m
+    md = SimpleNamespace(
+      laneLines=[
+        SimpleNamespace(x=xs, y=[-5.0] * 15),
+        SimpleNamespace(x=xs, y=[-1.7] * 15),
+        SimpleNamespace(x=xs, y=[1.7] * 15),
+        SimpleNamespace(x=xs, y=[5.0] * 15),
+      ],
+      laneLineProbs=[0.0, 0.9, 0.9, 0.0],
+      laneLineStds=[1.0, 0.15, 0.15, 1.0],
+      roadEdges=[SimpleNamespace(y=[-5.0]), SimpleNamespace(y=[5.0])],
+      roadEdgeStds=[0.3, 0.3],
+      position=SimpleNamespace(x=xs, y=[0.16 * x for x in xs], yStd=[0.1] * 15),
+    )
+    delta = 0.0
+    for _ in range(30):
+      delta = g.update(True, 11.0, 0.012, md, lane_changing=False, camera_offset=0.0)
+    # Proactive lookahead sees path cutting right -> must steer LEFT (negative delta_curv)
+    self.assertLess(delta, -0.0008)
+
+  def test_post_lane_change_soft_ramp_prevents_immediate_bounce(self):
+    g = CornerLaneCenterGuard(DT_CTRL)
+    md_off = _make_model_v2(l_y0=-2.6, r_y0=0.8, l_p=0.9, r_p=0.95)
+    for _ in range(20):
+      g.update(True, 15.0, 0.008, md_off, lane_changing=True, camera_offset=0.0)
+    # Immediately after lane change finishes, guard must ramp softly from ~0 rather than kicking hard
+    first_delta = g.update(True, 15.0, 0.008, md_off, lane_changing=False, camera_offset=0.0)
+    self.assertGreater(first_delta, -0.0003)
+    for _ in range(180):
+      late_delta = g.update(True, 15.0, 0.008, md_off, lane_changing=False, camera_offset=0.0)
+    self.assertLess(late_delta, -0.0020)
+
 
 class TestHyundaiAngleAuthorityCornerFixes(unittest.TestCase):
   def _make_cc(self):
@@ -181,14 +230,22 @@ class TestHyundaiAngleAuthorityCornerFixes(unittest.TestCase):
     cc.lkas_max_torque = 250.0
     return cc
 
-  def _step(self, cc, desired_angle, actual_angle, driver_torque, steering_pressed, lat_active=True):
-    CC_msg = SimpleNamespace(latActive=lat_active, actuators=SimpleNamespace(steeringAngleDeg=desired_angle))
+  def _step(self, cc, desired_angle, actual_angle, driver_torque, steering_pressed, lat_active=True,
+            left_blinker=False, right_blinker=False):
+    CC_msg = SimpleNamespace(
+      latActive=lat_active,
+      leftBlinker=left_blinker,
+      rightBlinker=right_blinker,
+      actuators=SimpleNamespace(steeringAngleDeg=desired_angle),
+    )
     CS_msg = SimpleNamespace(
       out=SimpleNamespace(
         steeringTorque=driver_torque,
         steeringAngleDeg=actual_angle,
         steeringPressed=steering_pressed,
         steerFaultTemporary=False,
+        leftBlinker=left_blinker,
+        rightBlinker=right_blinker,
       ),
       model_v2=_make_model_v2(),
     )
@@ -219,7 +276,86 @@ class TestHyundaiAngleAuthorityCornerFixes(unittest.TestCase):
     # s38 / s15 scenario: right curve des=-80, SA=-55, driver helps pulling right (-680)
     for _ in range(30):
       tq = self._step(cc, -80.0, -55.0, -680.0, True)
-      self.assertGreater(tq, 50)
+      self.assertGreater(tq, 0)
+    self.assertLessEqual(tq, 90)
+    # Above 140 deg tight turn (00000540--113), manual steering yields cleanly to min torque instead of ramping to 150
+    for _ in range(30):
+      tq_tight = self._step(cc, 175.0, 150.0, 520.0, True)
+    self.assertLessEqual(tq_tight, 50)
+
+  def test_hands_free_corner_never_starves_at_min_torque(self):
+    cc = self._make_cc()
+    # Touch briefly to latch override, then release hands with EV4 MDPS opposite reaction torque (+210)
+    for _ in range(15):
+      self._step(cc, -55.0, -15.0, 290.0, True)
+    tq = 0
+    for _ in range(60):  # 0.6s hands-free
+      tq = self._step(cc, -55.0, -15.0, 210.0, False)
+    self.assertGreater(tq, 150)
+
+  def test_lane_change_same_dir_nudge_never_drops_to_zero(self):
+    cc = self._make_cc()
+    # 00000540--85 scenario: right blinker + nudge right (dtq=-500) while des=-0.5 deg
+    for _ in range(15):
+      tq = self._step(cc, -0.5, -1.0, -500.0, True, right_blinker=True)
+      self.assertGreater(tq, 0)
+
+  def test_ev4_176_7_deg_hard_angle_cap(self):
+    # Even at low speed (12 km/h) or re-engaging from 240 deg manual wheel, never exceed +-176.7 deg
+    cmd_high = apply_steer_angle_limits_physics(250.0, 175.0, 3.3, 175.0, True, 2.82, 14.1, 176.7)
+    self.assertAlmostEqual(cmd_high, 176.7, places=2)
+    cmd_reengage = apply_steer_angle_limits_physics(190.0, 240.0, 5.0, 240.0, False, 2.82, 14.1, 176.7)
+    self.assertAlmostEqual(cmd_reengage, 176.7, places=2)
+    cmd_neg = apply_steer_angle_limits_physics(-220.0, -176.0, 4.0, -210.0, True, 2.82, 14.1, 176.7)
+    self.assertAlmostEqual(cmd_neg, -176.7, places=2)
+    # Low-speed curvature smoothing opens promptly on turn-in
+    self.assertLessEqual(laneless_curvature_smooth_tau(5.0, 0.012, 0.010), 0.035)
+
+
+class TestLaneChangeFinishingAndSteerFaultDebounce(unittest.TestCase):
+  def test_desire_helper_enters_lane_change_finishing_before_off(self):
+    dh = DesireHelper()
+    cs_off = SimpleNamespace(vEgo=18.0, leftBlinker=False, rightBlinker=False,
+                             leftBlindspot=False, rightBlindspot=False,
+                             steeringPressed=False, steeringTorque=0.0)
+    cs_right = SimpleNamespace(vEgo=18.0, leftBlinker=False, rightBlinker=True,
+                               leftBlindspot=False, rightBlindspot=False,
+                               steeringPressed=False, steeringTorque=0.0)
+    with patch("openpilot.selfdrive.controls.lib.desire_helper.ntune_common_enabled", side_effect=lambda k: k == "autoLaneChange"), \
+         patch("openpilot.selfdrive.controls.lib.desire_helper.ntune_common_get", return_value=0.0):
+      dh.update(cs_off, True, 0.0)
+      dh.update(cs_right, True, 0.0)
+      self.assertEqual(dh.lane_change_state, log.LaneChangeState.preLaneChange)
+      # Auto lane change transitions to laneChangeStarting
+      dh.update(cs_right, True, 0.0)
+      self.assertEqual(dh.lane_change_state, log.LaneChangeState.laneChangeStarting)
+      # Run 0.6s active lane change with lc_prob high, then drop lc_prob to 0
+      for _ in range(12):
+        dh.update(cs_right, True, 0.8)
+      dh.update(cs_off, True, 0.0)
+      self.assertEqual(dh.lane_change_state, log.LaneChangeState.laneChangeFinishing)
+      self.assertEqual(dh.desire, log.Desire.none)
+      # Must stay in laneChangeFinishing for ~1.0s before returning to off
+      for _ in range(15):
+        dh.update(cs_off, True, 0.0)
+        self.assertEqual(dh.lane_change_state, log.LaneChangeState.laneChangeFinishing)
+      for _ in range(10):
+        dh.update(cs_off, True, 0.0)
+      self.assertEqual(dh.lane_change_state, log.LaneChangeState.off)
+
+  def test_transient_steer_fault_warning_debounced_and_silent(self):
+    ev = Events()
+    # First TEMP_STEER_WARNING_DELAY_FRAMES frames (<0.12s): suppressed
+    for _ in range(TEMP_STEER_WARNING_DELAY_FRAMES):
+      ev.add(EventName.steerTempUnavailableSilent)
+      alerts = ev.create_alerts([ET.WARNING])
+      self.assertEqual(alerts, [])
+      ev.clear()
+    # Once sustained >= 0.12s: displays silently (AudibleAlert.none)
+    ev.add(EventName.steerTempUnavailableSilent)
+    alerts = ev.create_alerts([ET.WARNING])
+    self.assertEqual(len(alerts), 1)
+    self.assertEqual(alerts[0].audible_alert, AudibleAlert.none)
 
 
 if __name__ == "__main__":

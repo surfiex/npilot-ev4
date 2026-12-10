@@ -277,7 +277,18 @@ class DesireHelper:
         else:
           self.lane_change_timer += DT_MDL
 
-          if lc_prob < 0.02 and self.lane_change_timer >= LANE_CHANGE_START_TIME:
+          if lc_prob < 0.02 and self.lane_change_timer >= LANE_CHANGE_START_TIME and self.lane_change_ll_prob < 0.05:
+            # Enter smooth 1.0s finishing phase so E2E centers the car in the new lane
+            # before UseLanelines or CornerLaneCenterGuard re-engages (prevents post-LC ping-pong).
+            self.lane_change_state = LaneChangeState.laneChangeFinishing
+            self.lane_change_delay_timer = 0.0
+
+      elif self.lane_change_state == LaneChangeState.laneChangeFinishing:
+        if one_blinker and blinker_direction != self.lane_change_direction:
+          self._reset_to_off()
+        else:
+          self.lane_change_timer += DT_MDL
+          if self.lane_change_ll_prob >= 0.99:
             self.lane_change_timer = 0.0
             self.lane_change_delay_timer = 0.0
             if one_blinker:
@@ -291,10 +302,10 @@ class DesireHelper:
     self.prev_one_blinker = one_blinker
     self.prev_blinker_direction = blinker_direction
 
-    if self.lane_change_state in (LaneChangeState.off, LaneChangeState.preLaneChange):
-      self.lane_change_ll_prob = min(self.lane_change_ll_prob + DT_MDL, 1.0)
-    else:
+    if self.lane_change_state == LaneChangeState.laneChangeStarting:
       self.lane_change_ll_prob = max(self.lane_change_ll_prob - 2 * DT_MDL, 0.0)
+    else:
+      self.lane_change_ll_prob = min(self.lane_change_ll_prob + DT_MDL, 1.0)
 
     self.desire = log.Desire.none
     if self.lane_change_state == LaneChangeState.laneChangeStarting:

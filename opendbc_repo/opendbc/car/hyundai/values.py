@@ -25,10 +25,10 @@ class CarControllerParams:
     self.STEER_THRESHOLD = 150
     self.STEER_STEP = 1  # 100 Hz
 
-    self.ANGLE_MIN_TORQUE = 50
+    self.ANGLE_MIN_TORQUE = 30
     self.ANGLE_MAX_TORQUE = 250
     self.ANGLE_LIMITS: AngleSteeringLimits = AngleSteeringLimits(
-      360,  # deg
+      176.7,  # deg (EV4 / Hyundai CAN-FD LFA_ALT DBC max; >180 deg triggers MDPS AciFltSig_Lv2=2)
       ([0., 5., 25.], [2.5, 1.5, 0.2]),
       ([0., 5., 25.], [5.0, 2.0, 0.3]),
     )

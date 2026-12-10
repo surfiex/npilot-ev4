@@ -179,7 +179,7 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
 
   // LFA_ALT (0xCB): angle-based steering command on Camera-SCC CAN-FD cars (e.g. Kia EV4)
   if (msg->addr == 0xcbU) {
-    const int HYUNDAI_CANFD_MAX_ANGLE_CAN = 3600;  // 360.0 deg in 0.1 deg units
+    const int HYUNDAI_CANFD_MAX_ANGLE_CAN = 1767;  // 176.7 deg in 0.1 deg units (Hyundai CAN-FD DBC / EV4 MDPS ACI Lv2 limit)
     const uint8_t HYUNDAI_CANFD_MAX_ANGLE_TORQUE = 250U;  // 250 * 0.004 = 1.000 gain
     uint8_t angle_active = (msg->data[3] >> 4U) & 0x3U;
     int desired_angle = to_signed(GET_BYTES_LE(msg, 4, 2) & 0x3FFFU, 14);

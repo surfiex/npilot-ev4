@@ -36,15 +36,15 @@ def smooth_value(val, prev_val, tau, dt=DT_MDL):
   return alpha * val + (1 - alpha) * prev_val
 
 
-# Low-speed E2E curvature smoothing: keep mild baseline above 30 km/h (and crisper turn-in on
-# real corners), while adding gentle damping on straight/mild-curvature driving below 30 km/h
-# where 1/v^2 amplifies model action noise into visible left-right steering ping-pong.
-LANELESS_CURVATURE_SMOOTH_TAU = 0.08
-LANELESS_CURVE_TURN_IN_TAU = 0.05
-LANELESS_TURN_IN_CURV_BP = (0.004, 0.010)
-LANELESS_LOW_SPEED_SMOOTH_EXTRA_TAU = 0.18
+# Low-speed E2E curvature smoothing: keep minimal lag above 30 km/h (and crisp turn-in on
+# real corners), while adding light straight-only damping below 30 km/h where 1/v^2
+# amplifies model action noise without delaying city corner entry.
+LANELESS_CURVATURE_SMOOTH_TAU = 0.05
+LANELESS_CURVE_TURN_IN_TAU = 0.03
+LANELESS_TURN_IN_CURV_BP = (0.0025, 0.007)
+LANELESS_LOW_SPEED_SMOOTH_EXTRA_TAU = 0.06
 LANELESS_LOW_SPEED_SMOOTH_BP_MS = (3.0, 30.0 / 3.6)  # ~11..30 km/h
-LANELESS_LOW_SPEED_CURV_BP = (0.006, 0.015)          # 1/m (R ~ 167..67 m): full damping straight, 0 on turns
+LANELESS_LOW_SPEED_CURV_BP = (0.003, 0.009)          # 1/m (R ~ 333..111 m): straight damping only, 0 on turns
 
 
 def laneless_curvature_smooth_tau(v_ego: float, target_curvature: float, prev_curvature: float) -> float:

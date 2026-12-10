@@ -50,6 +50,7 @@ CURVE_E2E_PATH_DIV_ON_M = 0.90    # m max |rel_dp - rel_py| over t=0.6..2.5s (id
 CURVE_E2E_PATH_DIV_OFF_M = 0.45   # m
 CURVE_E2E_PATH_MIN_CURVE_M = 0.60 # m require real lateral curve deflection before divergence trigger
 CURVE_E2E_RELEASE_FRAMES = int(0.5 / DT_MDL)
+POST_LC_LL_HOLD_FRAMES = int(1.0 / DT_MDL)  # 1.0s extra pure-E2E settle after laneChangeFinishing (total ~2.0s)
 
 
 def evaluate_curve_e2e_metrics(md, v_ego_car: float, v_plan, path_xyz, d_path_xyz) -> tuple[float, float, float]:
@@ -208,6 +209,7 @@ class LateralLanePlanner:
     self._eff_lc_state = log.LaneChangeState.off
     self._eff_lc_dir = log.LaneChangeDirection.none
     self._eff_desire = log.Desire.none
+    self._post_lc_hold_frames = 0
 
   def reset_mpc(self, x0=None):
     if x0 is None:
@@ -250,17 +252,17 @@ class LateralLanePlanner:
     if model_lc_active:
       eff_lc_state = model_lc_state
       eff_lc_dir = model_lc_dir
-      if model_lc_dir == log.LaneChangeDirection.left:
-        eff_desire = log.Desire.laneChangeLeft
-      elif model_lc_dir == log.LaneChangeDirection.right:
-        eff_desire = log.Desire.laneChangeRight
+      if model_lc_state == log.LaneChangeState.laneChangeStarting:
+        if model_lc_dir == log.LaneChangeDirection.left:
+          eff_desire = log.Desire.laneChangeLeft
+        elif model_lc_dir == log.LaneChangeDirection.right:
+          eff_desire = log.Desire.laneChangeRight
+        else:
+          eff_desire = self.DH.desire
+        if self.DH.lane_change_state != log.LaneChangeState.laneChangeStarting:
+          self.DH.lane_change_ll_prob = max(self.DH.lane_change_ll_prob - 2 * DT_MDL, 0.0)
       else:
-        eff_desire = self.DH.desire
-      if self.DH.lane_change_state not in (
-        log.LaneChangeState.laneChangeStarting,
-        log.LaneChangeState.laneChangeFinishing,
-      ):
-        self.DH.lane_change_ll_prob = max(self.DH.lane_change_ll_prob - 2 * DT_MDL, 0.0)
+        eff_desire = log.Desire.none
     else:
       eff_lc_state = self.DH.lane_change_state
       eff_lc_dir = self.DH.lane_change_direction
@@ -268,6 +270,15 @@ class LateralLanePlanner:
     self._eff_lc_state = eff_lc_state
     self._eff_lc_dir = eff_lc_dir
     self._eff_desire = eff_desire
+
+    lc_in_progress = eff_lc_state in (
+      log.LaneChangeState.laneChangeStarting,
+      log.LaneChangeState.laneChangeFinishing,
+    )
+    if lc_in_progress:
+      self._post_lc_hold_frames = POST_LC_LL_HOLD_FRAMES
+    elif self._post_lc_hold_frames > 0:
+      self._post_lc_hold_frames -= 1
 
     if eff_desire in (log.Desire.laneChangeRight, log.Desire.laneChangeLeft) or self.DH.lane_change_ll_prob < 0.99:
       self.LP.lll_prob *= self.DH.lane_change_ll_prob
@@ -340,6 +351,9 @@ class LateralLanePlanner:
       and not self._decel_e2e_fallback
       and not self._curv_div_fallback
       and eff_desire == log.Desire.none
+      and not lc_in_progress
+      and self._post_lc_hold_frames == 0
+      and self.DH.lane_change_ll_prob >= 0.99
     )
 
     # Keep modelV2's clean orientation/orientationRate (matching original neokii) rather than
