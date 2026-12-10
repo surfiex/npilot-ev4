@@ -834,6 +834,7 @@ class Ev4AdasisDecoder:
     *,
     left_blinker: bool = False,
     right_blinker: bool = False,
+    fork_exit_armed: bool = False,
     curve_factor: float = 1.0,
     min_speed_kph: float = 35.0,
     now: float | None = None,
@@ -846,7 +847,7 @@ class Ev4AdasisDecoder:
       return 0.0, 0.0, False
 
     cands_raw: list[tuple[dict[str, Any], bool]] = [(c, False) for c in self.curves]
-    ramp_armed = (self.frw_info in ADASIS_RAMP_FRWINFO_VALUES) and (left_blinker != right_blinker)
+    ramp_armed = (self.frw_info in ADASIS_RAMP_FRWINFO_VALUES) and ((left_blinker != right_blinker) or bool(fork_exit_armed))
     if ramp_armed:
       cands_raw.extend((c, True) for c in self.ramp_curves)
 
@@ -875,7 +876,14 @@ class Ev4AdasisDecoder:
       return 0.0, 0.0, False
     return round(best_prev, 1), round(best_dist, 1), best_ramp
 
-  def to_dict(self, now: float, *, left_blinker: bool = False, right_blinker: bool = False) -> dict[str, Any]:
+  def to_dict(
+    self,
+    now: float,
+    *,
+    left_blinker: bool = False,
+    right_blinker: bool = False,
+    fork_exit_armed: bool = False,
+  ) -> dict[str, Any]:
     if self.route_state == 1 and self.last_099_mono > 0.0 and (now - self.last_099_mono) > ADASIS_ROUTE_TIMEOUT_S:
       self.route_state = 0
     self._prune()
@@ -955,7 +963,10 @@ class Ev4AdasisDecoder:
       sec_dist = round(max(0.0, self.section["end"] - d), 1)
 
     crv_kph, crv_dist, crv_ramp = self.compute_curve_preview(
-      left_blinker=left_blinker, right_blinker=right_blinker, now=now,
+      left_blinker=left_blinker,
+      right_blinker=right_blinker,
+      fork_exit_armed=fork_exit_armed,
+      now=now,
     )
     stub_dist = 0.0
     if self.stub_target_dist_m is not None:
@@ -2080,11 +2091,20 @@ class Ev4AdasNaviManager:
 
   def to_dict(self, now: float | None = None) -> dict[str, Any]:
     t = time.monotonic() if now is None else float(now)
-    adasis_d = self.adasis.to_dict(t, left_blinker=self._left_blinker, right_blinker=self._right_blinker)
+    tbt_d = self.tbt.to_dict(t)
+    fork_exit_armed = bool(
+      tbt_d.get("active", False)
+      and tbt_d.get("direction") in ("fork_left", "fork_right")
+      and 0.0 < float(tbt_d.get("dist_m", 0.0) or 0.0) <= 450.0
+    )
+    adasis_d = self.adasis.to_dict(
+      t,
+      left_blinker=self._left_blinker,
+      right_blinker=self._right_blinker,
+      fork_exit_armed=fork_exit_armed,
+    )
     sec_state = self._compute_section_state(t)
     adasis_d.update(sec_state)
-
-    tbt_d = self.tbt.to_dict(t)
     # Evaluate ADASIS selected-route city turns AFTER section/bump/camera policy (carrot c3e50706f)
     horizon_turn = self.navi_turn.evaluate(
       t, self.adasis.total_dist_m,

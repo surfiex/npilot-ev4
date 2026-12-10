@@ -828,9 +828,12 @@ class HudTelemetryState:
     self.tbt_turn_source: int = 0
     self.tbt_source: str = ""
     self.atc_active: bool = False
+    self.atc_mode: int = 0
     self.atc_phase: str = "off"
+    self.atc_action: str = "none"
     self.atc_hud_badge: str = ""
     self.atc_blinker_req: str = "none"
+    self.atc_blocked_reason: str = ""
     self.gps_valid: bool = False
     self.gps_lat: float = 0.0
     self.gps_lon: float = 0.0
@@ -1098,14 +1101,20 @@ class HudTelemetryState:
   def apply_ev4_atc_status(self, atc: dict[str, Any] | None) -> None:
     if not isinstance(atc, dict):
       self.atc_active = False
+      self.atc_mode = 0
       self.atc_phase = "off"
+      self.atc_action = "none"
       self.atc_hud_badge = ""
       self.atc_blinker_req = "none"
+      self.atc_blocked_reason = ""
       return
     self.atc_active = bool(atc.get("active", False))
+    self.atc_mode = max(0, int(_finite(atc.get("mode", 0), 0)))
     self.atc_phase = str(atc.get("phase") or "off")
+    self.atc_action = str(atc.get("action") or "none")
     self.atc_hud_badge = str(atc.get("hud_badge") or "")
     self.atc_blinker_req = str(atc.get("blinker_req") or "none")
+    self.atc_blocked_reason = str(atc.get("blocked_reason") or "")
 
   def notify_param_change(self, group: str, key: str, old_val: float, new_val: float) -> None:
     if abs(float(old_val) - float(new_val)) < 1e-6:
@@ -3885,7 +3894,15 @@ class TurzxHudRenderer:
       tbt_branch_side = 0
       tbt_branch_active = False
       branch_dist_m = 0
-    pink_ribbon_active = bool((tbt_show and tbt_branch_active) or adasis_exit_pink)
+    atc_pre_or_turn_visual = bool(
+      st.atc_active
+      and st.atc_phase in ("pre_blink", "lane_change", "turn", "waiting")
+      and (st.atc_action.startswith("pre_lane_") or st.atc_action.startswith("turn_"))
+    )
+    if atc_pre_or_turn_visual:
+      # Keep real multi-lane road geometry while pre-positioning or turning so the 3D ATC sweep ribbon shines cleanly
+      tbt_branch_active = False
+    pink_ribbon_active = bool(((tbt_show and tbt_branch_active) or adasis_exit_pink) and not atc_pre_or_turn_visual)
     toll_arch_active = bool((st.adasis_toll_active or (tbt_show and st.tbt_dir == "toll")) and not is_stop_hold)
 
     # --- REAL EGO LANE POSITION 3D LAYOUT (EV4 0x1EA + ADASIS + modelV2.roadEdges!) ---
@@ -3919,7 +3936,14 @@ class TurzxHudRenderer:
     road_r_off = +(ego_lane_hw + vis_r * adj_w)
 
     # --- BUTTER-SMOOTH 3D AUTO LANE-CHANGE SLIDE PHYSICS (Zero-Jump Continuity!) ---
-    blk_lane_dir = -1 if (st.left_blinker and not st.right_blinker) else (1 if (st.right_blinker and not st.left_blinker) else 0)
+    eff_left_blinker = bool(st.left_blinker or (st.atc_blinker_req == "left"))
+    eff_right_blinker = bool(st.right_blinker or (st.atc_blinker_req == "right"))
+    blk_lane_dir = -1 if (eff_left_blinker and not eff_right_blinker) else (1 if (eff_right_blinker and not eff_left_blinker) else 0)
+    atc_action_dir = -1 if st.atc_action.endswith("_left") else (1 if st.atc_action.endswith("_right") else 0)
+    atc_exit_edge_dir = (
+      -1 if (tbt_branch_side < 0 or st.tbt_dir in ("fork_left", "left") and st.atc_mode >= 2)
+      else (1 if (tbt_branch_side > 0 or st.tbt_dir in ("fork_right", "right") and st.atc_mode >= 2) else 0)
+    ) if (tbt_show and st.tbt_dir in ("fork_left", "fork_right", "left", "right")) else 0
     lc_state = str(getattr(st, "lane_change_state", "off") or "off")
     lc_dir_raw = int(getattr(st, "lane_change_dir", 0) or 0)
     lc_dir = lc_dir_raw if lc_dir_raw in (-1, 1) else (blk_lane_dir if lc_state != "off" else 0)
@@ -5678,8 +5702,15 @@ class TurzxHudRenderer:
         left_edge_pts.append((cxk - hwk, yk))
         right_edge_pts.append((cxk + hwk, yk))
 
-      # When ccNC branching pink ribbon is active, dim straight ego path cleanly so pink ribbon leads!
-      if not pink_ribbon_active:
+      # When ccNC branching pink ribbon OR active 3D ATC sweep ribbon is active, dim straight ego path cleanly so hero guidance leads!
+      atc_sweep_hero = bool(
+        (not pink_ribbon_active)
+        and (not is_stop_hold)
+        and st.atc_active
+        and atc_action_dir in (-1, 1)
+        and st.atc_phase in ("pre_blink", "lane_change", "turn")
+      )
+      if not (pink_ribbon_active or atc_sweep_hero):
         path_alpha = 166 if theme == "dark" else 164
         _paste_vgrad_polys(
           [left_edge_pts + list(reversed(right_edge_pts))],
@@ -5695,7 +5726,7 @@ class TurzxHudRenderer:
             da.line((left_edge_pts[k], left_edge_pts[k + 1]), fill=(*ec, al_e), width=w_e)
             da.line((right_edge_pts[k], right_edge_pts[k + 1]), fill=(*ec, al_e), width=w_e)
       else:
-        # Subtle muted straight-continuation hint under the hero ccNC pink bifurcation ribbons
+        # Subtle muted straight-continuation hint under hero pink bifurcation or active 3D ATC sweep ribbon
         _paste_vgrad_polys(
           [left_edge_pts + list(reversed(right_edge_pts))],
           ("ego_path", p_mode, theme, True),
@@ -5703,7 +5734,7 @@ class TurzxHudRenderer:
         )
 
       # Animated speed-synced glowing forward chevrons gliding inside the 3D driving path ribbon!
-      if st.lat_active and not pink_ribbon_active:
+      if st.lat_active and not (pink_ribbon_active or atc_sweep_hero):
         chev_stride = 16.0
         z_c = 15.0 + (phase_m % chev_stride)
         while z_c < 98.0:
@@ -5724,6 +5755,98 @@ class TurzxHudRenderer:
 
       # ccNC Glowing Pink/Coral Guidance Ribbon drawn cleanly OVER ego path & UNDER vehicles!
       _draw_tbt_pink_ribbon()
+
+      # 3D Animated ATC Guidance Sweep Ribbon (Pre-Lane Move / Waiting Preview / Urban Turn)
+      if (not pink_ribbon_active) and (not is_stop_hold) and st.atc_active and atc_action_dir in (-1, 1) and st.atc_phase in ("pre_blink", "lane_change", "turn", "waiting"):
+        atc_steps = 24
+        atc_y0 = ego_tire_y - 36.0
+        atc_y1 = horizon_y + (72.0 if st.atc_phase == "turn" else 56.0)
+        atc_is_wait = (st.atc_phase == "waiting")
+        atc_is_turn = (st.atc_phase == "turn")
+        arc_pts: list[tuple[float, float, float]] = []
+        for ai in range(atc_steps + 1):
+          u = ai / atc_steps
+          ya = atc_y0 + (atc_y1 - atc_y0) * u
+          pa = _road_persp(ya)
+          if atc_is_turn:
+            # Smooth intersection turn arc sweeping strongly left or right ahead
+            lat_off_w = atc_action_dir * (2.15 * lane_pitch_w * (u ** 1.75))
+          else:
+            # S-curve into adjacent target lane centerline (full shift when active, partial preview when waiting)
+            shift_scale = 0.72 if atc_is_wait else 1.0
+            s_u = u * u * (3.0 - 2.0 * u)
+            lat_off_w = atc_action_dir * shift_scale * lane_pitch_w * s_u
+          xa = max(552.0, min(1368.0, _lane_x(lat_off_w, ya)))
+          hwa = max(10.0, (28.0 if atc_is_wait else 48.0) * pa)
+          arc_pts.append((xa, ya, hwa))
+
+        if atc_is_wait:
+          # Amber dashed curved preview trajectory when ATC is safely waiting (solid line / BSD / tunnel)
+          col_wait_gl = (245, 158, 11, 78) if theme == "dark" else (217, 119, 6, 68)
+          col_wait = (251, 191, 36, 225) if theme == "dark" else (217, 119, 6, 230)
+          for ai in range(0, atc_steps - 1, 2):
+            p0 = (arc_pts[ai][0], arc_pts[ai][1])
+            p1 = (arc_pts[ai + 1][0], arc_pts[ai + 1][1])
+            w_wt = max(4, int(9.0 * _road_persp(p0[1])))
+            da.line([p0, p1], fill=col_wait_gl, width=w_wt + 6)
+            da.line([p0, p1], fill=col_wait, width=w_wt)
+          # Crisp amber directional arrowhead at end of curved waiting preview
+          xt, yt, _ = arc_pts[-1]
+          xp, yp, _ = arc_pts[-3]
+          mag_a = math.hypot(xt - xp, yt - yp) or 1.0
+          ux_a, uy_a = (xt - xp) / mag_a, (yt - yp) / mag_a
+          px_a, py_a = -uy_a, ux_a
+          da.polygon([
+            (xt + ux_a * 13, yt + uy_a * 13),
+            (xt - ux_a * 7 + px_a * 11, yt - uy_a * 7 + py_a * 11),
+            (xt - ux_a * 7 - px_a * 11, yt - uy_a * 7 - py_a * 11),
+          ], fill=(251, 191, 36, 242) if theme == "dark" else (217, 119, 6, 245))
+        else:
+          # Vivid glowing emerald-cyan 3D sweeping guidance path + luminous edge rails + animated flowing white chevrons
+          left_a: list[tuple[float, float]] = []
+          right_a: list[tuple[float, float]] = []
+          for xa, ya, hwa in arc_pts:
+            left_a.append((xa - hwa, ya))
+            right_a.append((xa + hwa, ya))
+          poly_a = left_a + list(reversed(right_a))
+          if atc_is_turn:
+            c_near, c_mid, c_far = (56, 232, 255), (14, 198, 226), (16, 185, 129)
+            rail_rgb = (125, 248, 255) if theme == "dark" else (2, 132, 199)
+          else:
+            c_near, c_mid, c_far = (52, 235, 178), (16, 210, 152), (14, 165, 233)
+            rail_rgb = (110, 252, 206) if theme == "dark" else (5, 150, 105)
+          _paste_vgrad_polys(
+            [poly_a],
+            ("atc_sweep", atc_is_turn, theme),
+            c_near, c_mid, c_far,
+            195 if theme == "dark" else 185, mid_t=0.50, fade_start=0.72, fade_pow=1.4,
+          )
+          for ak in range(atc_steps):
+            al_r = int(round(220 * (1.0 - max(0.0, (ak / atc_steps - 0.65) / 0.35) ** 1.3)))
+            if al_r > 14:
+              da.line((left_a[ak], left_a[ak + 1]), fill=(*rail_rgb, al_r), width=3 if ak < atc_steps // 2 else 2)
+              da.line((right_a[ak], right_a[ak + 1]), fill=(*rail_rgb, al_r), width=3 if ak < atc_steps // 2 else 2)
+          # Flowing white chevrons sliding smoothly along the curved ATC trajectory
+          a_flow = (phase_m * 0.45) % 6.0
+          for bk in (3.0, 9.0, 15.0):
+            kf = bk + a_flow
+            if kf < 2.0 or kf > atc_steps - 3.0:
+              continue
+            ki = int(kf)
+            fr = kf - ki
+            xc_a = arc_pts[ki][0] * (1.0 - fr) + arc_pts[ki + 1][0] * fr
+            yc_a = arc_pts[ki][1] * (1.0 - fr) + arc_pts[ki + 1][1] * fr
+            hw_a = arc_pts[ki][2] * (1.0 - fr) + arc_pts[ki + 1][2] * fr
+            xn_a, yn_a, _ = arc_pts[min(atc_steps, ki + 2)]
+            mg_a = math.hypot(xn_a - xc_a, yn_a - yc_a) or 1.0
+            ux_a, uy_a = (xn_a - xc_a) / mg_a, (yn_a - yc_a) / mg_a
+            px_a, py_a = -uy_a, ux_a
+            csz = min(hw_a, 24.0)
+            da.line([
+              (xc_a - ux_a * csz * 0.22 + px_a * csz * 0.54, yc_a - uy_a * csz * 0.22 + py_a * csz * 0.54),
+              (xc_a + ux_a * csz * 0.50, yc_a + uy_a * csz * 0.50),
+              (xc_a - ux_a * csz * 0.22 - px_a * csz * 0.54, yc_a - uy_a * csz * 0.22 - py_a * csz * 0.54),
+            ], fill=(255, 255, 255, 238), width=max(2, int(csz * 0.17)))
 
       # 3D approaching speed bump bar on road surface (drawn over path ribbon, under vehicles)
       _draw_road_speed_bump()
@@ -5804,7 +5927,7 @@ class TurzxHudRenderer:
           fo_b, _ = self._smart_font(b_txt, 24, bold=True)
           bw = (d.textbbox((0, 0), b_txt, font=fo_b)[2]) + 36
           bx = int(max(570, min(1350 - bw, lx - bw // 2)))
-          min_by = 132 if toll_arch_active else (88 if (ts_visible or tbt_show) else 24)
+          min_by = 132 if toll_arch_active else (124 if (tbt_show and st.atc_hud_badge) else (88 if (ts_visible or tbt_show) else 24))
           by_box = max(min_by, car_top - 52)
           d.rounded_rectangle((bx, by_box, bx + bw, by_box + 44), radius=15, fill=b_bg, outline=b_bd, width=2)
           self._text(d, (bx + bw // 2, by_box + 22), b_txt, fill=b_fg, size=24, bold=True, anchor="mm")
@@ -5828,7 +5951,7 @@ class TurzxHudRenderer:
           tag_w = 30
           bw = 10 + tag_w + 10 + tw_main + 18
           bx = int(max(570, min(1350 - bw, lx - bw // 2)))
-          min_by = 132 if toll_arch_active else (88 if (ts_visible or tbt_show) else 24)
+          min_by = 132 if toll_arch_active else (124 if (tbt_show and st.atc_hud_badge) else (88 if (ts_visible or tbt_show) else 24))
           by_box = max(min_by, car_top - 52)
           d.rounded_rectangle((bx, by_box, bx + bw, by_box + 44), radius=14, fill=b_bg, outline=b_bd, width=2)
           if theme == "dark":
@@ -5903,12 +6026,12 @@ class TurzxHudRenderer:
       ey0 = int(round(ego_tire_y - ego_spr.height * 0.881))
       im.paste(ego_spr, (int(round(ex - ego_spr.width / 2.0)), ey0), ego_spr)
 
-      # 3) Active Amber LED Rear Turn Signal Blinkers on EV4 tail corners!
-      if st.left_blinker or st.right_blinker:
+      # 3) Active Amber LED Rear Turn Signal Blinkers on EV4 tail corners (manual OR ATC auto-blinker)!
+      if eff_left_blinker or eff_right_blinker:
         blink_on = (int(time.monotonic() * 2.6) % 2 == 0) or (phase_m < 0.01)
         if blink_on:
           by_tail = ego_tire_y - eh * 0.37
-          for blk_side, blk_active in ((-1, st.left_blinker), (1, st.right_blinker)):
+          for blk_side, blk_active in ((-1, eff_left_blinker), (1, eff_right_blinker)):
             if not blk_active:
               continue
             bx_tail = ex + blk_side * 46.0
@@ -5972,13 +6095,37 @@ class TurzxHudRenderer:
       im.paste(tbt_spr, (bx0, by0), tbt_spr)
       if st.atc_hud_badge:
         atc_exec = st.atc_phase in ("pre_blink", "lane_change", "turn")
-        atc_bg = ("#0F3D2E" if theme == "dark" else "#DCFCE7") if atc_exec else ("#162234" if theme == "dark" else "#EFF6FF")
-        atc_fg = ("#34D399" if theme == "dark" else "#047857") if atc_exec else ("#7DD3FC" if theme == "dark" else "#0369A1")
-        atc_bd = ("#10B981" if theme == "dark" else "#86EFAC") if atc_exec else ("#38BDF8" if theme == "dark" else "#93C5FD")
-        fo_a, _ = self._smart_font(st.atc_hud_badge, 17, bold=True)
-        tw_a = d.textbbox((0, 0), st.atc_hud_badge, font=fo_a)[2] + 26
+        atc_wait = st.atc_phase == "waiting"
+        if atc_exec:
+          atc_bg = "#0A3A2C" if theme == "dark" else "#DCFCE7"
+          atc_fg = "#34D399" if theme == "dark" else "#047857"
+          atc_bd = "#10B981" if theme == "dark" else "#4ADE80"
+          badge_txt = f"● {st.atc_hud_badge}"
+        elif atc_wait:
+          atc_bg = "#352108" if theme == "dark" else "#FEF3C7"
+          atc_fg = "#FBBF24" if theme == "dark" else "#B45309"
+          atc_bd = "#F59E0B" if theme == "dark" else "#F59E0B"
+          badge_txt = f"◆ {st.atc_hud_badge}"
+        else:
+          atc_bg = "#12263A" if theme == "dark" else "#E0F2FE"
+          atc_fg = "#38E8FF" if theme == "dark" else "#0369A1"
+          atc_bd = "#38BDF8" if theme == "dark" else "#7DD3FC"
+          badge_txt = f"● {st.atc_hud_badge}"
+        fo_a, _ = self._smart_font(badge_txt, 17, bold=True)
+        tw_a = d.textbbox((0, 0), badge_txt, font=fo_a)[2] + 28
         ax_p = int(round((bx0 + (bx0 + tbt_spr.width)) / 2.0 - tw_a / 2.0))
-        self._pill(d, ax_p, by0 + tbt_spr.height + 4, st.atc_hud_badge, atc_bg, atc_fg, border=atc_bd, size=17, pad_x=13, pad_y=4)
+        self._pill(d, ax_p, by0 + tbt_spr.height + 4, badge_txt, atc_bg, atc_fg, border=atc_bd, size=17, pad_x=14, pad_y=4)
+    elif st.atc_hud_badge:
+      atc_exec = st.atc_phase in ("pre_blink", "lane_change", "turn")
+      atc_wait = st.atc_phase == "waiting"
+      atc_bg = ("#0A3A2C" if atc_exec else ("#352108" if atc_wait else "#12263A")) if theme == "dark" else ("#DCFCE7" if atc_exec else ("#FEF3C7" if atc_wait else "#E0F2FE"))
+      atc_fg = ("#34D399" if atc_exec else ("#FBBF24" if atc_wait else "#38E8FF")) if theme == "dark" else ("#047857" if atc_exec else ("#B45309" if atc_wait else "#0369A1"))
+      atc_bd = "#10B981" if atc_exec else ("#F59E0B" if atc_wait else "#38BDF8")
+      badge_txt = ("● " if atc_exec else ("◆ " if atc_wait else "● ")) + st.atc_hud_badge
+      fo_a, _ = self._smart_font(badge_txt, 18, bold=True)
+      tw_a = d.textbbox((0, 0), badge_txt, font=fo_a)[2] + 28
+      ax_p = int(round(cx_mid - tw_a / 2.0))
+      self._pill(d, ax_p, 84 if ts_visible else 22, badge_txt, atc_bg, atc_fg, border=atc_bd, size=18, pad_x=14, pad_y=5)
 
     # Bottom Center Floating Telemetry Dock (Cached shell + GAP bars + Real Multi-Lane Strip + Quantized Steer Icon!)
     has_lane_strip = bool(ego_lane_tot >= 2 and 1 <= ego_lane_cur <= ego_lane_tot)
@@ -5999,7 +6146,7 @@ class TurzxHudRenderer:
       steer_ovr_x = 1180
       steer_tx_sz = 30
     dock_cy = (dock_y0 + dock_y1) // 2
-    dock_key = (theme, int(st.gap_bars), ego_lane_cur if has_lane_strip else 0, ego_lane_tot if has_lane_strip else 0, dock_lc_dir if has_lane_strip else 0, dock_lc_mode if has_lane_strip else 0)
+    dock_key = (theme, int(st.gap_bars), ego_lane_cur if has_lane_strip else 0, ego_lane_tot if has_lane_strip else 0, dock_lc_dir if has_lane_strip else 0, dock_lc_mode if has_lane_strip else 0, atc_exit_edge_dir if has_lane_strip else 0)
     dock_spr = self._p1_dock_cache.get(dock_key)
     if dock_spr is None:
       dw_s = dock_x1 - dock_x0 + 2
@@ -6045,6 +6192,7 @@ class TurzxHudRenderer:
         # Left amber-yellow median edge & right white/slate outer shoulder edge
         dd.line((gx0 - 1, by0_l + 4, gx0 - 1, by1_l - 4), fill="#F59E0B", width=2)
         dd.line((gx0 + bays_w + 1, by0_l + 4, gx0 + bays_w + 1, by1_l - 4), fill="#CBD5E1" if theme == "dark" else "#64748B", width=2)
+        exit_edge_slot = (1 if atc_exit_edge_dir < 0 else (n_disp if atc_exit_edge_dir > 0 else 0))
         for li in range(1, n_disp + 1):
           sx0_l = gx0 + (li - 1) * slot_w
           sx1_l = sx0_l + slot_w
@@ -6067,6 +6215,10 @@ class TurzxHudRenderer:
               # Blinker preview target bay: subtle warm amber highlight
               dd.rounded_rectangle((sx0_l + 3, by0_l + 4, sx1_l - 3, by1_l - 4), radius=6, fill="#3D2607" if theme == "dark" else "#FEF3C7", outline="#F59E0B", width=1)
               dd.polygon([(scx_l, by0_l + 13), (scx_l - 5, by1_l - 13), (scx_l + 5, by1_l - 13)], fill="#FBBF24" if theme == "dark" else "#D97706")
+          elif li == exit_edge_slot:
+            # Target IC/exit edge bay marker (↖ / ↗) so driver sees target lane from 1~2 km out!
+            dd.rounded_rectangle((sx0_l + 3, by0_l + 4, sx1_l - 3, by1_l - 4), radius=6, fill="#4C0D26" if theme == "dark" else "#FFE4E6", outline="#FB7185" if theme == "dark" else "#E11D48", width=1)
+            self._text(dd, (scx_l, dcy_l), "↖" if atc_exit_edge_dir < 0 else "↗", fill="#FDA4AF" if theme == "dark" else "#BE123C", size=15, bold=True, anchor="mm")
           else:
             dot_c = "#3B4F6B" if theme == "dark" else "#94A3B8"
             dd.ellipse((scx_l - 2, dcy_l - 2, scx_l + 2, dcy_l + 2), fill=dot_c)

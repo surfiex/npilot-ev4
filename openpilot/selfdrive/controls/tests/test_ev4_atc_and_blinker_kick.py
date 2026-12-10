@@ -476,6 +476,65 @@ class TestEv4AtcControllerAndDesireHelper(unittest.TestCase):
     self.assertFalse(dec.active)
     self.assertEqual(dec.blinker_req, "none")
 
+  def test_ev4_adasis_ramp_curve_decel_arms_on_tbt_fork_exit(self):
+    from openpilot.selfdrive.controls.neokii.ev4_adas_navi import Ev4AdasisDecoder
+    dec = Ev4AdasisDecoder()
+    now = 100.0
+    dec.last_364_mono = now
+    dec.link_class = 1
+    dec.frw_info = 2
+    dec.route_state = 1
+    dec._add_curve(dec.ramp_curves, 120.0, 80.0, 511 + 12, is_ramp=True)  # R=52.8m tight ramp
+    # Without blinker and without TBT fork -> ramp curve stays unarmed
+    spd0, _, ramp0 = dec.compute_curve_preview(left_blinker=False, right_blinker=False, fork_exit_armed=False, now=now)
+    self.assertEqual(spd0, 0.0)
+    self.assertFalse(ramp0)
+    # With TBT fork armed -> ramp curve pre-decelerates smoothly even before blinker lights!
+    spd1, dist1, ramp1 = dec.compute_curve_preview(left_blinker=False, right_blinker=False, fork_exit_armed=True, now=now)
+    self.assertTrue(ramp1)
+    self.assertGreater(spd1, 30.0)
+    self.assertLess(spd1, 95.0)
+    self.assertAlmostEqual(dist1, 120.0, delta=1.0)
+
+  def test_turzx_hud_renders_all_atc_phases_cleanly(self):
+    from openpilot.selfdrive.controls.neokii.turzx_hud import HudTelemetryState, TurzxHudRenderer
+    renderer = TurzxHudRenderer()
+    for theme in ("dark", "light"):
+      for phase, action, blinker_req, badge, blocked in (
+        ("pre_blink", "pre_lane_right", "right", "ATC 우측 깜빡이", ""),
+        ("lane_change", "pre_lane_right", "right", "ATC 우측 차로이동", ""),
+        ("waiting", "pre_lane_right", "none", "ATC 실선 대기", "실선 대기"),
+        ("turn", "turn_left", "left", "ATC 좌측 회전", ""),
+        ("idle", "none", "none", "ATC 우측 끝차로 대기", ""),
+      ):
+        st = HudTelemetryState("KIA EV4")
+        st.onroad = True
+        st.enabled = True
+        st.lat_active = True
+        st.long_active = True
+        st.v_kph = 96.0
+        st.set_kph = 100.0
+        st.gear = "D"
+        st.tbt_active = True
+        st.tbt_dir = "left" if phase == "turn" else "fork_right"
+        st.tbt_dist_m = 45 if phase == "turn" else 920
+        st.tbt_label = "판교역 사거리" if phase == "turn" else "동탄JC"
+        st.lane_current = 2
+        st.lane_count = 4
+        st.lane_change_state = "laneChangeStarting" if phase == "lane_change" else ("preLaneChange" if phase == "pre_blink" else "off")
+        st.lane_change_dir = 1 if action.endswith("_right") else (-1 if action.endswith("_left") else 0)
+        st.apply_ev4_atc_status({
+          "active": phase != "idle",
+          "mode": 3 if phase == "turn" else 2,
+          "phase": phase,
+          "action": action,
+          "blinker_req": blinker_req,
+          "blocked_reason": blocked,
+          "hud_badge": badge,
+        })
+        im = renderer.render(st, {"page": 1, "theme": theme})
+        self.assertEqual(im.size, (1920, 462))
+
 
 if __name__ == "__main__":
   unittest.main()
