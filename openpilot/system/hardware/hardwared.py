@@ -41,31 +41,41 @@ PANDA_STATES_TIMEOUT = round(1000 / SERVICE_LIST['pandaStates'].frequency * 1.5)
 ONROAD_CYCLE_TIME = 1  # seconds to wait offroad after requesting an onroad cycle
 
 CAN_SILENT_OFFROAD_S = 45.0
+CAN_INVALID_OFFROAD_S = 90.0
 CAN_WAKE_MIN_DELTA = 50
 CAN_WAKE_CONFIRM_TICKS = 2
 
 
 class CanSilentIgnitionGuard:
-  """Prevents ghost onroad drain when vehicle harness ignitionLine stays HIGH after CAN bus sleeps (e.g. EV4 parked/charging)."""
+  """Prevents ghost onroad drain when vehicle harness ignitionLine stays HIGH after CAN bus sleeps or while EV4 charges (bus 1 silent, canValid=False)."""
 
   def __init__(self, silent_offroad_s: float = CAN_SILENT_OFFROAD_S,
                wake_min_delta: int = CAN_WAKE_MIN_DELTA,
-               wake_confirm_ticks: int = CAN_WAKE_CONFIRM_TICKS):
+               wake_confirm_ticks: int = CAN_WAKE_CONFIRM_TICKS,
+               invalid_offroad_s: float = CAN_INVALID_OFFROAD_S):
     self.silent_offroad_s = float(silent_offroad_s)
+    self.invalid_offroad_s = float(invalid_offroad_s)
     self.wake_min_delta = int(wake_min_delta)
     self.wake_confirm_ticks = int(wake_confirm_ticks)
     self.suppressed = False
     self._prev_rx_total: int | None = None
+    self._prev_bus1_rx_total: int | None = None
     self._rx_progress_total = 0
     self._last_rx_activity_ts: float | None = None
+    self._last_bus1_rx_ts: float | None = None
+    self._can_invalid_since: float | None = None
+    self._wake_requires_bus1 = False
     self._wake_ticks = 0
     self._saw_bus01_traffic = False
     self._saw_can_invalid_onroad = False
 
   def update(self, *, now: float, raw_ignition: bool, ignition_can: bool, in_car: bool,
-             bus01_rx_total: int, started: bool, can_valid: bool | None, v_ego: float = 0.0) -> bool:
+             bus01_rx_total: int, started: bool, can_valid: bool | None, v_ego: float = 0.0,
+             bus1_rx_total: int | None = None) -> bool:
     if self._last_rx_activity_ts is None:
       self._last_rx_activity_ts = now
+    if bus1_rx_total is not None and self._last_bus1_rx_ts is None:
+      self._last_bus1_rx_ts = now
 
     delta_rx = 0
     if self._prev_rx_total is not None:
@@ -76,6 +86,17 @@ class CanSilentIgnitionGuard:
         delta_rx = bus01_rx_total
     self._prev_rx_total = bus01_rx_total
 
+    delta_bus1 = 0
+    if bus1_rx_total is not None:
+      if self._prev_bus1_rx_total is not None:
+        if bus1_rx_total >= self._prev_bus1_rx_total:
+          delta_bus1 = bus1_rx_total - self._prev_bus1_rx_total
+        else:
+          delta_bus1 = bus1_rx_total
+      self._prev_bus1_rx_total = bus1_rx_total
+      if delta_bus1 > 0:
+        self._last_bus1_rx_ts = now
+
     if delta_rx > 0:
       self._last_rx_activity_ts = now
       self._rx_progress_total += delta_rx
@@ -84,24 +105,36 @@ class CanSilentIgnitionGuard:
 
     if started and can_valid is False and v_ego < 0.3:
       self._saw_can_invalid_onroad = True
-    elif can_valid is True:
+      if self._can_invalid_since is None:
+        self._can_invalid_since = now
+    elif can_valid is True or v_ego >= 0.3:
       self._saw_can_invalid_onroad = False
+      self._can_invalid_since = None
 
     if not raw_ignition or not in_car:
       self.suppressed = False
+      self._wake_requires_bus1 = False
+      self._can_invalid_since = None
       self._wake_ticks = 0
       return raw_ignition
 
     if ignition_can:
       self.suppressed = False
+      self._wake_requires_bus1 = False
+      self._can_invalid_since = None
       self._wake_ticks = 0
       return True
 
     if self.suppressed:
-      if delta_rx >= self.wake_min_delta:
+      if self._wake_requires_bus1 and (now - self._last_rx_activity_ts) >= 10.0:
+        self._wake_requires_bus1 = False
+      wake_delta = delta_bus1 if (self._wake_requires_bus1 and bus1_rx_total is not None) else delta_rx
+      if wake_delta >= self.wake_min_delta:
         self._wake_ticks += 1
         if self._wake_ticks >= self.wake_confirm_ticks:
           self.suppressed = False
+          self._wake_requires_bus1 = False
+          self._can_invalid_since = None
           self._wake_ticks = 0
           return True
       else:
@@ -114,6 +147,17 @@ class CanSilentIgnitionGuard:
     armed = self._saw_bus01_traffic or self._saw_can_invalid_onroad
     if armed and car_stopped and can_sleep_confirmed and silent_s >= self.silent_offroad_s:
       self.suppressed = True
+      self._wake_requires_bus1 = False
+      self._wake_ticks = 0
+      return False
+
+    # EV4 charging / ICCU keepalive: bus 0 stays active (~1000 fps) while ADAS bus 1 is silent and canValid=False.
+    bus1_silent_s = max(0.0, now - self._last_bus1_rx_ts) if self._last_bus1_rx_ts is not None else silent_s
+    can_invalid_s = max(0.0, now - self._can_invalid_since) if self._can_invalid_since is not None else 0.0
+    if (started and car_stopped and can_valid is False and can_invalid_s >= self.invalid_offroad_s
+        and (bus1_rx_total is None or bus1_silent_s >= self.silent_offroad_s)):
+      self.suppressed = True
+      self._wake_requires_bus1 = bool(bus1_rx_total is not None and delta_rx > 0)
       self._wake_ticks = 0
       return False
 
@@ -356,6 +400,7 @@ def hardware_thread(end_event, hw_queue) -> None:
         int(ps.canState0.totalRxCnt) + int(ps.canState1.totalRxCnt)
         for ps in valid_pandas
       )
+      bus1_rx_total = sum(int(ps.canState1.totalRxCnt) for ps in valid_pandas)
 
       pandaState = pandaStates[0]
 
@@ -374,6 +419,7 @@ def hardware_thread(end_event, hw_queue) -> None:
         started=started_ts is not None,
         can_valid=can_valid,
         v_ego=v_ego,
+        bus1_rx_total=bus1_rx_total,
       )
       if can_ign_guard.suppressed != prev_suppressed:
         cloudlog.warning(

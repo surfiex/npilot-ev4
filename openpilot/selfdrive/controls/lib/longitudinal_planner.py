@@ -13,7 +13,7 @@ from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
-from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_from_plan, should_stop
+from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_from_plan, should_stop, smooth_value
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.selfdrive.controls.ntune import ntune_scc_get
 from openpilot.common.swaglog import cloudlog
@@ -22,6 +22,10 @@ J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
 A_CRUISE_MIN = -0.5
 A_FORCE_DECEL_MIN = -1.2  # unresponsive driver, soft disable
+A_CRUISE_SMOOTH_TAU = 0.5
+V_CLU_RATIO_FILTER_TAU = 10.0
+V_CLU_RATIO_MIN_V_EGO = 6.0
+V_CLU_RATIO_RANGE = (0.85, 1.05)
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 
 LEAD_LAUNCH_MIN_D_MAX_M = 15.0
@@ -39,10 +43,12 @@ OPEN_ROAD_E2E_BRAKE_GUARD = -0.18    # Release immediately if E2E wants braking
 OPEN_ROAD_PLAN_BRAKE_GUARD = -3.0    # Release if 10s E2E plan predicts >11 km/h slowdown ahead
 OPEN_ROAD_CURVE_OFFSET_GUARD = -0.05 # Release on any CurveSpeed decel
 OPEN_ROAD_MAX_CURV = 0.0025          # R < 400m curve -> keep full E2E
+OPEN_ROAD_RELEASE_MAX_CURV = 0.0032  # Hysteresis on gentle highway curves while active
 OPEN_ROAD_MIN_LEAD_D_M = 55.0        # Require clear road ahead
 OPEN_ROAD_MIN_LEAD_TIME_S = 2.5
 OPEN_ROAD_CONFIRM_FRAMES = 6         # 0.30s confirmation at 20Hz
 OPEN_ROAD_RAMP_S = 0.8               # Smooth ramp-in duration
+OPEN_ROAD_RAMP_DOWN_S = 0.8          # Smooth ramp-out on non-safety exit (prevents step drops)
 
 
 class OpenRoadCruiseGuard:
@@ -76,26 +82,39 @@ class OpenRoadCruiseGuard:
       self.reset()
       return 0.0
 
+    min_lead_dist = max(OPEN_ROAD_MIN_LEAD_D_M, v_ego * OPEN_ROAD_MIN_LEAD_TIME_S)
+    safety_block = (
+      a_target_mpc <= 0.05
+      or a_target_e2e < OPEN_ROAD_E2E_BRAKE_GUARD
+      or plan_ahead < OPEN_ROAD_PLAN_BRAKE_GUARD
+      or curve_offset < OPEN_ROAD_CURVE_OFFSET_GUARD
+      or self._lead_too_close(lead_one, min_lead_dist)
+      or self._lead_too_close(lead_two, min_lead_dist)
+    )
+    if safety_block:
+      self.reset()
+      return 0.0
+
     min_v = OPEN_ROAD_RELEASE_V_EGO if self.active else OPEN_ROAD_MIN_V_EGO
     min_gap = OPEN_ROAD_GAP_OFF_MS if self.active else OPEN_ROAD_GAP_ON_MS
+    max_curv = OPEN_ROAD_RELEASE_MAX_CURV if self.active else OPEN_ROAD_MAX_CURV
     v_gap = v_cruise - v_ego
-    min_lead_dist = max(OPEN_ROAD_MIN_LEAD_D_M, v_ego * OPEN_ROAD_MIN_LEAD_TIME_S)
 
     clear_road = (
       v_ego >= min_v
       and v_gap >= min_gap
       and a_cruise > a_target_e2e + 0.02
       and a_cruise > 0.05
-      and a_target_mpc > 0.05
-      and a_target_e2e >= OPEN_ROAD_E2E_BRAKE_GUARD
-      and plan_ahead >= OPEN_ROAD_PLAN_BRAKE_GUARD
-      and curve_offset >= OPEN_ROAD_CURVE_OFFSET_GUARD
-      and abs(desired_curvature) <= OPEN_ROAD_MAX_CURV
-      and not self._lead_too_close(lead_one, min_lead_dist)
-      and not self._lead_too_close(lead_two, min_lead_dist)
+      and abs(desired_curvature) <= max_curv
     )
 
     if not clear_road:
+      self.confirm_frames = 0
+      if self.active and self.alpha > 0.0:
+        self.alpha = max(0.0, self.alpha - dt / OPEN_ROAD_RAMP_DOWN_S)
+        if self.alpha <= 0.0:
+          self.active = False
+        return self.alpha
       self.reset()
       return 0.0
 
@@ -196,8 +215,10 @@ class StandstillLeadLaunchGuard:
     return self.active
 
 
-def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, a_min=A_CRUISE_MIN):
-  target_accel = np.clip(v_cruise - v_ego, a_min, ACCEL_MAX)
+def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, a_min=A_CRUISE_MIN, a_max=ACCEL_MAX):
+  raw_accel = float(np.clip(v_cruise - v_ego, a_min, a_max))
+  target_accel = smooth_value(raw_accel, a_cruise_prev, tau=A_CRUISE_SMOOTH_TAU, dt=dt)
+  target_accel = float(np.clip(target_accel, a_min, a_max))
   j_cruise = np.interp(v_ego, J_CRUISE_BP, J_CRUISE_VALS)
   target_accel = float(np.clip(target_accel, min(a_cruise_prev, a_target_prev) - j_cruise * dt, a_cruise_prev + j_cruise * dt))
 
@@ -214,8 +235,19 @@ class LongitudinalPlanner:
     self.curve_speed = CurveSpeed(dt)
     self.lead_launch_guard = StandstillLeadLaunchGuard()
     self.open_road_guard = OpenRoadCruiseGuard()
+    self._get_pid_accel_limits = None
+    try:
+      brand = getattr(CP, 'brand', None)
+      if brand:
+        mod = __import__(f"opendbc.car.{brand}.interface", fromlist=['CarInterface'])
+        car_if = getattr(mod, 'CarInterface', None)
+        if car_if is not None and hasattr(car_if, 'get_pid_accel_limits'):
+          self._get_pid_accel_limits = car_if.get_pid_accel_limits
+    except Exception:
+      self._get_pid_accel_limits = None
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
+    self.v_clu_ratio_filter = FirstOrderFilter(1.0, V_CLU_RATIO_FILTER_TAU, self.dt, initialized=False)
     self.a_cruise = init_a
     self.output_a_target = init_a
     self.output_should_stop = False
@@ -224,14 +256,29 @@ class LongitudinalPlanner:
     self.a_desired_trajectory = np.zeros(CONTROL_N)
     self.j_desired_trajectory = np.zeros(CONTROL_N)
 
+  def _car_accel_limits(self, v_ego: float, v_cruise: float) -> tuple[float, float]:
+    if self._get_pid_accel_limits is not None:
+      try:
+        a_min, a_max = self._get_pid_accel_limits(self.CP, v_ego, v_cruise)
+        if math.isfinite(a_min) and math.isfinite(a_max) and a_max > 0.0:
+          return max(float(ACCEL_MIN), float(a_min)), min(float(ACCEL_MAX), float(a_max))
+      except Exception:
+        pass
+    return float(ACCEL_MIN), float(ACCEL_MAX)
+
   def update(self, sm):
     v_ego = sm['carState'].vEgo
     personality = sm['selfdriveState'].personality
     v_cruise_kph = min(sm['carState'].vCruise, V_CRUISE_MAX)
     v_cruise = v_cruise_kph * CV.KPH_TO_MS
-    v_clu_ratio = sm['carState'].exState.vCluRatio
-    if v_clu_ratio > 0.5:
-      v_cruise = int(v_cruise * v_clu_ratio * CV.MS_TO_KPH + 0.25) * CV.KPH_TO_MS
+    v_clu_ratio_raw = float(sm['carState'].exState.vCluRatio)
+    if v_ego >= V_CLU_RATIO_MIN_V_EGO and V_CLU_RATIO_RANGE[0] <= v_clu_ratio_raw <= V_CLU_RATIO_RANGE[1]:
+      self.v_clu_ratio_filter.update(v_clu_ratio_raw)
+    if self.v_clu_ratio_filter.initialized and V_CLU_RATIO_RANGE[0] <= self.v_clu_ratio_filter.x <= V_CLU_RATIO_RANGE[1]:
+      v_cruise = v_cruise * self.v_clu_ratio_filter.x
+    elif 0.5 < v_clu_ratio_raw <= V_CLU_RATIO_RANGE[1]:
+      v_cruise = v_cruise * v_clu_ratio_raw
+    a_min_car, a_max_car = self._car_accel_limits(v_ego, v_cruise)
     a_cruise_min = A_CRUISE_MIN
     if sm['controlsState'].forceDecel:
       v_cruise = 0.0
@@ -249,8 +296,8 @@ class LongitudinalPlanner:
 
     if reset_state:
       self.v_desired_filter.x = v_ego
-      self.output_a_target = np.clip(sm['carState'].aEgo, ACCEL_MIN, ACCEL_MAX)
-      self.a_cruise = self.output_a_target
+      self.output_a_target = np.clip(sm['carState'].aEgo, a_min_car, a_max_car)
+      self.a_cruise = self.output_a_target if v_cruise_initialized else a_max_car
       self.accel_boost.reset()
       self.curve_speed.reset()
       self.open_road_guard.reset()
@@ -290,8 +337,16 @@ class LongitudinalPlanner:
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration + curve_offset
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
 
-    self.a_cruise = get_cruise_accel(v_cruise, self.v_desired_filter.x, self.a_cruise, self.output_a_target, self.dt, a_cruise_min)
-    cruise_should_stop = should_stop(v_ego, self.a_cruise)
+    if v_cruise_initialized or sm['controlsState'].forceDecel:
+      self.a_cruise = get_cruise_accel(
+        v_cruise, self.v_desired_filter.x, self.a_cruise, self.output_a_target, self.dt,
+        a_min=a_cruise_min, a_max=a_max_car,
+      )
+      cruise_should_stop = should_stop(v_ego, self.a_cruise)
+    else:
+      # Cruise is inactive (e.g. MAD steering-only): never let reset aEgo regen leak into a_cruise.
+      self.a_cruise = a_max_car
+      cruise_should_stop = False
 
     output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
     # Re-evaluate E2E stop state after AccelBoost so green-light / lead-launch boost isn't locked by pre-boost shouldStop.
@@ -355,7 +410,7 @@ class LongitudinalPlanner:
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
-    self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
+    self.output_a_target = float(np.clip(output_a_target, a_min_car, a_max_car))
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
 

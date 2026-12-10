@@ -1,6 +1,11 @@
 from types import SimpleNamespace
 
-from openpilot.selfdrive.controls.lib.longitudinal_planner import OpenRoadCruiseGuard
+from openpilot.selfdrive.controls.controlsd import MadDecelAssistGuard
+from openpilot.selfdrive.controls.lib.longitudinal_planner import (
+  LongitudinalPlanner,
+  OpenRoadCruiseGuard,
+  get_cruise_accel,
+)
 from openpilot.selfdrive.controls.neokii.drive_summary import DriveSessionAccumulator, DriveSummaryCollector
 from openpilot.selfdrive.controls.neokii.navi_controller import (
   NAVI_ACTIVE_EXTERNAL_HDA,
@@ -288,4 +293,134 @@ class TestLongMpcStopDistanceFallback:
     xv_ev4 = mpc.process_lead(model_lead, radar_lead, stop_distance=5.6)
     # Larger stop_distance triggers earlier/stronger fallback to more pessimistic radar trajectory
     assert xv_ev4[-1, 0] < xv_short[-1, 0]
+
+
+class TestCruiseAntiSurgingAndMadDecel:
+  def test_can_silent_guard_suppresses_ev4_charging_bus0_active_bus1_silent_and_wakes_on_bus1(self):
+    g = CanSilentIgnitionGuard(silent_offroad_s=45.0, invalid_offroad_s=90.0, wake_min_delta=50, wake_confirm_ticks=2)
+    rx01 = 1000
+    rx1 = 0
+    # EV4 charging: bus 0 streams ~1000 fps (500/tick), bus 1 stays 0, canValid=False
+    for i in range(180):  # 0..89.5s
+      rx01 += 500
+      assert g.update(now=i * 0.5, raw_ignition=True, ignition_can=False, in_car=True,
+                      bus01_rx_total=rx01, bus1_rx_total=rx1, started=True, can_valid=False, v_ego=0.0) is True
+    assert not g.suppressed
+
+    # At >= 90s of continuous canValid=False with bus 1 silent -> goes offroad
+    rx01 += 500
+    assert g.update(now=90.5, raw_ignition=True, ignition_can=False, in_car=True,
+                    bus01_rx_total=rx01, bus1_rx_total=rx1, started=True, can_valid=False, v_ego=0.0) is False
+    assert g.suppressed
+
+    # Continued charging traffic on bus 0 only must NOT cause false wake
+    for i in range(10):
+      rx01 += 500
+      assert g.update(now=91.0 + i * 0.5, raw_ignition=True, ignition_can=False, in_car=True,
+                      bus01_rx_total=rx01, bus1_rx_total=rx1, started=False, can_valid=None, v_ego=0.0) is False
+    assert g.suppressed
+
+    # Driver starts EV4 -> ADAS bus 1 explodes to ~1955 fps -> wakes within 2 ticks (1.0s)
+    rx01 += 1200
+    rx1 += 950
+    assert g.update(now=100.0, raw_ignition=True, ignition_can=False, in_car=True,
+                    bus01_rx_total=rx01, bus1_rx_total=rx1, started=False, can_valid=None, v_ego=0.0) is False
+    rx01 += 1200
+    rx1 += 950
+    assert g.update(now=100.5, raw_ignition=True, ignition_can=False, in_car=True,
+                    bus01_rx_total=rx01, bus1_rx_total=rx1, started=False, can_valid=None, v_ego=0.0) is True
+    assert not g.suppressed
+
+  def test_open_road_guard_ramps_down_smoothly_on_non_safety_exit(self):
+    g = OpenRoadCruiseGuard()
+    kw = dict(
+      enabled=True, reset=False, v_cruise_initialized=True, force_decel=False,
+      v_ego=21.0, v_cruise=27.8, lead_one=_lead(False), lead_two=_lead(False),
+      a_target_mpc=1.5, should_stop_mpc=False, a_target_e2e=0.10, should_stop_e2e=False,
+      a_cruise=0.60, cruise_should_stop=False, curve_offset=0.0, desired_curvature=0.0002,
+      plan_ahead=-0.5, dt=0.05,
+    )
+    for _ in range(25):
+      g.update(**kw)
+    assert g.alpha == 1.0
+
+    # Non-safety exit (mild curve exceeding release threshold, no E2E braking): smooth ramp-down, NOT instant 0.0
+    a1 = g.update(**{**kw, "desired_curvature": 0.0040})
+    a2 = g.update(**{**kw, "desired_curvature": 0.0040})
+    assert 0.85 < a1 < 1.0
+    assert 0.75 < a2 < a1
+    for _ in range(20):
+      a_end = g.update(**{**kw, "desired_curvature": 0.0040})
+    assert a_end == 0.0
+    assert not g.active
+
+  def test_get_cruise_accel_respects_car_a_max_and_stays_damped(self):
+    # At 85 km/h on EV4, car a_max is ~0.42 m/s^2; must never spike to +2.0
+    a_c = 0.0
+    for _ in range(40):
+      a_c = get_cruise_accel(v_cruise=110.0 / 3.6, v_ego=85.0 / 3.6,
+                             a_cruise_prev=a_c, a_target_prev=a_c, dt=0.05, a_max=0.42)
+      assert a_c <= 0.42 + 1e-9
+    assert abs(a_c - 0.42) < 0.05
+
+    # Simulate steady-state 95.3 km/h cruise with 0.35s plant lag and no vCluRatio quantization: zero hunting
+    v_cruise = 95.3 / 3.6
+    v_ego = 95.0 / 3.6
+    v_des = v_ego
+    a_c = 0.0
+    a_hist = [0.0] * 7  # 0.35s delay at 20Hz
+    sign_reversals = 0
+    last_sign = 0
+    for _ in range(200):  # 10s
+      v_des = v_des + (0.05 / (2.0 + 0.05)) * (v_ego - v_des)
+      a_prev = a_c
+      a_c = get_cruise_accel(v_cruise, v_des, a_c, a_c, dt=0.05, a_max=0.35)
+      v_des += 0.05 * (a_c + a_prev) / 2.0
+      a_plant = a_hist.pop(0)
+      a_hist.append(a_c)
+      v_ego += 0.05 * a_plant
+      sg = 1 if a_c > 0.05 else (-1 if a_c < -0.05 else 0)
+      if sg != 0:
+        if last_sign != 0 and sg != last_sign:
+          sign_reversals += 1
+        last_sign = sg
+    assert sign_reversals == 0
+    assert abs(v_ego - v_cruise) < 0.05
+
+  def test_mad_decel_assist_blocks_cruise_echo_and_open_road_regen_coasting(self):
+    g = MadDecelAssistGuard(confirm_frames=25)
+    # 1. Cruise reset aEgo echo (-0.57, src='cruise', no lead) must NEVER trigger
+    for _ in range(40):
+      active, lead_stop = g.update(eligible=True, v_ego=20.0, plan_a_target=-0.57,
+                                   plan_should_stop=False, plan_source='cruise', lead_one=_lead(False))
+      assert not active
+      assert not lead_stop
+
+    # 2. Mild open-road E2E coasting (-0.45, no lead) must NOT trigger SCC chatter
+    for _ in range(40):
+      active, _ = g.update(eligible=True, v_ego=20.0, plan_a_target=-0.45,
+                           plan_should_stop=False, plan_source='e2e', lead_one=_lead(False))
+      assert not active
+
+    # 3. Genuine close lead braking (-0.60, lead at 35m) DOES engage after 25 frames and releases cleanly
+    for i in range(25):
+      active, _ = g.update(eligible=True, v_ego=18.0, plan_a_target=-0.60,
+                           plan_should_stop=False, plan_source='lead0', lead_one=_lead(True, 35.0))
+      assert active == (i == 24)
+    # Releases when braking demand eases above -0.15
+    active, _ = g.update(eligible=True, v_ego=15.0, plan_a_target=-0.10,
+                         plan_should_stop=False, plan_source='lead0', lead_one=_lead(True, 35.0))
+    assert not active
+
+    # 4. Strong open-road E2E emergency/red-light braking (-0.90) engages smoothly
+    for i in range(25):
+      active, _ = g.update(eligible=True, v_ego=15.0, plan_a_target=-0.90,
+                           plan_should_stop=False, plan_source='e2e', lead_one=_lead(False))
+      assert active == (i == 24)
+
+    # 5. Distant lead (>15m) at standstill must NOT lock plan_lead_stop forever
+    active, lead_stop = g.update(eligible=True, v_ego=0.0, plan_a_target=-0.05,
+                                 plan_should_stop=True, plan_source='e2e', lead_one=_lead(True, 40.0))
+    assert not lead_stop
+    assert not active
 

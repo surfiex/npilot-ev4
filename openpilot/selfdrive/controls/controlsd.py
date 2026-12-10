@@ -27,8 +27,67 @@ from openpilot.selfdrive.controls.neokii.lane_planner import CornerLaneCenterGua
 State = log.SelfdriveState.OpenpilotState
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
+LongitudinalPlanSource = log.LongitudinalPlan.LongitudinalPlanSource
 
 ACTUATOR_FIELDS = tuple(car.CarControl.Actuators.schema.fields.keys())
+
+MAD_DECEL_LEAD_ENTER_ACCEL = -0.45
+MAD_DECEL_OPEN_ROAD_ENTER_ACCEL = -0.75
+MAD_DECEL_LEAD_EXIT_ACCEL = -0.15
+MAD_DECEL_OPEN_ROAD_EXIT_ACCEL = -0.25
+MAD_DECEL_CONFIRM_FRAMES = 25
+MAD_DECEL_CLOSE_LEAD_MIN_D = 60.0
+MAD_DECEL_CLOSE_LEAD_TIME_S = 2.5
+MAD_DECEL_STOP_LEAD_MAX_D = 15.0
+
+
+class MadDecelAssistGuard:
+  """Engages MAD deceleration assist only on genuine lead/strong-E2E braking, preventing SCC chatter on EV regen coasting."""
+
+  def __init__(self, confirm_frames: int = MAD_DECEL_CONFIRM_FRAMES):
+    self.confirm_frames = int(confirm_frames)
+    self.active = False
+    self.req_frames = 0
+
+  def reset(self):
+    self.active = False
+    self.req_frames = 0
+
+  def update(self, *, eligible: bool, v_ego: float, plan_a_target: float,
+             plan_should_stop: bool, plan_source, lead_one) -> tuple[bool, bool]:
+    if not eligible:
+      self.reset()
+      return False, False
+
+    lead_present = bool(lead_one is not None and getattr(lead_one, 'present', False))
+    lead_d = float(getattr(lead_one, 'dRel', 999.0)) if lead_present else 999.0
+    lead_ok = lead_present and math.isfinite(lead_d) and lead_d > 0.5
+    close_lead_dist = max(MAD_DECEL_CLOSE_LEAD_MIN_D, float(v_ego) * MAD_DECEL_CLOSE_LEAD_TIME_S)
+    has_close_lead = lead_ok and lead_d < close_lead_dist
+    plan_lead_stop = bool(plan_should_stop and lead_ok and lead_d < MAD_DECEL_STOP_LEAD_MAX_D and v_ego < 2.0 and plan_a_target < 0.05)
+    is_cruise_src = (plan_source == LongitudinalPlanSource.cruise or str(plan_source) == 'cruise')
+
+    if not self.active:
+      if is_cruise_src:
+        self.req_frames = 0
+        return False, plan_lead_stop
+      want_decel = (
+        (has_close_lead and v_ego > 1.5 and plan_a_target <= MAD_DECEL_LEAD_ENTER_ACCEL)
+        or (not has_close_lead and v_ego > 1.5 and plan_a_target <= MAD_DECEL_OPEN_ROAD_ENTER_ACCEL)
+        or (v_ego > 0.35 and plan_lead_stop)
+      )
+      if want_decel:
+        self.req_frames += 1
+        if self.req_frames >= self.confirm_frames:
+          self.active = True
+      else:
+        self.req_frames = 0
+    else:
+      exit_accel = MAD_DECEL_LEAD_EXIT_ACCEL if has_close_lead else MAD_DECEL_OPEN_ROAD_EXIT_ACCEL
+      if (is_cruise_src or plan_a_target >= exit_accel) and not plan_lead_stop:
+        self.reset()
+
+    return self.active, plan_lead_stop
 
 
 class Controls:
@@ -48,8 +107,8 @@ class Controls:
     self.steer_limited_by_safety = False
     self.curvature = 0.0
     self.desired_curvature = 0.0
+    self.mad_decel_guard = MadDecelAssistGuard()
     self.mad_decel_active = False
-    self.mad_decel_req_frames = 0
     self.lat_suspend_active = False
     self.lat_suspend_enter_t = 0.0
     self.lat_suspend_hold_t = 0.0
@@ -163,21 +222,14 @@ class Controls:
       and not CS.parkingBrake
     )
     plan_a_target = float(long_plan.aTarget) if math.isfinite(long_plan.aTarget) else 0.0
-    plan_lead_stop = bool(long_plan.shouldStop and long_plan.hasLead and CS.vEgo < 2.0 and plan_a_target < 0.05)
-    if not mad_decel_eligible:
-      self.mad_decel_active = False
-      self.mad_decel_req_frames = 0
-    elif not self.mad_decel_active:
-      if (CS.vEgo > 1.5 and plan_a_target <= -0.35) or (CS.vEgo > 0.35 and plan_lead_stop):
-        self.mad_decel_req_frames += 1
-        if self.mad_decel_req_frames >= 15:
-          self.mad_decel_active = True
-      else:
-        self.mad_decel_req_frames = 0
-    else:
-      if plan_a_target >= -0.10 and not plan_lead_stop:
-        self.mad_decel_active = False
-        self.mad_decel_req_frames = 0
+    self.mad_decel_active, plan_lead_stop = self.mad_decel_guard.update(
+      eligible=mad_decel_eligible,
+      v_ego=float(CS.vEgo),
+      plan_a_target=plan_a_target,
+      plan_should_stop=bool(long_plan.shouldStop),
+      plan_source=long_plan.longitudinalPlanSource,
+      lead_one=self.sm['radarState'].leadOne,
+    )
 
     if not (CC.longActive or self.mad_decel_active):
       self.LoC.reset()
