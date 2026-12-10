@@ -12,6 +12,8 @@
 #define CANFD_HYUNDAI_BFWD_MAX_QUEUE 6U
 #define CANFD_HYUNDAI_BFWD_START_COUNT 2U
 #define CANFD_HYUNDAI_BFWD_REUSE_MAX 2U
+#define CANFD_HYUNDAI_SPAS_STOCK_US 100000U
+#define CANFD_HYUNDAI_SPAS_HOLD_US 50000U
 
 typedef struct {
   uint32_t addr;
@@ -43,6 +45,16 @@ typedef struct {
   bool active;
 } CanfdHyundaiTxBlock;
 
+typedef struct {
+  uint32_t addr;
+  uint8_t len;
+  bool stock_seen;
+  uint32_t stock_us;
+  bool held;
+  uint32_t held_us;
+  CANPacket_t pkt;
+} CanfdHyundaiSpasPiggyback;
+
 static uint8_t canfd_hyundai_alt2_req = 0U;
 static bool canfd_hyundai_alt2_blocked = false;
 static bool canfd_hyundai_alt2_driver_pressed = false;
@@ -70,6 +82,11 @@ static CanfdHyundaiTxBlock canfd_hyundai_tx_blocks[] = {
   {.addr = 0x160U, .bus = 0U, .timeout_us = 40000U},
   {.addr = 0x1CFU, .bus = 2U, .timeout_us = 40000U},
   {.addr = 0x4B9U, .bus = 2U, .timeout_us = 120000U},
+};
+
+static CanfdHyundaiSpasPiggyback canfd_hyundai_spas_pb[] = {
+  {.addr = 0x165U, .len = 24U},
+  {.addr = 0x16AU, .len = 32U},
 };
 
 static bool canfd_hyundai_camera_scc_active(void) {
@@ -137,6 +154,13 @@ static void canfd_hyundai_fwd_reset(void) {
     canfd_hyundai_tx_blocks[i].last_tx_us = 0U;
     canfd_hyundai_tx_blocks[i].last_tx_tick = 0U;
   }
+
+  for (uint32_t i = 0U; i < (sizeof(canfd_hyundai_spas_pb) / sizeof(canfd_hyundai_spas_pb[0])); i++) {
+    canfd_hyundai_spas_pb[i].stock_seen = false;
+    canfd_hyundai_spas_pb[i].stock_us = 0U;
+    canfd_hyundai_spas_pb[i].held = false;
+    canfd_hyundai_spas_pb[i].held_us = 0U;
+  }
   EXIT_CRITICAL();
 }
 
@@ -170,6 +194,27 @@ static bool canfd_hyundai_fwd_on_tx(const CANPacket_t *pkt) {
     } else {
     }
     EXIT_CRITICAL();
+    return true;
+  }
+
+  // 1b. SPAS1 (0x165, 24B) / SPAS2 (0x16A, 32B) on ECAN bus 0:
+  // Always hold for stock-following piggyback right behind stock RX so two identical IDs never collide on bus 0.
+  if (safety_setup.hyundai_canfd_blinker_kick && (bus == 0U) && ((addr == 0x165U) || (addr == 0x16AU))) {
+    for (uint32_t i = 0U; i < (sizeof(canfd_hyundai_spas_pb) / sizeof(canfd_hyundai_spas_pb[0])); i++) {
+      CanfdHyundaiSpasPiggyback *pb = &canfd_hyundai_spas_pb[i];
+      if ((pb->addr == addr) && (GET_LEN(pkt) == pb->len) && (pkt->extended == 0U)) {
+        ENTER_CRITICAL();
+        if (pb->stock_seen && ((now - pb->stock_us) < CANFD_HYUNDAI_SPAS_STOCK_US)) {
+          canfd_hyundai_copy_pkt(&pb->pkt, pkt);
+          pb->held = true;
+          pb->held_us = now;
+        } else {
+          pb->held = false;
+        }
+        EXIT_CRITICAL();
+        return true;
+      }
+    }
     return true;
   }
 
@@ -347,6 +392,55 @@ static int canfd_hyundai_fwd_on_rx(CANPacket_t *to_send, int bus_fwd_num) {
   }
 
   return bus_fwd_num;
+}
+
+static bool canfd_hyundai_spas_piggyback_on_rx(const CANPacket_t *rx_pkt, CANPacket_t *out_pkt) {
+  if (!canfd_hyundai_camera_scc_active() || !safety_setup.hyundai_canfd_blinker_kick) {
+    return false;
+  }
+  if ((rx_pkt->bus != 0U) || (rx_pkt->extended != 0U)) {
+    return false;
+  }
+
+  const uint32_t addr = rx_pkt->addr;
+  if ((addr != 0x165U) && (addr != 0x16AU)) {
+    return false;
+  }
+
+  for (uint32_t i = 0U; i < (sizeof(canfd_hyundai_spas_pb) / sizeof(canfd_hyundai_spas_pb[0])); i++) {
+    CanfdHyundaiSpasPiggyback *pb = &canfd_hyundai_spas_pb[i];
+    if (pb->addr == addr) {
+      if ((GET_LEN(rx_pkt) != pb->len) ||
+          (hyundai_canfd_get_checksum(rx_pkt) != hyundai_common_canfd_compute_checksum(rx_pkt))) {
+        return false;
+      }
+      const uint32_t now = microsecond_timer_get();
+      bool emit = false;
+      ENTER_CRITICAL();
+      pb->stock_seen = true;
+      pb->stock_us = now;
+      if (pb->held) {
+        if ((now - pb->held_us) < CANFD_HYUNDAI_SPAS_HOLD_US) {
+          canfd_hyundai_copy_pkt(out_pkt, &pb->pkt);
+          emit = true;
+        }
+        pb->held = false;
+      }
+      EXIT_CRITICAL();
+      if (emit) {
+        out_pkt->fd = rx_pkt->fd;
+        out_pkt->bus = 0U;
+        out_pkt->extended = 0U;
+        out_pkt->returned = 0U;
+        out_pkt->rejected = 0U;
+        out_pkt->data[2] = (uint8_t)(rx_pkt->data[2] + 1U);
+        canfd_hyundai_update_crc(out_pkt);
+        return true;
+      }
+      return false;
+    }
+  }
+  return false;
 }
 
 #endif  // PANDA_BODY

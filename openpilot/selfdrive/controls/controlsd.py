@@ -24,6 +24,12 @@ from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.controls.ntune import ntune_common_enabled, ntune_common_get, ntune_scc_get
 from openpilot.selfdrive.controls.neokii.lane_planner import CornerLaneCenterGuard, LanePlanner
 
+try:
+  from opendbc.car.hyundai.spas import read_ev4_atc_status_shm
+except Exception:
+  def read_ev4_atc_status_shm(*_args, **_kwargs):
+    return None
+
 State = log.SelfdriveState.OpenpilotState
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
@@ -231,10 +237,21 @@ class Controls:
 
     actuators = CC.actuators
 
-    # Enable blinkers while lane changing
+    # Enable blinkers while lane changing (or during ATC city turn)
+    atc_turn_active = False
     if model_v2.meta.laneChangeState != LaneChangeState.off:
       CC.leftBlinker = model_v2.meta.laneChangeDirection == LaneChangeDirection.left
       CC.rightBlinker = model_v2.meta.laneChangeDirection == LaneChangeDirection.right
+    else:
+      atc_st = read_ev4_atc_status_shm(max_age_s=0.6)
+      if isinstance(atc_st, dict) and atc_st.get("desire_type") == "turn":
+        breq = str(atc_st.get("blinker_req") or "none")
+        if breq == "left":
+          CC.leftBlinker = True
+          atc_turn_active = True
+        elif breq == "right":
+          CC.rightBlinker = True
+          atc_turn_active = True
 
     if not CC.latActive:
       self.LaC.reset()
@@ -312,6 +329,7 @@ class Controls:
       lane_changing = bool(
         CS.leftBlinker
         or CS.rightBlinker
+        or atc_turn_active
         or model_v2.meta.laneChangeState != LaneChangeState.off
         or lat_plan.laneChangeState != LaneChangeState.off
       )

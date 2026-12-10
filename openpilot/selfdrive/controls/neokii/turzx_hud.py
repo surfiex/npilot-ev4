@@ -79,6 +79,12 @@ except Exception:
     return None
 
 try:
+  from opendbc.car.hyundai.spas import read_ev4_atc_status_shm
+except Exception:
+  def read_ev4_atc_status_shm(*_args: Any, **_kwargs: Any) -> dict[str, Any] | None:  # type: ignore[misc]
+    return None
+
+try:
   from openpilot.selfdrive.controls.neokii.turzx_usb import TurzxUsbDevice, encode_portrait_jpeg
 except Exception:
   class TurzxUsbDevice:  # type: ignore[no-redef]
@@ -821,6 +827,10 @@ class HudTelemetryState:
     self.tbt_next_dist_m: int = 0
     self.tbt_turn_source: int = 0
     self.tbt_source: str = ""
+    self.atc_active: bool = False
+    self.atc_phase: str = "off"
+    self.atc_hud_badge: str = ""
+    self.atc_blinker_req: str = "none"
     self.gps_valid: bool = False
     self.gps_lat: float = 0.0
     self.gps_lon: float = 0.0
@@ -1084,6 +1094,18 @@ class HudTelemetryState:
     self.cits_stop_active = bool(cits.get("active", False))
     self.cits_stop_state = str(cits.get("state") or "idle")
     self.cits_stop_dist_m = max(0.0, _finite(cits.get("dist_m", 0.0), 0.0))
+
+  def apply_ev4_atc_status(self, atc: dict[str, Any] | None) -> None:
+    if not isinstance(atc, dict):
+      self.atc_active = False
+      self.atc_phase = "off"
+      self.atc_hud_badge = ""
+      self.atc_blinker_req = "none"
+      return
+    self.atc_active = bool(atc.get("active", False))
+    self.atc_phase = str(atc.get("phase") or "off")
+    self.atc_hud_badge = str(atc.get("hud_badge") or "")
+    self.atc_blinker_req = str(atc.get("blinker_req") or "none")
 
   def notify_param_change(self, group: str, key: str, old_val: float, new_val: float) -> None:
     if abs(float(old_val) - float(new_val)) < 1e-6:
@@ -5948,6 +5970,15 @@ class TurzxHudRenderer:
             self._text(dt_b, (x_c + 13, bcy_l), ch, fill=c_fg, size=17, bold=True, anchor="mm")
         self._p1_tbt_cache = (tbt_key, (bx0, by0), tbt_spr)
       im.paste(tbt_spr, (bx0, by0), tbt_spr)
+      if st.atc_hud_badge:
+        atc_exec = st.atc_phase in ("pre_blink", "lane_change", "turn")
+        atc_bg = ("#0F3D2E" if theme == "dark" else "#DCFCE7") if atc_exec else ("#162234" if theme == "dark" else "#EFF6FF")
+        atc_fg = ("#34D399" if theme == "dark" else "#047857") if atc_exec else ("#7DD3FC" if theme == "dark" else "#0369A1")
+        atc_bd = ("#10B981" if theme == "dark" else "#86EFAC") if atc_exec else ("#38BDF8" if theme == "dark" else "#93C5FD")
+        fo_a, _ = self._smart_font(st.atc_hud_badge, 17, bold=True)
+        tw_a = d.textbbox((0, 0), st.atc_hud_badge, font=fo_a)[2] + 26
+        ax_p = int(round((bx0 + (bx0 + tbt_spr.width)) / 2.0 - tw_a / 2.0))
+        self._pill(d, ax_p, by0 + tbt_spr.height + 4, st.atc_hud_badge, atc_bg, atc_fg, border=atc_bd, size=17, pad_x=13, pad_y=4)
 
     # Bottom Center Floating Telemetry Dock (Cached shell + GAP bars + Real Multi-Lane Strip + Quantized Steer Icon!)
     has_lane_strip = bool(ego_lane_tot >= 2 and 1 <= ego_lane_cur <= ego_lane_tot)
@@ -7915,6 +7946,7 @@ class TurzxHudController:
           self.telemetry.apply_ev4_adas_navi(read_ev4_adas_navi_shm())
           self.telemetry.apply_navi_tbt(read_navi_nda_status_shm())
           self.telemetry.apply_cits_stop_status(read_cits_stop_status_shm())
+          self.telemetry.apply_ev4_atc_status(read_ev4_atc_status_shm())
           if decode_side_radar:
             curv_live = self.telemetry.curvature if abs(self.telemetry.curvature) > 1e-5 else self.telemetry.desired_curvature
             self.telemetry.side_vehicles = self._side_tracker.get_side_vehicles(

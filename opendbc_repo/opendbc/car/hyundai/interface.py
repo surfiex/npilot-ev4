@@ -6,6 +6,7 @@ from opendbc.car.hyundai.carcontroller import CarController
 from opendbc.car.hyundai.carstate import BUTTONS_DICT, CarState
 from opendbc.car.hyundai.hyundaicanfd import CanBus, hkg_can_fd_checksum, pack_from_rx_template
 from opendbc.car.hyundai.radar_interface import RADAR_START_ADDR, RadarInterface
+from opendbc.car.hyundai import spas
 from opendbc.car.hyundai.values import (
   CAMERA_SCC_CAR,
   CAR,
@@ -109,6 +110,11 @@ class CarInterface(CarInterfaceBase):
         ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.CANFD_ALT_BUTTONS.value
       if ret.flags & HyundaiFlags.CANFD_CAMERA_SCC:
         ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.CAMERA_SCC.value
+        if (not docs) and (
+          spas.kick_compatible(fingerprint, CAN.ECAN, camera_scc_canfd)
+          or (is_ev4 and (CAN.ECAN % 4 == 0))
+        ):
+          ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.CANFD_BLINKER_KICK.value
 
       if is_ev4 or 0x60 in fingerprint[CAN.ECAN]:
         ret.exFlags |= HyundaiExFlags.AUTOHOLD.value

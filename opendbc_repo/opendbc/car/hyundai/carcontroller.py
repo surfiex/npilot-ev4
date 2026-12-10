@@ -1,16 +1,17 @@
+import time
 import numpy as np
 from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, make_tester_present_msg, rate_limit, structs
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.hyundai import hyundaican, hyundaican_community, hyundaicanfd
+from opendbc.car.hyundai import hyundaican, hyundaican_community, hyundaicanfd, spas
 from opendbc.car.hyundai.hyundaicanfd import CanBus
-from opendbc.car.hyundai.values import CAR, SEND_MDPS12_CAR, Buttons, CarControllerParams, HyundaiFlags
+from opendbc.car.hyundai.values import CAR, SEND_MDPS12_CAR, Buttons, CarControllerParams, HyundaiFlags, HyundaiSafetyFlags
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.lateral import apply_driver_steer_torque_limits, common_fault_avoidance
 from openpilot.common.params import Params
 from openpilot.selfdrive.controls.neokii.cruise_state_manager import CruiseStateManager, is_radar_disabler
 from openpilot.selfdrive.controls.neokii.navi_controller import SpeedLimiter
-from openpilot.selfdrive.controls.ntune import ntune_common_get
+from openpilot.selfdrive.controls.ntune import ntune_common_enabled, ntune_common_get
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 LongCtrlState = structs.CarControl.Actuators.LongControlState
@@ -66,6 +67,137 @@ LARGE_ERROR_STRAIGHT_RATE_CAP = 1.3
 LARGE_ERROR_CORNER_RATE_CAP = 2.4
 EV4_MDPS_MAX_STEER_ANGLE_DEG = 176.7
 LARGE_ANGLE_UNWIND_RATE = 2.4
+EV4_BLINKER_KICK_MAX_SEC = 12.0
+EV4_BLINKER_KICK_ECHO_HOLD_SEC = 1.8
+EV4_BLINKER_KICK_OFF_TAIL_FRAMES = 5
+EV4_ATC_STATUS_MAX_AGE_SEC = 0.6
+
+
+class Ev4BlinkerKickController:
+  """Stock-following SPAS1/SPAS2 (0x165/0x16A) auto turn-signal controller for Kia EV4.
+
+  Enforces 9 independent interlocks (safetyParam flag, live nTune toggle, latActive,
+  drive gear + canValid, live 50 Hz stock SPAS stream, dual CarControl + ATC SHM match,
+  physical 0x3E3 driver stalk priority, opposite/hazard lamp guard, and 12 s timeout cap).
+  """
+
+  def __init__(self, CP, CAN) -> None:
+    self.CAN = CAN
+    self.safety_supported = any(
+      (cfg.safetyParam & HyundaiSafetyFlags.CANFD_BLINKER_KICK.value) for cfg in getattr(CP, "safetyConfigs", ())
+    )
+    self.enabled_cached = False
+    self._last_opt_mono = 0.0
+    self.active_dir = "none"
+    self.active_req_id = 0
+    self.active_start_mono = 0.0
+    self.timed_out_req_id = 0
+    self.off_tail_frames = 0
+    self.kick_hold_until = 0.0
+
+  def _is_option_enabled(self, now: float) -> bool:
+    if (now - self._last_opt_mono) >= 0.5:
+      self._last_opt_mono = now
+      try:
+        self.enabled_cached = bool(ntune_common_enabled("ev4AutoBlinkerKick"))
+      except Exception:
+        self.enabled_cached = False
+    return self.enabled_cached
+
+  def update(self, frame: int, CC, CS, *, now: float | None = None, atc_status: dict | None = None) -> list:
+    if not self.safety_supported:
+      return []
+    t = time.monotonic() if now is None else float(now)
+    opt_on = self._is_option_enabled(t)
+    monitor = getattr(CS, "spas_monitor", None)
+    stock_ready = bool(monitor is not None and monitor.stock_ready(t))
+
+    status = atc_status if atc_status is not None else spas.read_ev4_atc_status_shm(max_age_s=EV4_ATC_STATUS_MAX_AGE_SEC)
+    req_dir = "none"
+    req_id = 0
+    if isinstance(status, dict):
+      st_mono = float(status.get("mono", 0.0) or 0.0)
+      if st_mono <= 0.0 or (0.0 <= (t - st_mono) <= EV4_ATC_STATUS_MAX_AGE_SEC):
+        cand = str(status.get("blinker_req") or "none")
+        if cand in ("left", "right"):
+          req_dir = cand
+          req_id = int(status.get("blinker_req_id", 0) or 0)
+
+    # Dual confirmation: CarControl blinker bit must match ATC SHM request
+    cc_match = (
+      (req_dir == "left" and bool(getattr(CC, "leftBlinker", False)) and not bool(getattr(CC, "rightBlinker", False)))
+      or (req_dir == "right" and bool(getattr(CC, "rightBlinker", False)) and not bool(getattr(CC, "leftBlinker", False)))
+    )
+
+    left_stalk = bool(getattr(CS, "ev4_left_stalk", False))
+    right_stalk = bool(getattr(CS, "ev4_right_stalk", False))
+    driver_dir = str(getattr(CS, "ev4_driver_blinker_dir", "none") or "none")
+    left_lamp = bool(getattr(CS.out, "leftBlinker", False))
+    right_lamp = bool(getattr(CS.out, "rightBlinker", False))
+    hazard = left_lamp and right_lamp
+    opposite_lamp = (req_dir == "left" and right_lamp) or (req_dir == "right" and left_lamp)
+    driver_override = left_stalk or right_stalk or (driver_dir != "none") or hazard or opposite_lamp
+
+    want_dir = "none"
+    if (
+      opt_on
+      and stock_ready
+      and bool(getattr(CC, "enabled", False))
+      and bool(getattr(CC, "latActive", False))
+      and bool(getattr(CS.out, "canValid", False))
+      and getattr(CS.out, "gearShifter", None) == structs.CarState.GearShifter.drive
+      and cc_match
+      and not driver_override
+      and (req_id == 0 or req_id != self.timed_out_req_id)
+    ):
+      if self.active_dir != req_dir or (req_id != 0 and req_id != self.active_req_id):
+        self.active_start_mono = t
+        self.active_req_id = req_id
+      if (t - self.active_start_mono) <= EV4_BLINKER_KICK_MAX_SEC:
+        want_dir = req_dir
+      else:
+        self.timed_out_req_id = req_id
+
+    prev_dir = self.active_dir
+    if want_dir in ("left", "right"):
+      self.active_dir = want_dir
+      self.off_tail_frames = 0
+      self.kick_hold_until = t + EV4_BLINKER_KICK_ECHO_HOLD_SEC
+    else:
+      if prev_dir in ("left", "right"):
+        self.off_tail_frames = EV4_BLINKER_KICK_OFF_TAIL_FRAMES
+        self.kick_hold_until = max(self.kick_hold_until, t + EV4_BLINKER_KICK_ECHO_HOLD_SEC)
+      self.active_dir = "none"
+      self.active_start_mono = 0.0
+
+    # Immediately mirror our kick ownership onto CS + SHM BEFORE emitting CAN so DesireHelper
+    # never misclassifies the BCM's echoed lamp as a manual driver blinker request.
+    if hasattr(CS, "ev4_kick_dir"):
+      CS.ev4_kick_dir = self.active_dir
+      CS.ev4_kick_hold_until = self.kick_hold_until
+      if prev_dir != self.active_dir and hasattr(CS, "publish_ev4_blinker_driver_shm"):
+        CS.publish_ev4_blinker_driver_shm(t, force=True)
+
+    ret = []
+    if not stock_ready:
+      self.off_tail_frames = 0
+      return ret
+
+    if self.active_dir in ("left", "right"):
+      if frame % 2 == 0 or prev_dir != self.active_dir:
+        c165 = monitor.next_counter(0x165)
+        c16a = monitor.next_counter(0x16A)
+        ret.append(spas.frame(0x165, c165, None, self.CAN.ECAN))
+        ret.append(spas.frame(0x16A, c16a, self.active_dir, self.CAN.ECAN))
+    elif self.off_tail_frames > 0:
+      if frame % 2 == 0 or prev_dir != "none":
+        c165 = monitor.next_counter(0x165)
+        c16a = monitor.next_counter(0x16A)
+        ret.append(spas.frame(0x165, c165, None, self.CAN.ECAN))
+        ret.append(spas.frame(0x16A, c16a, None, self.CAN.ECAN))
+        self.off_tail_frames -= 1
+
+    return ret
 
 
 def process_hud_alert(enabled, fingerprint, hud_control):
@@ -201,6 +333,7 @@ class CarController(CarControllerBase):
     self.param = Params()
     self.ldws_opt = self.param.get_bool('IsLdwsCar')
     self.stock_accel_weight = 0.0
+    self.ev4_blinker_kick = Ev4BlinkerKickController(CP, self.CAN)
 
   def _update_angle_authority(self, CC, CS) -> int:
     torque_threshold = max(float(self.params.STEER_THRESHOLD), 1.0)
@@ -617,6 +750,8 @@ class CarController(CarControllerBase):
 
     if lka_steering and (self.CP.flags & HyundaiFlags.CANFD_ENABLE_BLINKERS) and not camera_scc:
       can_sends.extend(hyundaicanfd.create_spas_messages(self.packer, self.CAN, CC.leftBlinker, CC.rightBlinker))
+    elif camera_scc and self.ev4_blinker_kick.safety_supported:
+      can_sends.extend(self.ev4_blinker_kick.update(self.frame, CC, CS))
 
     if self.CP.openpilotLongitudinalControl:
       if camera_scc:

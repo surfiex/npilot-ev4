@@ -271,10 +271,17 @@ class LateralLanePlanner:
     self._eff_lc_dir = eff_lc_dir
     self._eff_desire = eff_desire
 
+    desire_state = getattr(md.meta, 'desireState', None)
+    turn_desire_active = bool(
+      desire_state is not None
+      and len(desire_state) > 2
+      and (float(desire_state[1]) + float(desire_state[2])) > 0.1
+    )
+
     lc_in_progress = eff_lc_state in (
       log.LaneChangeState.laneChangeStarting,
       log.LaneChangeState.laneChangeFinishing,
-    )
+    ) or turn_desire_active
     if lc_in_progress:
       self._post_lc_hold_frames = POST_LC_LL_HOLD_FRAMES
     elif self._post_lc_hold_frames > 0:

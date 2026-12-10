@@ -1,0 +1,481 @@
+from types import SimpleNamespace
+import unittest
+
+from opendbc.car import structs
+from opendbc.car.hyundai import spas
+from opendbc.car.hyundai.carcontroller import Ev4BlinkerKickController
+from opendbc.car.hyundai.hyundaicanfd import CanBus
+from opendbc.car.hyundai.interface import CarInterface
+from opendbc.car.hyundai.values import CAR, HyundaiSafetyFlags
+from openpilot.cereal import log
+from openpilot.common.realtime import DT_MDL
+from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+from openpilot.selfdrive.controls.neokii.atc_controller import (
+  ATC_MODE_FULL,
+  ATC_MODE_GUIDE_ONLY,
+  ATC_MODE_HIGHWAY,
+  ATC_MODE_OFF,
+  Ev4AtcController,
+  classify_blinker_inputs,
+)
+
+LaneChangeState = log.LaneChangeState
+LaneChangeDirection = log.LaneChangeDirection
+
+
+def _make_cs(
+  *,
+  v_ego: float = 27.8,
+  left_blinker: bool = False,
+  right_blinker: bool = False,
+  left_bsd: bool = False,
+  right_bsd: bool = False,
+  steering_pressed: bool = False,
+  steering_torque: float = 0.0,
+  steering_angle_deg: float = 0.0,
+  gear: str = "drive",
+  can_valid: bool = True,
+  button_events=(),
+):
+  return SimpleNamespace(
+    vEgo=v_ego,
+    leftBlinker=left_blinker,
+    rightBlinker=right_blinker,
+    leftBlindspot=left_bsd,
+    rightBlindspot=right_bsd,
+    steeringPressed=steering_pressed,
+    steeringTorque=steering_torque,
+    steeringAngleDeg=steering_angle_deg,
+    steerFaultTemporary=False,
+    steerFaultPermanent=False,
+    gearShifter=gear,
+    canValid=can_valid,
+    buttonEvents=list(button_events),
+  )
+
+
+def _make_ev4_shm(
+  *,
+  tbt_active: bool = True,
+  tbt_dir: str = "fork_right",
+  tbt_dist_m: float = 1200.0,
+  tbt_label: str = "동탄JC",
+  link_class: int = 1,
+  tunnel_active: bool = False,
+  stub_dist_m: float = 0.0,
+  current_lane: int = 2,
+  lane_count: int = 4,
+  left_style: str = "dashed",
+  right_style: str = "dashed",
+  front_left_blk: bool = False,
+  front_right_blk: bool = False,
+):
+  return {
+    "tbt": {
+      "active": tbt_active,
+      "direction": tbt_dir,
+      "dist_m": tbt_dist_m,
+      "label": tbt_label,
+      "mode": "stock",
+    },
+    "adasis": {
+      "available": True,
+      "link_class": link_class,
+      "road_class": 1 if link_class in (1, 2) else 4,
+      "tunnel_active": tunnel_active,
+      "stub_dist_m": stub_dist_m,
+    },
+    "lane_cam": {
+      "available": True,
+      "left_style": left_style,
+      "right_style": right_style,
+      "left_solid": left_style in ("solid_white", "solid_yellow"),
+      "right_solid": right_style in ("solid_white", "solid_yellow"),
+      "lane_pos_valid": 1 <= current_lane <= lane_count < 15,
+      "current_lane": current_lane,
+      "lane_count": lane_count,
+    },
+    "rear_radar": {
+      "left": {"far_approach": False},
+      "right": {"far_approach": False},
+      "front_left": {"blocking": front_left_blk},
+      "front_right": {"blocking": front_right_blk},
+    },
+  }
+
+
+def _make_model_geom(*, left_open: bool = True, right_open: bool = True):
+  n = 33
+  cur_l = [-1.8] * n
+  cur_r = [1.8] * n
+  outer_l = [-5.4 if left_open else -2.3] * n
+  outer_r = [5.4 if right_open else 2.3] * n
+  edge_l = [-5.6 if left_open else -2.2] * n
+  edge_r = [5.6 if right_open else 2.2] * n
+  return SimpleNamespace(
+    laneLines=[
+      SimpleNamespace(y=outer_l),
+      SimpleNamespace(y=cur_l),
+      SimpleNamespace(y=cur_r),
+      SimpleNamespace(y=outer_r),
+    ],
+    roadEdges=[
+      SimpleNamespace(y=edge_l),
+      SimpleNamespace(y=edge_r),
+    ],
+    laneLineProbs=[
+      0.8 if left_open else 0.0,
+      0.9,
+      0.9,
+      0.8 if right_open else 0.0,
+    ],
+  )
+
+
+class TestSpasAndBlinkerKick(unittest.TestCase):
+  def test_spas_frame_crc_and_payload_invariants(self):
+    f165 = spas.frame(0x165, 42, None, 0)
+    self.assertEqual(f165.address, 0x165)
+    self.assertEqual(f165.src, 0)
+    self.assertEqual(len(f165.dat), 24)
+    self.assertEqual(f165.dat[2], 42)
+    self.assertEqual(f165.dat[3:], b"\x00" * 21)
+    self.assertEqual(int.from_bytes(f165.dat[:2], "little"), spas.checksum(0x165, f165.dat))
+
+    for direction, expected_b16 in ((None, 0x00), ("left", 0x60), ("right", 0x80)):
+      f16a = spas.frame(0x16A, 255, direction, 0)
+      self.assertEqual(len(f16a.dat), 32)
+      self.assertEqual(f16a.dat[2], 255)
+      self.assertEqual(f16a.dat[16], expected_b16)
+      for idx in range(3, 32):
+        if idx != 16:
+          self.assertEqual(f16a.dat[idx], 0)
+      self.assertEqual(int.from_bytes(f16a.dat[:2], "little"), spas.checksum(0x16A, f16a.dat))
+
+  def test_spas_kick_compatibility_and_stock_monitor(self):
+    ev4_fp = {0: {0x165: 24, 0x16A: 32, 0x3E3: 16}, 1: {0x165: 16}}
+    self.assertTrue(spas.kick_compatible(ev4_fp, 0, True))
+    self.assertFalse(spas.kick_compatible(ev4_fp, 1, True))   # ACAN bus 1 has 16B 0x165 -> rejected
+    self.assertFalse(spas.kick_compatible(ev4_fp, 0, False))  # non camera-SCC -> rejected
+    self.assertFalse(spas.kick_compatible({0: {0x165: 24, 0x16A: 32}}, 0, True))  # no stalk msg
+
+    mon = spas.StockMonitor(bus=0)
+    t = 100.0
+    for i in range(10):
+      f165 = spas.frame(0x165, i, None, 0)
+      f16a = spas.frame(0x16A, i, None, 0)
+      mon.observe(0x165, 0, f165.dat, t)
+      mon.observe(0x16A, 0, f16a.dat, t)
+      if i < 9:
+        self.assertFalse(mon.stock_ready(t))
+      t += 0.02
+    self.assertTrue(mon.stock_ready(t - 0.02))
+    self.assertFalse(mon.stock_ready(t + 0.2))  # timeout > 0.1s
+
+    # Corrupted CRC resets readiness immediately
+    bad = bytearray(spas.frame(0x16A, 10, None, 0).dat)
+    bad[0] ^= 0xFF
+    mon.observe(0x16A, 0, bytes(bad), t)
+    self.assertFalse(mon.stock_ready(t))
+
+  def test_ev4_interface_sets_canfd_blinker_kick_safety_flag(self):
+    fp = {
+      0: {0x35: 32, 0xEA: 24, 0x165: 24, 0x16A: 32, 0x3E3: 16, 0x1AA: 16, 0x175: 24, 0xA0: 24},
+      1: {0x110: 32, 0x165: 16},
+      2: {0x1A0: 32, 0xCB: 24, 0x1BA: 24},
+    }
+    cp = CarInterface.get_params(CAR.KIA_EV4, fp, [], True, False, False)
+    self.assertTrue(bool(cp.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CANFD_BLINKER_KICK.value))
+    self.assertTrue(bool(cp.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CAMERA_SCC.value))
+
+  def test_blinker_classification_isolates_self_kick_and_prioritizes_driver_stalk(self):
+    now = 50.0
+    # 1. Own SPAS2 right kick lamp echo with zero physical stalk -> masked!
+    cs_echo = _make_cs(right_blinker=True)
+    bshm = {
+      "mono": now, "stalk_valid": True, "left_stalk": False, "right_stalk": False,
+      "driver_dir": "none", "kick_dir": "right", "kick_hold_until": now + 1.8, "spas_ready": True,
+    }
+    bc = classify_blinker_inputs(cs_echo, bshm, now)
+    self.assertEqual(bc.driver_dir, "none")
+    self.assertTrue(bc.self_kick_masked)
+
+    # 2. Driver touches physical LEFT stalk during our right kick -> driver wins immediately!
+    bshm_stalk = dict(bshm, left_stalk=True)
+    bc_stalk = classify_blinker_inputs(cs_echo, bshm_stalk, now)
+    self.assertEqual(bc_stalk.driver_dir, "left")
+    self.assertTrue(bc_stalk.driver_confirmed)
+
+    # 3. Zero-latency ButtonEvent physical stalk press also wins immediately!
+    cs_evt = _make_cs(right_blinker=True, button_events=[SimpleNamespace(pressed=True, type="rightBlinker")])
+    bc_evt = classify_blinker_inputs(cs_evt, bshm, now)
+    self.assertEqual(bc_evt.driver_dir, "right")
+    self.assertTrue(bc_evt.driver_confirmed)
+
+    # 4. Opposite lamp during kick -> treated as driver override!
+    cs_opp = _make_cs(left_blinker=True)
+    bc_opp = classify_blinker_inputs(cs_opp, bshm, now)
+    self.assertEqual(bc_opp.driver_dir, "left")
+    self.assertTrue(bc_opp.driver_confirmed)
+
+    # 5. Hazard lights -> cancels everything
+    cs_haz = _make_cs(left_blinker=True, right_blinker=True)
+    bc_haz = classify_blinker_inputs(cs_haz, bshm, now)
+    self.assertEqual(bc_haz.driver_dir, "hazard")
+
+  def test_ev4_blinker_kick_controller_nine_interlocks_and_off_tail(self):
+    CP = SimpleNamespace(
+      safetyConfigs=[SimpleNamespace(safetyParam=HyundaiSafetyFlags.CANFD_BLINKER_KICK.value)],
+      flags=0,
+    )
+    CAN = SimpleNamespace(ECAN=0)
+    ctrl = Ev4BlinkerKickController(CP, CAN)
+    ctrl.enabled_cached = True
+    ctrl._last_opt_mono = 100.0
+
+    mon = spas.StockMonitor(bus=0)
+    t = 100.0
+    for i in range(12):
+      mon.observe(0x165, 0, spas.frame(0x165, i, None, 0).dat, t)
+      mon.observe(0x16A, 0, spas.frame(0x16A, i, None, 0).dat, t)
+      t += 0.02
+
+    CS = SimpleNamespace(
+      spas_monitor=mon,
+      ev4_left_stalk=False,
+      ev4_right_stalk=False,
+      ev4_driver_blinker_dir="none",
+      ev4_kick_dir="none",
+      ev4_kick_hold_until=0.0,
+      out=SimpleNamespace(
+        canValid=True,
+        gearShifter=structs.CarState.GearShifter.drive,
+        leftBlinker=False,
+        rightBlinker=False,
+      ),
+    )
+    CC = SimpleNamespace(enabled=True, latActive=True, leftBlinker=False, rightBlinker=True)
+    atc_ok = {"mono": t, "blinker_req": "right", "blinker_req_id": 1}
+
+    # Mismatched CC blinker -> blocked!
+    CC_mismatch = SimpleNamespace(enabled=True, latActive=True, leftBlinker=True, rightBlinker=False)
+    self.assertEqual(ctrl.update(0, CC_mismatch, CS, now=t, atc_status=atc_ok), [])
+
+    # All 9 interlocks satisfied -> emits 0x165 + 0x16A (0x80 = right)
+    sends = ctrl.update(0, CC, CS, now=t, atc_status=atc_ok)
+    self.assertEqual(len(sends), 2)
+    self.assertEqual(sends[0].address, 0x165)
+    self.assertEqual(sends[1].address, 0x16A)
+    self.assertEqual(sends[1].dat[16], 0x80)
+    self.assertEqual(CS.ev4_kick_dir, "right")
+    self.assertGreater(CS.ev4_kick_hold_until, t)
+
+    # Driver presses physical stalk -> IMMEDIATELY emits clean-off (0x16A byte 16 == 0x00)
+    CS.ev4_left_stalk = True
+    off_sends = ctrl.update(1, CC, CS, now=t + 0.01, atc_status=atc_ok)
+    self.assertEqual(len(off_sends), 2)
+    self.assertEqual(off_sends[1].dat[16], 0x00)
+    self.assertEqual(CS.ev4_kick_dir, "none")
+
+    # Timeout cap (> 12s) stops kick automatically
+    CS.ev4_left_stalk = False
+    ctrl.off_tail_frames = 0
+    atc_long = {"mono": t + 0.02, "blinker_req": "right", "blinker_req_id": 2}
+    s_start = ctrl.update(2, CC, CS, now=t + 0.02, atc_status=atc_long)
+    self.assertEqual(s_start[1].dat[16], 0x80)
+    # Refresh stock monitor at t + 13.0s
+    t2 = t + 13.0
+    for i in range(12):
+      mon.observe(0x165, 0, spas.frame(0x165, i, None, 0).dat, t2 + i * 0.02)
+      mon.observe(0x16A, 0, spas.frame(0x16A, i, None, 0).dat, t2 + i * 0.02)
+    t_over = t2 + 11 * 0.02
+    s_over = ctrl.update(4, CC, CS, now=t_over, atc_status={"mono": t_over, "blinker_req": "right", "blinker_req_id": 2})
+    self.assertEqual(s_over[1].dat[16], 0x00)
+    self.assertEqual(CS.ev4_kick_dir, "none")
+
+
+class TestEv4AtcControllerAndDesireHelper(unittest.TestCase):
+  def test_tbt_priority_external_over_stock(self):
+    atc = Ev4AtcController()
+    cs = _make_cs(v_ego=28.0)
+    ev4 = _make_ev4_shm(tbt_dir="fork_right", tbt_dist_m=1000.0, current_lane=2, lane_count=4)
+    nda = {"is_highway": True, "tbt": {"active": True, "dir": "fork_left", "dist_m": 900, "label": "판교JC", "source": "carrotlink"}}
+    # Warm up dashed confirm (>= 0.20s)
+    t = 10.0
+    for _ in range(6):
+      dec = atc.update(cs, True, now=t, ev4_shm=ev4, nda_shm=nda, atc_mode=ATC_MODE_HIGHWAY, pre_lane_enabled=True, blinker_kick_enabled=True, publish_shm=False)
+      t += 0.05
+    self.assertEqual(dec.tbt_source, "carrotlink")
+    self.assertEqual(dec.action, "pre_lane_left")
+    self.assertEqual(dec.blinker_req, "left")
+
+    # External inactive -> falls back to EV4 stock 0x2A3
+    dec_fb = atc.update(cs, True, now=t, ev4_shm=ev4, nda_shm={"tbt": {"active": False}}, atc_mode=ATC_MODE_HIGHWAY, pre_lane_enabled=True, blinker_kick_enabled=True, publish_shm=False)
+    self.assertEqual(dec_fb.tbt_source, "stock")
+    self.assertEqual(dec_fb.action, "pre_lane_right")
+
+  def test_highway_multi_lane_pre_change_then_ic_fork_exit_sequence(self):
+    dh = DesireHelper(enable_atc=True)
+    md = _make_model_geom(left_open=True, right_open=True)
+    t = 100.0
+
+    # Phase 1: Lane 2/4, fork_right 1300m -> dashed confirm (0.2s) -> pre-blink (1.2s) -> laneChangeRight
+    ev4_l2 = _make_ev4_shm(tbt_dir="fork_right", tbt_dist_m=1300.0, current_lane=2, lane_count=4)
+    for _ in range(6):
+      cs = _make_cs(v_ego=27.8)
+      dh.update(cs, True, 0.0, modeldata=md, now=t, ev4_shm=ev4_l2, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_HIGHWAY, pre_lane_enabled=True, blinker_kick_enabled=True, publish_atc_shm=False)
+      t += DT_MDL
+    self.assertEqual(dh.lane_change_state, LaneChangeState.preLaneChange)
+    self.assertEqual(dh.lane_change_direction, LaneChangeDirection.right)
+    self.assertTrue(dh.atc_active_lc)
+
+    # Simulate EV4 lamp echoing rightBlinker=True during 1.2s pre-blink (NO physical stalk!)
+    for _ in range(25):
+      cs_echo = _make_cs(v_ego=27.8, right_blinker=True)
+      bshm = {"mono": t, "stalk_valid": True, "left_stalk": False, "right_stalk": False, "driver_dir": "none", "kick_dir": "right", "kick_hold_until": t + 1.8}
+      dh.update(cs_echo, True, 0.0, modeldata=md, now=t, ev4_shm=ev4_l2, nda_shm={}, blinker_shm=bshm, atc_mode=ATC_MODE_HIGHWAY, pre_lane_enabled=True, blinker_kick_enabled=True, publish_atc_shm=False)
+      t += DT_MDL
+    self.assertEqual(dh.lane_change_state, LaneChangeState.laneChangeStarting)
+    self.assertEqual(dh.desire, log.Desire.laneChangeRight)
+
+    # Complete lane crossing -> laneChangeFinishing -> off (with 3.5s cooldown)
+    for _ in range(12):
+      cs_echo = _make_cs(v_ego=27.8, right_blinker=True)
+      dh.update(cs_echo, True, 0.0, modeldata=md, now=t, ev4_shm=ev4_l2, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_HIGHWAY, pre_lane_enabled=True, blinker_kick_enabled=True, publish_atc_shm=False)
+      t += DT_MDL
+    self.assertEqual(dh.lane_change_state, LaneChangeState.laneChangeFinishing)
+    self.assertEqual(dh.last_atc_decision.blinker_req, "none")  # blinker turns off cleanly on finishing!
+
+    for _ in range(22):
+      # Residual lamp tail after kick stopped MUST NOT trigger a manual lane change!
+      cs_tail = _make_cs(v_ego=27.8, right_blinker=True)
+      dh.update(cs_tail, True, 0.0, modeldata=md, now=t, ev4_shm=ev4_l2, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_HIGHWAY, pre_lane_enabled=True, blinker_kick_enabled=True, publish_atc_shm=False)
+      t += DT_MDL
+    self.assertEqual(dh.lane_change_state, LaneChangeState.off)
+
+    # Phase 2: Already in rightmost lane 4/4 at 900m -> NO pre-lane change!
+    t += 4.0
+    ev4_l4 = _make_ev4_shm(tbt_dir="fork_right", tbt_dist_m=900.0, current_lane=4, lane_count=4)
+    dh.update(_make_cs(v_ego=27.8), True, 0.0, modeldata=md, now=t, ev4_shm=ev4_l4, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_HIGHWAY, pre_lane_enabled=True, blinker_kick_enabled=True, publish_atc_shm=False)
+    self.assertEqual(dh.lane_change_state, LaneChangeState.off)
+    self.assertIn("끝차로", dh.last_atc_decision.hud_badge)
+
+    # Phase 3: Within fork trigger distance (230m at 100 km/h) -> 0.8s pre-blink -> fork_right laneChangeRight!
+    ev4_fork = _make_ev4_shm(tbt_dir="fork_right", tbt_dist_m=230.0, current_lane=4, lane_count=4)
+    for _ in range(20):
+      dh.update(_make_cs(v_ego=27.8), True, 0.0, modeldata=md, now=t, ev4_shm=ev4_fork, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_HIGHWAY, pre_lane_enabled=True, blinker_kick_enabled=True, publish_atc_shm=False)
+      t += DT_MDL
+    self.assertEqual(dh.lane_change_state, LaneChangeState.laneChangeStarting)
+    self.assertEqual(dh.desire, log.Desire.laneChangeRight)
+
+    # Finish fork exit -> fork_done latched so it NEVER double-shifts onto shoulder!
+    for _ in range(36):
+      dh.update(_make_cs(v_ego=27.8), True, 0.0, modeldata=md, now=t, ev4_shm=ev4_fork, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_HIGHWAY, pre_lane_enabled=True, blinker_kick_enabled=True, publish_atc_shm=False)
+      t += DT_MDL
+    self.assertEqual(dh.lane_change_state, LaneChangeState.off)
+    t += 4.0
+    dh.update(_make_cs(v_ego=27.8), True, 0.0, modeldata=md, now=t, ev4_shm=ev4_fork, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_HIGHWAY, pre_lane_enabled=True, blinker_kick_enabled=True, publish_atc_shm=False)
+    self.assertEqual(dh.lane_change_state, LaneChangeState.off)
+    self.assertIn("진출완료", dh.last_atc_decision.hud_badge)
+
+  def test_safety_guards_solid_hold_bsd_front_corner_tunnel_earlier_exit_and_driver_cancel(self):
+    atc = Ev4AtcController()
+    cs = _make_cs(v_ego=27.8)
+    t = 200.0
+
+    # 1. Solid line blocks + 1.0s solid-clear hold blocks transient dashed flicker
+    ev4_solid = _make_ev4_shm(tbt_dir="fork_right", tbt_dist_m=1000.0, current_lane=2, lane_count=4, right_style="solid_white")
+    d1 = atc.update(cs, True, now=t, ev4_shm=ev4_solid, nda_shm={}, atc_mode=ATC_MODE_HIGHWAY, pre_lane_enabled=True, blinker_kick_enabled=True, publish_shm=False)
+    self.assertFalse(d1.gates_clear)
+    self.assertEqual(d1.blocked_reason, "실선 대기")
+
+    ev4_dash = _make_ev4_shm(tbt_dir="fork_right", tbt_dist_m=990.0, current_lane=2, lane_count=4, right_style="dashed")
+    d2 = atc.update(cs, True, now=t + 0.5, ev4_shm=ev4_dash, nda_shm={}, atc_mode=ATC_MODE_HIGHWAY, pre_lane_enabled=True, blinker_kick_enabled=True, publish_shm=False)
+    self.assertFalse(d2.gates_clear)  # still within 1.0s solid hold!
+
+    # After 1.0s solid hold + 0.2s dashed sustain -> clear!
+    t_clear = t + 1.1
+    for _ in range(6):
+      d3 = atc.update(cs, True, now=t_clear, ev4_shm=ev4_dash, nda_shm={}, atc_mode=ATC_MODE_HIGHWAY, pre_lane_enabled=True, blinker_kick_enabled=True, publish_shm=False)
+      t_clear += 0.05
+    self.assertTrue(d3.gates_clear)
+
+    # 2. Tunnel blocks
+    ev4_tun = _make_ev4_shm(tbt_dir="fork_right", tbt_dist_m=900.0, current_lane=2, lane_count=4, tunnel_active=True)
+    d_tun = atc.update(cs, True, now=t_clear, ev4_shm=ev4_tun, nda_shm={}, atc_mode=ATC_MODE_HIGHWAY, pre_lane_enabled=True, blinker_kick_enabled=True, publish_shm=False)
+    self.assertFalse(d_tun.gates_clear)
+    self.assertEqual(d_tun.blocked_reason, "터널 대기")
+
+    # 3. Front-corner vehicle blocks
+    ev4_fc = _make_ev4_shm(tbt_dir="fork_right", tbt_dist_m=900.0, current_lane=2, lane_count=4, front_right_blk=True)
+    d_fc = atc.update(cs, True, now=t_clear + 0.05, ev4_shm=ev4_fc, nda_shm={}, atc_mode=ATC_MODE_HIGHWAY, pre_lane_enabled=True, blinker_kick_enabled=True, publish_shm=False)
+    self.assertFalse(d_fc.gates_clear)
+    self.assertEqual(d_fc.blocked_reason, "측방차량 대기")
+
+    # 4. BSD blocks
+    cs_bsd = _make_cs(v_ego=27.8, right_bsd=True)
+    d_bsd = atc.update(cs_bsd, True, now=t_clear + 0.1, ev4_shm=ev4_dash, nda_shm={}, atc_mode=ATC_MODE_HIGHWAY, pre_lane_enabled=True, blinker_kick_enabled=True, publish_shm=False)
+    self.assertFalse(d_bsd.gates_clear)
+    self.assertEqual(d_bsd.blocked_reason, "후측방 대기")
+
+    # 5. Earlier exit stub prevents entering outermost lane prematurely
+    ev4_early = _make_ev4_shm(tbt_dir="fork_right", tbt_dist_m=800.0, stub_dist_m=200.0, current_lane=3, lane_count=4)
+    d_early = atc.update(cs, True, now=t_clear + 0.15, ev4_shm=ev4_early, nda_shm={}, atc_mode=ATC_MODE_HIGHWAY, pre_lane_enabled=True, blinker_kick_enabled=True, publish_shm=False)
+    self.assertFalse(d_early.gates_clear)
+    self.assertEqual(d_early.blocked_reason, "앞선 분기 대기")
+
+    # 6. Guide-only mode never executes or requests blinker
+    d_guide = atc.update(cs, True, now=t_clear + 0.2, ev4_shm=ev4_dash, nda_shm={}, atc_mode=ATC_MODE_GUIDE_ONLY, pre_lane_enabled=True, blinker_kick_enabled=True, publish_shm=False)
+    self.assertFalse(d_guide.should_execute)
+    self.assertEqual(d_guide.blinker_req, "none")
+    self.assertTrue(bool(d_guide.hud_badge))
+
+    # 7. Opposite steering torque cancels ATC immediately and latches suppression
+    dh = DesireHelper(enable_atc=True)
+    md = _make_model_geom(left_open=True, right_open=True)
+    t_c = 300.0
+    for _ in range(6):
+      dh.update(_make_cs(v_ego=27.8), True, 0.0, modeldata=md, now=t_c, ev4_shm=ev4_dash, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_HIGHWAY, pre_lane_enabled=True, blinker_kick_enabled=True, publish_atc_shm=False)
+      t_c += DT_MDL
+    self.assertEqual(dh.lane_change_state, LaneChangeState.preLaneChange)
+    # Driver steers LEFT (positive torque) against RIGHT ATC -> instant cancel + suppressed!
+    dh.update(_make_cs(v_ego=27.8, steering_pressed=True, steering_torque=120.0), True, 0.0, modeldata=md, now=t_c, ev4_shm=ev4_dash, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_HIGHWAY, pre_lane_enabled=True, blinker_kick_enabled=True, publish_atc_shm=False)
+    self.assertEqual(dh.lane_change_state, LaneChangeState.off)
+    t_c += DT_MDL
+    dh.update(_make_cs(v_ego=27.8), True, 0.0, modeldata=md, now=t_c, ev4_shm=ev4_dash, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_HIGHWAY, pre_lane_enabled=True, blinker_kick_enabled=True, publish_atc_shm=False)
+    self.assertEqual(dh.lane_change_state, LaneChangeState.off)
+    self.assertEqual(dh.last_atc_decision.blocked_reason, "운전자 취소")
+
+  def test_full_mode_urban_turn_desire_and_angle_cap(self):
+    dh = DesireHelper(enable_atc=True)
+    ev4_pre = _make_ev4_shm(tbt_dir="left", tbt_dist_m=60.0, link_class=4, current_lane=1, lane_count=3)
+    ev4_city = _make_ev4_shm(tbt_dir="left", tbt_dist_m=38.0, link_class=4, current_lane=1, lane_count=3)
+    # Mode 2 (Highway only) ignores city turn
+    dh.update(_make_cs(v_ego=10.0), True, 0.0, now=400.0, ev4_shm=ev4_city, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_HIGHWAY, pre_lane_enabled=True, blinker_kick_enabled=True, publish_atc_shm=False)
+    self.assertEqual(dh.desire, log.Desire.none)
+
+    # Mode 3 (Full) pre-blinks at 60m before entering turn desire zone
+    dh.update(_make_cs(v_ego=10.0), True, 0.0, now=400.05, ev4_shm=ev4_pre, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_FULL, pre_lane_enabled=True, blinker_kick_enabled=True, publish_atc_shm=False)
+    self.assertEqual(dh.desire, log.Desire.none)
+    self.assertEqual(dh.last_atc_decision.blinker_req, "left")
+
+    # Mode 3 (Full) activates turnLeft desire + auto blinker inside turn zone (38m) below 60 km/h
+    dh.update(_make_cs(v_ego=10.0), True, 0.0, now=400.1, ev4_shm=ev4_city, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_FULL, pre_lane_enabled=True, blinker_kick_enabled=True, publish_atc_shm=False)
+    self.assertEqual(dh.desire, log.Desire.turnLeft)
+    self.assertEqual(dh.last_atc_decision.blinker_req, "left")
+
+    # Near EV4 176.7 deg cap (>155 deg) -> backs off safely
+    dh.update(_make_cs(v_ego=8.0, steering_angle_deg=162.0), True, 0.0, now=400.2, ev4_shm=ev4_city, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_FULL, pre_lane_enabled=True, blinker_kick_enabled=True, publish_atc_shm=False)
+    self.assertEqual(dh.desire, log.Desire.none)
+    self.assertEqual(dh.last_atc_decision.blocked_reason, "조향각 한계")
+
+  def test_mode_off_is_completely_inert(self):
+    atc = Ev4AtcController()
+    ev4 = _make_ev4_shm(tbt_dir="fork_right", tbt_dist_m=220.0, current_lane=4, lane_count=4)
+    dec = atc.update(_make_cs(v_ego=27.8), True, now=500.0, ev4_shm=ev4, nda_shm={}, atc_mode=ATC_MODE_OFF, publish_shm=False)
+    self.assertFalse(dec.active)
+    self.assertEqual(dec.blinker_req, "none")
+
+
+if __name__ == "__main__":
+  unittest.main()

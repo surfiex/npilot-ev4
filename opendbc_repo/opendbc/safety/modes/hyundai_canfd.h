@@ -235,6 +235,39 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
     }
   }
 
+  // SPAS1 (0x165, 24B) / SPAS2 (0x16A, 32B) on ECAN bus 0 for EV4 stock-following auto blinker kick:
+  // Only zeroed payload bytes are permitted besides CRC (0..1), counter (2), and 0x16A byte 16 bits 5..7 in {0, 3, 4}.
+  if ((msg->addr == 0x165U) || (msg->addr == 0x16aU)) {
+    const uint32_t expected_len = (msg->addr == 0x165U) ? 24U : 32U;
+    bool valid_spas = safety_setup.hyundai_camera_scc &&
+                      safety_setup.hyundai_canfd_blinker_kick &&
+                      (msg->bus == 0U) &&
+                      (msg->extended == 0U) &&
+                      (GET_LEN(msg) == expected_len) &&
+                      (hyundai_canfd_get_checksum(msg) == hyundai_common_canfd_compute_checksum(msg));
+    if (valid_spas) {
+      for (uint32_t i = 3U; i < expected_len; i++) {
+        if ((msg->addr == 0x16aU) && (i == 16U)) {
+          uint8_t blink_cmd = msg->data[16] >> 5U;
+          bool low_zero = (msg->data[16] & 0x1FU) == 0U;
+          bool valid_cmd = (blink_cmd == 0U) || (blink_cmd == 3U) || (blink_cmd == 4U);
+          bool active_allowed = (blink_cmd == 0U) || safety.controls_allowed;
+          if (!low_zero || !valid_cmd || !active_allowed) {
+            valid_spas = false;
+            break;
+          }
+        } else if (msg->data[i] != 0U) {
+          valid_spas = false;
+          break;
+        } else {
+        }
+      }
+    }
+    if (!valid_spas) {
+      tx = false;
+    }
+  }
+
   // cruise buttons check
   if (msg->addr == 0x1cfU) {
     uint8_t button = msg->data[2] & 0x7U;
@@ -288,6 +321,7 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
 static safety_config hyundai_canfd_init(uint16_t param) {
   const uint16_t HYUNDAI_PARAM_CANFD_LKA_STEER_MSG_ALT = 128;
   const uint16_t HYUNDAI_PARAM_CANFD_ALT_BUTTONS = 32;
+  const uint16_t HYUNDAI_PARAM_CANFD_BLINKER_KICK = 32768;
 
   static const CanMsg HYUNDAI_CANFD_LKA_STEER_MSG_TX_MSGS[] = {
     HYUNDAI_CANFD_LKA_STEER_MSG_COMMON_TX_MSGS(0, 1)
@@ -329,6 +363,12 @@ static safety_config hyundai_canfd_init(uint16_t param) {
     HYUNDAI_CANFD_CAMERA_SCC_LONG_TX_MSGS
   };
 
+  static const CanMsg HYUNDAI_CANFD_CAMERA_SCC_BLINKER_TX_MSGS[] = {
+    HYUNDAI_CANFD_CAMERA_SCC_LONG_TX_MSGS
+    {0x165, 0, 24, .check_relay = false},  // SPAS1 (stock-following piggyback)
+    {0x16A, 0, 32, .check_relay = false},  // SPAS2 (stock-following piggyback blinker)
+  };
+
 #define HYUNDAI_CANFD_LFA_STEERING_CAMERA_SCC_TX_MSGS(longitudinal) \
     HYUNDAI_CANFD_CRUISE_BUTTON_TX_MSGS(2) \
     HYUNDAI_CANFD_LFA_STEERING_COMMON_TX_MSGS(0) \
@@ -339,6 +379,7 @@ static safety_config hyundai_canfd_init(uint16_t param) {
 
   safety_setup.hyundai_canfd_alt_buttons = GET_FLAG(param, HYUNDAI_PARAM_CANFD_ALT_BUTTONS);
   safety_setup.hyundai_canfd_lka_steer_msg_alt = GET_FLAG(param, HYUNDAI_PARAM_CANFD_LKA_STEER_MSG_ALT);
+  safety_setup.hyundai_canfd_blinker_kick = GET_FLAG(param, HYUNDAI_PARAM_CANFD_BLINKER_KICK);
 
   safety_config ret;
   if (safety_setup.hyundai_longitudinal) {
@@ -356,7 +397,11 @@ static safety_config hyundai_canfd_init(uint16_t param) {
       } else {
         SET_RX_CHECKS(hyundai_canfd_camera_scc_long_rx_checks, ret);
       }
-      SET_TX_MSGS(HYUNDAI_CANFD_CAMERA_SCC_TX_MSGS, ret);
+      if (safety_setup.hyundai_canfd_blinker_kick) {
+        SET_TX_MSGS(HYUNDAI_CANFD_CAMERA_SCC_BLINKER_TX_MSGS, ret);
+      } else {
+        SET_TX_MSGS(HYUNDAI_CANFD_CAMERA_SCC_TX_MSGS, ret);
+      }
     } else if (safety_setup.hyundai_canfd_lka_steer_msg) {
       static const RxCheck hyundai_canfd_lka_steer_msg_long_rx_checks[] = {
         HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(1)

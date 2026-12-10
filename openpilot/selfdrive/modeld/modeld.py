@@ -365,7 +365,7 @@ def main(demo=False):
   prev_yaw_trim_deg = None
   prev_action = log.ModelDataV2.Action()
 
-  DH = DesireHelper()
+  DH = DesireHelper(enable_atc=True)
 
   while True:
     pair = receive_camera_pair(vipc_client_main, vipc_client_extra if use_extra_client else None)

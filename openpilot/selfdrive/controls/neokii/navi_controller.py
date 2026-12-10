@@ -1733,8 +1733,13 @@ def publish_thread(server):
       fb_reason = "ext_empty_fallback_stock" if any_ext_linked else "ext_no_udp_fallback_stock"
     else:
       fb_reason = "waiting_udp_and_stock"
-    status_sig = (source, ext_protocol, eff_active, fb_reason, last_remote_ip, int(navi.roadLimitSpeed), int(navi.camLimitSpeed))
-    if (now - last_status_shm_mono) >= 1.0 or status_sig != last_status_sig:
+    status_sig = (
+      source, ext_protocol, eff_active, fb_reason, last_remote_ip,
+      int(navi.roadLimitSpeed), int(navi.camLimitSpeed),
+      (carrot_tbt.get("dir"), int(carrot_tbt.get("dist_m", 0) // 10)) if isinstance(carrot_tbt, dict) else None,
+    )
+    shm_interval = 0.35 if (isinstance(carrot_tbt, dict) and carrot_tbt.get("active")) else 1.0
+    if (now - last_status_shm_mono) >= shm_interval or status_sig != last_status_sig:
       last_status_shm_mono = now
       last_status_sig = status_sig
       rl_diag = road_limit or {}
@@ -1781,6 +1786,7 @@ def publish_thread(server):
         "pub_cam_kph": int(navi.camLimitSpeed),
         "pub_cam_dist_m": int(navi.camLimitSpeedLeftDist),
         "pub_cam_type": int(navi.camType),
+        "is_highway": bool(navi.isHighway),
         "tbt": carrot_tbt if isinstance(carrot_tbt, dict) else {"active": False, "dir": "none", "dist_m": 0, "label": ""},
       })
 

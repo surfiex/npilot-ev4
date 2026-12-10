@@ -1,11 +1,13 @@
 from collections import deque
 import copy
 import math
+import time
 
 from opendbc.can import CANDefine, CANParser
 from opendbc.can.parser import MessageState
 from opendbc.car import Bus, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
+from opendbc.car.hyundai import spas
 from opendbc.car.hyundai.hyundaicanfd import CanBus, hkg_can_fd_checksum
 from opendbc.car.hyundai.values import HyundaiFlags, HyundaiExFlags, CAR, DBC, Buttons, CarControllerParams
 from opendbc.car.interfaces import CarStateBase
@@ -158,6 +160,25 @@ class CarState(CarStateBase):
     self.paddle_hold_frames = 0
     self.left_lane_dashed = False
     self.right_lane_dashed = False
+    # EV4 physical blinker stalk (0x3E3) & SPAS stock-stream monitor (0x165/0x16A)
+    self.spas_monitor = spas.StockMonitor(bus=CanBus(CP).ECAN) if (
+      (CP.flags & HyundaiFlags.CANFD) and (CP.flags & HyundaiFlags.CANFD_CAMERA_SCC)
+    ) else None
+    self._spas_registered = False
+    self._spas_ts: dict[int, int] = {}
+    self.ev4_stalk_valid = False
+    self.ev4_left_stalk = False
+    self.ev4_right_stalk = False
+    self._ev4_prev_left_stalk = False
+    self._ev4_prev_right_stalk = False
+    self.ev4_driver_blinker_dir = "none"
+    self._ev4_driver_blinker_until = 0.0
+    self.ev4_left_lamp = False
+    self.ev4_right_lamp = False
+    self.ev4_kick_dir = "none"
+    self.ev4_kick_hold_until = 0.0
+    self._ev4_blinker_shm_sig: tuple | None = None
+    self._ev4_blinker_shm_mono = 0.0
     self._ev4_batt = Ev4BatteryDecoder() if (
       Ev4BatteryDecoder is not None and (CP.flags & HyundaiFlags.EV) and (CP.flags & HyundaiFlags.CANFD)
     ) else None
@@ -355,7 +376,9 @@ class CarState(CarStateBase):
 
     ret.buttonEvents = [*create_button_events(self.cruise_buttons[-1], prev_cruise_buttons, BUTTONS_DICT),
                         *create_button_events(self.main_buttons[-1], prev_main_buttons, {1: ButtonType.mainCruise}),
-                        *create_button_events(self.lda_button, prev_lda_button, {1: ButtonType.lkas})]
+                        *create_button_events(self.lda_button, prev_lda_button, {1: ButtonType.lkas}),
+                        *create_button_events(int(self.ev4_left_stalk), int(prev_left_stalk), {1: ButtonType.leftBlinker}),
+                        *create_button_events(int(self.ev4_right_stalk), int(prev_right_stalk), {1: ButtonType.rightBlinker})]
 
     if ret.vEgo < (self.CP.minSteerSpeed + 2.) and self.CP.minSteerSpeed > 10.:
       self.low_speed_alert = True
@@ -472,6 +495,9 @@ class CarState(CarStateBase):
       self.tcs_raw = cp.dat[0x175]
 
     # Blinkers: 0x413 (BLINKERS) on legacy CAN-FD, 0x3E3 (BLINKERS_ALT) on Kia EV4
+    prev_left_stalk = self.ev4_left_stalk
+    prev_right_stalk = self.ev4_right_stalk
+    now_blink = time.monotonic()
     if 0x413 in cp.dat:
       blink_vl = cp.vl["BLINKERS"]
       if self.CP.carFingerprint == CAR.HYUNDAI_KONA_EV_2ND_GEN:
@@ -480,11 +506,31 @@ class CarState(CarStateBase):
         left_lamp = blink_vl["LEFT_LAMP"] or blink_vl["LEFT_LAMP_ALT"]
         right_lamp = blink_vl["RIGHT_LAMP"] or blink_vl["RIGHT_LAMP_ALT"]
       ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_lamp(50, bool(left_lamp), bool(right_lamp))
+      self.ev4_stalk_valid = True
+      self.ev4_left_stalk = bool(blink_vl.get("LEFT_STALK", 0))
+      self.ev4_right_stalk = bool(blink_vl.get("RIGHT_STALK", 0))
+      self.ev4_left_lamp = bool(left_lamp)
+      self.ev4_right_lamp = bool(right_lamp)
     elif 0x3E3 in cp.dat:
       blink_vl = cp.vl["BLINKERS_ALT"]
-      left_lamp = blink_vl["LEFT_LAMP"] or blink_vl["LEFT_LAMP_ALT"]
-      right_lamp = blink_vl["RIGHT_LAMP"] or blink_vl["RIGHT_LAMP_ALT"]
-      ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_lamp(50, bool(left_lamp), bool(right_lamp))
+      left_lamp = bool(blink_vl["LEFT_LAMP"] or blink_vl["LEFT_LAMP_ALT"])
+      right_lamp = bool(blink_vl["RIGHT_LAMP"] or blink_vl["RIGHT_LAMP_ALT"])
+      ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_lamp(50, left_lamp, right_lamp)
+      # Kia EV4 0x3E3 separates physical stalk (LEFT_BLINKER byte 9 bit 2, RIGHT_BLINKER byte 9 bit 4)
+      # from exterior lamp state (byte 11), preserving driver priority during SPAS2 auto-blinker kick.
+      self.ev4_stalk_valid = True
+      self.ev4_left_stalk = bool(blink_vl["LEFT_BLINKER"])
+      self.ev4_right_stalk = bool(blink_vl["RIGHT_BLINKER"])
+      self.ev4_left_lamp = left_lamp
+      self.ev4_right_lamp = right_lamp
+    else:
+      self.ev4_stalk_valid = False
+      self.ev4_left_stalk = False
+      self.ev4_right_stalk = False
+      self.ev4_left_lamp = False
+      self.ev4_right_lamp = False
+
+    self._update_ev4_driver_blinker_state(ret.leftBlinker, ret.rightBlinker, now_blink)
 
     # Blindspot monitoring (pick freshest 0x1BA across CAM and ECAN so relay opening never latches a stale bus)
     if self.CP.flags & HyundaiFlags.HAS_BSM:
@@ -576,7 +622,9 @@ class CarState(CarStateBase):
 
     ret.buttonEvents = [*create_button_events(self.cruise_buttons[-1], prev_cruise_buttons, BUTTONS_DICT),
                         *create_button_events(self.main_buttons[-1], prev_main_buttons, {1: ButtonType.mainCruise}),
-                        *create_button_events(self.lda_button, prev_lda_button, {1: ButtonType.lkas})]
+                        *create_button_events(self.lda_button, prev_lda_button, {1: ButtonType.lkas}),
+                        *create_button_events(int(self.ev4_left_stalk), int(prev_left_stalk), {1: ButtonType.leftBlinker}),
+                        *create_button_events(int(self.ev4_right_stalk), int(prev_right_stalk), {1: ButtonType.rightBlinker})]
 
     ret.blockPcmEnable = False
     ret.exState.vCluRatio = (ret.vEgo / ret.vEgoCluster) if (ret.vEgoCluster > 3. and ret.vEgo > 3.) else 1.0
@@ -640,9 +688,101 @@ class CarState(CarStateBase):
     elif not ret.cruiseState.enabled and self.lfa_enabled:
       ret.cruiseState.available = True
 
+    self._update_spas_monitor(cp, now_blink)
+    self.publish_ev4_blinker_driver_shm(now_blink)
     self._update_ev4_battery(cp)
     self._update_ev4_adas_navi(cp, cp_cam, ret, cp_alt=can_parsers.get(Bus.alt))
     return ret
+
+  def _update_ev4_driver_blinker_state(self, left_blinker: bool, right_blinker: bool, now: float) -> None:
+    if left_blinker and right_blinker:
+      self.ev4_driver_blinker_dir = "hazard"
+      self._ev4_driver_blinker_until = now + 0.6
+      return
+    if self.ev4_stalk_valid:
+      if self.ev4_left_stalk and not self.ev4_right_stalk:
+        self.ev4_driver_blinker_dir = "left"
+        self._ev4_driver_blinker_until = now + 1.0
+      elif self.ev4_right_stalk and not self.ev4_left_stalk:
+        self.ev4_driver_blinker_dir = "right"
+        self._ev4_driver_blinker_until = now + 1.0
+      elif self.ev4_driver_blinker_dir == "left" and left_blinker:
+        self._ev4_driver_blinker_until = now + 0.5
+      elif self.ev4_driver_blinker_dir == "right" and right_blinker:
+        self._ev4_driver_blinker_until = now + 0.5
+      elif now >= self._ev4_driver_blinker_until:
+        self.ev4_driver_blinker_dir = "none"
+    else:
+      self.ev4_driver_blinker_dir = "none"
+      self._ev4_driver_blinker_until = 0.0
+
+  def _update_spas_monitor(self, cp: CANParser, now: float) -> None:
+    if self.spas_monitor is None:
+      return
+    if not self._spas_registered:
+      self._register_raw_tap(cp, (0x165, 0x16A), "EV4_SPAS", burst=True)
+      self._spas_registered = True
+    pt_dat = getattr(cp, "dat", None)
+    pt_states = getattr(cp, "message_states", None)
+    if not isinstance(pt_dat, dict):
+      return
+    bus = self.spas_monitor.bus
+    for addr in (0x165, 0x16A):
+      st = pt_states.get(addr) if isinstance(pt_states, dict) else None
+      burst = getattr(st, "raw_burst", None) if st is not None else None
+      if burst:
+        last_ts = None
+        while burst:
+          ts_b, raw_b = burst.popleft()
+          self.spas_monitor.observe(addr, bus, raw_b, now)
+          last_ts = ts_b
+        if last_ts is not None:
+          self._spas_ts[addr] = last_ts
+        continue
+      raw = pt_dat.get(addr)
+      if raw is None:
+        continue
+      ts = st.timestamps[-1] if (st is not None and getattr(st, "timestamps", None)) else None
+      if ts is not None and ts == self._spas_ts.get(addr):
+        continue
+      if ts is not None:
+        self._spas_ts[addr] = ts
+      self.spas_monitor.observe(addr, bus, raw, now)
+
+  def publish_ev4_blinker_driver_shm(self, now: float | None = None, *, force: bool = False) -> None:
+    if self.spas_monitor is None and not self.ev4_stalk_valid:
+      return
+    t = time.monotonic() if now is None else float(now)
+    spas_ready = bool(self.spas_monitor is not None and self.spas_monitor.stock_ready(t))
+    kick_holding = t < self.ev4_kick_hold_until
+    sig = (
+      self.ev4_stalk_valid,
+      self.ev4_left_stalk,
+      self.ev4_right_stalk,
+      self.ev4_driver_blinker_dir,
+      self.ev4_left_lamp,
+      self.ev4_right_lamp,
+      spas_ready,
+      self.ev4_kick_dir,
+      kick_holding,
+    )
+    if not force and sig == self._ev4_blinker_shm_sig and (t - self._ev4_blinker_shm_mono) < 0.20:
+      return
+    self._ev4_blinker_shm_sig = sig
+    self._ev4_blinker_shm_mono = t
+    spas.write_ev4_blinker_driver_shm({
+      "mono": round(t, 3),
+      "wall": round(time.time(), 3),
+      "stalk_valid": self.ev4_stalk_valid,
+      "left_stalk": self.ev4_left_stalk,
+      "right_stalk": self.ev4_right_stalk,
+      "driver_dir": self.ev4_driver_blinker_dir,
+      "left_lamp": self.ev4_left_lamp,
+      "right_lamp": self.ev4_right_lamp,
+      "spas_ready": spas_ready,
+      "kick_dir": self.ev4_kick_dir,
+      "kick_hold_until": round(self.ev4_kick_hold_until, 3),
+    })
 
   def _update_ev4_battery(self, cp: CANParser) -> None:
     if self._ev4_batt is None or not EV4_BATT_CAN_ADDRS:

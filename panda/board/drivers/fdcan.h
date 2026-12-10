@@ -223,6 +223,16 @@ static void can_rx(uint8_t can_number) {
       }
     }
 
+    #ifndef PANDA_BODY
+    {
+      CANPacket_t spas_pb;
+      if (canfd_hyundai_spas_piggyback_on_rx(&to_push, &spas_pb)) {
+        can_set_checksum(&spas_pb);
+        can_send(&spas_pb, 0U, true);
+      }
+    }
+    #endif
+
     #ifdef PANDA_BODY
     body_can_rx(&to_push);
     #endif
