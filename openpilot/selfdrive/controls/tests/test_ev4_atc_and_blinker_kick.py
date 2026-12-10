@@ -677,6 +677,104 @@ class TestEv4AtcControllerAndDesireHelper(unittest.TestCase):
       im = renderer.render(st, {"page": 1, "theme": "dark" if (hr % 2 == 1) else "light"})
       self.assertEqual(im.size, (1920, 462))
 
+  def test_hud_split_zone_portrait_parity_and_thermal_pacing(self):
+    from io import BytesIO
+    from PIL import Image
+    from openpilot.selfdrive.controls.neokii.turzx_hud import HudTelemetryState, TurzxHudController, TurzxHudRenderer
+    from openpilot.selfdrive.controls.neokii.turzx_usb import encode_portrait_jpeg
+
+    renderer = TurzxHudRenderer()
+    st = HudTelemetryState("KIA EV4")
+    st.onroad = True
+    st.enabled = True
+    st.lat_active = True
+    st.long_active = True
+    st.v_kph = 78.0
+    st.set_kph = 100.0
+    st.gear = "D"
+    st.navi_active = 1
+    st.is_e2e = True
+    st.scc_bus = 2
+    st.lane_current = 2
+    st.lane_count = 3
+    st.lead_present = True
+    st.lead_radar = True
+    st.lead_d_rel = 40.0
+    st.lead_v_kph = 76.0
+    st.batt_soc_pct = 78.0
+    st.batt_power_kw = -12.5
+
+    # 1. Verify split-zone rotated portrait JPEG is BIT-FOR-BIT identical to full-frame transpose (both orientations!)
+    for rot180 in (False, True):
+      pad_split = Image.new("RGB", (464, 1920), (0, 0, 0))
+      pad_full = Image.new("RGB", (464, 1920), (0, 0, 0))
+      zcache: dict = {}
+      steps = [
+        ("dark", 78.0, 0, 0),
+        ("dark", 78.0, 0, 0),     # steady hit on both left & right rotated tiles
+        ("dark", 83.0, 0, 0),     # left dirty only (hero speed change)
+        ("dark", 83.0, 80, 250),  # top_amber_glow enabled -> both sides invalidated
+        ("light", 83.0, 0, 0),    # theme switch -> both sides invalidated
+      ]
+      for theme, v_kph, cam_kph, cam_dist in steps:
+        st.v_kph = v_kph
+        st.cam_limit_kph = cam_kph
+        st.cam_dist_m = cam_dist
+        im = renderer.render(st, {"page": 1, "theme": theme})
+        self.assertIsNotNone(renderer.last_p1_zone_keys)
+        jpg_split = encode_portrait_jpeg(
+          im, portrait_size=(464, 1920), quality=84, subsampling=2, rotate_180=rot180,
+          buf=BytesIO(), pad_canvas=pad_split, zone_keys=renderer.last_p1_zone_keys, zone_cache=zcache,
+        )
+        jpg_full = encode_portrait_jpeg(
+          im, portrait_size=(464, 1920), quality=84, subsampling=2, rotate_180=rot180,
+          buf=BytesIO(), pad_canvas=pad_full,
+        )
+        self.assertEqual(jpg_split, jpg_full, f"Split-zone portrait mismatch for rot180={rot180} theme={theme} v={v_kph} cam={cam_kph}")
+
+      # Non-Page-1 page clears last_p1_zone_keys & resets zone_cache safely
+      im_p2 = renderer.render(st, {"page": 2, "theme": "dark"})
+      self.assertIsNone(renderer.last_p1_zone_keys)
+      jpg_p2_s = encode_portrait_jpeg(
+        im_p2, portrait_size=(464, 1920), quality=84, subsampling=2, rotate_180=rot180,
+        buf=BytesIO(), pad_canvas=pad_split, zone_keys=renderer.last_p1_zone_keys, zone_cache=zcache,
+      )
+      jpg_p2_f = encode_portrait_jpeg(
+        im_p2, portrait_size=(464, 1920), quality=84, subsampling=2, rotate_180=rot180,
+        buf=BytesIO(), pad_canvas=pad_full,
+      )
+      self.assertEqual(jpg_p2_s, jpg_p2_f)
+      self.assertEqual(zcache, {})
+
+    # 2. Verify smart 15 FPS auto cap and early stepped thermal throttling in _compute_pacing
+    class _DummyParams:
+      def get(self, *_a, **_k): return None
+      def get_bool(self, *_a, **_k): return False
+    ctrl = TurzxHudController(params=_DummyParams(), usb_device=None)
+    ctrl.telemetry.onroad = True
+    ctrl.telemetry.standstill = False
+    ctrl.telemetry.v_kph = 80.0
+    cfg_auto = {"page": 1, "fps": 0}
+    ctrl.telemetry.max_temp_c = 52.0
+    iv0, m0 = ctrl._compute_pacing(cfg_auto, in_park_grace=False, show_park=False)
+    self.assertAlmostEqual(iv0, 1.0 / 15.0, places=4)
+    self.assertIn("15FPS", m0)
+
+    ctrl.telemetry.max_temp_c = 69.0
+    iv1, m1 = ctrl._compute_pacing(cfg_auto, in_park_grace=False, show_park=False)
+    self.assertAlmostEqual(iv1, 1.0 / 12.0, places=4)
+    self.assertIn("12FPS", m1)
+
+    ctrl.telemetry.max_temp_c = 76.0
+    iv2, m2 = ctrl._compute_pacing(cfg_auto, in_park_grace=False, show_park=False)
+    self.assertAlmostEqual(iv2, 1.0 / 8.0, places=4)
+    self.assertIn("8FPS", m2)
+
+    ctrl.telemetry.max_temp_c = 83.0
+    iv3, m3 = ctrl._compute_pacing(cfg_auto, in_park_grace=False, show_park=False)
+    self.assertAlmostEqual(iv3, 1.0 / 5.0, places=4)
+    self.assertIn("5FPS", m3)
+
 
 if __name__ == "__main__":
   unittest.main()
