@@ -3912,10 +3912,6 @@ class TurzxHudRenderer:
       and st.atc_phase in ("pre_blink", "lane_change", "turn", "waiting")
       and (st.atc_action.startswith("pre_lane_") or st.atc_action.startswith("turn_"))
     )
-    if atc_pre_or_turn_visual:
-      # Keep real multi-lane road geometry while pre-positioning or turning so the 3D ATC sweep ribbon shines cleanly
-      tbt_branch_active = False
-    pink_ribbon_active = bool(((tbt_show and tbt_branch_active) or adasis_exit_pink) and not atc_pre_or_turn_visual)
     toll_arch_active = bool((st.adasis_toll_active or (tbt_show and st.tbt_dir == "toll")) and not is_stop_hold)
     roundabout_3d_active = bool(
       tbt_show
@@ -3932,8 +3928,22 @@ class TurzxHudRenderer:
       and not is_stop_hold
       and not toll_arch_active
       and not st.adasis_tunnel_active
-      and not atc_pre_or_turn_visual
+      and not (st.atc_active and st.atc_action.startswith("pre_lane_"))
     )
+    city_xroad_3d_active = bool(
+      tbt_show
+      and st.tbt_dir in ("left", "right")
+      and (st.tbt_dist_m == 0 or st.tbt_dist_m <= 140)
+      and not is_stop_hold
+      and not toll_arch_active
+      and not st.adasis_tunnel_active
+      and not (st.atc_active and st.atc_action.startswith("pre_lane_"))
+    )
+    is_urban_special = bool(roundabout_3d_active or uturn_3d_active or city_xroad_3d_active)
+    if atc_pre_or_turn_visual or is_urban_special:
+      # Keep real road topology (multi-lane / roundabout / U-turn / crossroad) instead of highway Y-fork
+      tbt_branch_active = False
+    pink_ribbon_active = bool(((tbt_show and tbt_branch_active) or adasis_exit_pink) and not (atc_pre_or_turn_visual or is_urban_special))
 
     # --- REAL EGO LANE POSITION 3D LAYOUT (EV4 0x1EA + ADASIS + modelV2.roadEdges!) ---
     use_dyn_lanes = bool(
@@ -4161,7 +4171,63 @@ class TurzxHudRenderer:
         "main": ramp_main_pts,
       }
 
-    # --- LAYER 0: Unified Seamless 3D Shaded Graphite-Obsidian Asphalt + Shoulders + Y-Branch Ramp ---
+    # --- PRECOMPUTE REAL 3D URBAN INTERSECTION GEOMETRY (Roundabout / 2-Way U-Turn / 4-Way Crossroad) ---
+    rb_g: dict[str, float] = {}
+    ut_g: dict[str, float] = {}
+    xr_g: dict[str, float] = {}
+    road_cut_y: tuple[float, float] | None = None
+    median_cut_y: tuple[float, float] | None = None
+    opp_l_off = road_l_off
+
+    if roundabout_3d_active:
+      rb_dist = float(st.tbt_dist_m) if st.tbt_dist_m > 0 else 75.0
+      t_rb = max(0.0, min(1.0, (rb_dist - 15.0) / 185.0))
+      yc_rb = 238.0 - (238.0 - (horizon_y + 78.0)) * (t_rb ** 0.72)
+      xc_rb = _road_center_x(yc_rb)
+      sc_rb = max(0.50, min(1.04, _road_persp(yc_rb) * 1.30))
+      rx_out = 264.0 * sc_rb
+      ry_out = 66.0 * sc_rb
+      rx_mid = 192.0 * sc_rb
+      ry_mid = 48.0 * sc_rb
+      rx_in = 118.0 * sc_rb
+      ry_in = 30.0 * sc_rb
+      arm_top = yc_rb - ry_out * 0.40
+      arm_bot = yc_rb + ry_out * 0.44
+      rb_g = {
+        "xc": xc_rb, "yc": yc_rb, "sc": sc_rb,
+        "rx_out": rx_out, "ry_out": ry_out,
+        "rx_mid": rx_mid, "ry_mid": ry_mid,
+        "rx_in": rx_in, "ry_in": ry_in,
+        "arm_top": arm_top, "arm_bot": arm_bot,
+      }
+      road_cut_y = (yc_rb - ry_out * 0.96, yc_rb + ry_out * 0.92)
+    elif uturn_3d_active:
+      ut_dist = float(st.tbt_dist_m) if st.tbt_dist_m > 0 else 65.0
+      t_ut = max(0.0, min(1.0, (ut_dist - 12.0) / 148.0))
+      y_apex = 216.0 - (216.0 - (horizon_y + 56.0)) * (t_ut ** 0.72)
+      sc_ut = max(0.48, min(0.96, _road_persp(y_apex) * 1.12))
+      y_open_top = max(horizon_y + 18.0, y_apex - 12.0 * sc_ut)
+      y_open_bot = min(ego_tire_y - 44.0, y_apex + 58.0 * sc_ut)
+      opp_l_off = road_l_off - 2.0 * adj_w
+      ut_g = {
+        "y_apex": y_apex, "sc": sc_ut,
+        "y_open_top": y_open_top, "y_open_bot": y_open_bot,
+        "opp_l_off": opp_l_off,
+      }
+      median_cut_y = (y_open_top, y_open_bot)
+    elif city_xroad_3d_active:
+      xr_dist = float(st.tbt_dist_m) if st.tbt_dist_m > 0 else 45.0
+      t_xr = max(0.0, min(1.0, (xr_dist - 10.0) / 130.0))
+      y_xr_bot = 266.0 - (266.0 - (horizon_y + 84.0)) * (t_xr ** 0.72)
+      sc_xr = _road_persp(y_xr_bot)
+      y_xr_top = max(horizon_y + 22.0, y_xr_bot - 90.0 * sc_xr)
+      xr_g = {
+        "y_top": y_xr_top, "y_bot": y_xr_bot,
+        "y_mid": 0.5 * (y_xr_top + y_xr_bot), "sc": sc_xr,
+      }
+      road_cut_y = (y_xr_top - 4.0, y_xr_bot + 16.0)
+
+    # --- LAYER 0: Unified Seamless 3D Shaded Graphite-Obsidian Asphalt + Shoulders + Real Intersections ---
     if theme == "dark":
       deck_near, deck_mid, deck_far = (28, 34, 46), (18, 23, 33), (9, 12, 19)
     else:
@@ -4172,30 +4238,65 @@ class TurzxHudRenderer:
     deck_layers: list[tuple[list[tuple[float, float]], int]] = []
     # Outer shoulders drawn into the SAME single mask at softer weight (respects real road edges!)
     shld_wt = 128 if theme == "dark" else 168
-    if true_left_edge:
-      s_in_pts = [(_lane_x(road_l_off, y), y) for y in deck_ys]
-      s_out_pts = [(_lane_x(road_l_off - 42.0, y), y) for y in deck_ys]
-      deck_layers.append((s_in_pts + list(reversed(s_out_pts)), shld_wt))
-    if true_right_edge:
-      s_in_pts = [(_lane_x(road_r_off, y), y) for y in deck_ys]
-      s_out_pts = [(_lane_x(road_r_off + 52.0, y), y) for y in deck_ys]
-      deck_layers.append((s_in_pts + list(reversed(s_out_pts)), shld_wt))
+    if not is_urban_special:
+      if true_left_edge:
+        s_in_pts = [(_lane_x(road_l_off, y), y) for y in deck_ys]
+        s_out_pts = [(_lane_x(road_l_off - 42.0, y), y) for y in deck_ys]
+        deck_layers.append((s_in_pts + list(reversed(s_out_pts)), shld_wt))
+      if true_right_edge:
+        s_in_pts = [(_lane_x(road_r_off, y), y) for y in deck_ys]
+        s_out_pts = [(_lane_x(road_r_off + 52.0, y), y) for y in deck_ys]
+        deck_layers.append((s_in_pts + list(reversed(s_out_pts)), shld_wt))
 
-    # Main highway deck + Y-branch ramp composited together in ONE single tight-cropped feathered pass!
-    main_l_pts: list[tuple[float, float]] = []
-    main_r_pts: list[tuple[float, float]] = []
-    y_nose_cut = float(tbt_ramp_state.get("y_nose", -999.0))
-    for y in deck_ys:
-      if tbt_branch_active and y < y_nose_cut:
-        l_off = -ego_lane_hw if tbt_branch_side < 0 else road_l_off
-        r_off = ego_lane_hw if tbt_branch_side > 0 else road_r_off
-      else:
-        l_off, r_off = road_l_off, road_r_off
-      main_l_pts.append((_lane_x(l_off, y), y))
-      main_r_pts.append((_lane_x(r_off, y), y))
-    deck_layers.append((main_l_pts + list(reversed(main_r_pts)), 255))
-    if tbt_branch_active:
-      deck_layers.append((tbt_ramp_state["inner"] + list(reversed(tbt_ramp_state["outer"])), 255))
+    if roundabout_3d_active:
+      xc_rb, yc_rb = rb_g["xc"], rb_g["yc"]
+      rx_out, ry_out = rb_g["rx_out"], rb_g["ry_out"]
+      arm_top, arm_bot = rb_g["arm_top"], rb_g["arm_bot"]
+      # 1) South approach road (ego -> roundabout entrance)
+      y_s_top = yc_rb + ry_out * 0.25
+      s_ys = [bot_y - (bot_y - y_s_top) * (k / 14.0) for k in range(15)]
+      deck_layers.append(([(_lane_x(road_l_off, y), y) for y in s_ys] + list(reversed([(_lane_x(road_r_off, y), y) for y in s_ys])), 255))
+      # 2) North straight exit arm (roundabout -> horizon)
+      y_n_bot = yc_rb - ry_out * 0.25
+      if y_n_bot > horizon_y + 4.0:
+        n_ys = [y_n_bot - (y_n_bot - horizon_y) * (k / 10.0) for k in range(11)]
+        n_hw = 0.5 * (road_r_off - road_l_off)
+        n_c = 0.5 * (road_l_off + road_r_off)
+        deck_layers.append(([(_lane_x(n_c - n_hw, y), y) for y in n_ys] + list(reversed([(_lane_x(n_c + n_hw, y), y) for y in n_ys])), 255))
+      # 3) West & East horizontal exit road arms extending seamlessly to stage edges!
+      deck_layers.append(([(530.0, arm_top + 4.0), (xc_rb - rx_out * 0.55, arm_top), (xc_rb - rx_out * 0.55, arm_bot), (530.0, arm_bot + 10.0)], 255))
+      deck_layers.append(([(xc_rb + rx_out * 0.55, arm_top), (1390.0, arm_top + 4.0), (1390.0, arm_bot + 10.0), (xc_rb + rx_out * 0.55, arm_bot)], 255))
+      # 4) Large 3D circular roundabout asphalt plaza
+      ring_poly = [(xc_rb + rx_out * math.cos(2.0 * math.pi * k / 36.0), yc_rb + ry_out * math.sin(2.0 * math.pi * k / 36.0)) for k in range(36)]
+      deck_layers.append((ring_poly, 255))
+    elif uturn_3d_active:
+      # True 2-way urban boulevard: 2 opposing traffic lanes on the left + our lanes on the right!
+      main_l_pts = [(_lane_x(opp_l_off, y), y) for y in deck_ys]
+      main_r_pts = [(_lane_x(road_r_off, y), y) for y in deck_ys]
+      deck_layers.append((main_l_pts + list(reversed(main_r_pts)), 255))
+    elif city_xroad_3d_active:
+      # True 4-way urban crossroad: main avenue + full horizontal cross-street merged in one pass!
+      main_l_pts = [(_lane_x(road_l_off, y), y) for y in deck_ys]
+      main_r_pts = [(_lane_x(road_r_off, y), y) for y in deck_ys]
+      deck_layers.append((main_l_pts + list(reversed(main_r_pts)), 255))
+      yt_x, yb_x = xr_g["y_top"], xr_g["y_bot"]
+      deck_layers.append(([(530.0, yt_x + 4.0), (1390.0, yt_x + 4.0), (1390.0, yb_x + 8.0), (530.0, yb_x + 8.0)], 255))
+    else:
+      # Main highway deck + Y-branch ramp composited together in ONE single tight-cropped feathered pass!
+      main_l_pts: list[tuple[float, float]] = []
+      main_r_pts: list[tuple[float, float]] = []
+      y_nose_cut = float(tbt_ramp_state.get("y_nose", -999.0))
+      for y in deck_ys:
+        if tbt_branch_active and y < y_nose_cut:
+          l_off = -ego_lane_hw if tbt_branch_side < 0 else road_l_off
+          r_off = ego_lane_hw if tbt_branch_side > 0 else road_r_off
+        else:
+          l_off, r_off = road_l_off, road_r_off
+        main_l_pts.append((_lane_x(l_off, y), y))
+        main_r_pts.append((_lane_x(r_off, y), y))
+      deck_layers.append((main_l_pts + list(reversed(main_r_pts)), 255))
+      if tbt_branch_active:
+        deck_layers.append((tbt_ramp_state["inner"] + list(reversed(tbt_ramp_state["outer"])), 255))
     _paste_vgrad_layers(
       deck_layers, ("deck", theme),
       deck_near, deck_mid, deck_far,
@@ -4299,8 +4400,10 @@ class TurzxHudRenderer:
       w_far: float,
       dashed: bool = False,
       scrolling: bool = False,
+      cut_y: tuple[float, float] | None = None,
     ) -> None:
       rgb_l = _hex_rgb(col)
+      eff_cut = cut_y if cut_y is not None else road_cut_y
       if dashed and scrolling:
         # True 1/z perspective speed-synced scrolling highway lane dashes (stage-feathered for multi-lane!)
         stride = 14.0
@@ -4316,6 +4419,10 @@ class TurzxHudRenderer:
             if y0 > horizon_y + 2.0 and y1 < bot_y:
               y0c = min(bot_y, max(horizon_y, y0))
               y1c = min(bot_y, max(horizon_y, y1))
+              ym_d = 0.5 * (y0c + y1c)
+              if eff_cut is not None and eff_cut[0] <= ym_d <= eff_cut[1]:
+                z += stride
+                continue
               t0 = _road_t(y0c)
               t1 = _road_t(y1c)
               x0 = _lane_x(lane_offset_w, y0c)
@@ -4332,15 +4439,17 @@ class TurzxHudRenderer:
           z += stride
         return
 
-      steps = 22
+      steps = 26
       pts_l: list[tuple[float, float]] = []
       pts_r: list[tuple[float, float]] = []
       xs_m: list[float] = []
+      ys_m: list[float] = []
       for k in range(steps + 1):
         tk = k / steps
         yk = bot_y - (bot_y - horizon_y) * tk
         xk = _lane_x(lane_offset_w, yk)
         xs_m.append(xk)
+        ys_m.append(yk)
         hwk = (w_near * (1.0 - tk) + w_far * tk) * 0.5
         xkc = max(536.0, min(1384.0, xk))
         pts_l.append((xkc - hwk, yk))
@@ -4348,6 +4457,9 @@ class TurzxHudRenderer:
       if not dashed:
         base_a = 232 if theme == "dark" else 242
         for k in range(steps):
+          ym = 0.5 * (ys_m[k] + ys_m[k + 1])
+          if eff_cut is not None and eff_cut[0] <= ym <= eff_cut[1]:
+            continue
           tm = (k + 0.5) / steps
           xm = 0.5 * (xs_m[k] + xs_m[k + 1])
           sf = _stage_x_fade(xm)
@@ -4359,6 +4471,9 @@ class TurzxHudRenderer:
             da.polygon([pts_l[k], pts_r[k], pts_r[k + 1], pts_l[k + 1]], fill=(*rgb_l, al))
       else:
         for k in range(0, steps, 2):
+          ym = 0.5 * (ys_m[k] + ys_m[k + 1])
+          if eff_cut is not None and eff_cut[0] <= ym <= eff_cut[1]:
+            continue
           tm = (k + 0.5) / steps
           sf = _stage_x_fade(0.5 * (xs_m[k] + xs_m[k + 1]))
           if sf <= 0.05:
@@ -4377,13 +4492,151 @@ class TurzxHudRenderer:
     for rk in range(1, vis_r):
       _draw_tapered_lane(+(ego_lane_hw + rk * adj_w), mid_dash_col, 5.4, 1.5, dashed=True, scrolling=True)
     # True outer left & right highway shoulder/median boundary lines (only where actual road ends!)
-    if vis_l >= 1 and true_left_edge:
+    if vis_l >= 1 and true_left_edge and not uturn_3d_active:
       _draw_tapered_lane(road_l_off, hwy_median_col if use_dyn_lanes else outer_col, 5.6, 1.6)
     if vis_r >= 1 and true_right_edge:
       _draw_tapered_lane(road_r_off, outer_col, 5.6, 1.6)
 
-    # 3D Concrete Expressway Median Barrier (중앙분리대 on true left edge) & Metallic W-Beam Guardrail (가드레일 on true right edge)!
-    if use_dyn_lanes:
+    # --- REAL 3D URBAN ROAD MARKINGS (Roundabout Curbs/Yield / 2-Way U-Turn Open Median / 4-Way Crossroad!) ---
+    if roundabout_3d_active:
+      xc_rb, yc_rb, sc_rb = rb_g["xc"], rb_g["yc"], rb_g["sc"]
+      rx_out, ry_out = rb_g["rx_out"], rb_g["ry_out"]
+      rx_mid, ry_mid = rb_g["rx_mid"], rb_g["ry_mid"]
+      arm_top, arm_bot = rb_g["arm_top"], rb_g["arm_bot"]
+      w_edge = (226, 232, 240, 215) if theme == "dark" else (255, 255, 255, 242)
+      y_ctr_c = (234, 179, 8, 215) if theme == "dark" else (245, 158, 11, 225)
+      # 1) Outer white curb edges along West & East radiating road arms + yellow arm centerlines (silk-feathered at stage edges!)
+      w_in_x = xc_rb - rx_out * 0.90
+      e_in_x = xc_rb + rx_out * 0.90
+      y_arm_mid = 0.5 * (arm_top + arm_bot)
+      def _draw_h_feathered_line(x0: float, y0: float, x1: float, y1: float, rgba: tuple[int, int, int, int], width: int) -> None:
+        n_seg = 12
+        for si in range(n_seg):
+          u0, u1 = si / n_seg, (si + 1) / n_seg
+          sx0, sy0 = x0 + (x1 - x0) * u0, y0 + (y1 - y0) * u0
+          sx1, sy1 = x0 + (x1 - x0) * u1, y0 + (y1 - y0) * u1
+          sf = _stage_x_fade(0.5 * (sx0 + sx1))
+          al_s = int(round(rgba[3] * sf))
+          if al_s > 12:
+            da.line((sx0, sy0, sx1, sy1), fill=(rgba[0], rgba[1], rgba[2], al_s), width=width)
+      for x0_a, x1_a in ((536.0, w_in_x), (e_in_x, 1384.0)):
+        if x1_a - x0_a > 16.0:
+          is_w = (x0_a < xc_rb)
+          _draw_h_feathered_line(x0_a, arm_top + (4.0 if is_w else 0.0), x1_a, arm_top + (0.0 if is_w else 4.0), w_edge, max(2, int(3.2 * sc_rb)))
+          _draw_h_feathered_line(x0_a, arm_bot + (10.0 if is_w else 0.0), x1_a, arm_bot + (0.0 if is_w else 10.0), w_edge, max(2, int(3.6 * sc_rb)))
+          _draw_h_feathered_line(x0_a, y_arm_mid + 3.0, x1_a, y_arm_mid + 3.0, y_ctr_c, max(2, int(2.6 * sc_rb)))
+      # 2) Outer circular curb rim strictly across the 4 corner arcs (OPEN at South/North/West/East road mouths!)
+      for a_deg0, a_deg1 in ((28, 62), (118, 152), (208, 242), (298, 332)):
+        arc_p = [
+          (xc_rb + rx_out * math.cos(math.radians(a_deg0 + (a_deg1 - a_deg0) * (k / 8.0))),
+           yc_rb + ry_out * math.sin(math.radians(a_deg0 + (a_deg1 - a_deg0) * (k / 8.0))))
+          for k in range(9)
+        ]
+        da.line(arc_p, fill=w_edge, width=max(2, int(3.8 * sc_rb)), joint="curve")
+      # 3) Circulating white dashed lane ring inside roundabout
+      for di in range(18):
+        a0 = di * (2.0 * math.pi / 18.0)
+        a1 = a0 + (2.0 * math.pi / 36.0)
+        da.line([
+          (xc_rb + rx_mid * math.cos(a0), yc_rb + ry_mid * math.sin(a0)),
+          (xc_rb + rx_mid * math.cos(a1), yc_rb + ry_mid * math.sin(a1)),
+        ], fill=(241, 245, 249, 175) if theme == "dark" else (255, 255, 255, 222), width=max(2, int(2.8 * sc_rb)))
+      # 4) Crisp Korean painted white triangular Yield Teeth (양보선 ▽▽▽) across our entry road!
+      y_yld = yc_rb + ry_out * 0.94
+      if y_yld < ego_tire_y - 42.0:
+        xl_y = _lane_x(road_l_off + 14.0, y_yld)
+        xr_y = _lane_x(road_r_off - 14.0, y_yld)
+        n_teeth = max(4, min(9, int((xr_y - xl_y) / max(16.0, 26.0 * sc_rb))))
+        tw_y = (xr_y - xl_y) / n_teeth
+        th_y = max(6.0, 12.0 * sc_rb)
+        for ti in range(n_teeth):
+          tx0 = xl_y + ti * tw_y + tw_y * 0.16
+          tx1 = xl_y + (ti + 1) * tw_y - tw_y * 0.16
+          txm = 0.5 * (tx0 + tx1)
+          da.polygon([(tx0, y_yld), (tx1, y_yld), (txm, y_yld + th_y)], fill=(248, 250, 252, 225) if theme == "dark" else (255, 255, 255, 242))
+    elif uturn_3d_active:
+      # 1) Opposing left-side dashed divider + outer curb on real 2-way urban boulevard
+      _draw_tapered_lane(road_l_off - adj_w, mid_dash_col, 5.4, 1.5, dashed=True, scrolling=True, cut_y=None)
+      _draw_tapered_lane(opp_l_off, outer_col, 5.8, 1.6, dashed=False, cut_y=None)
+      # 2) Real Korean Double Yellow Center Line (══) physically BROKEN OPEN at the U-turn pocket!
+      _draw_tapered_lane(road_l_off - 7.5, hwy_median_col, 4.4, 1.3, dashed=False, cut_y=median_cut_y)
+      _draw_tapered_lane(road_l_off + 7.5, hwy_median_col, 4.4, 1.3, dashed=False, cut_y=median_cut_y)
+      # 3) Real Korean White Dashed U-Turn Permitted Zone inside the open median break!
+      yo_top, yo_bot = ut_g["y_open_top"], ut_g["y_open_bot"]
+      n_utd = 5
+      for ui in range(n_utd):
+        ya0 = yo_bot - (yo_bot - yo_top) * ((ui + 0.10) / n_utd)
+        ya1 = yo_bot - (yo_bot - yo_top) * ((ui + 0.66) / n_utd)
+        x0_u = _lane_x(road_l_off, ya0)
+        x1_u = _lane_x(road_l_off, ya1)
+        da.line((x0_u, ya0, x1_u, ya1), fill=(248, 250, 252, 235) if theme == "dark" else (255, 255, 255, 248), width=max(3, int(6.0 * _road_persp(ya0))))
+      # 4) Subtle painted opposing-direction white arrow (↓) in left opposing lane so 2-way traffic is unmistakable!
+      y_opp_a = min(330.0, max(horizon_y + 42.0, yo_bot + 22.0))
+      p_oa = _road_persp(y_opp_a)
+      x_oa = _lane_x(road_l_off - 0.5 * adj_w, y_opp_a)
+      if 558.0 <= x_oa <= 1362.0:
+        arr_c = (203, 213, 225, 115) if theme == "dark" else (255, 255, 255, 185)
+        da.line((x_oa, y_opp_a - 16.0 * p_oa, x_oa, y_opp_a + 14.0 * p_oa), fill=arr_c, width=max(2, int(5.0 * p_oa)))
+        da.polygon([(x_oa, y_opp_a + 24.0 * p_oa), (x_oa - 11.0 * p_oa, y_opp_a + 8.0 * p_oa), (x_oa + 11.0 * p_oa, y_opp_a + 8.0 * p_oa)], fill=arr_c)
+    elif city_xroad_3d_active:
+      yt_x, yb_x, ym_x, sc_x = xr_g["y_top"], xr_g["y_bot"], xr_g["y_mid"], xr_g["sc"]
+      xl_in = _lane_x(road_l_off, yb_x)
+      xr_in = _lane_x(road_r_off, yb_x)
+      xl_tp = _lane_x(road_l_off, yt_x)
+      xr_tp = _lane_x(road_r_off, yt_x)
+      w_curb = (226, 232, 240, 220) if theme == "dark" else (255, 255, 255, 244)
+      y_cstr = (234, 179, 8, 220) if theme == "dark" else (245, 158, 11, 230)
+      # 1) Cross-street white curb borders & horizontal double yellow centerline on Left & Right arms (silk-feathered!)
+      def _draw_xr_hline(x0: float, y0: float, x1: float, y1: float, rgba: tuple[int, int, int, int], width: int) -> None:
+        n_seg = 12
+        for si in range(n_seg):
+          u0, u1 = si / n_seg, (si + 1) / n_seg
+          sx0, sy0 = x0 + (x1 - x0) * u0, y0 + (y1 - y0) * u0
+          sx1, sy1 = x0 + (x1 - x0) * u1, y0 + (y1 - y0) * u1
+          sf = _stage_x_fade(0.5 * (sx0 + sx1))
+          al_s = int(round(rgba[3] * sf))
+          if al_s > 12:
+            da.line((sx0, sy0, sx1, sy1), fill=(rgba[0], rgba[1], rgba[2], al_s), width=width)
+      if xl_tp > 544.0:
+        _draw_xr_hline(536.0, yt_x + 4.0, xl_tp, yt_x, w_curb, max(2, int(3.5 * sc_x)))
+        _draw_xr_hline(536.0, yb_x + 8.0, xl_in, yb_x, w_curb, max(2, int(4.2 * sc_x)))
+        _draw_xr_hline(536.0, ym_x + 3.0, 0.5 * (xl_tp + xl_in), ym_x - 2.0, y_cstr, max(2, int(2.6 * sc_x)))
+        _draw_xr_hline(536.0, ym_x + 7.0, 0.5 * (xl_tp + xl_in), ym_x + 2.0, y_cstr, max(2, int(2.6 * sc_x)))
+      if xr_tp < 1376.0:
+        _draw_xr_hline(xr_tp, yt_x, 1384.0, yt_x + 4.0, w_curb, max(2, int(3.5 * sc_x)))
+        _draw_xr_hline(xr_in, yb_x, 1384.0, yb_x + 8.0, w_curb, max(2, int(4.2 * sc_x)))
+        _draw_xr_hline(0.5 * (xr_tp + xr_in), ym_x - 2.0, 1384.0, ym_x + 3.0, y_cstr, max(2, int(2.6 * sc_x)))
+        _draw_xr_hline(0.5 * (xr_tp + xr_in), ym_x + 2.0, 1384.0, ym_x + 7.0, y_cstr, max(2, int(2.6 * sc_x)))
+      # 2) Crisp Korean White Zebra Crosswalk & Stop Bar on our approach side + far exit crosswalk!
+      zc_fill = (241, 245, 249, 210) if theme == "dark" else (255, 255, 255, 238)
+      y_cw0 = yb_x + 2.0
+      y_cw1 = min(ego_tire_y - 40.0, yb_x + max(10.0, 20.0 * sc_x))
+      if y_cw1 - y_cw0 >= 6.0:
+        xl_c = max(548.0, _lane_x(road_l_off + 10.0, y_cw1))
+        xr_c = min(1372.0, _lane_x(road_r_off - 10.0, y_cw1))
+        n_st = max(5, min(11, int((xr_c - xl_c) / max(18.0, 32.0 * sc_x))))
+        sw_c = (xr_c - xl_c) / n_st
+        for ci in range(n_st):
+          sx0 = xl_c + ci * sw_c + sw_c * 0.18
+          sx1 = xl_c + (ci + 1) * sw_c - sw_c * 0.18
+          da.polygon([(sx0, y_cw0), (sx1, y_cw0), (sx1, y_cw1), (sx0, y_cw1)], fill=zc_fill)
+        # Solid white Stop Bar just before crosswalk
+        y_sb = min(ego_tire_y - 34.0, y_cw1 + max(4.0, 7.0 * sc_x))
+        da.line((xl_c, y_sb, xr_c, y_sb), fill=(248, 250, 252, 230) if theme == "dark" else (255, 255, 255, 248), width=max(3, int(5.0 * sc_x)))
+      if yt_x > horizon_y + 18.0:
+        y_fc0 = max(horizon_y + 12.0, yt_x - max(6.0, 12.0 * sc_x))
+        y_fc1 = yt_x - 2.0
+        xl_f = max(548.0, _lane_x(road_l_off + 10.0, y_fc1))
+        xr_f = min(1372.0, _lane_x(road_r_off - 10.0, y_fc1))
+        n_sf = max(4, min(9, int((xr_f - xl_f) / max(18.0, 28.0 * sc_x))))
+        sw_f = (xr_f - xl_f) / n_sf
+        for ci in range(n_sf):
+          sx0 = xl_f + ci * sw_f + sw_f * 0.20
+          sx1 = xl_f + (ci + 1) * sw_f - sw_f * 0.20
+          da.polygon([(sx0, y_fc0), (sx1, y_fc0), (sx1, y_fc1), (sx0, y_fc1)], fill=(*zc_fill[:3], int(zc_fill[3] * 0.78)))
+
+    # 3D Concrete Expressway Median Barrier (중앙분리대) & Metallic W-Beam Guardrail (가드레일) — highway only!
+    if use_dyn_lanes and not is_urban_special:
       # 1) Left True Road Edge -> 3D Raised Concrete Jersey Median Barrier + Glowing Amber Top Delineators
       if true_left_edge:
         mb_steps = 20
@@ -4735,7 +4988,7 @@ class TurzxHudRenderer:
           da.rounded_rectangle((ex_s - ew_s * 0.5, ey_s - eh_s * 0.5, ex_s + ew_s * 0.5, ey_s + eh_s * 0.5), radius=3, fill=(5, 148, 94, int(al_t * 0.98)), outline=(167, 243, 208, min(255, al_t)), width=1)
           if pt >= 0.42:
             self._text(d, (ex_s, ey_s), "비상", fill="#ECFDF5", size=max(10, int(14 * pt)), bold=True, anchor="mm")
-    elif not is_stop_hold and not toll_arch_active and st.v_kph >= 25.0:
+    elif not is_stop_hold and not toll_arch_active and not is_urban_special and st.v_kph >= 25.0:
       # Ultra-lightweight Tesla-Style 3D Minimalist Roadside Highway Light Poles + Delineator Reflector Posts!
       pole_stride = 34.0
       z_poles: list[float] = []
@@ -5522,10 +5775,11 @@ class TurzxHudRenderer:
         if solid_block_enabled and st.left_blinker:
           _draw_tapered_lane(-ego_lane_hw + 18.0, "#EF4444", 6.0, 1.5, dashed=False)
       elif use_dyn_lanes and vis_l == 0:
-        # Ego is in Lane 1 (1차로): solid amber-yellow highway median line right alongside concrete barrier!
-        _draw_tapered_lane(-ego_lane_hw, hwy_median_col, 7.6, 2.1, dashed=False)
-        if solid_block_enabled and st.left_blinker:
-          _draw_tapered_lane(-ego_lane_hw + 14.0, "#EF4444", 5.5, 1.4, dashed=False)
+        # Ego is in Lane 1 (1차로): solid amber-yellow median line (skip duplicate when U-turn draws open double yellow!)
+        if not uturn_3d_active:
+          _draw_tapered_lane(-ego_lane_hw, hwy_median_col, 7.6, 2.1, dashed=False)
+          if solid_block_enabled and st.left_blinker:
+            _draw_tapered_lane(-ego_lane_hw + 14.0, "#EF4444", 5.5, 1.4, dashed=False)
       elif st.lane_left_style == "solid_white":
         _draw_tapered_lane(-ego_lane_hw, ego_lane_white, 7.2, 2.0, dashed=False)
         if solid_block_enabled and st.left_blinker:
@@ -5787,7 +6041,7 @@ class TurzxHudRenderer:
       # ccNC Glowing Pink/Coral Guidance Ribbon drawn cleanly OVER ego path & UNDER vehicles!
       _draw_tbt_pink_ribbon()
 
-      # 3D Animated ATC Guidance Sweep Ribbon (Pre-Lane Move / Waiting Preview / Urban Turn)
+      # 3D Animated ATC Guidance Sweep Ribbon (Pre-Lane Move / Waiting Preview / Urban Crossroad Turn)
       if (not pink_ribbon_active) and (not is_stop_hold) and st.atc_active and atc_action_dir in (-1, 1) and st.atc_phase in ("pre_blink", "lane_change", "turn", "waiting"):
         atc_steps = 24
         atc_y0 = ego_tire_y - 36.0
@@ -5795,21 +6049,51 @@ class TurzxHudRenderer:
         atc_is_wait = (st.atc_phase == "waiting")
         atc_is_turn = (st.atc_phase == "turn")
         arc_pts: list[tuple[float, float, float]] = []
-        for ai in range(atc_steps + 1):
-          u = ai / atc_steps
-          ya = atc_y0 + (atc_y1 - atc_y0) * u
-          pa = _road_persp(ya)
-          if atc_is_turn:
-            # Smooth intersection turn arc sweeping strongly left or right ahead
-            lat_off_w = atc_action_dir * (2.15 * lane_pitch_w * (u ** 1.75))
-          else:
-            # S-curve into adjacent target lane centerline (full shift when active, partial preview when waiting)
-            shift_scale = 0.72 if atc_is_wait else 1.0
-            s_u = u * u * (3.0 - 2.0 * u)
-            lat_off_w = atc_action_dir * shift_scale * lane_pitch_w * s_u
-          xa = max(552.0, min(1368.0, _lane_x(lat_off_w, ya)))
-          hwa = max(10.0, (28.0 if atc_is_wait else 48.0) * pa)
-          arc_pts.append((xa, ya, hwa))
+        if atc_is_turn and city_xroad_3d_active:
+          # Follow the REAL 4-way crossroad: cross stop bar straight -> smooth 90-deg corner -> center of real cross-street lane!
+          yt_x, yb_x, ym_x, sc_x = xr_g["y_top"], xr_g["y_bot"], xr_g["y_mid"], xr_g["sc"]
+          # Korean RHT: Left turn enters upper westbound lane; Right turn enters lower eastbound lane!
+          y_tgt_cross = (0.5 * (yt_x + ym_x) + 1.0) if atc_action_dir < 0 else (0.5 * (ym_x + yb_x) + 4.0)
+          x_ego_0 = _road_center_x(atc_y0)
+          x_ego_ent = _road_center_x(yb_x)
+          y_ent_knee = min(atc_y0 - 12.0, yb_x + 6.0)
+          x_arm_join = _lane_x(road_l_off if atc_action_dir < 0 else road_r_off, y_tgt_cross) + atc_action_dir * 42.0
+          x_turn_exit = 556.0 if atc_action_dir < 0 else 1364.0
+          for ai in range(atc_steps + 1):
+            u = ai / atc_steps
+            if u < 0.28:
+              # Straight across stop bar & crosswalk (never cuts sidewalk corner!)
+              lu = u / 0.28
+              xa = x_ego_0 + (x_ego_ent - x_ego_0) * lu
+              ya = atc_y0 + (y_ent_knee - atc_y0) * lu
+            elif u < 0.72:
+              # Crisp 90-deg intersection corner Bezier inside the open intersection box
+              bu = (u - 0.28) / 0.44
+              inv = 1.0 - bu
+              xa = inv * inv * x_ego_ent + 2.0 * inv * bu * x_ego_ent + bu * bu * x_arm_join
+              ya = inv * inv * y_ent_knee + 2.0 * inv * bu * y_tgt_cross + bu * bu * y_tgt_cross
+            else:
+              # Straight down center of the real left/right cross-street lane
+              su = (u - 0.72) / 0.28
+              xa = x_arm_join + (x_turn_exit - x_arm_join) * su
+              ya = y_tgt_cross + (4.0 if atc_action_dir < 0 else 5.0) * su
+            pa = _road_persp(ya)
+            hwa = max(11.0, (42.0 * (1.0 - 0.56 * u)) * pa)
+            arc_pts.append((max(548.0, min(1372.0, xa)), ya, hwa))
+        else:
+          for ai in range(atc_steps + 1):
+            u = ai / atc_steps
+            ya = atc_y0 + (atc_y1 - atc_y0) * u
+            pa = _road_persp(ya)
+            if atc_is_turn:
+              lat_off_w = atc_action_dir * (2.15 * lane_pitch_w * (u ** 1.75))
+            else:
+              shift_scale = 0.72 if atc_is_wait else 1.0
+              s_u = u * u * (3.0 - 2.0 * u)
+              lat_off_w = atc_action_dir * shift_scale * lane_pitch_w * s_u
+            xa = max(552.0, min(1368.0, _lane_x(lat_off_w, ya)))
+            hwa = max(10.0, (28.0 if atc_is_wait else 48.0) * pa)
+            arc_pts.append((xa, ya, hwa))
 
         if atc_is_wait:
           # Amber dashed curved preview trajectory when ATC is safely waiting (solid line / BSD / tunnel)
@@ -5836,9 +6120,16 @@ class TurzxHudRenderer:
           # Vivid glowing emerald-cyan 3D sweeping guidance path + luminous edge rails + animated flowing white chevrons
           left_a: list[tuple[float, float]] = []
           right_a: list[tuple[float, float]] = []
-          for xa, ya, hwa in arc_pts:
-            left_a.append((xa - hwa, ya))
-            right_a.append((xa + hwa, ya))
+          for ai_p, (xa, ya, hwa) in enumerate(arc_pts):
+            # Compute perpendicular normal so horizontal crossroad turns keep full ribbon thickness!
+            p_prev = arc_pts[max(0, ai_p - 1)]
+            p_next = arc_pts[min(atc_steps, ai_p + 1)]
+            dx_n, dy_n = p_next[0] - p_prev[0], p_next[1] - p_prev[1]
+            mg_n = math.hypot(dx_n, dy_n) or 1.0
+            nx_a, ny_a = -dy_n / mg_n, dx_n / mg_n
+            # Gently foreshorten vertical normal component in perspective
+            left_a.append((xa + nx_a * hwa, ya + ny_a * hwa * 0.42))
+            right_a.append((xa - nx_a * hwa, ya - ny_a * hwa * 0.42))
           poly_a = left_a + list(reversed(right_a))
           if atc_is_turn:
             c_near, c_mid, c_far = (56, 232, 255), (14, 198, 226), (16, 185, 129)
@@ -5879,57 +6170,42 @@ class TurzxHudRenderer:
               (xc_a - ux_a * csz * 0.22 - px_a * csz * 0.54, yc_a - uy_a * csz * 0.22 - py_a * csz * 0.54),
             ], fill=(255, 255, 255, 238), width=max(2, int(csz * 0.17)))
 
-      # 3D Roundabout (회전교차로) Center Island + Counter-Clockwise Guidance Ribbon
+      # 3D Roundabout (회전교차로) Guidance Ribbon + Raised 3D Landscaped Center Island (on real 4-way asphalt!)
       if roundabout_3d_active:
-        rb_dist = float(st.tbt_dist_m) if st.tbt_dist_m > 0 else 75.0
-        t_rb = max(0.0, min(1.0, (rb_dist - 15.0) / 185.0))
-        yc_rb = 246.0 - (246.0 - (horizon_y + 72.0)) * (t_rb ** 0.72)
-        xc_rb = _road_center_x(yc_rb)
-        sc_rb = max(0.42, min(0.95, _road_persp(yc_rb) * 1.15))
-        rx_out = 210.0 * sc_rb
-        ry_out = 54.0 * sc_rb
-        rx_mid = 152.0 * sc_rb
-        ry_mid = 39.0 * sc_rb
-        rx_in = 100.0 * sc_rb
-        ry_in = 26.0 * sc_rb
-        # Circular asphalt roundabout apron + outer crisp white edge
-        rb_asph = (24, 32, 46, 238) if theme == "dark" else (164, 174, 188, 236)
-        rb_rim = (226, 232, 240, 210) if theme == "dark" else (255, 255, 255, 235)
-        da.ellipse((xc_rb - rx_out, yc_rb - ry_out, xc_rb + rx_out, yc_rb + ry_out), fill=rb_asph, outline=rb_rim, width=max(2, int(3.5 * sc_rb)))
-        # Circulating dashed white lane ring
-        for di in range(16):
-          a0 = di * (2.0 * math.pi / 16.0)
-          a1 = a0 + (2.0 * math.pi / 32.0)
-          p_d0 = (xc_rb + rx_mid * math.cos(a0), yc_rb + ry_mid * math.sin(a0))
-          p_d1 = (xc_rb + rx_mid * math.cos(a1), yc_rb + ry_mid * math.sin(a1))
-          da.line([p_d0, p_d1], fill=(241, 245, 249, 175) if theme == "dark" else (255, 255, 255, 215), width=max(2, int(2.8 * sc_rb)))
-        # Counter-clockwise glowing entry + circulation guidance ribbon (from ego up into 6->3->12 o'clock arc!)
+        xc_rb, yc_rb, sc_rb = rb_g["xc"], rb_g["yc"], rb_g["sc"]
+        rx_mid, ry_mid = rb_g["rx_mid"], rb_g["ry_mid"]
+        rx_in, ry_in = rb_g["rx_in"], rb_g["ry_in"]
+        arm_top, arm_bot = rb_g["arm_top"], rb_g["arm_bot"]
+        # Counter-clockwise glowing entry + circulation guidance ribbon flowing along the real circular road!
         rb_pts: list[tuple[float, float]] = []
         y_ent0 = ego_tire_y - 38.0
         x_ent0 = _road_center_x(y_ent0)
         y_ent1 = yc_rb + ry_mid * 0.96
-        x_ent1 = xc_rb + rx_mid * 0.28
+        x_ent1 = xc_rb + rx_mid * 0.24
         for ei in range(8):
           eu = ei / 8.0
           su = eu * eu * (3.0 - 2.0 * eu)
           rb_pts.append((x_ent0 + (x_ent1 - x_ent0) * su, y_ent0 + (y_ent1 - y_ent0) * eu))
         is_rb_exit = (st.atc_blinker_req == "right")
-        arc_end_deg = 20.0 if is_rb_exit else -85.0
+        arc_end_deg = 12.0 if is_rb_exit else -88.0
         for ai in range(17):
-          ang_deg = 74.0 + (arc_end_deg - 74.0) * (ai / 16.0)
+          ang_deg = 76.0 + (arc_end_deg - 76.0) * (ai / 16.0)
           ang = math.radians(ang_deg)
           rb_pts.append((xc_rb + rx_mid * math.cos(ang), yc_rb + ry_mid * math.sin(ang)))
         if is_rb_exit:
+          # Sweep seamlessly right out into the dead-center right-hand (lower) lane of the REAL East exit road arm!
           lx_e, ly_e = rb_pts[-1]
-          for xi in range(1, 5):
-            rb_pts.append((lx_e + 22.0 * sc_rb * xi, ly_e - 4.0 * sc_rb * xi))
+          y_e_lane = 0.5 * (0.5 * (arm_top + arm_bot) + arm_bot) + 5.0
+          for xi in range(1, 7):
+            xu = xi / 6.0
+            rb_pts.append((min(1372.0, lx_e + (1362.0 - lx_e) * xu), ly_e + (y_e_lane - ly_e) * (xu ** 0.7)))
         rb_gl = (56, 232, 255, 92) if theme == "dark" else (2, 132, 199, 82)
         rb_core = (52, 235, 178, 228) if is_rb_exit else ((56, 232, 255, 230) if theme == "dark" else (2, 132, 199, 232))
         da.line(rb_pts, fill=rb_gl, width=max(10, int(24.0 * sc_rb)), joint="curve")
         da.line(rb_pts, fill=rb_core, width=max(5, int(11.0 * sc_rb)), joint="curve")
         # Flowing white chevrons along counter-clockwise path
         rb_flow = (phase_m * 0.38) % 6.0
-        for bk in (3.0, 10.0, 17.0):
+        for bk in (3.0, 10.0, 17.0, 23.0):
           kf = bk + rb_flow
           ki = int(kf)
           if 1 <= ki < len(rb_pts) - 2:
@@ -5945,53 +6221,53 @@ class TurzxHudRenderer:
               (xca - uxa * csz * 0.25 + pxa * csz * 0.52, yca - uya * csz * 0.25 + pya * csz * 0.52),
               (xca + uxa * csz * 0.50, yca + uya * csz * 0.50),
               (xca - uxa * csz * 0.25 - pxa * csz * 0.52, yca - uya * csz * 0.25 - pya * csz * 0.52),
-            ], fill=(255, 255, 255, 240), width=max(2, int(2.4 * sc_rb)))
-        # Raised 3D Concrete Curb + Landscaped Emerald Center Island + Blue Roundabout Sign
-        curb_h = max(4.0, 8.0 * sc_rb)
-        da.ellipse((xc_rb - rx_in - 3, yc_rb - ry_in + curb_h * 0.4, xc_rb + rx_in + 3, yc_rb + ry_in + curb_h), fill=(15, 23, 42, 160))
-        da.ellipse((xc_rb - rx_in, yc_rb - ry_in + curb_h * 0.25, xc_rb + rx_in, yc_rb + ry_in + curb_h * 0.6), fill=(100, 116, 139, 240) if theme == "dark" else (148, 163, 184, 245))
-        da.ellipse((xc_rb - rx_in * 0.92, yc_rb - ry_in * 0.92, xc_rb + rx_in * 0.92, yc_rb + ry_in * 0.92), fill=(16, 82, 58, 248) if theme == "dark" else (22, 146, 88, 245), outline=(52, 211, 153, 215) if theme == "dark" else (255, 255, 255, 225), width=2)
+            ], fill=(255, 255, 255, 242), width=max(2, int(2.4 * sc_rb)))
+        # Raised 3D Concrete-Curbed Landscaped Emerald Center Island + Architectural Inner Ring + Blue Roundabout Sign
+        curb_h = max(5.0, 9.5 * sc_rb)
+        da.ellipse((xc_rb - rx_in - 4, yc_rb - ry_in + curb_h * 0.45, xc_rb + rx_in + 4, yc_rb + ry_in + curb_h * 1.15), fill=(8, 13, 24, 155))
+        da.ellipse((xc_rb - rx_in, yc_rb - ry_in + curb_h * 0.25, xc_rb + rx_in, yc_rb + ry_in + curb_h * 0.72), fill=(96, 112, 134, 245) if theme == "dark" else (148, 163, 184, 248))
+        da.ellipse((xc_rb - rx_in * 0.93, yc_rb - ry_in * 0.93, xc_rb + rx_in * 0.93, yc_rb + ry_in * 0.93), fill=(15, 76, 54, 250) if theme == "dark" else (21, 140, 84, 248), outline=(52, 211, 153, 210) if theme == "dark" else (241, 245, 249, 235), width=2)
+        da.ellipse((xc_rb - rx_in * 0.58, yc_rb - ry_in * 0.58, xc_rb + rx_in * 0.58, yc_rb + ry_in * 0.58), fill=(20, 102, 70, 240) if theme == "dark" else (34, 168, 102, 235))
         # Korean blue circular roundabout directional sign standing on the island
-        sgn_r = max(9.0, 16.0 * sc_rb)
+        sgn_r = max(9.0, 15.0 * sc_rb)
         sgn_y = yc_rb - max(18.0, 30.0 * sc_rb)
-        da.line((xc_rb, yc_rb - ry_in * 0.15, xc_rb, sgn_y + sgn_r), fill=(148, 163, 184, 235), width=max(2, int(3.0 * sc_rb)))
+        da.line((xc_rb, yc_rb - ry_in * 0.10, xc_rb, sgn_y + sgn_r), fill=(148, 163, 184, 235), width=max(2, int(3.0 * sc_rb)))
         da.ellipse((xc_rb - sgn_r, sgn_y - sgn_r, xc_rb + sgn_r, sgn_y + sgn_r), fill=(2, 132, 199, 252), outline=(248, 250, 252, 245), width=2)
         da.arc((xc_rb - sgn_r * 0.56, sgn_y - sgn_r * 0.56, xc_rb + sgn_r * 0.56, sgn_y + sgn_r * 0.56), start=35, end=310, fill=(255, 255, 255, 245), width=max(2, int(2.4 * sc_rb)))
 
-      # 3D U-Turn (유턴) 180-Degree Hairpin Preview Ribbon across Left Median Gap
+      # 3D U-Turn (유턴) 180-Degree Hairpin Guidance Ribbon curving THROUGH the real open median break into opposing Lane 1!
       if uturn_3d_active:
-        ut_dist = float(st.tbt_dist_m) if st.tbt_dist_m > 0 else 65.0
-        t_ut = max(0.0, min(1.0, (ut_dist - 12.0) / 148.0))
-        y_apex = 232.0 - (232.0 - (horizon_y + 58.0)) * (t_ut ** 0.72)
-        sc_ut = max(0.45, min(0.95, _road_persp(y_apex) * 1.10))
+        y_apex = ut_g["y_apex"]
+        sc_ut = ut_g["sc"]
+        yo_top, yo_bot = ut_g["y_open_top"], ut_g["y_open_bot"]
+        yc_u = 0.5 * (yo_top + yo_bot)
         x_start = _road_center_x(ego_tire_y - 38.0)
-        x_turn_r = _lane_x(0.0, y_apex + 26.0 * sc_ut)
-        x_turn_l = max(556.0, _lane_x(-1.18 * lane_pitch_w, y_apex + 26.0 * sc_ut))
+        x_turn_r = _lane_x(0.0, yc_u)
+        x_turn_l = max(556.0, _lane_x(road_l_off - 0.5 * adj_w, yc_u))
         xc_u = 0.5 * (x_turn_r + x_turn_l)
         rx_u = max(36.0, 0.5 * (x_turn_r - x_turn_l))
-        ry_u = max(18.0, 30.0 * sc_ut)
-        yc_u = y_apex + ry_u
-        # Subtle road-plane U-turn zone glow ellipse under hairpin apex
-        da.ellipse((xc_u - rx_u * 1.10, y_apex - 6.0, xc_u + rx_u * 1.10, yc_u + ry_u * 1.35), fill=(245, 158, 11, 26))
+        ry_u = max(18.0, 0.5 * (yo_bot - yo_top) * 0.85)
         ut_pts: list[tuple[float, float]] = []
-        # Leg 1: Straight approach up to turn apex
+        # Leg 1: Straight approach up Lane 1 to the open white-dashed U-turn gap
         y0_u = ego_tire_y - 38.0
         for li in range(8):
           lu = li / 8.0
           ut_pts.append((x_start + (x_turn_r - x_start) * lu, y0_u + (yc_u - y0_u) * lu))
-        # Leg 2: 180-degree hairpin semi-circle curving left (0 deg -> -180 deg)
+        # Leg 2: 180-degree hairpin semi-circle curving left cleanly THROUGH the opened median break
         for ai in range(15):
           ang = math.radians(-180.0 * (ai / 14.0))
           ut_pts.append((xc_u + rx_u * math.cos(ang), yc_u + ry_u * math.sin(ang)))
-        # Leg 3: Opposing return tail pointing back toward driver on left side
+        # Leg 3: Returning cleanly along the REAL opposing Lane 1 on the left!
+        y_ret_end = min(ego_tire_y - 34.0, yc_u + 76.0 * sc_ut)
         for ri in range(1, 7):
           ru = ri / 6.0
-          ut_pts.append((x_turn_l - 14.0 * sc_ut * ru, yc_u + 58.0 * sc_ut * ru))
+          yr_i = yc_u + (y_ret_end - yc_u) * ru
+          ut_pts.append((max(554.0, _lane_x(road_l_off - 0.5 * adj_w, yr_i)), yr_i))
         ut_gl = (245, 158, 11, 88) if theme == "dark" else (217, 119, 6, 78)
         ut_core = (251, 191, 36, 232) if theme == "dark" else (217, 119, 6, 236)
         da.line(ut_pts, fill=ut_gl, width=max(10, int(24.0 * sc_ut)), joint="curve")
         da.line(ut_pts, fill=ut_core, width=max(5, int(11.0 * sc_ut)), joint="curve")
-        # Bold directional arrowhead at return leg tip
+        # Bold directional arrowhead pointing down opposing Lane 1
         xtu, ytu = ut_pts[-1]
         xpu, ypu = ut_pts[-3]
         mgu = math.hypot(xtu - xpu, ytu - ypu) or 1.0
@@ -6020,7 +6296,7 @@ class TurzxHudRenderer:
               (xca - uxa * csz * 0.25 + pxa * csz * 0.50, yca - uya * csz * 0.25 + pya * csz * 0.50),
               (xca + uxa * csz * 0.48, yca + uya * csz * 0.48),
               (xca - uxa * csz * 0.25 - pxa * csz * 0.50, yca - uya * csz * 0.25 - pya * csz * 0.50),
-            ], fill=(255, 255, 255, 238), width=max(2, int(2.4 * sc_ut)))
+            ], fill=(255, 255, 255, 240), width=max(2, int(2.4 * sc_ut)))
 
       # 3D approaching speed bump bar on road surface (drawn over path ribbon, under vehicles)
       _draw_road_speed_bump()
