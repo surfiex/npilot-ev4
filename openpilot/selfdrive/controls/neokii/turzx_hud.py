@@ -305,6 +305,57 @@ def save_hud_config(updates: dict[str, Any], conf_path: str | None = None) -> di
   return updated
 
 
+_HUD_RB_CLOCK_RE = re.compile(r"(?:^|[^0-9])(1[0-2]|[1-9])\s*시")
+
+
+def _is_roundabout_dir(tbt_dir: str) -> bool:
+  d = str(tbt_dir or "").strip().lower()
+  return d in ("roundabout", "rotary") or d.startswith("rotary_") or d.startswith("roundabout_")
+
+
+def _parse_roundabout_clock(tbt_dir: str, tbt_label: str = "") -> int:
+  """Parse roundabout exit clock hour 1..12 from TBT direction or Korean label (0 if unspecified)."""
+  d = str(tbt_dir or "").strip().lower()
+  for pref in ("rotary_", "roundabout_"):
+    if d.startswith(pref):
+      suf = d[len(pref):]
+      if suf.isdigit():
+        hr = int(suf)
+        if 1 <= hr <= 12:
+          return hr
+      if suf in ("right", "east"):
+        return 3
+      if suf in ("straight", "north", "thru"):
+        return 12
+      if suf in ("left", "west"):
+        return 9
+      if suf in ("uturn", "south", "back"):
+        return 6
+  lbl = str(tbt_label or "")
+  m = _HUD_RB_CLOCK_RE.search(lbl)
+  if m:
+    hr = int(m.group(1))
+    if 1 <= hr <= 12:
+      return hr
+  if "(우)" in lbl or "우측" in lbl or "우회전" in lbl:
+    return 3
+  if "(좌)" in lbl or "좌측" in lbl or "좌회전" in lbl:
+    return 9
+  if "(직)" in lbl or "직진" in lbl or "통과" in lbl:
+    return 12
+  if "회차" in lbl or "유턴" in lbl:
+    return 6
+  return 0
+
+
+def _clock_to_ccw_angle_deg(hr: int) -> float:
+  """Map roundabout clock hour 1..12 to screen angle deg (6시=+90, 3시=0, 12시=-90, 9시=-180, 6시회차=-270)."""
+  ccw_steps = (6 - int(hr)) % 12
+  if ccw_steps == 0:
+    ccw_steps = 12
+  return 90.0 - 30.0 * ccw_steps
+
+
 def _extract_lat_angles(controls_state: Any) -> tuple[float | None, float | None, bool]:
   if controls_state is None:
     return None, None, False
@@ -2948,8 +2999,8 @@ class TurzxHudRenderer:
     d.polygon([(cx, cy - 23 * S), (cx + 4 * S, cy - 15 * S), (cx - 4 * S, cy - 15 * S)], fill=(180, 83, 9, 255))
     return im.resize((size + 16, size + 12), Image.Resampling.LANCZOS)
 
-  def _make_tbt_arrow_sprite(self, tbt_dir: str, theme: str, size: int = 58) -> Image.Image:
-    # 2x supersampled glowing ccNC-style 3D cyan turn/fork arrow
+  def _make_tbt_arrow_sprite(self, tbt_dir: str, theme: str, size: int = 58, rb_clock: int = 0) -> Image.Image:
+    # 2x supersampled glowing ccNC-style 3D cyan turn/fork/12-clock roundabout arrow
     S = 2
     W, H = size * S, size * S
     im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -2957,6 +3008,7 @@ class TurzxHudRenderer:
     hi = (204, 253, 255, 220) if theme == "dark" else (186, 230, 253, 210)
     dim = (100, 116, 139, 145) if theme == "dark" else (148, 163, 184, 175)
     glow_c = (34, 211, 238, 180) if theme == "dark" else (14, 165, 233, 90)
+    eff_rb_clock = rb_clock if (1 <= rb_clock <= 12) else _parse_roundabout_clock(tbt_dir)
 
     def _draw_shape(target_im: Image.Image, col: tuple[int, int, int, int], with_aux: bool = True) -> None:
       dd = ImageDraw.Draw(target_im)
@@ -2998,9 +3050,40 @@ class TurzxHudRenderer:
         dd.line((cx + 10 * S, 23 * S, cx + 10 * S, H - 8 * S), fill=col, width=8 * S)
         dd.line((cx - 10 * S, 23 * S, cx - 10 * S, H - 18 * S), fill=col, width=8 * S)
         dd.polygon([(cx - 10 * S, H - 6 * S), (cx - 20 * S, H - 20 * S), (cx, H - 20 * S)], fill=col)
-      elif tbt_dir in ("rotary", "roundabout"):
-        dd.ellipse((cx - 14 * S, cy - 12 * S, cx + 14 * S, cy + 16 * S), outline=col, width=7 * S)
-        dd.polygon([(cx + 18 * S, cy - 16 * S), (cx + 4 * S, cy - 14 * S), (cx + 14 * S, cy - 2 * S)], fill=col)
+      elif _is_roundabout_dir(tbt_dir):
+        rcx, rcy, rr = float(cx), float(cy + 1 * S), 11.5 * S
+        if with_aux:
+          dd.ellipse((rcx - rr, rcy - rr, rcx + rr, rcy + rr), outline=dim, width=4 * S)
+          # Subtle dimmed cardinal stubs (3/12/9) so user instantly reads the exit clock!
+          for stub_hr in (3, 12, 9):
+            sa = math.radians(_clock_to_ccw_angle_deg(stub_hr))
+            dd.line((rcx + math.cos(sa) * (rr + 1 * S), rcy + math.sin(sa) * (rr + 1 * S), rcx + math.cos(sa) * (rr + 8.5 * S), rcy + math.sin(sa) * (rr + 8.5 * S)), fill=dim, width=4 * S)
+        # Bright South entry stem
+        dd.line((rcx, H - 4 * S, rcx, rcy + rr), fill=col, width=6 * S)
+        if 1 <= eff_rb_clock <= 12:
+          end_deg = _clock_to_ccw_angle_deg(eff_rb_clock)
+          n_seg = max(8, int(abs(end_deg - 90.0) / 12.0))
+          arc_pts = [
+            (rcx + rr * math.cos(math.radians(90.0 + (end_deg - 90.0) * (k / n_seg))),
+             rcy + rr * math.sin(math.radians(90.0 + (end_deg - 90.0) * (k / n_seg))))
+            for k in range(n_seg + 1)
+          ]
+          for k in range(len(arc_pts) - 1):
+            dd.line((arc_pts[k], arc_pts[k + 1]), fill=col, width=6 * S)
+            dd.ellipse((arc_pts[k][0] - 3 * S, arc_pts[k][1] - 3 * S, arc_pts[k][0] + 3 * S, arc_pts[k][1] + 3 * S), fill=col)
+          ea = math.radians(end_deg)
+          ux, uy = math.cos(ea), math.sin(ea)
+          px, py = -uy, ux
+          sx_e, sy_e = rcx + ux * rr, rcy + uy * rr
+          ex_e, ey_e = rcx + ux * (rr + 8.5 * S), rcy + uy * (rr + 8.5 * S)
+          dd.line((sx_e, sy_e, ex_e, ey_e), fill=col, width=6 * S)
+          tip = (rcx + ux * (rr + 14.5 * S), rcy + uy * (rr + 14.5 * S))
+          w1 = (rcx + ux * (rr + 5.5 * S) + px * 7.5 * S, rcy + uy * (rr + 5.5 * S) + py * 7.5 * S)
+          w2 = (rcx + ux * (rr + 5.5 * S) - px * 7.5 * S, rcy + uy * (rr + 5.5 * S) - py * 7.5 * S)
+          dd.polygon([tip, w1, w2], fill=col)
+        else:
+          dd.ellipse((rcx - rr, rcy - rr, rcx + rr, rcy + rr), outline=col, width=6 * S)
+          dd.polygon([(rcx + 15 * S, rcy - 14 * S), (rcx + 3 * S, rcy - 12 * S), (rcx + 12 * S, rcy - 1 * S)], fill=col)
       elif tbt_dir == "toll":
         dd.rounded_rectangle((8 * S, 12 * S, W - 8 * S, H - 12 * S), radius=8 * S, outline=col, width=4 * S)
         fo = self._font(20 * S, bold=True, kind="eb")
@@ -3023,6 +3106,45 @@ class TurzxHudRenderer:
       sgn = 1 if tbt_dir == "fork_right" else -1
       ImageDraw.Draw(im).line((W // 2 - sgn * 2 * S, H // 2, W // 2 + sgn * 10 * S, 18 * S), fill=hi, width=2 * S)
     return im.resize((size, size), Image.Resampling.LANCZOS)
+
+  def _make_headlight_beam_2x(self, tunnel: bool) -> Image.Image:
+    """Cached 2x soft Gaussian-feathered volumetric dual LED headlight projector beam (ZERO hard polygon edges!)."""
+    w2, h2 = 640, 320  # 320x160 in 1x stage space
+    raw = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
+    dr = ImageDraw.Draw(raw, "RGBA")
+    cx = w2 // 2
+    y_org = h2 - 28
+    # Multi-layered soft volumetric cones fading organically upward well before top edge
+    a_out = 46 if tunnel else 30
+    a_mid = 54 if tunnel else 36
+    a_core = 64 if tunnel else 42
+    for side in (-1, 1):
+      ox = cx + side * 72
+      dr.polygon([(ox - 16, y_org), (ox + 16, y_org), (cx + side * 255, 52), (cx + side * 12, 52)], fill=(158, 214, 255, a_out))
+      dr.polygon([(ox - 12, y_org), (ox + 12, y_org), (cx + side * 190, 88), (cx + side * 24, 88)], fill=(204, 236, 255, a_mid))
+      dr.polygon([(ox - 8, y_org), (ox + 8, y_org), (cx + side * 132, 134), (cx + side * 38, 134)], fill=(240, 250, 255, a_core))
+    blurred = raw.filter(ImageFilter.GaussianBlur(24))
+    # Smooth vertical distance falloff so top & bottom fade effortlessly to alpha=0
+    vm = Image.new("L", (1, h2), 0)
+    vpx = []
+    for y in range(h2):
+      u = max(0.0, min(1.0, (y - 16.0) / float(h2 - 44.0)))
+      top_fade = u ** 1.65
+      bot_fade = max(0.0, min(1.0, (h2 - y) / 26.0))
+      vpx.append(int(round(255.0 * top_fade * bot_fade)))
+    vm.putdata(vpx)
+    r_c, g_c, b_c, a_c = blurred.split()
+    a_final = ImageChops.multiply(a_c, vm.resize((w2, h2), Image.Resampling.NEAREST))
+    return Image.merge("RGBA", (r_c, g_c, b_c, a_final))
+
+  def _make_car_shadow_2x(self, w2: int, h2: int, theme: str) -> Image.Image:
+    """Cached soft Gaussian-blurred ambient-occlusion ground contact shadow beneath 3D vehicles."""
+    sh = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
+    ds = ImageDraw.Draw(sh, "RGBA")
+    pad_x, pad_y = max(12, w2 // 8), max(8, h2 // 5)
+    al = 210 if theme == "dark" else 118
+    ds.ellipse((pad_x, pad_y, w2 - pad_x, h2 - pad_y), fill=(4, 8, 16, al))
+    return sh.filter(ImageFilter.GaussianBlur(max(6, h2 // 5)))
 
   def _make_top_amber_glow(self) -> Image.Image:
     # Subtle glowing amber top bar (1920x20 RGBA) for active camera alert
@@ -4314,9 +4436,12 @@ class TurzxHudRenderer:
       and (st.atc_action.startswith("pre_lane_") or st.atc_action.startswith("turn_"))
     )
     toll_arch_active = bool((st.adasis_toll_active or (tbt_show and st.tbt_dir == "toll")) and not is_stop_hold)
+    rb_clock = _parse_roundabout_clock(st.tbt_dir, st.tbt_label)
+    if rb_clock == 0 and st.atc_blinker_req == "right" and _is_roundabout_dir(st.tbt_dir):
+      rb_clock = 3
     roundabout_3d_active = bool(
       tbt_show
-      and st.tbt_dir in ("roundabout", "rotary")
+      and _is_roundabout_dir(st.tbt_dir)
       and (st.tbt_dist_m == 0 or st.tbt_dist_m <= 220)
       and not is_stop_hold
       and not toll_arch_active
@@ -4429,10 +4554,26 @@ class TurzxHudRenderer:
 
     # --- UNIFIED SINGLE-PASS 2x RGB 3D STAGE COMPOSITOR (ZERO intermediate flushes, ONE fast RGB .reduce(2)!) ---
     stage_x0, stage_y0, stage_w, stage_h = 528, 106, 864, 356
-    stage_base_2x = self._sprite(
-      ("stage_base_2x", theme),
-      lambda: base_ro.crop((stage_x0, 0, stage_x0 + stage_w, HUD_H)).resize((stage_w * 2, HUD_H * 2), Image.Resampling.BILINEAR),
-    )
+    def _build_stage_base_2x() -> Image.Image:
+      sb = base_ro.crop((stage_x0, 0, stage_x0 + stage_w, HUD_H)).resize((stage_w * 2, HUD_H * 2), Image.Resampling.BILINEAR)
+      # Bake subtle atmospheric horizon depth glow directly into cached 2x stage base (0.00ms per-frame, zero dark-fringe!)
+      if theme == "dark":
+        hb = Image.new("RGBA", (stage_w * 2, 260), (10, 15, 24, 0))
+        dhb = ImageDraw.Draw(hb, "RGBA")
+        dhb.ellipse((stage_w - 640, 56, stage_w + 640, 210), fill=(30, 68, 104, 46))
+        dhb.ellipse((stage_w - 360, 84, stage_w + 360, 184), fill=(56, 132, 182, 40))
+        hb = hb.filter(ImageFilter.GaussianBlur(34))
+        sb.paste(hb, (0, int(horizon_y * 2) - 134), hb)
+      else:
+        # Use sky-matching transparent base (242,247,253,0) so GaussianBlur NEVER introduces gray fringe on Light theme!
+        hb = Image.new("RGBA", (stage_w * 2, 260), (242, 247, 253, 0))
+        dhb = ImageDraw.Draw(hb, "RGBA")
+        dhb.ellipse((stage_w - 620, 66, stage_w + 620, 206), fill=(255, 255, 255, 135))
+        dhb.ellipse((stage_w - 340, 92, stage_w + 340, 182), fill=(236, 247, 255, 115))
+        hb = hb.filter(ImageFilter.GaussianBlur(32))
+        sb.paste(hb, (0, int(horizon_y * 2) - 134), hb)
+      return sb
+    stage_base_2x = self._sprite(("stage_base_2x_v3", theme), _build_stage_base_2x)
     in_tunnel_3d = bool(st.adasis_tunnel_active and not is_stop_hold)
     da: Any = _Stage2xDraw(stage_base_2x.copy(), stage_x0, stage_w, HUD_H)
     stage_post_ui: list[Any] = []
@@ -4679,10 +4820,12 @@ class TurzxHudRenderer:
       xc_rb, yc_rb, sc_rb = rb_g["xc"], rb_g["yc"], rb_g["sc"]
       rx_out, ry_out = rb_g["rx_out"], rb_g["ry_out"]
       arm_top, arm_bot = rb_g["arm_top"], rb_g["arm_bot"]
-      # 1) South approach road (ego -> roundabout entrance)
+      # 1) South approach road (ego -> roundabout entrance; widen left opposing lane when 6시 회차!)
       y_s_top = yc_rb + ry_out * 0.20
       s_ys = [bot_y - (bot_y - y_s_top) * (k / 14.0) for k in range(15)]
-      deck_layers.append(([(_lane_x(road_l_off, y), y) for y in s_ys] + list(reversed([(_lane_x(road_r_off, y), y) for y in s_ys])), 255))
+      rb_s_l_off = (road_l_off - adj_w) if rb_clock == 6 else road_l_off
+      rb_g["s_l_off"] = rb_s_l_off
+      deck_layers.append(([(_lane_x(rb_s_l_off, y), y) for y in s_ys] + list(reversed([(_lane_x(road_r_off, y), y) for y in s_ys])), 255))
       # 2) North straight exit arm (roundabout -> horizon)
       y_n_bot = yc_rb - ry_out * 0.20
       if y_n_bot > horizon_y + 4.0:
@@ -4693,6 +4836,57 @@ class TurzxHudRenderer:
       # 3) Wide West & East horizontal exit road arms extending seamlessly to stage edges (true 1-point perspective horizontal!)
       deck_layers.append(([(530.0, arm_top), (xc_rb - rx_out * 0.45, arm_top), (xc_rb - rx_out * 0.45, arm_bot), (530.0, arm_bot)], 255))
       deck_layers.append(([(xc_rb + rx_out * 0.45, arm_top), (1390.0, arm_top), (1390.0, arm_bot), (xc_rb + rx_out * 0.45, arm_bot)], 255))
+      # 3.5) Dynamic Diagonal Exit Arm for 5-way / 6-way / Multi-Arm Roundabouts (1시, 2시, 4시, 5시, 7시, 8시, 10시, 11시!)
+      diag_arm_info: dict[str, Any] | None = None
+      if rb_clock in (1, 2, 4, 5, 7, 8, 10, 11):
+        # Perspective-elevated visual angles so 5-way/6-way diagonal arms open boldly with clean separation from East/West arms!
+        _diag_vis_deg = {1: -62.0, 2: -44.0, 4: 38.0, 5: 56.0, 7: -236.0, 8: -218.0, 10: -136.0, 11: -118.0}
+        d_ang = math.radians(_diag_vis_deg[rb_clock])
+        ca_d, sa_d = math.cos(d_ang), math.sin(d_ang)
+        # Mouth anchored right on the roundabout outer ring ellipse; ray rises cleanly in perspective space
+        x_m = xc_rb + rx_out * ca_d
+        y_m = yc_rb + ry_out * sa_d
+        # Boost vertical slope so diagonal arm clearly separates from horizontal East/West arm
+        vx_d = rx_out * ca_d * 0.92
+        vy_d = ry_out * sa_d * (1.72 if sa_d < 0 else 1.55)
+        scale_ext = 2.25
+        if vy_d < -1.0:
+          scale_ext = min(scale_ext, max(0.85, (y_m - (horizon_y + 12.0)) / (-vy_d)))
+        elif vy_d > 1.0:
+          scale_ext = min(scale_ext, max(0.85, (bot_y - 10.0 - y_m) / vy_d))
+        if vx_d > 1.0:
+          scale_ext = min(scale_ext, max(0.75, (1384.0 - x_m) / vx_d))
+        elif vx_d < -1.0:
+          scale_ext = min(scale_ext, max(0.75, (x_m - 536.0) / (-vx_d)))
+        x_d0, y_d0 = xc_rb + rx_out * 0.86 * ca_d, yc_rb + ry_out * 0.86 * sa_d
+        x_d1, y_d1 = x_m + vx_d * scale_ext, y_m + vy_d * scale_ext
+        ddx, ddy = x_d1 - x_d0, y_d1 - y_d0
+        dmg = math.hypot(ddx, ddy) or 1.0
+        pnx, pny = -ddy / dmg, ddx / dmg
+        hw_d0 = max(24.0, 42.0 * sc_rb)
+        hw_d1 = max(13.0, hw_d0 * max(0.40, _road_persp(y_d1) / max(0.18, _road_persp(y_d0))))
+        y_sc_d = 0.56 + 0.44 * abs(ca_d)
+        # Curbs start cleanly outside the ring ellipse (r=1.02) so they NEVER stab into the roundabout plaza!
+        x_c0, y_c0 = xc_rb + rx_out * 1.02 * ca_d, yc_rb + ry_out * 1.02 * sa_d
+        p_l0 = (x_d0 + pnx * hw_d0, y_d0 + pny * hw_d0 * y_sc_d)
+        p_r0 = (x_d0 - pnx * hw_d0, y_d0 - pny * hw_d0 * y_sc_d)
+        c_l0 = (x_c0 + pnx * hw_d0 * 0.92, y_c0 + pny * hw_d0 * 0.92 * y_sc_d)
+        c_r0 = (x_c0 - pnx * hw_d0 * 0.92, y_c0 - pny * hw_d0 * 0.92 * y_sc_d)
+        p_l1 = (x_d1 + pnx * hw_d1, y_d1 + pny * hw_d1 * y_sc_d)
+        p_r1 = (x_d1 - pnx * hw_d1, y_d1 - pny * hw_d1 * y_sc_d)
+        deck_layers.append(([p_l0, p_l1, p_r1, p_r0], 255))
+        diag_quad = (
+          "ne" if rb_clock in (1, 2)
+          else ("se" if rb_clock in (4, 5)
+                else ("sw" if rb_clock in (7, 8) else "nw"))
+        )
+        diag_arm_info = {
+          "quad": diag_quad,
+          "p0": (x_c0, y_c0), "p1": (x_d1, y_d1),
+          "l0": c_l0, "l1": p_l1, "r0": c_r0, "r1": p_r1,
+          "pnx": pnx, "pny": pny, "y_sc": y_sc_d, "hw0": hw_d0, "hw1": hw_d1,
+        }
+      rb_g["diag_arm"] = diag_arm_info  # type: ignore[assignment]
       # 4) C1 Tangent-Continuous Concave Corner Flare Fillets (SW, SE, NW, NE) merging all 4 arms naturally into the ring!
       def _qbez_pts(p0: tuple[float, float], p1: tuple[float, float], p2: tuple[float, float], n: int = 12) -> list[tuple[float, float]]:
         return [
@@ -4702,10 +4896,10 @@ class TurzxHudRenderer:
         ]
       y_sf = rb_g["y_sf"]
       y_nf = rb_g["y_nf"]
-      xl_s, xr_s = _lane_x(road_l_off, y_sf), _lane_x(road_r_off, y_sf)
+      xl_s, xr_s = _lane_x(rb_s_l_off, y_sf), _lane_x(road_r_off, y_sf)
       xl_n, xr_n = _lane_x(road_l_off, y_nf), _lane_x(road_r_off, y_nf)
       # Exact projective tangent intersections of diagonal road curbs with horizontal arm curbs -> 100% C1 smooth!
-      xl_s_arm, xr_s_arm = _lane_x(road_l_off, arm_bot), _lane_x(road_r_off, arm_bot)
+      xl_s_arm, xr_s_arm = _lane_x(rb_s_l_off, arm_bot), _lane_x(road_r_off, arm_bot)
       xl_n_arm, xr_n_arm = _lane_x(road_l_off, arm_top), _lane_x(road_r_off, arm_top)
       x_wf = max(540.0, min(xc_rb - rx_out * 1.16, min(xl_s_arm, xl_n_arm) - 48.0 * sc_rb))
       x_ef = min(1380.0, max(xc_rb + rx_out * 1.16, max(xr_s_arm, xr_n_arm) + 48.0 * sc_rb))
@@ -5006,8 +5200,12 @@ class TurzxHudRenderer:
         x_ey = max(x_ef, xc_rb + rx_out * 0.96)
         _draw_h_feathered_line(x_ey, y_arm_mid - 2.0, 1384.0, y_arm_mid - 2.0, y_ctr_c, max(2, int(2.2 * sc_rb)))
         _draw_h_feathered_line(x_ey, y_arm_mid + 2.5, 1384.0, y_arm_mid + 2.5, y_ctr_c, max(2, int(2.2 * sc_rb)))
-      # 2) Glass-smooth continuous Bezier corner flare curbs (SW, SE, NW, NE) — ZERO harsh circle-vs-stick seams!
-      for fl_key, w_fl in (("fl_sw", 3.6), ("fl_se", 3.6), ("fl_nw", 2.8), ("fl_ne", 2.8)):
+      # 2) Glass-smooth continuous Bezier corner flare curbs (SW, SE, NW, NE) — skips quadrant occupied by a 5-way/6-way diagonal arm!
+      diag_arm: Any = rb_g.get("diag_arm")
+      skip_q = diag_arm["quad"] if isinstance(diag_arm, dict) else ""
+      for fl_key, q_name, w_fl in (("fl_sw", "sw", 3.6), ("fl_se", "se", 3.6), ("fl_nw", "nw", 2.8), ("fl_ne", "ne", 2.8)):
+        if q_name == skip_q:
+          continue
         fl_pts: Any = rb_g.get(fl_key)
         if fl_pts and len(fl_pts) >= 2:
           for fk in range(len(fl_pts) - 1):
@@ -5016,6 +5214,35 @@ class TurzxHudRenderer:
             al_f = int(round(w_edge[3] * sf_f))
             if al_f > 14:
               da.line((fl_pts[fk], fl_pts[fk + 1]), fill=(w_edge[0], w_edge[1], w_edge[2], al_f), width=max(2, int(w_fl * sc_rb)))
+      # 2.5) Crisp feathered curbs & double-yellow centerline for dynamic 5-way / 6-way diagonal roundabout arm (horizon-faded!)
+      if isinstance(diag_arm, dict):
+        def _draw_diag_faded(x0: float, y0: float, x1: float, y1: float, rgba: tuple[int, int, int, int], width: int) -> None:
+          n_seg = 12
+          for si in range(n_seg):
+            u0, u1 = si / n_seg, (si + 1) / n_seg
+            sx0, sy0 = x0 + (x1 - x0) * u0, y0 + (y1 - y0) * u0
+            sx1, sy1 = x0 + (x1 - x0) * u1, y0 + (y1 - y0) * u1
+            um = 0.5 * (u0 + u1)
+            sf = _stage_x_fade(0.5 * (sx0 + sx1))
+            df = 1.0 if um <= 0.45 else max(0.0, 1.0 - ((um - 0.45) / 0.55) ** 1.45)
+            al_s = int(round(rgba[3] * sf * df))
+            if al_s > 12:
+              da.line((sx0, sy0, sx1, sy1), fill=(rgba[0], rgba[1], rgba[2], al_s), width=width)
+        _draw_diag_faded(diag_arm["l0"][0], diag_arm["l0"][1], diag_arm["l1"][0], diag_arm["l1"][1], w_edge, max(2, int(2.8 * sc_rb)))
+        _draw_diag_faded(diag_arm["r0"][0], diag_arm["r0"][1], diag_arm["r1"][0], diag_arm["r1"][1], w_edge, max(2, int(2.8 * sc_rb)))
+        px_d, py_d, ysc_d = diag_arm["pnx"], diag_arm["pny"], diag_arm["y_sc"]
+        for s_off in (-2.2, 2.2):
+          _draw_diag_faded(
+            diag_arm["p0"][0] + px_d * s_off, diag_arm["p0"][1] + py_d * s_off * ysc_d,
+            diag_arm["p1"][0] + px_d * s_off * 0.65, diag_arm["p1"][1] + py_d * s_off * ysc_d * 0.65,
+            y_ctr_c, max(1, int(2.0 * sc_rb)),
+          )
+      if rb_clock == 6:
+        # 6시 회차: opposing South return outer curb + double yellow divider strictly on South approach (cut above y_sf!)
+        s_cut_only = (horizon_y - 20.0, rb_g["y_sf"])
+        _draw_tapered_lane(rb_g["s_l_off"], outer_col, 5.4, 1.5, dashed=False, cut_y=s_cut_only)
+        _draw_tapered_lane(road_l_off - 4.0, hwy_median_col, 3.8, 1.2, dashed=False, cut_y=s_cut_only)
+        _draw_tapered_lane(road_l_off + 4.0, hwy_median_col, 3.8, 1.2, dashed=False, cut_y=s_cut_only)
       # 3) Subtle crisp circulating white dashed 2-lane ring inside the wide roundabout plaza
       for di in range(20):
         a0 = di * (2.0 * math.pi / 20.0)
@@ -6498,8 +6725,8 @@ class TurzxHudRenderer:
             w_e = 3 if k < steps // 2 else 2
             da.line((left_edge_pts[k], left_edge_pts[k + 1]), fill=(*ec, al_e), width=w_e)
             da.line((right_edge_pts[k], right_edge_pts[k + 1]), fill=(*ec, al_e), width=w_e)
-      else:
-        # Subtle muted straight-continuation hint under hero pink bifurcation, 3D ATC sweep, roundabout, or U-turn
+      elif not (roundabout_3d_active or uturn_3d_active):
+        # Subtle muted straight-continuation hint ONLY on highway Y-fork / lane-change (never muddy straight bar behind U-turn/Roundabout!)
         _paste_vgrad_polys(
           [left_edge_pts + list(reversed(right_edge_pts))],
           ("ego_path", p_mode, theme, True),
@@ -6658,7 +6885,7 @@ class TurzxHudRenderer:
               (xc_a - ux_a * csz * 0.22 - px_a * csz * 0.54, yc_a - uy_a * csz * 0.22 - py_a * csz * 0.54),
             ], fill=(255, 255, 255, 238), width=max(2, int(csz * 0.17)))
 
-      # Unified Tesla/Genesis 3D Filled-Polygon Luminous Gradient Ribbon Helper (used identically by Turns, Roundabout, U-Turn!)
+      # Unified Tesla/Genesis 3D Filled-Polygon Luminous Gradient Ribbon Helper (Sculpted 3D Arrowhead + Neon Under-Glow + Glossy Spine!)
       def _draw_luxury_3d_ribbon(
         pts_xyhw: list[tuple[float, float, float]],
         vgrad_tag: tuple[Any, ...],
@@ -6670,13 +6897,44 @@ class TurzxHudRenderer:
         alpha: int | None = None,
         chev_stride: int = 8,
         y_normal_scale: float = 0.42,
+        end_arrow: bool = True,
       ) -> None:
         n_p = len(pts_xyhw)
-        if n_p < 4:
+        if n_p < 5:
           return
+        # Determine arrowhead neck index cleanly back from final tip when sculpted 3D arrowhead is enabled
+        neck_idx = n_p - 1
+        arrow_geom: tuple[tuple[float, float], tuple[float, float], tuple[float, float]] | None = None
+        if end_arrow:
+          tip_x, tip_y, tip_hw = pts_xyhw[-1]
+          target_arr_len = max(18.0, min(36.0, tip_hw * 1.95))
+          acc_d = 0.0
+          k_back = n_p - 1
+          while k_back > 3 and acc_d < target_arr_len:
+            acc_d += math.hypot(pts_xyhw[k_back][0] - pts_xyhw[k_back - 1][0], pts_xyhw[k_back][1] - pts_xyhw[k_back - 1][1])
+            k_back -= 1
+          neck_idx = max(3, min(n_p - 2, k_back))
+          nk_x, nk_y, nk_hw = pts_xyhw[neck_idx]
+          adx, ady = tip_x - nk_x, tip_y - nk_y
+          amg = math.hypot(adx, ady) or 1.0
+          aux, auy = adx / amg, ady / amg
+          anx, any_ = -auy, aux
+          # Perspective-scaled swept arrow wings + sharp pointed apex!
+          wing_hw = max(nk_hw * 1.88, 17.0)
+          wing_back = min(8.0, amg * 0.24)
+          tip_ext = min(11.0, max(5.0, amg * 0.26))
+          p_tip = (tip_x + aux * tip_ext, tip_y + auy * tip_ext)
+          wing_l = (nk_x - aux * wing_back + anx * wing_hw, nk_y - auy * wing_back + any_ * wing_hw * y_normal_scale)
+          wing_r = (nk_x - aux * wing_back - anx * wing_hw, nk_y - auy * wing_back - any_ * wing_hw * y_normal_scale)
+          arrow_geom = (wing_l, p_tip, wing_r)
+
+        shaft_n = neck_idx + 1
         left_r: list[tuple[float, float]] = []
         right_r: list[tuple[float, float]] = []
-        for idx_r, (xr, yr, hwr) in enumerate(pts_xyhw):
+        glow_l: list[tuple[float, float]] = []
+        glow_r: list[tuple[float, float]] = []
+        for idx_r in range(shaft_n):
+          xr, yr, hwr = pts_xyhw[idx_r]
           p_pr = pts_xyhw[max(0, idx_r - 1)]
           p_nx = pts_xyhw[min(n_p - 1, idx_r + 1)]
           dx_r, dy_r = p_nx[0] - p_pr[0], p_nx[1] - p_pr[1]
@@ -6684,29 +6942,62 @@ class TurzxHudRenderer:
           nx_r, ny_r = -dy_r / mg_r, dx_r / mg_r
           left_r.append((xr + nx_r * hwr, yr + ny_r * hwr * y_normal_scale))
           right_r.append((xr - nx_r * hwr, yr - ny_r * hwr * y_normal_scale))
+          ghw = hwr * 1.46
+          glow_l.append((xr + nx_r * ghw, yr + ny_r * ghw * y_normal_scale))
+          glow_r.append((xr - nx_r * ghw, yr - ny_r * ghw * y_normal_scale))
+
+        if arrow_geom is not None:
+          wing_l, p_tip, wing_r = arrow_geom
+          # Outer soft neon asphalt under-glow aura (makes AR guidance visibly illuminate the dark road!)
+          g_tip = (p_tip[0] + (p_tip[0] - pts_xyhw[neck_idx][0]) * 0.24, p_tip[1] + (p_tip[1] - pts_xyhw[neck_idx][1]) * 0.24)
+          g_wl = (wing_l[0] + (wing_l[0] - pts_xyhw[neck_idx][0]) * 0.28, wing_l[1] + (wing_l[1] - pts_xyhw[neck_idx][1]) * 0.28)
+          g_wr = (wing_r[0] + (wing_r[0] - pts_xyhw[neck_idx][0]) * 0.28, wing_r[1] + (wing_r[1] - pts_xyhw[neck_idx][1]) * 0.28)
+          da.polygon(glow_l + [g_wl, g_tip, g_wr] + list(reversed(glow_r)), fill=(*c_mid, 42 if theme == "dark" else 28))
+          body_poly = left_r + [wing_l, p_tip, wing_r] + list(reversed(right_r))
+        else:
+          da.polygon(glow_l + list(reversed(glow_r)), fill=(*c_mid, 38 if theme == "dark" else 24))
+          body_poly = left_r + list(reversed(right_r))
+
         _paste_vgrad_polys(
-          [left_r + list(reversed(right_r))],
+          [body_poly],
           vgrad_tag,
           c_near, c_mid, c_far,
-          alpha if alpha is not None else (196 if theme == "dark" else 186),
-          mid_t=0.50, fade_start=0.76, fade_pow=1.35,
+          alpha if alpha is not None else (212 if theme == "dark" else 198),
+          mid_t=0.50, fade_start=0.82 if arrow_geom is not None else 0.76, fade_pow=1.35,
         )
-        # Luminous glowing border rails fading gracefully at the far tip
-        for rk_i in range(n_p - 1):
-          u_r = rk_i / max(1, n_p - 1)
+        # Subtle glossy center spine highlight inside the 3D ribbon for acrylic/glass AR depth!
+        if shaft_n >= 4:
+          spine_pts = [(pts_xyhw[k][0], pts_xyhw[k][1]) for k in range(1, shaft_n)]
+          if arrow_geom is not None:
+            spine_pts.append((0.45 * pts_xyhw[neck_idx][0] + 0.55 * arrow_geom[1][0], 0.45 * pts_xyhw[neck_idx][1] + 0.55 * arrow_geom[1][1]))
+          da.line(spine_pts, fill=(235, 255, 255, 58 if theme == "dark" else 76), width=3)
+
+        # Continuous luminous glowing outer border rails wrapping smoothly around shaft AND arrowhead wings/tip!
+        for rk_i in range(shaft_n - 1):
+          u_r = rk_i / max(1, shaft_n - 1)
           sf_r = _stage_x_fade(0.5 * (pts_xyhw[rk_i][0] + pts_xyhw[rk_i + 1][0]))
-          al_r = int(round(225 * sf_r * (1.0 - max(0.0, (u_r - 0.72) / 0.28) ** 1.3)))
+          fade_r = 1.0 if arrow_geom is not None else (1.0 - max(0.0, (u_r - 0.72) / 0.28) ** 1.3)
+          al_r = int(round(235 * sf_r * fade_r))
           if al_r > 14:
             w_rl = 3 if u_r < 0.48 else 2
             da.line((left_r[rk_i], left_r[rk_i + 1]), fill=(*rail_rgb, al_r), width=w_rl)
             da.line((right_r[rk_i], right_r[rk_i + 1]), fill=(*rail_rgb, al_r), width=w_rl)
-        # Wide crisp flowing white directional chevrons sliding smoothly along the 3D ribbon
+        if arrow_geom is not None:
+          wing_l, p_tip, wing_r = arrow_geom
+          sf_t = _stage_x_fade(p_tip[0])
+          al_t = int(round(248 * max(0.45, sf_t)))
+          da.line([left_r[-1], wing_l, p_tip, wing_r, right_r[-1]], fill=(*rail_rgb, al_t), width=2)
+          # Bright crisp specular highlight right at the sculpted arrowhead point!
+          da.line([wing_l, p_tip, wing_r], fill=(245, 255, 255, int(al_t * 0.88)), width=2)
+
+        # Crisp well-spaced flowing white directional chevrons gliding along shaft (stop cleanly before arrowhead neck!)
         c_flow = (phase_m * 0.45) % float(chev_stride)
         bk = 3.0
-        while bk < n_p - 3.0:
+        max_bk = float(shaft_n - 3) if arrow_geom is not None else float(n_p - 3)
+        while bk < max_bk:
           kf = bk + c_flow
           ki = int(kf)
-          if 1 <= ki < n_p - 2:
+          if 1 <= ki < shaft_n - 2:
             fr = kf - ki
             xca = pts_xyhw[ki][0] * (1.0 - fr) + pts_xyhw[ki + 1][0] * fr
             yca = pts_xyhw[ki][1] * (1.0 - fr) + pts_xyhw[ki + 1][1] * fr
@@ -6715,18 +7006,18 @@ class TurzxHudRenderer:
             mga = math.hypot(xna - xca, yna - yca) or 1.0
             uxa, uya = (xna - xca) / mga, (yna - yca) / mga
             pxa, pya = -uya, uxa
-            csz = max(8.0, min(hwa_c * 0.92, 22.0))
+            csz = max(8.0, min(hwa_c * 0.88, 21.0))
             sf_c = _stage_x_fade(xca)
             al_c = int(round(238 * sf_c))
             if al_c > 24:
               da.line([
-                (xca - uxa * csz * 0.24 + pxa * csz * 0.56, yca - uya * csz * 0.24 + pya * csz * 0.56 * y_normal_scale),
-                (xca + uxa * csz * 0.52, yca + uya * csz * 0.52),
-                (xca - uxa * csz * 0.24 - pxa * csz * 0.56, yca - uya * csz * 0.24 - pya * csz * 0.56 * y_normal_scale),
+                (xca - uxa * csz * 0.24 + pxa * csz * 0.54, yca - uya * csz * 0.24 + pya * csz * 0.54 * y_normal_scale),
+                (xca + uxa * csz * 0.50, yca + uya * csz * 0.50),
+                (xca - uxa * csz * 0.24 - pxa * csz * 0.54, yca - uya * csz * 0.24 - pya * csz * 0.54 * y_normal_scale),
               ], fill=(255, 255, 255, al_c), width=max(2, int(csz * 0.16)))
           bk += float(chev_stride)
 
-      # 3D Roundabout (회전교차로) Luxury 3D Gradient Guidance Ribbon + Sleek Architectural Center Island!
+      # 3D Roundabout (회전교차로) — True 12-Clock Dynamic Exit Trajectories (1시~12시, 4지·5지·6지·회차!) + Sleek Center Island
       if roundabout_3d_active:
         xc_rb, yc_rb, sc_rb = rb_g["xc"], rb_g["yc"], rb_g["sc"]
         rx_mid, ry_mid = rb_g["rx_mid"], rb_g["ry_mid"]
@@ -6734,13 +7025,12 @@ class TurzxHudRenderer:
         arm_top, arm_bot = rb_g["arm_top"], rb_g["arm_bot"]
         is_rb_exit = (st.atc_blinker_req == "right")
         rb_rib: list[tuple[float, float, float]] = []
-        # Leg 1: C1 tangent-matched entry curve from EV4 front gliding seamlessly into the 5-o'clock roundabout ring!
+        # Leg 1: C1 tangent-matched entry curve from EV4 front gliding seamlessly into the 5:30 roundabout ring!
         y_ent0 = ego_tire_y - 36.0
         x_ent0 = _road_center_x(y_ent0)
         th_ent = math.radians(76.0)
         x_ent1 = xc_rb + rx_mid * math.cos(th_ent)
         y_ent1 = yc_rb + ry_mid * math.sin(th_ent)
-        # Quadratic Bezier control point aligned vertically with ego and horizontally along the ring tangent -> zero kink!
         cx_ent = x_ent0 + (x_ent1 - x_ent0) * 0.28
         cy_ent = y_ent1 + 10.0 * sc_rb
         for ei in range(11):
@@ -6749,32 +7039,78 @@ class TurzxHudRenderer:
           xr = omu * omu * x_ent0 + 2.0 * omu * eu * cx_ent + eu * eu * x_ent1
           yr = omu * omu * y_ent0 + 2.0 * omu * eu * cy_ent + eu * eu * y_ent1
           pr = _road_persp(yr)
-          rb_rib.append((xr, yr, max(14.0, 40.0 * pr * (1.0 - 0.18 * eu))))
-        # Leg 2: Silky circular sweep along the real circular asphalt ring
-        arc_end_deg = 42.0 if is_rb_exit else -92.0
-        n_arc_rb = 12 if is_rb_exit else 22
+          rb_rib.append((xr, yr, max(14.0, 38.0 * pr * (1.0 - 0.18 * eu))))
+
+        # Leg 2: Silky counter-clockwise circular sweep along the real circular ring to the EXACT exit clock (1시~12시)!
+        if 1 <= rb_clock <= 12:
+          exit_deg = _clock_to_ccw_angle_deg(rb_clock)
+          # Peel off the circulating ring smoothly before the exit mouth (for 6시 회차, peel at -208° SW shoulder so tangent glides down-left!)
+          peel_lead = 62.0 if rb_clock == 6 else (22.0 if rb_clock in (1, 2, 10, 11) else 20.0)
+          arc_end_deg = min(62.0, exit_deg + peel_lead)
+          span_deg = max(16.0, 76.0 - arc_end_deg)
+          n_arc_rb = max(10, min(36, int(round(span_deg / 8.5))))
+        else:
+          exit_deg = -90.0
+          arc_end_deg = -90.0
+          n_arc_rb = 22
         for ai in range(n_arc_rb + 1):
           au = ai / n_arc_rb
-          ang_deg = 78.0 + (arc_end_deg - 78.0) * au
+          ang_deg = 76.0 + (arc_end_deg - 76.0) * au
           ang = math.radians(ang_deg)
           xr = xc_rb + rx_mid * math.cos(ang)
           yr = yc_rb + ry_mid * math.sin(ang)
           pr = _road_persp(yr)
-          rb_rib.append((xr, yr, max(13.0, min(28.0 * sc_rb, 34.0 * pr * (1.0 - 0.14 * au)))))
-        # Leg 3: When exiting right, smooth C2 Bezier peeling naturally into dead-center right lane of the East exit arm!
-        if is_rb_exit:
+          rb_rib.append((xr, yr, max(12.0, min(25.0 * sc_rb, 32.0 * pr * (1.0 - 0.12 * au)))))
+
+        # Leg 3: Smooth C2 exit peel-out down the EXACT target exit arm (3시 / 12시 / 9시 / 6시 회차 / 5지·6지 대각!)
+        if 1 <= rb_clock <= 12:
           lx_e, ly_e, lhw_e = rb_rib[-1]
-          y_e_lane = 0.5 * (0.5 * (arm_top + arm_bot) + arm_bot) + 4.0
-          p1x_e = lx_e + (1364.0 - lx_e) * 0.28
-          p1y_e = y_e_lane - 2.0
+          y_arm_mid_rb = 0.5 * (arm_top + arm_bot)
+          if rb_clock == 3:
+            # 3시 (East right exit): peel into East lower (right-hand) lane
+            y_tgt = 0.5 * (y_arm_mid_rb + arm_bot) + 2.0
+            x_tgt = min(1338.0, xc_rb + rb_g["rx_out"] * 1.65)
+            p1x, p1y = lx_e + (x_tgt - lx_e) * 0.32, y_tgt
+          elif rb_clock == 9:
+            # 9시 (West left exit): peel into West upper (right-hand westbound) lane
+            y_tgt = 0.5 * (arm_top + y_arm_mid_rb) - 1.0
+            x_tgt = max(582.0, xc_rb - rb_g["rx_out"] * 1.65)
+            p1x, p1y = lx_e + (x_tgt - lx_e) * 0.32, y_tgt
+          elif rb_clock == 12:
+            # 12시 (North straight exit): peel cleanly up North right lane toward horizon
+            y_tgt = max(horizon_y + 26.0, yc_rb - rb_g["ry_out"] * 1.90)
+            x_tgt = _lane_x(0.5 * (road_l_off + road_r_off) + 0.18 * (road_r_off - road_l_off), y_tgt)
+            p1x, p1y = x_tgt + 4.0 * sc_rb, ly_e + (y_tgt - ly_e) * 0.45
+          elif rb_clock == 6:
+            # 6시 (Full 360° 회차): smooth C2 sweep from SW ring (-208°) straight down the South opposing return lane!
+            y_tgt = min(ego_tire_y - 36.0, yc_rb + rb_g["ry_out"] * 2.05)
+            x_tgt = max(576.0, _lane_x(road_l_off - 0.50 * adj_w, y_tgt))
+            x_mid_ret = max(576.0, _lane_x(road_l_off - 0.50 * adj_w, yc_rb + rb_g["ry_out"] * 1.05))
+            p1x, p1y = x_mid_ret, yc_rb + rb_g["ry_out"] * 0.92
+          else:
+            # 1시, 2시, 4시, 5시, 7시, 8시, 10시, 11시 (5지·6지 대각 회전교차로 출구!)
+            diag_arm_r: Any = rb_g.get("diag_arm")
+            if isinstance(diag_arm_r, dict):
+              x_d0, y_d0 = diag_arm_r["p0"]
+              x_d1, y_d1 = diag_arm_r["p1"]
+              x_tgt = x_d0 + (x_d1 - x_d0) * 0.72
+              y_tgt = y_d0 + (y_d1 - y_d0) * 0.72
+              p1x = 0.45 * lx_e + 0.55 * x_d0
+              p1y = 0.45 * ly_e + 0.55 * y_d0
+            else:
+              ea_r = math.radians(exit_deg)
+              x_tgt = max(576.0, min(1344.0, xc_rb + rb_g["rx_out"] * 1.55 * math.cos(ea_r)))
+              y_tgt = max(horizon_y + 24.0, min(ego_tire_y - 42.0, yc_rb + rb_g["ry_out"] * 1.55 * math.sin(ea_r)))
+              p1x, p1y = 0.5 * (lx_e + x_tgt), 0.5 * (ly_e + y_tgt)
           for xi in range(1, 13):
             xu = xi / 12.0
             inv_x = 1.0 - xu
-            xr = min(1372.0, inv_x * inv_x * lx_e + 2.0 * inv_x * xu * p1x_e + xu * xu * 1364.0)
-            yr = inv_x * inv_x * ly_e + 2.0 * inv_x * xu * p1y_e + xu * xu * (y_e_lane + 5.0)
-            rb_rib.append((xr, yr, max(11.0, lhw_e * (1.0 - 0.22 * xu))))
-        # 4-pass binomial C2 smoothing so entry -> ring -> exit has ZERO elbow kinks!
-        for _ in range(4):
+            xr = max(558.0, min(1362.0, inv_x * inv_x * lx_e + 2.0 * inv_x * xu * p1x + xu * xu * x_tgt))
+            yr = max(horizon_y + 18.0, min(ego_tire_y - 36.0, inv_x * inv_x * ly_e + 2.0 * inv_x * xu * p1y + xu * xu * y_tgt))
+            rb_rib.append((xr, yr, max(10.5, lhw_e * (1.0 - 0.16 * xu))))
+
+        # 3-pass binomial C2 smoothing so entry -> ring -> exit arm has ZERO elbow kinks!
+        for _ in range(3):
           sm_rb = [rb_rib[0]]
           for ri_s in range(1, len(rb_rib) - 1):
             sm_rb.append((
@@ -6785,33 +7121,29 @@ class TurzxHudRenderer:
           sm_rb.append(rb_rib[-1])
           rb_rib = sm_rb
         if is_rb_exit:
-          c_rb_n, c_rb_m, c_rb_f = (52, 235, 178), (16, 210, 152), (14, 165, 233)
-          rail_rb = (110, 252, 206) if theme == "dark" else (5, 150, 105)
+          c_rb_n, c_rb_m, c_rb_f = (52, 238, 178), (16, 214, 154), (14, 175, 238)
+          rail_rb = (128, 255, 214) if theme == "dark" else (5, 150, 105)
         else:
-          c_rb_n, c_rb_m, c_rb_f = (56, 232, 255), (14, 198, 226), (16, 185, 129)
-          rail_rb = (125, 248, 255) if theme == "dark" else (2, 132, 199)
+          c_rb_n, c_rb_m, c_rb_f = (56, 232, 255), (14, 204, 232), (16, 192, 142)
+          rail_rb = (142, 250, 255) if theme == "dark" else (2, 132, 199)
         _draw_luxury_3d_ribbon(
           rb_rib, ("atc_rb_rib", is_rb_exit, theme),
           c_rb_n, c_rb_m, c_rb_f, rail_rb,
-          chev_stride=9, y_normal_scale=0.44,
+          chev_stride=10, y_normal_scale=0.44, end_arrow=True,
         )
         # Sleek Minimalist Architectural 3D Center Island (Truck Apron + Raised Curb + Matte Dome — ZERO cartoon sign!)
         curb_h = max(6.0, 11.0 * sc_rb)
-        # 1) Soft ambient ground shadow under raised concrete apron
         da.ellipse((xc_rb - rx_in * 1.12, yc_rb - ry_in * 0.92 + curb_h * 0.5, xc_rb + rx_in * 1.12, yc_rb + ry_in * 1.12 + curb_h * 1.2), fill=(6, 10, 18, 130 if theme == "dark" else 65))
-        # 2) Outer sloped concrete truck-apron bevel ring
         apron_c = (48, 59, 76, 246) if theme == "dark" else (148, 160, 176, 246)
         apron_rim = (128, 146, 172, 220) if theme == "dark" else (238, 244, 250, 240)
         da.ellipse((xc_rb - rx_in * 1.06, yc_rb - ry_in * 1.02 + curb_h * 0.25, xc_rb + rx_in * 1.06, yc_rb + ry_in * 1.04 + curb_h * 0.65), fill=apron_c, outline=apron_rim, width=2)
-        # 3) Raised architectural center island cap (refined dark obsidian-emerald / light architectural sage)
         isl_bg = (14, 58, 48, 252) if theme == "dark" else (30, 138, 96, 246)
         isl_rim = (52, 211, 153, 185) if theme == "dark" else (248, 250, 252, 235)
         da.ellipse((xc_rb - rx_in * 0.88, yc_rb - ry_in * 0.88, xc_rb + rx_in * 0.88, yc_rb + ry_in * 0.88), fill=isl_bg, outline=isl_rim, width=2)
-        # 4) Subtle terraced inner architectural ring & top highlight rim
         isl_in = (20, 82, 66, 235) if theme == "dark" else (46, 164, 114, 230)
         da.ellipse((xc_rb - rx_in * 0.54, yc_rb - ry_in * 0.54 - 1.5, xc_rb + rx_in * 0.54, yc_rb + ry_in * 0.54 - 1.5), fill=isl_in, outline=(110, 231, 183, 110) if theme == "dark" else (255, 255, 255, 165), width=1)
 
-      # 3D U-Turn (유턴) Luxury Filled-Polygon 180-Degree Ribbon (EXACT same style as Left/Right Turns!)
+      # 3D U-Turn (유턴) Luxury Filled-Polygon 180-Degree Ribbon with Sculpted 3D Pointed Arrowhead Tip!
       if uturn_3d_active:
         sc_ut = ut_g["sc"]
         yo_top, yo_bot = ut_g["y_open_top"], ut_g["y_open_bot"]
@@ -6821,8 +7153,8 @@ class TurzxHudRenderer:
         x_turn_l = max(562.0, _lane_x(road_l_off - 0.5 * adj_w, yc_u))
         xc_u = 0.5 * (x_turn_r + x_turn_l)
         rx_u = max(44.0, 0.5 * (x_turn_r - x_turn_l))
-        ry_u = max(22.0, 0.5 * (yo_bot - yo_top) * 0.92)
-        max_arc_hw = min(26.0, rx_u * 0.44)  # Guaranteed zero inner-fold pinch on 180-deg hairpin!
+        ry_u = max(24.0, 0.5 * (yo_bot - yo_top) * 0.94)
+        max_arc_hw = min(24.0, rx_u * 0.42)
         ut_rib: list[tuple[float, float, float]] = []
         # Leg 1: Straight full-width ribbon up Lane 1 to the open white-dashed median break
         y0_u = ego_tire_y - 36.0
@@ -6831,7 +7163,7 @@ class TurzxHudRenderer:
           xr = x_start + (x_turn_r - x_start) * lu
           yr = y0_u + (yc_u - y0_u) * lu
           pr = _road_persp(yr)
-          hw_l = max(14.0, min(40.0 * pr * (1.0 - 0.25 * lu), max_arc_hw + (40.0 * pr - max_arc_hw) * (1.0 - lu)))
+          hw_l = max(14.0, min(38.0 * pr * (1.0 - 0.25 * lu), max_arc_hw + (38.0 * pr - max_arc_hw) * (1.0 - lu)))
           ut_rib.append((xr, yr, hw_l))
         # Leg 2: Silky 22-point 180-degree hairpin curve cleanly through the open median gap
         for ai in range(23):
@@ -6840,15 +7172,15 @@ class TurzxHudRenderer:
           xr = xc_u + rx_u * math.cos(ang)
           yr = yc_u + ry_u * math.sin(ang)
           pr = _road_persp(yr)
-          ut_rib.append((xr, yr, max(12.0, min(max_arc_hw, 28.0 * pr))))
-        # Leg 3: Smoothly tapering return leg straight down the REAL opposing Lane 1 on the left!
-        y_ret_end = min(ego_tire_y - 30.0, yc_u + 84.0 * sc_ut)
-        for ri in range(1, 11):
-          ru = ri / 10.0
+          ut_rib.append((xr, yr, max(12.0, min(max_arc_hw, 26.0 * pr))))
+        # Leg 3: Clean elongated return leg down opposing Lane 1 terminating in a sleek sculpted 3D arrowhead!
+        y_ret_end = min(ego_tire_y - 26.0, yc_u + 104.0 * sc_ut)
+        for ri in range(1, 13):
+          ru = ri / 12.0
           yr_i = yc_u + (y_ret_end - yc_u) * ru
           xr_i = max(558.0, _lane_x(road_l_off - 0.5 * adj_w, yr_i))
           pr = _road_persp(yr_i)
-          ut_rib.append((xr_i, yr_i, max(10.0, min(max_arc_hw, 30.0 * pr) * (1.0 - 0.28 * ru))))
+          ut_rib.append((xr_i, yr_i, max(11.5, min(max_arc_hw, 28.0 * pr) * (1.0 - 0.14 * ru))))
         # 3-pass binomial smoothing so straight -> 180-deg hairpin -> opposing lane is glass-smooth!
         for _ in range(3):
           sm_ut = [ut_rib[0]]
@@ -6862,9 +7194,9 @@ class TurzxHudRenderer:
           ut_rib = sm_ut
         _draw_luxury_3d_ribbon(
           ut_rib, ("atc_uturn_rib", theme),
-          (56, 232, 255), (14, 198, 226), (16, 185, 129),
-          (125, 248, 255) if theme == "dark" else (2, 132, 199),
-          chev_stride=9, y_normal_scale=0.45,
+          (56, 232, 255), (14, 204, 232), (16, 192, 142),
+          (142, 250, 255) if theme == "dark" else (2, 132, 199),
+          chev_stride=11, y_normal_scale=0.46, end_arrow=True,
         )
 
       # 3D approaching speed bump bar on road surface (drawn over path ribbon, under vehicles)
@@ -6935,6 +7267,10 @@ class TurzxHudRenderer:
             (lx - scale_w * 0.38, lead_tire_y - 3, lx + scale_w * 0.38, lead_tire_y + max(9, scale_h * 0.20)),
             fill=(244, 63, 94, 58),
           )
+        # Soft ambient-occlusion ground contact shadow directly under Lead Vehicle tires!
+        lsh_w2, lsh_h2 = int(round(scale_w * 2.15)), max(22, int(round(scale_h * 0.42)))
+        lead_sh2 = self._sprite(("car_sh2x", lsh_w2, lsh_h2, theme), lambda w=lsh_w2, h=lsh_h2: self._make_car_shadow_2x(w, h, theme))
+        da.paste_rgba_2x(lead_sh2, lx - lsh_w2 * 0.25, lead_tire_y - lsh_h2 * 0.28)
         da.paste_rgba_2x(lead_spr2, lx - scale_w / 2.0, car_top)
 
         # Luxury Smoked-Glass Floating Callout Pill above Lead Vehicle (2x SSAA Genesis / Tesla Highland finish!)
@@ -7009,25 +7345,21 @@ class TurzxHudRenderer:
         ego_spr2 = self._sprite(("ev4_rear_sc2x", theme, ego_braking, ew), lambda: ego_base.resize((ew * 2, eh * 2), Image.Resampling.LANCZOS))
       ex = _road_center_x(ego_tire_y) + steer_shift
 
-      # 1) Dual-Layered Feathered EV4 LED Headlight Beams projecting smoothly along road curve in Dark/Tunnel mode!
+      # 1) Volumetric Soft Gaussian-Feathered EV4 LED Headlight Projector Beams (cached 0.4ms — ZERO sharp flat triangles!)
       if theme == "dark":
-        hl_y0 = ego_tire_y - eh * 0.42
-        hl_y1 = max(horizon_y + 38.0, hl_y0 - (142.0 if st.adasis_tunnel_active else 124.0))
-        cx_hl1 = _road_center_x(hl_y1)
-        p_hl1 = _road_persp(hl_y1)
-        a_flood = 34 if st.adasis_tunnel_active else 20
-        a_core = 44 if st.adasis_tunnel_active else 26
-        for hl_side in (-1, 1):
-          hx0 = ex + hl_side * 36.0
-          # Wide soft outer floodlight cone
-          hx1_in = cx_hl1 + hl_side * (12.0 * p_hl1)
-          hx1_out = cx_hl1 + hl_side * (178.0 * p_hl1)
-          da.polygon([(hx0 - 10, hl_y0), (hx0 + 10, hl_y0), (hx1_out, hl_y1), (hx1_in, hl_y1)], fill=(186, 224, 255, a_flood))
-          # Crisp brighter inner LED projector beam core
-          hx1_ci = cx_hl1 + hl_side * (24.0 * p_hl1)
-          hx1_co = cx_hl1 + hl_side * (104.0 * p_hl1)
-          da.polygon([(hx0 - 5, hl_y0), (hx0 + 5, hl_y0), (hx1_co, hl_y1 + 18), (hx1_ci, hl_y1 + 18)], fill=(224, 244, 255, a_core))
-      # 2) Tesla-Style EV4 Ground Autopilot Halo Ring (Cyan-Mint = Engaged, Amber = Override, Crimson = Braking!)
+        hl_y0 = ego_tire_y - eh * 0.36
+        beam_base2 = self._sprite(("hl_beam_2x", bool(st.adasis_tunnel_active)), lambda: self._make_headlight_beam_2x(bool(st.adasis_tunnel_active)))
+        # Subtle AFLS adaptive corner-bending swivel along road curve (quantized to 3 deg -> cached 0.00ms!)
+        swivel_deg = int(round(max(-12.0, min(12.0, mid_shift * 0.08)) / 3.0) * 3)
+        if swivel_deg != 0:
+          beam_spr2 = self._sprite(
+            ("hl_beam_2x_rot", bool(st.adasis_tunnel_active), swivel_deg),
+            lambda b=beam_base2, ang=swivel_deg: b.rotate(-ang, resample=Image.Resampling.BICUBIC, expand=False),
+          )
+        else:
+          beam_spr2 = beam_base2
+        da.paste_rgba_2x(beam_spr2, ex - beam_spr2.width * 0.25, hl_y0 - beam_spr2.height * 0.5 + 14.0)
+      # 2) Tesla-Style EV4 Ground Autopilot Halo Ring + Deep Ambient-Occlusion Contact Shadow!
       if ego_braking:
         ego_ring_rgb = (244, 63, 94)
       elif st.steer_pressed:
@@ -7044,6 +7376,8 @@ class TurzxHudRenderer:
       )
       if ego_braking and theme == "dark":
         da.ellipse((ex - 56, ego_tire_y - 9, ex + 56, ego_tire_y + 13), fill=(244, 63, 94, 58))
+      ego_sh2 = self._sprite(("car_sh2x_ego", theme), lambda: self._make_car_shadow_2x(316, 48, theme))
+      da.paste_rgba_2x(ego_sh2, ex - ego_sh2.width * 0.25, ego_tire_y - 13.0)
 
       ey0 = ego_tire_y - (ego_spr2.height * 0.5) * 0.881
       da.paste_rgba_2x(ego_spr2, ex - ego_spr2.width * 0.25, ey0)
@@ -7080,11 +7414,12 @@ class TurzxHudRenderer:
     if tbt_show:
       dist_part = _fmt_cam_dist(int(st.tbt_dist_m)) if st.tbt_dist_m > 0 else ""
       lbl_part = (st.tbt_label or "")[:24]
-      tbt_key = (theme, ts_visible, st.tbt_dir, dist_part, lbl_part, tbt_branch_side)
+      tbt_rb_clk = rb_clock if _is_roundabout_dir(st.tbt_dir) else 0
+      tbt_key = (theme, ts_visible, st.tbt_dir, tbt_rb_clk, dist_part, lbl_part, tbt_branch_side)
       if self._p1_tbt_cache is not None and self._p1_tbt_cache[0] == tbt_key:
         (bx0, by0), tbt_spr = self._p1_tbt_cache[1], self._p1_tbt_cache[2]
       else:
-        arr_spr = self._sprite(("tbt_arr", st.tbt_dir, theme, 54), lambda td=st.tbt_dir, th=theme: self._make_tbt_arrow_sprite(td, th, 54))
+        arr_spr = self._sprite(("tbt_arr", st.tbt_dir, tbt_rb_clk, theme, 54), lambda td=st.tbt_dir, rc=tbt_rb_clk, th=theme: self._make_tbt_arrow_sprite(td, th, 54, rb_clock=rc))
         if ts_visible:
           bx0, by0, bx1, by1 = 548, 16, 974, 80
         else:

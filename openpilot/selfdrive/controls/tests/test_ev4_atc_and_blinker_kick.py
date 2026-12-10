@@ -621,6 +621,62 @@ class TestEv4AtcControllerAndDesireHelper(unittest.TestCase):
         im = renderer.render(st, {"page": 1, "theme": theme})
         self.assertEqual(im.size, (1920, 462))
 
+  def test_roundabout_all_12_clock_directions_atc_and_hud(self):
+    from openpilot.selfdrive.controls.neokii.atc_controller import parse_roundabout_clock
+    from openpilot.selfdrive.controls.neokii.navi_controller import CARROT_TBT_TURN_MAP
+    from openpilot.selfdrive.controls.neokii.turzx_hud import HudTelemetryState, TurzxHudRenderer
+
+    # 1. All 12 Carrot/TMAP roundabout turn codes (131..142 -> rotary_1..rotary_12) preserved!
+    for code, hr in zip(range(131, 143), range(1, 13)):
+      tdir, tlbl = CARROT_TBT_TURN_MAP[code]
+      self.assertEqual(tdir, f"rotary_{hr}")
+      self.assertEqual(parse_roundabout_clock(tdir, tlbl), hr)
+
+    # 2. CarPlay / Korean label fallback parsing ((우)->3, (직)->12, (좌)->9, 회차->6)
+    self.assertEqual(parse_roundabout_clock("roundabout", "회전교차로(우)"), 3)
+    self.assertEqual(parse_roundabout_clock("roundabout", "회전교차로(직)"), 12)
+    self.assertEqual(parse_roundabout_clock("roundabout", "회전교차로(좌)"), 9)
+    self.assertEqual(parse_roundabout_clock("roundabout", "6시 방향 회차"), 6)
+
+    # 3. ATC recognizes all 12 clock directions, displays exact clock badge, and assists right blinker on near 2~5시 exit
+    atc = Ev4AtcController()
+    for hr, expected_tag in ((3, "3시"), (12, "12시 직진"), (9, "9시"), (2, "2시"), (10, "10시"), (6, "6시 회차")):
+      ev4_rb = _make_ev4_shm(tbt_dir=f"rotary_{hr}", tbt_dist_m=65.0, current_lane=1, lane_count=2, link_class=4)
+      d_rb = atc.update(_make_cs(v_ego=12.5), True, now=700.0 + hr, ev4_shm=ev4_rb, nda_shm={}, atc_mode=ATC_MODE_FULL, publish_shm=False)
+      self.assertTrue(d_rb.active)
+      self.assertEqual(d_rb.action, "roundabout")
+      self.assertIn(expected_tag, d_rb.hud_badge)
+
+    ev4_rb3_near = _make_ev4_shm(tbt_dir="rotary_3", tbt_dist_m=24.0, current_lane=2, lane_count=2, link_class=4)
+    d_rb3_ex = atc.update(_make_cs(v_ego=7.5), True, now=720.0, ev4_shm=ev4_rb3_near, nda_shm={}, atc_mode=ATC_MODE_FULL, publish_shm=False)
+    self.assertEqual(d_rb3_ex.blinker_req, "right")
+    self.assertIn("3시 탈출", d_rb3_ex.hud_badge)
+
+    # 4. TURZX HUD renders ALL 12 roundabout clock directions (4-way + 5-way/6-way diagonal + 6시 회차) cleanly!
+    renderer = TurzxHudRenderer()
+    for hr in range(1, 13):
+      st = HudTelemetryState("KIA EV4")
+      st.onroad = True
+      st.enabled = True
+      st.lat_active = True
+      st.long_active = True
+      st.v_kph = 28.0
+      st.set_kph = 50.0
+      st.gear = "D"
+      st.lane_current = 1
+      st.lane_count = 2
+      st.tbt_active = True
+      st.tbt_dir = f"rotary_{hr}"
+      st.tbt_dist_m = 55
+      st.tbt_label = f"{hr}시 방향 회전교차로"
+      st.apply_ev4_atc_status({
+        "active": True, "mode": 3, "phase": "waiting",
+        "action": "roundabout", "blinker_req": "right" if hr == 3 else "none",
+        "target_speed_kph": 28.0, "hud_badge": f"ATC 회전교차로 {hr}시 감속",
+      })
+      im = renderer.render(st, {"page": 1, "theme": "dark" if (hr % 2 == 1) else "light"})
+      self.assertEqual(im.size, (1920, 462))
+
 
 if __name__ == "__main__":
   unittest.main()

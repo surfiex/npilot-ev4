@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import re
 import time
 from typing import Any
 
@@ -88,6 +89,48 @@ ATC_UTURN_BLINK_DIST_M = 60.0
 ATC_UTURN_TARGET_KPH = 20.0
 ATC_TOLL_DECEL_MAX_DIST_M = 300.0
 ATC_TOLL_TARGET_KPH = 55.0
+
+_RB_CLOCK_RE = re.compile(r"(?:^|[^0-9])(1[0-2]|[1-9])\s*시")
+
+
+def is_roundabout_dir(tbt_dir: str) -> bool:
+  d = str(tbt_dir or "").strip().lower()
+  return d in ("roundabout", "rotary") or d.startswith("rotary_") or d.startswith("roundabout_")
+
+
+def parse_roundabout_clock(tbt_dir: str, tbt_label: str = "") -> int:
+  """Return roundabout exit clock hour 1..12 (0 if generic/unspecified)."""
+  d = str(tbt_dir or "").strip().lower()
+  for pref in ("rotary_", "roundabout_"):
+    if d.startswith(pref):
+      suf = d[len(pref):]
+      if suf.isdigit():
+        hr = int(suf)
+        if 1 <= hr <= 12:
+          return hr
+      if suf in ("right", "east"):
+        return 3
+      if suf in ("straight", "north", "thru"):
+        return 12
+      if suf in ("left", "west"):
+        return 9
+      if suf in ("uturn", "south", "back"):
+        return 6
+  lbl = str(tbt_label or "")
+  m = _RB_CLOCK_RE.search(lbl)
+  if m:
+    hr = int(m.group(1))
+    if 1 <= hr <= 12:
+      return hr
+  if "(우)" in lbl or "우측" in lbl or "우회전" in lbl:
+    return 3
+  if "(좌)" in lbl or "좌측" in lbl or "좌회전" in lbl:
+    return 9
+  if "(직)" in lbl or "직진" in lbl or "통과" in lbl:
+    return 12
+  if "회차" in lbl or "유턴" in lbl:
+    return 6
+  return 0
 
 
 def _compute_approach_speed_kph(
@@ -545,17 +588,20 @@ class Ev4AtcController:
     steer_fault = bool(getattr(carstate, "steerFaultTemporary", False) or getattr(carstate, "steerFaultPermanent", False))
     vehicle_ready = bool(lateral_active and can_valid and gear_str == "drive" and not steer_fault)
 
-    # ── Special Branch A: Roundabout / Rotary (smooth pre-deceleration + optional exit blinker assist) ──
-    if tbt_dir in ("roundabout", "rotary"):
+    # ── Special Branch A: Roundabout / Rotary (all 12 clock directions: 1시~12시, smooth pre-decel + exit blinker) ──
+    if is_roundabout_dir(tbt_dir):
       if dist_m <= ATC_ROUNDABOUT_MAX_DIST_M:
         dec.active = True
         dec.action = "roundabout"
         dec.desire_type = "none"
+        rb_clock = parse_roundabout_clock(tbt_dir, tbt_label)
         env_kph = _compute_approach_speed_kph(dist_m, ATC_ROUNDABOUT_TARGET_KPH, decel_ms2=1.05, buffer_m=18.0)
         if mode >= ATC_MODE_HIGHWAY and env_kph < 95.0:
           dec.target_speed_kph = env_kph
+        # Right blinker exit assist: confirmed stock 0x43 exit OR immediate right-quadrant exit (2~5시) at <= 35m
+        exit_blink_eligible = bool(roundabout_exiting or (rb_clock in (2, 3, 4, 5) and dist_m <= ATC_ROUNDABOUT_EXIT_BLINK_M))
         if (
-          roundabout_exiting
+          exit_blink_eligible
           and dist_m <= ATC_ROUNDABOUT_EXIT_BLINK_M
           and mode == ATC_MODE_FULL
           and kick_on
@@ -566,10 +612,14 @@ class Ev4AtcController:
           dec.side = "right"
           dec.blinker_req = "right"
           dec.blinker_req_id = self._next_blinker_id("roundabout_exit", "right")
-          dec.hud_badge = "ATC 회전교차로 탈출"
+          dec.hud_badge = f"ATC 회전교차로 {rb_clock}시 탈출" if rb_clock > 0 else "ATC 회전교차로 탈출"
           phase = "ready"
         else:
-          dec.hud_badge = "ATC 회전교차로 주의" if dist_m <= 35.0 else "ATC 회전교차로 감속"
+          if rb_clock > 0:
+            dir_tag = f"{rb_clock}시 회차" if rb_clock == 6 else (f"{rb_clock}시 직진" if rb_clock == 12 else f"{rb_clock}시")
+            dec.hud_badge = f"ATC 회전교차로 {dir_tag} 주의" if dist_m <= 35.0 else f"ATC 회전교차로 {dir_tag} 감속"
+          else:
+            dec.hud_badge = "ATC 회전교차로 주의" if dist_m <= 35.0 else "ATC 회전교차로 감속"
           phase = "waiting"
         if publish_shm:
           self.publish_status(dec, phase, t)
