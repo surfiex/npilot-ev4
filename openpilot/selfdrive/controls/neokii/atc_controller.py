@@ -594,7 +594,7 @@ class Ev4AtcController:
         dec.active = True
         dec.action = "roundabout"
         dec.desire_type = "none"
-        rb_clock = parse_roundabout_clock(tbt_dir, tbt_label)
+        rb_clock = parse_roundabout_clock(tbt_dir, tbt_lbl)
         env_kph = _compute_approach_speed_kph(dist_m, ATC_ROUNDABOUT_TARGET_KPH, decel_ms2=1.05, buffer_m=18.0)
         if mode >= ATC_MODE_HIGHWAY and env_kph < 95.0:
           dec.target_speed_kph = env_kph
