@@ -133,6 +133,7 @@ HUD_SERVICES = [
   "peripheralState",
   "naviData",
   "drivingModelData",
+  "modelV2",
 ]
 
 _GEAR_MAP = {
@@ -682,6 +683,9 @@ class HudTelemetryState:
     self.lane_right_y = 1.75
     self.lane_left_prob = 0.7
     self.lane_right_prob = 0.7
+    self.lane_change_state: str = "off"
+    self.lane_change_dir: int = 0
+    self.lane_slide_lanes: float = 0.0
     self.road_phase_m = 0.0
 
     self.a_ego = 0.0
@@ -764,6 +768,13 @@ class HudTelemetryState:
     self.lane_count: int = 0
     self.lane_pos_label: str = ""
     self.hba_icon: int = 0
+    self._lane_pos_hold_cur: int = 0
+    self._lane_pos_hold_cnt: int = 0
+    self._lane_pos_hold_until: float = 0.0
+    self.road_edge_left_m: float = 0.0
+    self.road_edge_right_m: float = 0.0
+    self.road_edge_left_std: float = 9.9
+    self.road_edge_right_std: float = 9.9
 
     self.tsr_available: bool = False
     self.tsr_speed_limit_kph: int = 0
@@ -969,9 +980,24 @@ class HudTelemetryState:
       self.lane_right_solid = bool(lc.get("right_solid", False))
       self.lane_left_yellow = bool(lc.get("left_yellow", False))
       self.lane_right_yellow = bool(lc.get("right_yellow", False))
-      self.lane_current = max(0, int(_finite(lc.get("current_lane", 0), 0)))
-      self.lane_count = max(0, int(_finite(lc.get("lane_count", 0), 0)))
-      self.lane_pos_label = str(lc.get("lane_pos_label") or "")
+      raw_cur = max(0, int(_finite(lc.get("current_lane", 0), 0)))
+      raw_cnt = max(0, int(_finite(lc.get("lane_count", 0), 0)))
+      now_l = time.monotonic()
+      if 1 <= raw_cur <= raw_cnt < 15:
+        self.lane_current = raw_cur
+        self.lane_count = raw_cnt
+        self.lane_pos_label = str(lc.get("lane_pos_label") or f"{raw_cur}/{raw_cnt}차로")
+        self._lane_pos_hold_cur = raw_cur
+        self._lane_pos_hold_cnt = raw_cnt
+        self._lane_pos_hold_until = now_l + 2.2
+      elif self._lane_pos_hold_cur > 0 and now_l < self._lane_pos_hold_until:
+        self.lane_current = self._lane_pos_hold_cur
+        self.lane_count = self._lane_pos_hold_cnt
+        self.lane_pos_label = f"{self._lane_pos_hold_cur}/{self._lane_pos_hold_cnt}차로"
+      else:
+        self.lane_current = 0
+        self.lane_count = 0
+        self.lane_pos_label = ""
       self.hba_icon = max(0, int(_finite(lc.get("hba_icon", 0), 0)))
     else:
       self.lane_left_style = "none"
@@ -1085,6 +1111,7 @@ class HudTelemetryState:
     peripheral_state: Any = None,
     navi_data: Any = None,
     driving_model: Any = None,
+    model_v2: Any = None,
     now_mono: float | None = None,
   ) -> None:
     now = now_mono if now_mono is not None else time.monotonic()
@@ -1311,6 +1338,35 @@ class HudTelemetryState:
         self.lane_right_y = _finite(getattr(lm, "rightY", 1.75), 1.75)
         self.lane_left_prob = max(0.0, min(1.0, _finite(getattr(lm, "leftProb", 0.7), 0.7)))
         self.lane_right_prob = max(0.0, min(1.0, _finite(getattr(lm, "rightProb", 0.7), 0.7)))
+      dm_meta = getattr(driving_model, "meta", None)
+      if dm_meta is not None:
+        raw_lcs = str(getattr(dm_meta, "laneChangeState", "off") or "off").strip()
+        self.lane_change_state = raw_lcs if raw_lcs in ("off", "preLaneChange", "laneChangeStarting", "laneChangeFinishing") else "off"
+        raw_lcd = str(getattr(dm_meta, "laneChangeDirection", "none") or "none").strip().lower()
+        self.lane_change_dir = -1 if raw_lcd == "left" else (1 if raw_lcd == "right" else 0)
+      else:
+        self.lane_change_state = "off"
+        self.lane_change_dir = 0
+
+    if model_v2 is not None:
+      try:
+        re = getattr(model_v2, "roadEdges", None)
+        re_stds = getattr(model_v2, "roadEdgeStds", None)
+        if re is not None and len(re) >= 2 and re_stds is not None and len(re_stds) >= 2:
+          ly = getattr(re[0], "y", None)
+          ry = getattr(re[1], "y", None)
+          if ly is not None and len(ly) > 0 and ry is not None and len(ry) > 0:
+            raw_l = abs(_finite(ly[0], 0.0))
+            raw_r = abs(_finite(ry[0], 0.0))
+            std_l = max(0.0, _finite(re_stds[0], 9.9))
+            std_r = max(0.0, _finite(re_stds[1], 9.9))
+            alpha_re = min(1.0, dt / (0.18 + dt)) if 0.0 < dt < 0.5 else 1.0
+            self.road_edge_left_m = raw_l if self.road_edge_left_m <= 0.1 else (self.road_edge_left_m + (raw_l - self.road_edge_left_m) * alpha_re)
+            self.road_edge_right_m = raw_r if self.road_edge_right_m <= 0.1 else (self.road_edge_right_m + (raw_r - self.road_edge_right_m) * alpha_re)
+            self.road_edge_left_std = std_l
+            self.road_edge_right_std = std_r
+      except Exception:
+        pass
 
     if radar_state is not None:
       l1 = getattr(radar_state, "leadOne", None)
@@ -1354,6 +1410,63 @@ class HudTelemetryState:
         self.trace_batt_kw.append(self.batt_power_kw)
       if self.lat_active and not self.steer_pressed and self.v_kph > 36.0 and abs(self.desired_curvature) < 0.0005:
         self.trace_straight_err.append(self.act_angle_deg - self.angle_offset_avg_deg)
+
+  def resolve_lane_layout(self) -> tuple[int, int, int, int, str]:
+    """Resolve (ego_lane_1based, total_lanes, lanes_left, lanes_right, source) from EV4 0x1EA + ADASIS + roadEdges."""
+    # 1) Primary: EV4 OEM ADRV_0x1ea real-time lane index & total road lanes (1 <= cur <= tot <= 10)
+    if 1 <= self.lane_current <= self.lane_count <= 10:
+      cur = int(self.lane_current)
+      tot = int(self.lane_count)
+      return (cur, tot, cur - 1, tot - cur, "can_1ea")
+
+    # 2) Secondary: Vision roadEdges + 0x161 yellow centerline + ADASIS map lane count
+    valid_l = (0.5 < self.road_edge_left_m < 18.0) and (self.road_edge_left_std < 1.35)
+    valid_r = (0.5 < self.road_edge_right_m < 18.0) and (self.road_edge_right_std < 1.35)
+
+    def _edge_to_lanes(dist_m: float) -> int:
+      if dist_m < 3.05:
+        return 0
+      if dist_m < 6.45:
+        return 1
+      if dist_m < 9.85:
+        return 2
+      return 3
+
+    est_l = 0 if self.lane_left_yellow else (_edge_to_lanes(self.road_edge_left_m) if valid_l else -1)
+    est_r = _edge_to_lanes(self.road_edge_right_m) if valid_r else -1
+    tot_m = self.adasis_map_lane_count if (1 <= self.adasis_map_lane_count <= 10) else (
+      self.adasis_segment_lane_count if (1 <= self.adasis_segment_lane_count <= 10) else 0
+    )
+
+    if tot_m >= 2:
+      if est_l == 0:
+        return (1, tot_m, 0, tot_m - 1, "edge_map")
+      if est_r == 0:
+        return (tot_m, tot_m, tot_m - 1, 0, "edge_map")
+      if est_l >= 0 and est_r >= 0:
+        if est_l + 1 + est_r == tot_m:
+          cur = est_l + 1
+        elif self.road_edge_left_m <= self.road_edge_right_m:
+          cur = max(1, min(tot_m, est_l + 1))
+        else:
+          cur = max(1, min(tot_m, tot_m - est_r))
+        return (cur, tot_m, cur - 1, tot_m - cur, "edge_map")
+      if est_l >= 0:
+        cur = max(1, min(tot_m, est_l + 1))
+        return (cur, tot_m, cur - 1, tot_m - cur, "edge_map")
+      if est_r >= 0:
+        cur = max(1, min(tot_m, tot_m - est_r))
+        return (cur, tot_m, cur - 1, tot_m - cur, "edge_map")
+      return (0, tot_m, 1, 1, "map_only")
+
+    if est_l >= 0 or est_r >= 0:
+      ll = est_l if est_l >= 0 else 1
+      lr = est_r if est_r >= 0 else 1
+      if est_l >= 0 and est_r >= 0 and (ll + 1 + lr) <= 4:
+        return (ll + 1, ll + 1 + lr, ll, lr, "vision_edge")
+      return (0, 0, ll, lr, "vision_edge")
+
+    return (0, 0, 1, 1, "default")
 
   def lat_match_pct(self) -> int:
     if not self.trace_des_angle:
@@ -1457,9 +1570,13 @@ class TurzxHudRenderer:
     self._p1_left_cache: tuple[Any, Image.Image] | None = None
     self._p1_right_cache: tuple[Any, Image.Image] | None = None
     self._p1_tbt_cache: tuple[Any, tuple[int, int], Image.Image] | None = None
-    self._p1_dock_cache: dict[tuple[str, int], Image.Image] = {}
+    self._p1_dock_cache: dict[tuple[Any, ...], Image.Image] = {}
     self._p6_frame_cache: tuple[Any, Image.Image] | None = None
     self._preview_buf = BytesIO()
+    self._lc_prev_lane: tuple[int, int] = (0, 0)
+    self._lc_snap_slide: float = 0.0
+    self._lc_prev_total_slide: float = 0.0
+    self._lc_slide_mono: float = 0.0
 
   def _discover_fonts(self) -> dict[str, str | None]:
     fonts_dir = os.path.join(BASEDIR, "openpilot", "selfdrive", "assets", "fonts")
@@ -1577,57 +1694,62 @@ class TurzxHudRenderer:
         "card": "#FFFFFF",
         "card2": "#F0F4FA",
         "card_hi": "#FFFFFF",
-        "border": "#D5DFEC",
-        "divider": "#DCE4F0",
-        "text": "#0B1324",
+        "bg": "#F8FAFC",
+        "bg_edge": "#F4F7FB",
+        "card": "#FFFFFF",
+        "card2": "#F1F5F9",
+        "card_hi": "#E2E8F0",
+        "border": "#D8E1EC",
+        "divider": "#E2E8F0",
+        "text": "#0B1220",
         "sub": "#475569",
-        "muted": "#64748B",
+        "muted": "#7C8BA1",
         "accent": "#1D63ED",
         "accent_bright": "#2563EB",
-        "accent_soft": "#DBEAFE",
+        "accent_soft": "#EBF3FF",
         "green": "#059669",
         "green_bright": "#10B981",
-        "green_soft": "#D1FAE5",
+        "green_soft": "#E7F9F1",
         "amber": "#D97706",
-        "amber_soft": "#FEF3C7",
+        "amber_soft": "#FEF6E4",
         "red": "#DC2626",
-        "red_soft": "#FEE2E2",
-        "road_top": "#D8E1EC",
-        "road_bot": "#ECF1F7",
+        "red_soft": "#FEECEC",
+        "road_top": "#DCE3EC",
+        "road_bot": "#EEF2F7",
         "lane": "#2C3B52",
         "lane_dim": "#94A3B8",
-        "track": "#DCE4F0",
+        "track": "#DDE4EE",
         "dock": "#FFFFFF",
-        "dock_border": "#CBD5E1",
+        "dock_border": "#CFD9E6",
       }
     return {
-      "bg": "#080D16",
-      "bg_edge": "#070B13",
-      "card": "#101827",
-      "card2": "#162135",
-      "card_hi": "#1D2B44",
-      "border": "#21314D",
-      "divider": "#1A273E",
+      "bg": "#07090F",
+      "bg_edge": "#06080D",
+      "card": "#0E141F",
+      "card2": "#131B2A",
+      "card_hi": "#1B2538",
+      "border": "#222E42",
+      "divider": "#1A2436",
       "text": "#F8FAFC",
-      "sub": "#94A3B8",
-      "muted": "#64748B",
-      "accent": "#18D8FF",
-      "accent_bright": "#38E4FF",
-      "accent_soft": "#0B2C3E",
-      "green": "#10D98B",
-      "green_bright": "#22E89B",
-      "green_soft": "#0A3026",
-      "amber": "#F59E0B",
-      "amber_soft": "#35230A",
-      "red": "#F43F5E",
-      "red_soft": "#3C111B",
-      "road_top": "#070E1A",
-      "road_bot": "#101A2C",
+      "sub": "#9AA8BE",
+      "muted": "#5E6E87",
+      "accent": "#38D9F5",
+      "accent_bright": "#67E8F9",
+      "accent_soft": "#0C2433",
+      "green": "#18DC96",
+      "green_bright": "#34EAA8",
+      "green_soft": "#0B2922",
+      "amber": "#F5A623",
+      "amber_soft": "#2E210C",
+      "red": "#F44366",
+      "red_soft": "#34101A",
+      "road_top": "#070A11",
+      "road_bot": "#0E131E",
       "lane": "#E2E8F0",
-      "lane_dim": "#3B4D6B",
-      "track": "#1E2C45",
-      "dock": "#111A2B",
-      "dock_border": "#263856",
+      "lane_dim": "#38455C",
+      "track": "#1A2334",
+      "dock": "#0C121D",
+      "dock_border": "#253349",
     }
 
   # ------------------------------------------------------------------
@@ -1648,12 +1770,12 @@ class TurzxHudRenderer:
     im_small = Image.new("RGB", (gw, gh))
     px = []
     if theme == "light":
-      edge_top = (255, 255, 255)
-      edge_bot = (247, 250, 253)
-      sky_top = (232, 238, 246)
-      sky_hor = (212, 222, 234)
-      road_hor = (217, 226, 236)
-      road_bot = (239, 244, 249)
+      edge_top = (252, 253, 255)
+      edge_bot = (244, 247, 251)
+      sky_top = (238, 243, 249)
+      sky_hor = (224, 232, 242)
+      road_hor = (228, 234, 243)
+      road_bot = (242, 246, 250)
       hor_y = 0.25
       for y in range(gh):
         fy = y / (gh - 1)
@@ -1664,20 +1786,21 @@ class TurzxHudRenderer:
           r_col = _lerp_rgb(road_hor, road_bot, (fy - hor_y) / (1.0 - hor_y))
         for x in range(gw):
           fx = x / (gw - 1)
-          # Center stage spans x in [0.28, 0.72]
-          if 0.282 <= fx <= 0.718:
-            # Subtle vignette toward stage edges
-            edge_dist = min(fx - 0.282, 0.718 - fx) / 0.03
+          # Wide silky feather across x in [0.25, 0.75] -> zero hard vertical seam!
+          if 0.25 <= fx <= 0.75:
+            edge_dist = min(fx - 0.25, 0.75 - fx) / 0.085
             blend = max(0.0, min(1.0, edge_dist))
+            blend = blend * blend * (3.0 - 2.0 * blend)
             px.append(_lerp_rgb(e_col, r_col, blend))
           else:
             px.append(e_col)
     else:
-      edge_top = (10, 16, 28)
-      edge_bot = (7, 11, 19)
-      stage_top = (7, 13, 24)
-      stage_hor = (14, 26, 44)
-      stage_bot = (12, 20, 34)
+      # Luxury Obsidian-Graphite panoramic backdrop (Genesis G90 / Tesla Highland aesthetic)
+      edge_top = (8, 10, 16)
+      edge_bot = (5, 7, 12)
+      stage_top = (7, 10, 16)
+      stage_hor = (14, 20, 32)
+      stage_bot = (10, 14, 22)
       hor_y = 0.25
       for y in range(gh):
         fy = y / (gh - 1)
@@ -1688,22 +1811,39 @@ class TurzxHudRenderer:
           r_col = _lerp_rgb(stage_hor, stage_bot, (fy - hor_y) / (1.0 - hor_y))
         for x in range(gw):
           fx = x / (gw - 1)
-          # Soft atmospheric center glow around horizon
-          dx = (fx - 0.5) / 0.25
-          dy = (fy - 0.30) / 0.48
+          # Silky volumetric twilight aurora centered on vanishing horizon
+          dx = (fx - 0.50) / 0.26
+          dy = (fy - 0.25) / 0.34
           radial = max(0.0, 1.0 - (dx * dx + dy * dy))
-          if 0.27 <= fx <= 0.73:
-            edge_dist = min(fx - 0.27, 0.73 - fx) / 0.045
+          if 0.24 <= fx <= 0.76:
+            edge_dist = min(fx - 0.24, 0.76 - fx) / 0.09
             blend = max(0.0, min(1.0, edge_dist))
+            blend = blend * blend * (3.0 - 2.0 * blend)
             base = _lerp_rgb(e_col, r_col, blend)
           else:
             base = e_col
           if radial > 0.0:
-            glow_t = radial * radial * 0.24
-            base = _lerp_rgb(base, (22, 62, 86), glow_t)
+            glow_t = (radial ** 2.2) * 0.30
+            base = _lerp_rgb(base, (26, 56, 78), glow_t)
           px.append(base)
     im_small.putdata(px)
     bg = im_small.resize((HUD_W, HUD_H), Image.Resampling.BILINEAR)
+    # Ultra-fine Genesis G90 top panoramic ambient hairline accent across upper bezel
+    dbg = ImageDraw.Draw(bg, "RGBA")
+    if theme == "dark":
+      for seg in range(40):
+        u0, u1 = seg / 40.0, (seg + 1) / 40.0
+        um = 0.5 * (u0 + u1)
+        al_top = int(round(76 * (math.sin(um * math.pi) ** 1.6)))
+        if al_top > 4:
+          dbg.line((int(u0 * HUD_W), 1, int(u1 * HUD_W), 1), fill=(110, 215, 245, al_top), width=2)
+    else:
+      for seg in range(40):
+        u0, u1 = seg / 40.0, (seg + 1) / 40.0
+        um = 0.5 * (u0 + u1)
+        al_top = int(round(56 * (math.sin(um * math.pi) ** 1.6)))
+        if al_top > 4:
+          dbg.line((int(u0 * HUD_W), 1, int(u1 * HUD_W), 1), fill=(59, 130, 246, al_top), width=2)
     return bg
 
   def _get_stage_vgrad(
@@ -1721,8 +1861,9 @@ class TurzxHudRenderer:
     mid_t: float = 0.52,
     fade_start: float = 0.70,
     fade_pow: float = 1.45,
+    h_feather: int = 0,
   ) -> tuple[Image.Image, Image.Image]:
-    """Cached 1px-resolution smooth vertical RGB gradient + horizon-fading L alpha mask."""
+    """Cached 1px-resolution smooth vertical RGB gradient + horizon-fading (and optional side-feathered) L alpha mask."""
     def _build() -> tuple[Image.Image, Image.Image]:
       col_rgb = Image.new("RGB", (1, stage_h))
       col_a = Image.new("L", (1, stage_h))
@@ -1752,11 +1893,21 @@ class TurzxHudRenderer:
         px_a.append(max(0, min(255, int(round(a_bot * fade)))))
       col_rgb.putdata(px_rgb)
       col_a.putdata(px_a)
-      return (
-        col_rgb.resize((stage_w, stage_h), Image.Resampling.NEAREST),
-        col_a.resize((stage_w, stage_h), Image.Resampling.NEAREST),
-      )
-    return self._sprite(("vgrad", key, stage_w, stage_h), _build)
+      rgb_full = col_rgb.resize((stage_w, stage_h), Image.Resampling.NEAREST)
+      a_full = col_a.resize((stage_w, stage_h), Image.Resampling.NEAREST)
+      if h_feather > 0:
+        fw = min(h_feather, stage_w // 4)
+        row_f = Image.new("L", (stage_w, 1), 255)
+        fpx = [255] * stage_w
+        for fi in range(fw):
+          uf = fi / float(fw)
+          va = int(round(255.0 * (uf * uf * (3.0 - 2.0 * uf))))
+          fpx[fi] = va
+          fpx[stage_w - 1 - fi] = va
+        row_f.putdata(fpx)
+        a_full = ImageChops.multiply(a_full, row_f.resize((stage_w, stage_h), Image.Resampling.NEAREST))
+      return (rgb_full, a_full)
+    return self._sprite(("vgrad", key, stage_w, stage_h, h_feather), _build)
 
   def _make_panel_backdrop(self, theme: str) -> Image.Image:
     gh = 64
@@ -2676,6 +2827,15 @@ class TurzxHudRenderer:
   # ------------------------------------------------------------------
   def _build_p1_base(self, pal: dict[str, str], theme: str) -> Image.Image:
     im = self._make_p1_backdrop(theme, pal)
+    # Architectural showroom pedestal glow rings behind the top-down EV4 chassis (0ms per-frame!)
+    db = ImageDraw.Draw(im, "RGBA")
+    cx_p, cy_p = 1562, 160
+    if theme == "dark":
+      db.ellipse((cx_p - 86, cy_p - 126, cx_p + 86, cy_p + 126), fill=(24, 38, 60, 44), outline=(56, 189, 248, 34), width=1)
+      db.ellipse((cx_p - 64, cy_p - 102, cx_p + 64, cy_p + 102), fill=(36, 56, 84, 38), outline=(148, 163, 184, 26), width=1)
+    else:
+      db.ellipse((cx_p - 86, cy_p - 126, cx_p + 86, cy_p + 126), fill=(219, 230, 245, 76), outline=(148, 163, 184, 58), width=1)
+      db.ellipse((cx_p - 64, cy_p - 102, cx_p + 64, cy_p + 102), fill=(235, 242, 250, 96), outline=(148, 163, 184, 42), width=1)
     ev4_top = self._sprite(("ev4_top", theme), lambda: self._make_ev4_topdown_sprite(theme))
     im.paste(ev4_top, (1562 - ev4_top.width // 2, 158 - ev4_top.height // 2), ev4_top)
     return im
@@ -3113,7 +3273,11 @@ class TurzxHudRenderer:
     has_point_cam = (eff_cam_dist > 0) and (eff_cam_kph > 0 or eff_cam_type == 22)
     has_section_cam = eff_sec_kph > 0 and (eff_sec_dist > 0 or (use_adasis_backup and st.adasis_section_active))
     eff_sec_avg = st.section_avg_kph if st.section_avg_kph > 0 else st.adasis_section_avg_kph
-    lane_badge = st.lane_pos_label or (f"{st.adasis_map_lane_count}차로" if st.adasis_map_lane_count > 0 else "")
+    ego_lane_cur, ego_lane_tot, real_lanes_l, real_lanes_r, lane_layout_src = st.resolve_lane_layout()
+    lane_badge = (
+      f"{ego_lane_cur}/{ego_lane_tot}차로" if (ego_lane_tot >= 2 and 1 <= ego_lane_cur <= ego_lane_tot)
+      else (st.lane_pos_label or (f"{st.adasis_map_lane_count}차로" if st.adasis_map_lane_count > 0 else ""))
+    )
 
     d = ImageDraw.Draw(im)
     base_ro = self._bg_cache[("p1", theme)]
@@ -3149,55 +3313,62 @@ class TurzxHudRenderer:
     else:
       left_tile = base_ro.crop((0, 0, 526, HUD_H))
       dl = ImageDraw.Draw(left_tile)
+      # Genesis / Kia EV9 Luxury Smoked-Glass Mode Micro-Badges (refined jewel LED dot + hairline rim)
+      def _lux_chip(cx: int, cy: int, text: str, dot_col: str | None, active_fg: str, rim_col: str) -> int:
+        fo_c, _ = self._smart_font(text, 21, bold=True)
+        tw_c = dl.textbbox((0, 0), text, font=fo_c)[2]
+        dot_pad = 20 if dot_col else 0
+        w_c = tw_c + 26 + dot_pad
+        h_c = 42
+        bg_c = pal["card"] if theme == "dark" else "#FFFFFF"
+        dl.rounded_rectangle((cx, cy, cx + w_c, cy + h_c), radius=12, fill=bg_c, outline=rim_col, width=1)
+        if theme == "dark":
+          dl.line((cx + 12, cy + 1, cx + w_c - 12, cy + 1), fill="#2E3D56", width=1)
+        tx_c = cx + 13
+        if dot_col:
+          dl.ellipse((cx + 12, cy + h_c // 2 - 4, cx + 20, cy + h_c // 2 + 4), fill=dot_col)
+          tx_c += 18
+        self._text(dl, (tx_c, cy + h_c // 2), text, fill=active_fg, size=21, bold=True, anchor="lm")
+        return w_c
+
       x = 38
       if st.navi_active == 1:
         nda_txt = "NDA2" if st.is_nda2 else "NDA"
-        nda_bg = "#6366F1" if theme == "dark" else "#4F46E5"
-        nda_fg = "#FFFFFF"
-        nda_bd = None
+        nda_dot, nda_fg, nda_bd = "#818CF8", pal["text"], ("#394572" if theme == "dark" else "#C7D2FE")
       elif st.navi_active == 2:
         nda_txt = "HDA2" if st.is_nda2 else "HDA"
-        nda_bg = "#6366F1" if theme == "dark" else "#4F46E5"
-        nda_fg = "#FFFFFF"
-        nda_bd = None
+        nda_dot, nda_fg, nda_bd = "#818CF8", pal["text"], ("#394572" if theme == "dark" else "#C7D2FE")
       elif use_tsr_backup and not use_adasis_backup:
-        nda_txt = "CAM TSR"
-        nda_bg = "#0D9488"
-        nda_fg = "#FFFFFF"
-        nda_bd = None
+        nda_txt = "TSR"
+        nda_dot, nda_fg, nda_bd = "#2DD4BF", pal["text"], ("#1F4E52" if theme == "dark" else "#99F6E4")
       elif use_adasis_backup:
         nda_txt = "순정내비"
-        nda_bg = "#0284C7" if theme == "dark" else "#0369A1"
-        nda_fg = "#FFFFFF"
-        nda_bd = None
+        nda_dot, nda_fg, nda_bd = "#38BDF8", pal["text"], ("#1F4766" if theme == "dark" else "#BAE6FD")
       else:
-        nda_txt = "NDA OFF"
-        nda_bg = pal["card2"]
-        nda_fg = pal["muted"]
-        nda_bd = pal["border"]
-      x += self._pill(dl, x, 26, nda_txt, nda_bg, nda_fg, nda_bd, size=24, pad_x=15, pad_y=7, radius=12, min_h=48) + 10
+        nda_txt = "NAVI"
+        nda_dot, nda_fg, nda_bd = None, pal["muted"], pal["border"]
+      x += _lux_chip(x, 28, nda_txt, nda_dot, nda_fg, nda_bd) + 9
 
-      e2e_bg = pal["green"] if theme == "dark" else "#059669"
-      e2e_fg = "#062117" if theme == "dark" else "#FFFFFF"
-      x += self._pill(dl, x, 26, "E2E" if st.is_e2e else "차선인식", e2e_bg, e2e_fg, None, size=24, pad_x=15, pad_y=7, radius=12, min_h=48) + 10
+      e2e_dot = pal["green"]
+      e2e_bd = "#1B4B3E" if theme == "dark" else "#A7F3D0"
+      x += _lux_chip(x, 28, "E2E" if st.is_e2e else "차선인식", e2e_dot, pal["text"], e2e_bd) + 9
 
       is_scc2 = int(st.scc_bus) == 2
-      scc_txt = "SCC2" if is_scc2 else (f"SCC{int(st.scc_bus)}" if int(st.scc_bus) >= 0 else "SCC-")
-      if is_scc2:
-        scc_bg, scc_fg, scc_bd = pal["amber_soft"], pal["amber"], pal["amber"]
-      else:
-        scc_bg, scc_fg, scc_bd = pal["accent_soft"], pal["accent"], pal["accent"]
-      x += self._pill(dl, x, 26, scc_txt, scc_bg, scc_fg, scc_bd, size=24, pad_x=15, pad_y=7, radius=12, border_w=2, min_h=48) + 14
+      scc_txt = "SCC2" if is_scc2 else (f"SCC{int(st.scc_bus)}" if int(st.scc_bus) >= 0 else "SCC")
+      scc_dot = pal["amber"] if is_scc2 else pal["accent"]
+      scc_bd = ("#4F3A1A" if theme == "dark" else "#FDE68A") if is_scc2 else ("#1D4559" if theme == "dark" else "#BAE6FD")
+      x += _lux_chip(x, 28, scc_txt, scc_dot, pal["text"], scc_bd) + 12
 
       gear_str = st.gear or "-"
+      g_col = pal["green"] if gear_str == "D" else (pal["amber"] if gear_str == "P" else pal["text"])
       if theme == "light":
-        g_bg = "#0F172A" if gear_str == "D" else ("#D97706" if gear_str == "P" else "#475569")
-        self._pill(dl, x, 26, gear_str, g_bg, "#FFFFFF", None, size=27, pad_x=18, pad_y=7, radius=12, min_h=48)
+        dl.rounded_rectangle((x, 28, x + 44, 70), radius=12, fill="#0F172A")
+        self._text(dl, (x + 22, 49), gear_str, fill="#FFFFFF", size=26, bold=True, anchor="mm")
       else:
-        g_col = pal["green"] if gear_str == "D" else (pal["amber"] if gear_str == "P" else pal["text"])
-        self._text(dl, (x + 18, 50), gear_str, fill=g_col, size=46, bold=True, anchor="mm")
+        dl.rounded_rectangle((x, 28, x + 44, 70), radius=12, fill=pal["card"], outline="#2A3A54", width=1)
+        self._text(dl, (x + 22, 49), gear_str, fill=g_col, size=29, bold=True, anchor="mm")
 
-      self._text(dl, (spd_x, 272), "km/h", fill=pal["sub"], size=29, bold=True, anchor="rm")
+      self._text(dl, (spd_x, 270), "km/h", fill=pal["muted"], size=25, bold=True, anchor="rm")
 
       if is_stop_hold:
         self._pill(
@@ -3208,23 +3379,33 @@ class TurzxHudRenderer:
         set_txt = f"SET {int(round(set_kph_safe))}" if set_kph_safe > 0 else "대기 중"
         self._text(dl, (286, 228), f"출발 시 자동 재개 · {set_txt}", fill=pal["sub"], size=20, bold=True)
       else:
-        cx0, cw = 282, 232
-        set_border = pal["green"] if st.enabled else pal["border"]
-        set_bg = pal["green_soft"] if (st.enabled and theme == "dark") else (pal["card"] if theme == "light" else pal["card2"])
-        dl.rounded_rectangle((cx0, 118, cx0 + cw, 184), radius=24, fill=set_bg, outline=set_border, width=2)
-        self._text(dl, (cx0 + 20, 151), "SET", fill=pal["green"] if st.enabled else pal["muted"], size=25, bold=True, anchor="lm")
+        cx0, cw = 282, 228
+        # Genesis Smoked-Glass SET Capsule with subtle left accent bar & hairline sheen
+        set_bd = ("#1F5B48" if theme == "dark" else "#86EFAC") if st.enabled else pal["border"]
+        set_bg = ("#0D191A" if theme == "dark" else "#FFFFFF") if st.enabled else pal["card"]
+        dl.rounded_rectangle((cx0, 118, cx0 + cw, 184), radius=18, fill=set_bg, outline=set_bd, width=1)
+        if theme == "dark":
+          dl.line((cx0 + 16, 119, cx0 + cw - 16, 119), fill="#2B4646" if st.enabled else "#263348", width=1)
+        if st.enabled:
+          dl.rounded_rectangle((cx0 + 1, 132, cx0 + 6, 170), radius=3, fill=pal["green"])
+        self._text(dl, (cx0 + 20, 151), "SET", fill=pal["green"] if st.enabled else pal["muted"], size=22, bold=True, anchor="lm")
         set_val = f"{int(round(set_kph_safe))}" if set_kph_safe > 0 else "--"
         self._text(dl, (cx0 + cw - 20, 151), set_val, fill=pal["text"], size=42, bold=True, anchor="rm")
 
         crv_on = disp_crv_kph > 0
-        crv_border = pal["accent"] if crv_on else pal["border"]
-        crv_bg = pal["accent_soft"] if crv_on else (pal["card2"] if theme == "dark" else "#F1F5F9")
-        dl.rounded_rectangle((cx0, 198, cx0 + cw, 264), radius=24, fill=crv_bg, outline=crv_border, width=2 if crv_on else 1)
-        self._text(dl, (cx0 + 20, 231), crv_lbl, fill=pal["accent"] if crv_on else pal["muted"], size=23, bold=True, anchor="lm")
+        crv_bd = ("#1F4E66" if theme == "dark" else "#93C5FD") if crv_on else pal["border"]
+        crv_bg = ("#0D1824" if theme == "dark" else "#FFFFFF") if crv_on else (pal["card"] if theme == "dark" else "#F8FAFC")
+        dl.rounded_rectangle((cx0, 198, cx0 + cw, 264), radius=18, fill=crv_bg, outline=crv_bd, width=1)
+        if theme == "dark":
+          dl.line((cx0 + 16, 199, cx0 + cw - 16, 199), fill="#2B495E" if crv_on else "#222E42", width=1)
+        if crv_on:
+          dl.rounded_rectangle((cx0 + 1, 212, cx0 + 6, 250), radius=3, fill=pal["accent"])
+        self._text(dl, (cx0 + 20, 231), crv_lbl, fill=pal["accent"] if crv_on else pal["muted"], size=21, bold=True, anchor="lm")
         crv_val = f"{int(round(disp_crv_kph))}" if crv_on else "--"
         self._text(dl, (cx0 + cw - 20, 231), crv_val, fill=pal["text"] if crv_on else pal["muted"], size=40, bold=True, anchor="rm")
 
-      if has_point_cam:
+      is_sec_only_cam = bool(has_section_cam and (not has_point_cam or eff_cam_type == 4))
+      if has_point_cam and not is_sec_only_cam:
         if eff_cam_type == 22:
           sign = self._sprite(("bump_sign", 84), lambda: self._make_speed_bump_sign(84))
         else:
@@ -3248,19 +3429,65 @@ class TurzxHudRenderer:
           avg_c = pal["red"] if eff_sec_avg > eff_sec_kph + 5 else (pal["amber"] if eff_sec_avg > eff_sec_kph else pal["green"])
           self._text(dl, (lbl_x, 350), f"구간 평균 {eff_sec_avg}", fill=avg_c, size=21, bold=True, anchor="lm")
       elif has_section_cam:
-        sign = self._sprite(("cam_sign", int(eff_sec_kph), 84), lambda: self._make_speed_cam_sign(int(eff_sec_kph), 84))
-        left_tile.paste(sign, (36, 336), sign)
-        sx = 150
-        pw = self._pill(dl, sx, 332, "구간단속", pal["red_soft"] if theme == "dark" else "#FEE2E2", pal["red"], pal["red"], size=20, pad_x=12, pad_y=3, radius=8, min_h=34)
+        # Dedicated Luxury Smoked-Glass 구간단속 Card (Limit Sign + Status + Live Avg vs Limit Gauge + Dist/Time!)
+        sc_x0, sc_y0, sc_x1, sc_y1 = 36, 326, 512, 444
+        is_sec_entering = bool(eff_cam_type == 4 and has_point_cam and eff_sec_avg <= 0 and eff_cam_dist > 0)
         if eff_sec_avg > 0:
           over = eff_sec_avg - eff_sec_kph
-          avg_c = pal["red"] if over > 5 else (pal["amber"] if over > 0 else pal["green"])
-          self._text(dl, (sx + pw + 12, 349), f"평균 {eff_sec_avg} km/h", fill=avg_c, size=24, bold=True, anchor="lm")
-        self._text(dl, (sx, 404), sec_dist_txt, fill=pal["amber"], size=50, bold=True, anchor="lm")
-        if sec_t_txt:
-          fo_d, _ = self._smart_font(sec_dist_txt, 50, bold=True)
-          dw = dl.textbbox((0, 0), sec_dist_txt, font=fo_d)[2]
-          self._text(dl, (sx + dw + 14, 408), f"· {sec_t_txt}", fill=pal["sub"], size=26, bold=True, anchor="lm")
+          sec_col = pal["red"] if over > 5 else (pal["amber"] if over > 0 else pal["green"])
+          sec_status = "평균 초과" if over > 5 else ("주의 근접" if over > 0 else "구간단속 중")
+        elif is_sec_entering:
+          sec_col = pal["amber"]
+          sec_status = "구간 진입 예정"
+        else:
+          sec_col = pal["amber"]
+          sec_status = "구간단속 중"
+        sc_bg = pal["card"] if theme == "dark" else "#FFFFFF"
+        dl.rounded_rectangle((sc_x0, sc_y0, sc_x1, sc_y1), radius=16, fill=sc_bg, outline=sec_col if (eff_sec_avg > eff_sec_kph) else pal["border"], width=1)
+        if theme == "dark":
+          dl.line((sc_x0 + 16, sc_y0 + 1, sc_x1 - 16, sc_y0 + 1), fill="#2B3A52", width=1)
+        # Left glowing status accent bar (Genesis style)
+        dl.rounded_rectangle((sc_x0 + 1, sc_y0 + 16, sc_x0 + 6, sc_y1 - 16), radius=3, fill=sec_col)
+
+        # Compact speed limit sign with "구간" header badge on left of card
+        sx_c, sy_c, sr_c = sc_x0 + 52, sc_y0 + 62, 34
+        dl.ellipse((sx_c - sr_c, sy_c - sr_c, sx_c + sr_c, sy_c + sr_c), fill="#FFFFFF", outline="#DC2626", width=6)
+        self._text(dl, (sx_c, sy_c - 4), f"{int(eff_sec_kph)}", fill="#0F172A", size=26 if eff_sec_kph >= 100 else 30, bold=True, anchor="mm")
+        self._text(dl, (sx_c, sy_c + 17), "구간", fill="#DC2626", size=12, bold=True, anchor="mm")
+
+        # Row 1: Status pill/dot + Live Average Speed readout
+        ix0, ix1 = sc_x0 + 100, sc_x1 - 16
+        dl.ellipse((ix0, sc_y0 + 21, ix0 + 8, sc_y0 + 29), fill=sec_col)
+        self._text(dl, (ix0 + 14, sc_y0 + 25), sec_status, fill=sec_col, size=19, bold=True, anchor="lm")
+        if eff_sec_avg > 0:
+          self._text(dl, (ix1, sc_y0 + 25), f"평균 {int(eff_sec_avg)} km/h", fill=sec_col, size=23, bold=True, anchor="rm")
+        else:
+          self._text(dl, (ix1, sc_y0 + 25), f"제한 {int(eff_sec_kph)} km/h", fill=pal["sub"], size=21, bold=True, anchor="rm")
+
+        # Row 2: Live Average-Speed vs Limit Precision Gauge Bar (white tick = speed limit!)
+        gx0, gx1, gy0, gy1 = ix0, ix1, sc_y0 + 52, sc_y0 + 60
+        gw_s = gx1 - gx0
+        lim_pos_frac = 0.78
+        lim_x = gx0 + int(round(gw_s * lim_pos_frac))
+        dl.rounded_rectangle((gx0, gy0, gx1, gy1), radius=4, fill=pal["track"])
+        if eff_sec_avg > 0 and eff_sec_kph > 0:
+          ratio_g = min(1.0, max(0.06, (eff_sec_avg / float(eff_sec_kph)) * lim_pos_frac))
+          fill_gx = gx0 + max(8, int(round(gw_s * ratio_g)))
+          dl.rounded_rectangle((gx0, gy0, fill_gx, gy1), radius=4, fill=sec_col)
+        elif is_sec_entering:
+          dl.rounded_rectangle((gx0, gy0, gx0 + int(gw_s * 0.28), gy1), radius=4, fill=pal["amber"])
+        # Crisp limit speed marker tick
+        dl.line((lim_x, gy0 - 3, lim_x, gy1 + 3), fill="#F8FAFC" if theme == "dark" else "#0F172A", width=2)
+
+        # Row 3: Remaining Distance + Remaining Time + Endpoint tag
+        dist_disp = cam_dist_txt if is_sec_entering else sec_dist_txt
+        self._text(dl, (ix0, sc_y0 + 91), dist_disp, fill=pal["text"], size=36, bold=True, anchor="lm")
+        fo_sd, _ = self._smart_font(dist_disp, 36, bold=True)
+        sd_w = dl.textbbox((0, 0), dist_disp, font=fo_sd)[2]
+        if sec_t_txt and not is_sec_entering:
+          self._text(dl, (ix0 + sd_w + 10, sc_y0 + 93), f"· {sec_t_txt}", fill=pal["sub"], size=21, bold=True, anchor="lm")
+        end_lbl = "시점까지" if is_sec_entering else "종점까지"
+        self._text(dl, (ix1, sc_y0 + 93), end_lbl, fill=pal["muted"], size=16, bold=True, anchor="rm")
       elif eff_cam_kph > 0:
         sign = self._sprite(("cam_sign", int(eff_cam_kph), 84), lambda: self._make_speed_cam_sign(int(eff_cam_kph), 84))
         left_tile.paste(sign, (36, 336), sign)
@@ -3272,43 +3499,86 @@ class TurzxHudRenderer:
           sx, sy, sr = 78, 366, 38
           dl.ellipse((sx - sr, sy - sr, sx + sr, sy + sr), fill="#DC2626")
           dl.ellipse((sx - sr + 8, sy - sr + 8, sx + sr - 8, sy + sr - 8), fill="#FFFFFF")
-          self._text(dl, (sx, sy + 1), str(eff_road_lim), fill="#0F172A", size=34, bold=True, anchor="mm")
+          self._text(dl, (sx, sy - 4), str(eff_road_lim), fill="#0F172A", size=30, bold=True, anchor="mm")
+          self._text(dl, (sx, sy + 16), "km/h", fill="#64748B", size=11, bold=True, anchor="mm")
           if tsr_aux_tag:
             dl.rounded_rectangle((34, 408, 122, 436), radius=6, fill="#FACC15", outline="#CA8A04", width=2)
             self._text(dl, (78, 422), tsr_aux_tag[:5], fill="#0F172A", size=15, bold=True, anchor="mm")
           tx = 136
           if use_tsr_backup:
             self._pill(dl, tx, 330, "전방카메라 TSR", "#0D9488", "#FFFFFF", None, size=17, pad_x=10, pad_y=2, radius=8, min_h=28)
-            sub_msg = f"스쿨존 {eff_road_lim} km/h" if st.tsr_school_zone else f"표지판 {eff_road_lim} km/h"
+            sub_msg = f"스쿨존 {eff_road_lim} km/h" if st.tsr_school_zone else f"제한속도 {eff_road_lim} km/h"
             self._text(dl, (tx, 382), sub_msg, fill=pal["amber"] if st.tsr_school_zone else pal["text"], size=28, bold=True, anchor="lm")
             if tsr_aux_tag:
               self._text(dl, (tx, 418), f"보조표지: {tsr_aux_tag}", fill=pal["sub"], size=18, bold=True, anchor="lm")
           else:
             rd_type_s = f" · {st.adasis_road_type}" if st.adasis_road_type else ""
             lane_s = f" · {lane_badge}" if lane_badge else ""
-            rd_title = (f"현재 도로{lane_s}" if road_name_s else ("톨게이트 구간" if st.adasis_toll_active else (f"순정 내비{rd_type_s}{lane_s}" if use_adasis_backup else f"카메라 표지판{lane_s}")))
+            rd_title = (f"도로 제한속도{lane_s}" if road_name_s else ("톨게이트 구간" if st.adasis_toll_active else (f"순정 내비{rd_type_s}{lane_s}" if use_adasis_backup else f"카메라 표지판{lane_s}")))
             rd_txt = road_name_s[:13] if road_name_s else ("오토홀드 정차 중" if is_stop_hold else ("오토파일럿 활성" if st.enabled else "주행 보조 대기"))
-            self._text(dl, (tx, 354), rd_title, fill=pal["amber"] if st.adasis_toll_active else pal["muted"], size=20, bold=True, anchor="lm")
+            self._text(dl, (tx, 354), rd_title, fill=pal["amber"] if st.adasis_toll_active else pal["muted"], size=19, bold=True, anchor="lm")
             self._text(dl, (tx, 396), rd_txt, fill=pal["green"] if (is_stop_hold or st.enabled) else pal["sub"], size=28, bold=True, anchor="lm")
         else:
+          # Unified Smoked-Glass Current Road & Legal Speed-Limit Card (unmistakably shows km/h limit, NOT road #!)
+          rc_x0, rc_y0, rc_x1, rc_y1 = 36, 332, 512, 438
+          dl.rounded_rectangle((rc_x0, rc_y0, rc_x1, rc_y1), radius=16, fill=pal["card"] if theme == "dark" else "#FFFFFF", outline=pal["border"], width=1)
+          if theme == "dark":
+            dl.line((rc_x0 + 16, rc_y0 + 1, rc_x1 - 16, rc_y0 + 1), fill="#263348", width=1)
           if eff_road_lim > 0:
-            dl.ellipse((38, 344, 108, 414), fill="#FFFFFF", outline=pal["red"], width=6)
-            self._text(dl, (73, 379), str(eff_road_lim), fill="#0F172A", size=31, bold=True, anchor="mm")
-            tx = 124
+            sx_r, sy_r, sr_r = rc_x0 + 50, (rc_y0 + rc_y1) // 2, 34
+            dl.ellipse((sx_r - sr_r, sy_r - sr_r, sx_r + sr_r, sy_r + sr_r), fill="#FFFFFF", outline="#DC2626", width=6)
+            self._text(dl, (sx_r, sy_r - 4), str(eff_road_lim), fill="#0F172A", size=26 if eff_road_lim >= 100 else 30, bold=True, anchor="mm")
+            self._text(dl, (sx_r, sy_r + 17), "km/h", fill="#64748B", size=11, bold=True, anchor="mm")
+            tx = rc_x0 + 100
           else:
-            tx = 40
+            tx = rc_x0 + 20
           rd_type_s = f" · {st.adasis_road_type}" if st.adasis_road_type else ""
           lane_s = f" · {lane_badge}" if lane_badge else ""
-          rd_title = (f"현재 도로{lane_s}" if road_name_s else ("톨게이트 구간" if st.adasis_toll_active else (f"순정 내비{rd_type_s}{lane_s}" if (use_adasis_backup and (eff_road_lim > 0 or st.adasis_road_type)) else ((f"{st.adasis_road_type}{lane_s}" if st.adasis_road_type else (f"주행 상태{lane_s}"))))))
-          rd_txt = road_name_s[:14] if road_name_s else ("오토홀드 정차 중" if is_stop_hold else ("오토파일럿 활성" if st.enabled else "주행 보조 대기"))
-          self._text(dl, (tx, 354), rd_title, fill=pal["amber"] if st.adasis_toll_active else pal["muted"], size=20, bold=True, anchor="lm")
-          self._text(dl, (tx, 396), rd_txt, fill=pal["green"] if (is_stop_hold or st.enabled) else pal["sub"], size=30, bold=True, anchor="lm")
+          lim_hdr = f"제한속도 {eff_road_lim}" if eff_road_lim > 0 else "현재 도로"
+          rd_title = (
+            f"{lim_hdr}{lane_s}" if road_name_s
+            else ("톨게이트 구간" if st.adasis_toll_active
+                  else (f"순정 내비 {lim_hdr}{rd_type_s}{lane_s}" if (use_adasis_backup and (eff_road_lim > 0 or st.adasis_road_type))
+                        else (f"{st.adasis_road_type}{lane_s}" if st.adasis_road_type else f"주행 상태{lane_s}")))
+          )
+          rd_txt = road_name_s[:13] if road_name_s else ("오토홀드 정차 중" if is_stop_hold else ("오토파일럿 활성" if st.enabled else "주행 보조 대기"))
+          self._text(dl, (tx, rc_y0 + 30), rd_title, fill=pal["amber"] if st.adasis_toll_active else pal["muted"], size=18, bold=True, anchor="lm")
+          self._text(dl, (tx, rc_y0 + 70), rd_txt, fill=pal["text"] if road_name_s else (pal["green"] if (is_stop_hold or st.enabled) else pal["sub"]), size=28, bold=True, anchor="lm")
       self._p1_left_cache = (left_key, left_tile)
 
     im.paste(left_tile, (0, 0))
     # Live Hero Speed Readout (single fast dynamic text draw over cached left tile!)
     spd_size = 132 if is_3digit else 156
     self._text(d, (spd_x, 178), f"{spd_int}", fill=pal["text"], size=spd_size, bold=True, anchor="rm")
+
+    # Tesla Highland / EV9 Ultra-Slim 6px Precision Power & Regen Meter Bar (y=297..303, x=42..506)
+    bar_x0, bar_x1, bar_y0, bar_y1 = 42, 506, 297, 303
+    bar_mid = (bar_x0 + bar_x1) // 2
+    bar_half = (bar_x1 - bar_x0) // 2
+    kw_live = _finite_or_none(st.batt_power_kw)
+    if kw_live is not None:
+      pwr_norm = max(-1.0, min(1.0, (kw_live / 130.0) if kw_live >= 0.0 else (kw_live / 85.0)))
+    else:
+      pwr_norm = max(-1.0, min(1.0, _finite(st.a_ego, 0.0) / 2.6))
+    track_col = "#151D2B" if theme == "dark" else "#DCE4F0"
+    d.rounded_rectangle((bar_x0, bar_y0, bar_x1, bar_y1), radius=3, fill=track_col)
+    # Subtle 50% precision quartile ticks
+    for qx in (bar_x0 + bar_half // 2, bar_mid + bar_half // 2):
+      d.line((qx, bar_y0, qx, bar_y1), fill="#263248" if theme == "dark" else "#CBD5E1", width=1)
+    if abs(pwr_norm) >= 0.02:
+      fill_px = max(4, int(round(abs(pwr_norm) * (bar_half - 2))))
+      if pwr_norm < 0.0:
+        reg_c = "#18DC96" if theme == "dark" else "#059669"
+        d.rounded_rectangle((bar_mid - fill_px, bar_y0, bar_mid, bar_y1), radius=3, fill=reg_c)
+        d.ellipse((bar_mid - fill_px - 2, bar_y0 - 1, bar_mid - fill_px + 4, bar_y1 + 1), fill="#A7F3D0" if theme == "dark" else "#10B981")
+      else:
+        pwr_c = ("#F5A623" if pwr_norm > 0.72 else "#38D9F5") if theme == "dark" else ("#D97706" if pwr_norm > 0.72 else "#1D63ED")
+        d.rounded_rectangle((bar_mid, bar_y0, bar_mid + fill_px, bar_y1), radius=3, fill=pwr_c)
+        d.ellipse((bar_mid + fill_px - 4, bar_y0 - 1, bar_mid + fill_px + 2, bar_y1 + 1), fill="#BAE6FD" if theme == "dark" else "#2563EB")
+    d.line((bar_mid, bar_y0 - 3, bar_mid, bar_y1 + 3), fill="#94A3B8" if theme == "dark" else "#64748B", width=2)
+    lbl_col_pr = pal["muted"]
+    self._text(d, (bar_x0 + 2, bar_y0 - 6), "REGEN", fill="#18DC96" if pwr_norm < -0.05 else lbl_col_pr, size=11, bold=True, anchor="lb")
+    self._text(d, (bar_x1 - 2, bar_y0 - 6), "POWER", fill="#38D9F5" if pwr_norm > 0.05 else lbl_col_pr, size=11, bold=True, anchor="rb")
 
     # --- RIGHT ZONE (x: 1394 ~ 1920): Dirty-cached tile (EV4 TPMS, Control Stack, Battery, Metadata) ---
     right_x0 = 1394
@@ -3369,65 +3639,76 @@ class TurzxHudRenderer:
         )
         right_tile.paste(mini_wave, (car_cx + side * 62 - mini_wave.width // 2, car_cy + 96 - mini_wave.height // 2), mini_wave)
 
-      tx0, tw, th = 1766 - right_x0, 128, 76
-      tile3 = ("EPB", "ON", True, pal["red"]) if st.chassis_epb_active else ("AUTO", "HOLD", st.auto_hold, pal["accent"])
+      tx0, tw, th = 1764 - right_x0, 130, 74
+      tile3 = ("EPB", "ON", True, pal["red"], "#36121C") if st.chassis_epb_active else ("AUTO", "HOLD", st.auto_hold, pal["accent"], "#0C2433")
       tiles = (
-        ("LAT", "ON" if st.lat_active else "OFF", st.lat_active, pal["green"]),
-        ("LONG", "ON" if st.long_active else "OFF", st.long_active, pal["green"]),
+        ("LAT", "ON" if st.lat_active else "OFF", st.lat_active, pal["green"], "#0D2420"),
+        ("LONG", "ON" if st.long_active else "OFF", st.long_active, pal["green"], "#0D2420"),
         tile3,
       )
-      for idx, (t1, t2, active, act_col) in enumerate(tiles):
-        ty = 30 + idx * 84
+      for idx, (t1, t2, active, act_col, act_bg_dark) in enumerate(tiles):
+        ty = 30 + idx * 82
         if active:
-          t_bg = act_col
-          t_fg = "#041B14" if theme == "dark" else "#FFFFFF"
-          t_bd = None
+          t_bg = act_bg_dark if theme == "dark" else "#FFFFFF"
+          t_bd = act_col
+          t_fg1 = pal["text"] if theme == "dark" else "#0F172A"
+          t_fg2 = act_col
         else:
-          t_bg = pal["card2"]
-          t_fg = pal["muted"]
+          t_bg = pal["card"] if theme == "dark" else "#F8FAFC"
           t_bd = pal["border"]
-        dr.rounded_rectangle((tx0, ty, tx0 + tw, ty + th), radius=14, fill=t_bg, outline=t_bd, width=1 if t_bd else 0)
-        self._text(dr, (tx0 + tw // 2, ty + 24), t1, fill=t_fg, size=24, bold=True, anchor="mm")
-        self._text(dr, (tx0 + tw // 2, ty + 53), t2, fill=t_fg, size=24, bold=True, anchor="mm")
+          t_fg1 = pal["muted"]
+          t_fg2 = pal["muted"]
+        dr.rounded_rectangle((tx0, ty, tx0 + tw, ty + th), radius=15, fill=t_bg, outline=t_bd, width=1)
+        if theme == "dark":
+          dr.line((tx0 + 14, ty + 1, tx0 + tw - 14, ty + 1), fill="#2C4448" if active else "#222D40", width=1)
+        if active:
+          # Genesis signature vertical glowing indicator bar along left bezel!
+          dr.rounded_rectangle((tx0 + 2, ty + 14, tx0 + 7, ty + th - 14), radius=3, fill=act_col)
+        self._text(dr, (tx0 + tw // 2 + 2, ty + 24), t1, fill=t_fg1, size=21, bold=True, anchor="mm")
+        self._text(dr, (tx0 + tw // 2 + 2, ty + 51), t2, fill=t_fg2, size=23, bold=True, anchor="mm")
 
+      # Unified Luxury Smoked-Glass EV Battery & Power Telemetry Tray (y=298..354)
+      tray_x0, tray_y0, tray_x1, tray_y1 = 1418 - right_x0, 298, 1894 - right_x0, 354
+      dr.rounded_rectangle((tray_x0, tray_y0, tray_x1, tray_y1), radius=15, fill=pal["card"], outline=pal["border"], width=1)
+      if theme == "dark":
+        dr.line((tray_x0 + 16, tray_y0 + 1, tray_x1 - 16, tray_y0 + 1), fill="#263348", width=1)
+      by_b = (tray_y0 + tray_y1) // 2
       if soc_safe is not None:
         soc = max(0.0, min(100.0, soc_safe))
         b_col = pal["red"] if soc <= 15.0 else (pal["amber"] if soc < 30.0 else pal["green"])
-        by_b = 324
-        rx_cur = 1894 - right_x0
+        rx_cur = tray_x1 - 16
         if dte_safe is not None and dte_safe > 0:
           dte_str = f"{int(dte_safe)}km"
-          fo_dte, _ = self._smart_font(dte_str, 26, bold=True)
+          fo_dte, _ = self._smart_font(dte_str, 24, bold=True)
           w_dte = dr.textbbox((0, 0), dte_str, font=fo_dte)[2]
-          self._text(dr, (rx_cur, by_b + 1), dte_str, fill=pal["sub"], size=26, bold=True, anchor="rm")
+          self._text(dr, (rx_cur, by_b + 1), dte_str, fill=pal["sub"], size=24, bold=True, anchor="rm")
           rx_cur -= w_dte + 12
         soc_str = f"{soc:.0f}%"
-        fo_soc, _ = self._smart_font(soc_str, 34, bold=True)
+        fo_soc, _ = self._smart_font(soc_str, 30, bold=True)
         w_soc = dr.textbbox((0, 0), soc_str, font=fo_soc)[2]
-        self._text(dr, (rx_cur, by_b), soc_str, fill=b_col, size=34, bold=True, anchor="rm")
-        rx_cur -= w_soc + 12
+        self._text(dr, (rx_cur, by_b), soc_str, fill=pal["text"], size=30, bold=True, anchor="rm")
+        rx_cur -= w_soc + 10
         bx1 = rx_cur - 4
-        bx0 = bx1 - 40
-        dr.rounded_rectangle((bx0, by_b - 10, bx1, by_b + 10), radius=4, fill=pal["card2"], outline=b_col, width=2)
-        dr.rounded_rectangle((bx1, by_b - 5, bx1 + 4, by_b + 5), radius=1, fill=b_col)
-        fill_w = max(2, int(round(32.0 * soc / 100.0)))
-        dr.rounded_rectangle((bx0 + 4, by_b - 6, bx0 + 4 + fill_w, by_b + 6), radius=2, fill=b_col)
+        bx0 = bx1 - 38
+        dr.rounded_rectangle((bx0, by_b - 9, bx1, by_b + 9), radius=4, fill=pal["card2"], outline=b_col, width=2)
+        dr.rounded_rectangle((bx1, by_b - 4, bx1 + 4, by_b + 4), radius=1, fill=b_col)
+        fill_w = max(2, int(round(30.0 * soc / 100.0)))
+        dr.rounded_rectangle((bx0 + 4, by_b - 5, bx0 + 4 + fill_w, by_b + 5), radius=2, fill=b_col)
         if kw_safe is not None:
           kw = kw_safe
-          kw_txt = f"{kw:+.1f}kW"
+          kw_txt = f"{kw:+.1f} kW"
           kw_col = pal["green"] if kw < -0.5 else (pal["amber"] if kw >= 40.0 else pal["accent"])
-          kw_bg = pal["green_soft"] if kw < -0.5 else (pal["amber_soft"] if kw >= 40.0 else pal["accent_soft"])
-          fo_kw, _ = self._smart_font(kw_txt, 21, bold=True)
-          w_kw = dr.textbbox((0, 0), kw_txt, font=fo_kw)[2] + 22
-          self._pill(dr, bx0 - w_kw - 12, by_b - 18, kw_txt, kw_bg, kw_col, kw_col, size=21, pad_x=11, pad_y=3, min_h=36)
+          self._text(dr, (tray_x0 + 16, by_b), kw_txt, fill=kw_col, size=22, bold=True, anchor="lm", prefer_mono=True)
+      else:
+        self._text(dr, ((tray_x0 + tray_x1) // 2, by_b), "EV4 BATTERY READY", fill=pal["muted"], size=18, bold=True, anchor="mm")
 
+      # Understated Platinum-Slate Device & Vehicle Metadata Footer (clean, whisper-quiet OEM finish)
       ip_txt = ip_s if (ip_s and ip_s != "127.0.0.1") else "Wi-Fi 미연결"
-      ip_col = pal["accent"] if (ip_s and ip_s != "127.0.0.1") else pal["muted"]
-      self._text(dr, (1894 - right_x0, 374), f"IP {ip_txt}", fill=ip_col, size=25, bold=True, anchor="rm", prefer_mono=True)
+      self._text(dr, (1894 - right_x0, 382), f"IP  {ip_txt}", fill=pal["muted"], size=21, bold=True, anchor="rm", prefer_mono=True)
       temp_col = pal["red"] if temp_safe >= 85 else (pal["amber"] if temp_safe >= 75 else pal["sub"])
       car_short = re.sub(r"^(?:kia|hyundai|genesis)\s+", "", car_name_s, flags=re.IGNORECASE).strip()[:12] or "EV4"
       v12_seg = f" · {aux_safe:.1f}V" if (aux_safe is not None and aux_safe > 5.0) else ""
-      self._text(dr, (1894 - right_x0, 418), f"{temp_safe:.0f}°C{v12_seg} · {car_short}", fill=temp_col, size=25, bold=True, anchor="rm")
+      self._text(dr, (1894 - right_x0, 418), f"{temp_safe:.0f}°C{v12_seg} · {car_short}", fill=temp_col, size=22, bold=True, anchor="rm")
       self._p1_right_cache = (right_key, right_tile)
 
     im.paste(right_tile, (right_x0, 0))
@@ -3447,21 +3728,23 @@ class TurzxHudRenderer:
       # Overhead C-ITS Traffic Light Capsule floating cleanly in sky above road
       ts_x0, ts_y0, ts_x1, ts_y1 = (986, 18, 1346, 78) if tbt_show else (780, 18, 1140, 78)
       ts_off = ts_x0 - 780
-      ts_bg = "#0E1729" if theme == "dark" else "#0F172A"
+      ts_bg = "#0A101C" if theme == "dark" else "#FFFFFF"
       if st.cits_stop_state == "stop":
-        ts_bd = "#EF4444"
+        ts_bd = "#F44366"
       elif st.cits_stop_state == "pre_red":
-        ts_bd = "#F59E0B"
+        ts_bd = "#F5A623"
       elif st.cits_stop_state == "override":
-        ts_bd = "#22C55E"
+        ts_bd = "#18DC96"
       else:
-        ts_bd = "#293C5E" if theme == "dark" else "#334155"
-      d.rounded_rectangle((ts_x0, ts_y0, ts_x1, ts_y1), radius=30, fill=ts_bg, outline=ts_bd, width=3 if st.cits_stop_active else 2)
+        ts_bd = "#26354C" if theme == "dark" else "#CBD5E1"
+      d.rounded_rectangle((ts_x0, ts_y0, ts_x1, ts_y1), radius=30, fill=ts_bg, outline=ts_bd, width=2 if st.cits_stop_active else 1)
+      if theme == "dark":
+        d.line((ts_x0 + 28, ts_y0 + 1, ts_x1 - 28, ts_y0 + 1), fill="#475569", width=1)
       ts_cy = (ts_y0 + ts_y1) // 2
       for l_kind, l_on, l_cx in (("red", st.ts_red, 816 + ts_off), ("left", st.ts_left, 860 + ts_off), ("green", st.ts_green, 904 + ts_off)):
         lspr = self._sprite(("ts_lamp", l_kind, l_on), lambda k=l_kind, o=l_on: self._make_ts_lamp_sprite(k, o))
         im.paste(lspr, (l_cx - lspr.width // 2, ts_cy - lspr.height // 2), lspr)
-      d.line((938 + ts_off, ts_y0 + 12, 938 + ts_off, ts_y1 - 12), fill="#334155", width=2)
+      d.line((938 + ts_off, ts_y0 + 14, 938 + ts_off, ts_y1 - 14), fill="#263348" if theme == "dark" else "#CBD5E1", width=1)
 
       rem_s = max(
         st.ts_green_s if st.ts_green else 0,
@@ -3470,11 +3753,11 @@ class TurzxHudRenderer:
       )
       red_only = st.ts_red and not st.ts_green and not st.ts_left
       if rem_s > 0:
-        t_col = "#FF5A6E" if red_only else "#22E89B"
+        t_col = "#FF5A6E" if red_only else ("#22E89B" if theme == "dark" else "#059669")
         self._text(d, (956 + ts_off, ts_cy), f"{rem_s}s", fill=t_col, size=32, bold=True, anchor="lm")
-        self._text(d, (1120 + ts_off, ts_cy), f"{st.ts_distance}m", fill="#CBD5E1", size=24, bold=True, anchor="rm")
+        self._text(d, (1120 + ts_off, ts_cy), f"{st.ts_distance}m", fill="#CBD5E1" if theme == "dark" else "#475569", size=24, bold=True, anchor="rm")
       else:
-        t_col = "#FF5A6E" if red_only else "#22E89B"
+        t_col = "#FF5A6E" if red_only else ("#22E89B" if theme == "dark" else "#059669")
         self._text(d, (1038 + ts_off, ts_cy), f"{st.ts_distance}m", fill=t_col, size=30, bold=True, anchor="mm")
 
       cits_tag = ""
@@ -3512,6 +3795,7 @@ class TurzxHudRenderer:
     ego_tire_y = 384.0
     y_bend = 362.0
     ego_lane_hw = 188.0
+    road_lat_shift_w = 0.0
 
     def _road_t(y: float) -> float:
       return max(0.0, min(1.0, (bot_y - y) / (bot_y - horizon_y)))
@@ -3538,7 +3822,7 @@ class TurzxHudRenderer:
       return cx_mid + shift
 
     def _lane_x(lane_offset_w: float, y: float) -> float:
-      return _road_center_x(y) + lane_offset_w * _road_persp(y)
+      return _road_center_x(y) + (lane_offset_w + road_lat_shift_w) * _road_persp(y)
 
     far_shift = _road_center_x(horizon_y + 10.0) - cx_mid
     mid_shift = _road_center_x(230.0) - cx_mid
@@ -3582,6 +3866,80 @@ class TurzxHudRenderer:
     pink_ribbon_active = bool((tbt_show and tbt_branch_active) or adasis_exit_pink)
     toll_arch_active = bool((st.adasis_toll_active or (tbt_show and st.tbt_dir == "toll")) and not is_stop_hold)
 
+    # --- REAL EGO LANE POSITION 3D LAYOUT (EV4 0x1EA + ADASIS + modelV2.roadEdges!) ---
+    use_dyn_lanes = bool(
+      lane_layout_src != "default"
+      and not is_stop_hold
+      and not toll_arch_active
+      and not st.adasis_tunnel_active
+    )
+    if use_dyn_lanes:
+      if tbt_branch_active:
+        vis_l = 1 if tbt_branch_side < 0 else min(real_lanes_l, 3)
+        vis_r = 1 if tbt_branch_side > 0 else min(real_lanes_r, 3)
+        ego_lane_hw = 188.0
+        adj_w = 217.0
+      else:
+        vis_l = min(real_lanes_l, 3)
+        vis_r = min(real_lanes_r, 3)
+        is_wide_lanes = (vis_l >= 2 or vis_r >= 2)
+        ego_lane_hw = 172.0 if is_wide_lanes else 188.0
+        adj_w = 188.0 if is_wide_lanes else 217.0
+      true_left_edge = (real_lanes_l <= 3) and not (tbt_branch_active and tbt_branch_side < 0)
+      true_right_edge = (real_lanes_r <= 3) and not (tbt_branch_active and tbt_branch_side > 0)
+    else:
+      vis_l, vis_r = 1, 1
+      ego_lane_hw = 188.0
+      adj_w = 217.0
+      true_left_edge = not (tbt_branch_active and tbt_branch_side < 0)
+      true_right_edge = not (tbt_branch_active and tbt_branch_side > 0)
+    road_l_off = -(ego_lane_hw + vis_l * adj_w)
+    road_r_off = +(ego_lane_hw + vis_r * adj_w)
+
+    # --- BUTTER-SMOOTH 3D AUTO LANE-CHANGE SLIDE PHYSICS (Zero-Jump Continuity!) ---
+    blk_lane_dir = -1 if (st.left_blinker and not st.right_blinker) else (1 if (st.right_blinker and not st.left_blinker) else 0)
+    lc_state = str(getattr(st, "lane_change_state", "off") or "off")
+    lc_dir_raw = int(getattr(st, "lane_change_dir", 0) or 0)
+    lc_dir = lc_dir_raw if lc_dir_raw in (-1, 1) else (blk_lane_dir if lc_state != "off" else 0)
+    lc_is_active = bool(lc_state in ("laneChangeStarting", "laneChangeFinishing") and lc_dir in (-1, 1))
+    lc_is_pre = bool(lc_state == "preLaneChange" and lc_dir in (-1, 1))
+
+    now_lc = time.monotonic()
+    dt_lc = max(0.005, min(0.25, now_lc - self._lc_slide_mono)) if self._lc_slide_mono > 0.0 else 0.06
+    self._lc_slide_mono = now_lc
+    explicit_slide = _finite(getattr(st, "lane_slide_lanes", 0.0), 0.0)
+    model_slide_lanes = 0.0
+    if use_dyn_lanes and not tbt_branch_active:
+      if abs(explicit_slide) > 1e-4:
+        model_slide_lanes = max(-0.95, min(0.95, explicit_slide))
+      elif lc_is_active and st.lane_left_prob > 0.35 and st.lane_right_prob > 0.35:
+        center_m = 0.5 * (_finite(st.lane_left_y, -1.75) + _finite(st.lane_right_y, 1.75))
+        if abs(center_m) > 0.14:
+          model_slide_lanes = max(-0.58, min(0.58, center_m / 3.45))
+
+    cur_pair = (ego_lane_cur, ego_lane_tot) if (use_dyn_lanes and ego_lane_tot >= 2 and 1 <= ego_lane_cur <= ego_lane_tot) else (0, 0)
+    if abs(explicit_slide) > 1e-4:
+      self._lc_snap_slide = 0.0
+      self._lc_prev_lane = cur_pair
+    else:
+      if cur_pair[1] >= 2 and self._lc_prev_lane[1] == cur_pair[1] and cur_pair[0] != self._lc_prev_lane[0]:
+        delta_l = cur_pair[0] - self._lc_prev_lane[0]
+        if abs(delta_l) == 1:
+          # Continuity compensation: road lines pass smoothly under EV4 with ZERO frame jump!
+          self._lc_snap_slide = max(-1.05, min(1.05, (self._lc_prev_total_slide + float(delta_l)) - model_slide_lanes))
+      elif cur_pair[1] != self._lc_prev_lane[1]:
+        self._lc_snap_slide = 0.0
+      self._lc_prev_lane = cur_pair
+      if abs(self._lc_snap_slide) > 0.002:
+        self._lc_snap_slide *= math.exp(-dt_lc / 0.21)
+      else:
+        self._lc_snap_slide = 0.0
+
+    total_slide_lanes = max(-1.0, min(1.0, self._lc_snap_slide + model_slide_lanes)) if (use_dyn_lanes and not tbt_branch_active) else 0.0
+    self._lc_prev_total_slide = total_slide_lanes
+    lane_pitch_w = ego_lane_hw + 0.5 * adj_w
+    road_lat_shift_w = total_slide_lanes * lane_pitch_w
+
     # --- LIGHTWEIGHT 1PX-GRADIENT STAGE COMPOSITOR (tight-bbox crop + merged multi-alpha masks!) ---
     stage_x0, stage_y0, stage_w, stage_h = 528, 106, 864, 356
     da = ImageDraw.Draw(im, "RGBA")
@@ -3596,6 +3954,7 @@ class TurzxHudRenderer:
       mid_t: float = 0.52,
       fade_start: float = 0.70,
       fade_pow: float = 1.45,
+      h_feather: int = 0,
     ) -> None:
       """Composite one or more (polygon, weight_0_255) layers in ONE tight-cropped pass."""
       if not layers:
@@ -3640,6 +3999,7 @@ class TurzxHudRenderer:
       grad_rgb, grad_a = self._get_stage_vgrad(
         vgrad_key, stage_w, stage_h, stage_y0, horizon_y, bot_y,
         c_bot, c_mid, c_top, a_bot, mid_t=mid_t, fade_start=fade_start, fade_pow=fade_pow,
+        h_feather=h_feather,
       )
       box = (bx0, by0, bx1, by1)
       ga_crop = grad_a.crop(box)
@@ -3670,16 +4030,18 @@ class TurzxHudRenderer:
       is_90 = bool(tbt_show and st.tbt_dir in ("right", "left"))
       if branch_dist_m > 0:
         t_app = max(0.0, min(1.0, (branch_dist_m - 40.0) / 860.0))
-        y_nose = 296.0 - (296.0 - (horizon_y + 72.0)) * (t_app ** 0.72)
+        y_nose = 290.0 - (290.0 - (horizon_y + 74.0)) * (t_app ** 0.72)
       else:
-        y_nose = 225.0
-      y_ramp_end = max(horizon_y + 12.0, y_nose - (56.0 if is_90 else 96.0))
-      ramp_steps = 36
+        y_nose = 228.0
+      y_ramp_end = max(horizon_y + 14.0, min(y_nose - 76.0, horizon_y + 34.0))
+      ramp_span = max(48.0, y_nose - y_ramp_end)
+      ramp_steps = 44
       ramp_inner_pts: list[tuple[float, float]] = []
       ramp_outer_pts: list[tuple[float, float]] = []
       ramp_mid_pts: list[tuple[float, float]] = []
       ramp_main_pts: list[tuple[float, float]] = []
-      sweep_max = 295.0 if is_90 else 265.0
+      sweep_max = min(275.0, max(195.0, ramp_span * (2.25 if is_90 else 2.05)))
+      base_lane_w = 405.0 - ego_lane_hw
 
       for rk in range(ramp_steps + 1):
         u = rk / ramp_steps
@@ -3687,22 +4049,30 @@ class TurzxHudRenderer:
         p_r = _road_persp(yr)
         x_main_e = _lane_x(sgn * ego_lane_hw, yr)
         ramp_main_pts.append((x_main_e, yr))
-        # C1-smooth outer pre-flare starting gently below y_nose (zero elbow kink!)
-        pre_u = max(0.0, min(1.0, (y_nose + 110.0 - yr) / 110.0))
-        pre_flare = 24.0 * (pre_u ** 2.2)
         if yr >= y_nose:
           cx_inner = x_main_e
-          cx_outer = max(542.0, min(1378.0, _lane_x(sgn * 405.0, yr) + sgn * pre_flare))
+          ramp_w = base_lane_w * p_r
         else:
-          # True C1-tangent peel (derivative == 0 at peel == 0 -> silky liquid S-curve, ZERO kink!)
-          peel = max(0.0, min(1.0, (y_nose - yr) / max(1.0, y_nose - y_ramp_end)))
-          dx_in = (peel ** 1.95) * sweep_max + (14.0 * (math.sin(peel * math.pi) ** 2))
+          # Smooth peel (peel**1.78 opens naturally right past y_nose without flat vertical lag!)
+          peel = max(0.0, min(1.0, (y_nose - yr) / ramp_span))
+          dx_in = sweep_max * (peel ** 1.78)
           cx_inner = max(542.0, min(1378.0, x_main_e + sgn * dx_in))
-          ramp_w = (217.0 * p_r + 24.0 * (1.0 - 0.50 * peel)) * (1.0 + 0.48 * (peel ** 1.25))
-          cx_outer = max(542.0, min(1378.0, cx_inner + sgn * ramp_w))
+          # True 1-lane perspective width (gently eases for foreshortened turn angle, never balloons!)
+          ramp_w = base_lane_w * p_r * (1.0 + 0.12 * (peel ** 1.4))
+        cx_outer = max(542.0, min(1378.0, cx_inner + sgn * ramp_w))
         ramp_inner_pts.append((cx_inner, yr))
         ramp_outer_pts.append((cx_outer, yr))
         ramp_mid_pts.append((0.5 * (cx_inner + cx_outer), yr))
+
+      # Light 4-pass binomial smooth on outer border right around the y_nose transition for glass-smooth C2 sweep!
+      for _ in range(4):
+        sm_out = [ramp_outer_pts[0]]
+        for rk in range(1, ramp_steps):
+          xo = 0.25 * ramp_outer_pts[rk - 1][0] + 0.50 * ramp_outer_pts[rk][0] + 0.25 * ramp_outer_pts[rk + 1][0]
+          sm_out.append((xo, ramp_outer_pts[rk][1]))
+        sm_out.append(ramp_outer_pts[-1])
+        ramp_outer_pts = sm_out
+      ramp_mid_pts = [(0.5 * (ramp_inner_pts[rk][0] + ramp_outer_pts[rk][0]), ramp_inner_pts[rk][1]) for rk in range(ramp_steps + 1)]
 
       tbt_ramp_state = {
         "sgn": sgn,
@@ -3715,34 +4085,36 @@ class TurzxHudRenderer:
         "main": ramp_main_pts,
       }
 
-    # --- LAYER 0: Unified Seamless 3D Shaded Asphalt Highway + Shoulders + Y-Branch Ramp (ONE merged mask!) ---
+    # --- LAYER 0: Unified Seamless 3D Shaded Graphite-Obsidian Asphalt + Shoulders + Y-Branch Ramp ---
     if theme == "dark":
-      deck_near, deck_mid, deck_far = (34, 46, 68), (23, 33, 51), (12, 18, 30)
+      deck_near, deck_mid, deck_far = (28, 34, 46), (18, 23, 33), (9, 12, 19)
     else:
-      deck_near, deck_mid, deck_far = (156, 170, 190), (186, 198, 214), (232, 240, 248)
+      deck_near, deck_mid, deck_far = (168, 176, 188), (200, 208, 220), (235, 240, 246)
 
     deck_n = 26
     deck_ys = [bot_y - (bot_y - horizon_y) * (k / deck_n) for k in range(deck_n + 1)]
     deck_layers: list[tuple[list[tuple[float, float]], int]] = []
-    # Outer shoulders drawn into the SAME single mask at softer weight (eliminates a full extra composite pass!)
+    # Outer shoulders drawn into the SAME single mask at softer weight (respects real road edges!)
     shld_wt = 128 if theme == "dark" else 168
-    for s_side in (-1, 1):
-      if tbt_branch_active and tbt_branch_side == s_side:
-        continue
-      s_in_pts = [(_lane_x(s_side * 405.0, y), y) for y in deck_ys]
-      s_out_pts = [(_lane_x(s_side * 446.0, y), y) for y in deck_ys]
+    if true_left_edge:
+      s_in_pts = [(_lane_x(road_l_off, y), y) for y in deck_ys]
+      s_out_pts = [(_lane_x(road_l_off - 42.0, y), y) for y in deck_ys]
+      deck_layers.append((s_in_pts + list(reversed(s_out_pts)), shld_wt))
+    if true_right_edge:
+      s_in_pts = [(_lane_x(road_r_off, y), y) for y in deck_ys]
+      s_out_pts = [(_lane_x(road_r_off + 52.0, y), y) for y in deck_ys]
       deck_layers.append((s_in_pts + list(reversed(s_out_pts)), shld_wt))
 
-    # Main highway deck + Y-branch ramp composited together in ONE single tight-cropped pass!
+    # Main highway deck + Y-branch ramp composited together in ONE single tight-cropped feathered pass!
     main_l_pts: list[tuple[float, float]] = []
     main_r_pts: list[tuple[float, float]] = []
     y_nose_cut = float(tbt_ramp_state.get("y_nose", -999.0))
     for y in deck_ys:
       if tbt_branch_active and y < y_nose_cut:
-        l_off = -ego_lane_hw if tbt_branch_side < 0 else -405.0
-        r_off = ego_lane_hw if tbt_branch_side > 0 else 405.0
+        l_off = -ego_lane_hw if tbt_branch_side < 0 else road_l_off
+        r_off = ego_lane_hw if tbt_branch_side > 0 else road_r_off
       else:
-        l_off, r_off = -405.0, 405.0
+        l_off, r_off = road_l_off, road_r_off
       main_l_pts.append((_lane_x(l_off, y), y))
       main_r_pts.append((_lane_x(r_off, y), y))
     deck_layers.append((main_l_pts + list(reversed(main_r_pts)), 255))
@@ -3752,6 +4124,7 @@ class TurzxHudRenderer:
       deck_layers, ("deck", theme),
       deck_near, deck_mid, deck_far,
       244 if theme == "dark" else 238, mid_t=0.52, fade_start=0.72, fade_pow=1.45,
+      h_feather=56,
     )
 
     # --- LAYER 1: Crisp ccNC V-Nose Gore Safety Triangle & Solid Ramp Borders ---
@@ -3762,36 +4135,59 @@ class TurzxHudRenderer:
       r_steps = tbt_ramp_state["steps"]
       y_nose = tbt_ramp_state["y_nose"]
 
-      # Compact V-Nose painted safety gore ONLY right at the split apex (separation 5..54px, never across sky!)
+      # Compact V-Nose painted safety gore strictly inside the split apex (separation 6..52px)
       gore_l: list[tuple[float, float]] = []
       gore_r: list[tuple[float, float]] = []
       for rk in range(r_steps + 1):
         xm, ym = r_main[rk]
         xi, _ = r_in[rk]
         sep = abs(xi - xm)
-        if ym < y_nose and 3.0 <= sep <= 58.0:
+        if ym < y_nose and 5.0 <= sep <= 52.0:
           gore_l.append((xm, ym))
           gore_r.append((xi, ym))
       if len(gore_l) >= 2:
-        gore_fill = (20, 29, 45, 225) if theme == "dark" else (148, 162, 182, 215)
-        gore_stripe = (226, 232, 240, 185) if theme == "dark" else (255, 255, 255, 225)
+        gore_fill = (18, 26, 42, 220) if theme == "dark" else (148, 162, 182, 210)
+        gore_stripe = (226, 232, 240, 165) if theme == "dark" else (255, 255, 255, 215)
         da.polygon(gore_l + list(reversed(gore_r)), fill=gore_fill)
-        for gi in range(1, len(gore_l)):
-          da.line((gore_l[gi], gore_r[max(0, gi - 1)]), fill=gore_stripe, width=max(2, int(3.4 * _road_persp(gore_l[gi][1]))))
+        for gi in range(1, len(gore_l), 2):
+          da.line((gore_l[gi], gore_r[max(0, gi - 1)]), fill=gore_stripe, width=max(2, int(3.0 * _road_persp(gore_l[gi][1]))))
+
+      # Scrolling dashed white lane line separating ego lane from exit deceleration lane strictly BELOW y_nose
+      stride_b = 14.0
+      dash_b = 6.2
+      z_b = 12.0 - (phase_m % stride_b)
+      dash_rgb = (241, 245, 249) if theme == "dark" else (255, 255, 255)
+      while z_b < 165.0:
+        za = max(12.0, z_b)
+        zb = min(165.0, z_b + dash_b)
+        if zb > za + 0.4:
+          y0 = _z_m_to_y(za)
+          y1 = _z_m_to_y(zb)
+          if y0 > y_nose + 4.0 and y1 < bot_y:
+            y0c = min(bot_y, max(y_nose + 3.0, y0))
+            y1c = min(bot_y, max(y_nose + 3.0, y1))
+            if y0c - y1c > 1.5:
+              t0, t1 = _road_t(y0c), _road_t(y1c)
+              x0 = _lane_x(tbt_branch_side * ego_lane_hw, y0c)
+              x1 = _lane_x(tbt_branch_side * ego_lane_hw, y1c)
+              hw0 = (6.4 * (1.0 - t0) + 1.8 * t0) * 0.5
+              hw1 = (6.4 * (1.0 - t1) + 1.8 * t1) * 0.5
+              da.polygon([(x0 - hw0, y0c), (x0 + hw0, y0c), (x1 + hw1, y1c), (x1 - hw1, y1c)], fill=(*dash_rgb, 215))
+        z_b += stride_b
 
       # Crisp white solid borders: outer ramp border (full length) + inner V-split arms above y_nose!
       edge_rgb = (242, 246, 252) if theme == "dark" else (255, 255, 255)
       for rk in range(r_steps):
         yr_m = 0.5 * (r_out[rk][1] + r_out[rk + 1][1])
         t_rm = _road_t(yr_m)
-        al_e = int(round(236 * (1.0 - max(0.0, (t_rm - 0.72) / 0.28) ** 1.3)))
+        al_e = int(round(234 * (1.0 - max(0.0, (t_rm - 0.72) / 0.28) ** 1.3)))
         if al_e <= 12:
           continue
-        w_b = max(2, int(5.4 * _road_persp(yr_m)))
+        w_b = max(2, int(5.0 * _road_persp(yr_m)))
         # Continuous outer edge of branching exit ramp
         da.line((r_out[rk], r_out[rk + 1]), fill=(*edge_rgb, al_e), width=w_b)
         # Inner V-nose ramp edge + main highway continuation edge strictly AT/ABOVE y_nose
-        if yr_m <= y_nose + 3.0:
+        if yr_m <= y_nose + 2.0:
           da.line((r_in[rk], r_in[rk + 1]), fill=(*edge_rgb, al_e), width=w_b)
           da.line((r_main[rk], r_main[rk + 1]), fill=(*edge_rgb, al_e), width=w_b)
       # Extend main highway continuation solid white edge from y_ramp_end up to horizon_y
@@ -3809,6 +4205,17 @@ class TurzxHudRenderer:
               width=max(2, int(4.4 * _road_persp(ye0))),
             )
 
+    def _stage_x_fade(xm: float) -> float:
+      if xm <= 536.0 or xm >= 1384.0:
+        return 0.0
+      if xm < 584.0:
+        u = (xm - 536.0) / 48.0
+        return u * u * (3.0 - 2.0 * u)
+      if xm > 1336.0:
+        u = (1384.0 - xm) / 48.0
+        return u * u * (3.0 - 2.0 * u)
+      return 1.0
+
     def _draw_tapered_lane(
       lane_offset_w: float,
       col: str,
@@ -3819,7 +4226,7 @@ class TurzxHudRenderer:
     ) -> None:
       rgb_l = _hex_rgb(col)
       if dashed and scrolling:
-        # True 1/z perspective speed-synced scrolling highway lane dashes!
+        # True 1/z perspective speed-synced scrolling highway lane dashes (stage-feathered for multi-lane!)
         stride = 14.0
         dash_len = 6.2
         z_start = 12.0 - (phase_m % stride)
@@ -3837,51 +4244,510 @@ class TurzxHudRenderer:
               t1 = _road_t(y1c)
               x0 = _lane_x(lane_offset_w, y0c)
               x1 = _lane_x(lane_offset_w, y1c)
-              hw0 = (w_near * (1.0 - t0) + w_far * t0) * 0.5
-              hw1 = (w_near * (1.0 - t1) + w_far * t1) * 0.5
-              al = int(round(238 * (1.0 - max(0.0, (t1 - 0.70) / 0.30) ** 1.35)))
-              if al > 14:
-                da.polygon([(x0 - hw0, y0c), (x0 + hw0, y0c), (x1 + hw1, y1c), (x1 - hw1, y1c)], fill=(*rgb_l, al))
+              sf = _stage_x_fade(0.5 * (x0 + x1))
+              if sf > 0.05:
+                hw0 = (w_near * (1.0 - t0) + w_far * t0) * 0.5
+                hw1 = (w_near * (1.0 - t1) + w_far * t1) * 0.5
+                al = int(round(238 * sf * (1.0 - max(0.0, (t1 - 0.70) / 0.30) ** 1.35)))
+                if al > 14:
+                  x0c = max(536.0, min(1384.0, x0))
+                  x1c = max(536.0, min(1384.0, x1))
+                  da.polygon([(x0c - hw0, y0c), (x0c + hw0, y0c), (x1c + hw1, y1c), (x1c - hw1, y1c)], fill=(*rgb_l, al))
           z += stride
         return
 
       steps = 22
       pts_l: list[tuple[float, float]] = []
       pts_r: list[tuple[float, float]] = []
+      xs_m: list[float] = []
       for k in range(steps + 1):
         tk = k / steps
         yk = bot_y - (bot_y - horizon_y) * tk
         xk = _lane_x(lane_offset_w, yk)
+        xs_m.append(xk)
         hwk = (w_near * (1.0 - tk) + w_far * tk) * 0.5
-        pts_l.append((xk - hwk, yk))
-        pts_r.append((xk + hwk, yk))
+        xkc = max(536.0, min(1384.0, xk))
+        pts_l.append((xkc - hwk, yk))
+        pts_r.append((xkc + hwk, yk))
       if not dashed:
-        # Fast zero-mask solid tapered lane: single crisp polygon for 0..70% + 5 faded segments toward horizon!
-        cut_k = int(steps * 0.70)
         base_a = 232 if theme == "dark" else 242
-        da.polygon(pts_l[: cut_k + 1] + list(reversed(pts_r[: cut_k + 1])), fill=(*rgb_l, base_a))
-        for k in range(cut_k, steps):
+        for k in range(steps):
           tm = (k + 0.5) / steps
-          al = int(round(base_a * (1.0 - max(0.0, (tm - 0.68) / 0.32) ** 1.35)))
+          xm = 0.5 * (xs_m[k] + xs_m[k + 1])
+          sf = _stage_x_fade(xm)
+          if sf <= 0.05:
+            continue
+          h_fade = 1.0 if tm <= 0.68 else (1.0 - max(0.0, (tm - 0.68) / 0.32) ** 1.35)
+          al = int(round(base_a * sf * h_fade))
           if al > 12:
             da.polygon([pts_l[k], pts_r[k], pts_r[k + 1], pts_l[k + 1]], fill=(*rgb_l, al))
       else:
         for k in range(0, steps, 2):
           tm = (k + 0.5) / steps
-          al = int(round(230 * (1.0 - max(0.0, (tm - 0.70) / 0.30))))
+          sf = _stage_x_fade(0.5 * (xs_m[k] + xs_m[k + 1]))
+          if sf <= 0.05:
+            continue
+          al = int(round(230 * sf * (1.0 - max(0.0, (tm - 0.70) / 0.30))))
           if al > 14:
             da.polygon([pts_l[k], pts_r[k], pts_r[k + 1], pts_l[k + 1]], fill=(*rgb_l, al))
 
-    # Outer adjacent-lane solid highway shoulders (hide side shoulder where ramp peels off!)
+    # Dynamic Multi-Lane Dividers + True Outer Road Borders (Median & Shoulder!)
     outer_col = "#647DA6" if theme == "dark" else "#FFFFFF"
-    if not (tbt_branch_active and tbt_branch_side < 0):
-      _draw_tapered_lane(-405.0, outer_col, 5.2, 1.6)
-    if not (tbt_branch_active and tbt_branch_side > 0):
-      _draw_tapered_lane(405.0, outer_col, 5.2, 1.6)
+    mid_dash_col = "#CBD5E1" if theme == "dark" else "#FFFFFF"
+    hwy_median_col = "#EAB308" if theme == "dark" else "#F59E0B"
+    # Draw extra intermediate multi-lane dashed dividers beyond ego lane (for 4/5/6-lane expressways!)
+    for lk in range(1, vis_l):
+      _draw_tapered_lane(-(ego_lane_hw + lk * adj_w), mid_dash_col, 5.4, 1.5, dashed=True, scrolling=True)
+    for rk in range(1, vis_r):
+      _draw_tapered_lane(+(ego_lane_hw + rk * adj_w), mid_dash_col, 5.4, 1.5, dashed=True, scrolling=True)
+    # True outer left & right highway shoulder/median boundary lines (only where actual road ends!)
+    if vis_l >= 1 and true_left_edge:
+      _draw_tapered_lane(road_l_off, hwy_median_col if use_dyn_lanes else outer_col, 5.6, 1.6)
+    if vis_r >= 1 and true_right_edge:
+      _draw_tapered_lane(road_r_off, outer_col, 5.6, 1.6)
 
-    # --- LAYER 2: 3D Perspective Outer Guardrail + Roadside Curve Chevron Posts (IC & S-Curves!) ---
+    # 3D Concrete Expressway Median Barrier (중앙분리대 on true left edge) & Metallic W-Beam Guardrail (가드레일 on true right edge)!
+    if use_dyn_lanes:
+      # 1) Left True Road Edge -> 3D Raised Concrete Jersey Median Barrier + Glowing Amber Top Delineators
+      if true_left_edge:
+        mb_steps = 20
+        mb_ys = [bot_y - (bot_y - horizon_y) * (k / mb_steps) for k in range(mb_steps + 1)]
+        mb_base_in: list[tuple[float, float]] = []
+        mb_top_in: list[tuple[float, float]] = []
+        mb_top_out: list[tuple[float, float]] = []
+        mb_vis: list[float] = []
+        for ym in mb_ys:
+          pm = _road_persp(ym)
+          x_bi = _lane_x(road_l_off - 14.0, ym)
+          x_ti = _lane_x(road_l_off - 24.0, ym)
+          x_to = _lane_x(road_l_off - 42.0, ym)
+          bh_m = 26.0 * pm
+          mb_base_in.append((max(534.0, min(1386.0, x_bi)), ym))
+          mb_top_in.append((max(534.0, min(1386.0, x_ti)), ym - bh_m))
+          mb_top_out.append((max(534.0, min(1386.0, x_to)), ym - bh_m * 0.96))
+          mb_vis.append(_stage_x_fade(0.5 * (x_bi + x_to)))
+        c_face = (58, 69, 86) if theme == "dark" else (142, 154, 170)
+        c_cap = (108, 122, 144) if theme == "dark" else (206, 216, 228)
+        c_rim = (176, 192, 214) if theme == "dark" else (244, 248, 252)
+        for mk in range(mb_steps):
+          tm = (mk + 0.5) / mb_steps
+          sf = 0.5 * (mb_vis[mk] + mb_vis[mk + 1])
+          if sf <= 0.05:
+            continue
+          h_f = 1.0 if tm <= 0.65 else (1.0 - max(0.0, (tm - 0.65) / 0.35) ** 1.35)
+          al_m = int(round(238 * sf * h_f))
+          if al_m <= 14:
+            continue
+          da.polygon([mb_base_in[mk], mb_top_in[mk], mb_top_in[mk + 1], mb_base_in[mk + 1]], fill=(*c_face, al_m))
+          da.polygon([mb_top_in[mk], mb_top_out[mk], mb_top_out[mk + 1], mb_top_in[mk + 1]], fill=(*c_cap, al_m))
+          da.line((mb_top_in[mk], mb_top_in[mk + 1]), fill=(*c_rim, int(al_m * 0.85)), width=max(1, int(2.2 * (1.0 - 0.6 * tm))))
+        # Speed-synced amber median barrier reflector markers along crest!
+        m_stride = 16.0
+        z_m = 14.0 - (phase_m % m_stride)
+        while z_m < 130.0:
+          ym = _z_m_to_y(z_m)
+          if horizon_y + 14.0 <= ym <= bot_y - 6.0:
+            pm = _road_persp(ym)
+            xm = _lane_x(road_l_off - 28.0, ym)
+            sf = _stage_x_fade(xm)
+            if sf > 0.12:
+              tm = _road_t(ym)
+              al_r = int(round(235 * sf * (1.0 - max(0.0, (tm - 0.65) / 0.35) ** 1.3)))
+              if al_r > 18:
+                ry_m = ym - 28.5 * pm
+                rw_m = max(1.6, 3.8 * pm)
+                rh_m = max(3.0, 8.5 * pm)
+                da.ellipse((xm - rw_m * 2.2, ry_m - rh_m * 0.9, xm + rw_m * 2.2, ry_m + rh_m * 0.9), fill=(250, 204, 21, int(al_r * 0.32)))
+                da.rounded_rectangle((xm - rw_m, ry_m - rh_m * 0.5, xm + rw_m, ry_m + rh_m * 0.5), radius=1, fill=(250, 204, 21, al_r))
+          z_m += m_stride
+
+      # 2) Right True Road Edge -> 3D Metallic Highway W-Beam Guardrail + Steel Posts!
+      if true_right_edge:
+        gr_steps_r = 20
+        gr_ys_r = [bot_y - (bot_y - horizon_y) * (k / gr_steps_r) for k in range(gr_steps_r + 1)]
+        gr_top_r: list[tuple[float, float]] = []
+        gr_bot_r: list[tuple[float, float]] = []
+        gr_vis_r: list[float] = []
+        for yg in gr_ys_r:
+          pg = _road_persp(yg)
+          xg = _lane_x(road_r_off + 38.0, yg)
+          gr_top_r.append((max(534.0, min(1386.0, xg)), yg - 21.0 * pg))
+          gr_bot_r.append((max(534.0, min(1386.0, xg)), yg - 11.5 * pg))
+          gr_vis_r.append(_stage_x_fade(xg))
+        # Speed-synced vertical galvanized steel guardrail posts FIRST (behind W-beam rail)
+        gp_stride = 14.0
+        z_gp = 14.0 - (phase_m % gp_stride)
+        post_c = (78, 92, 114) if theme == "dark" else (112, 126, 146)
+        while z_gp < 130.0:
+          yg = _z_m_to_y(z_gp)
+          if horizon_y + 14.0 <= yg <= bot_y - 4.0:
+            pg = _road_persp(yg)
+            xg = _lane_x(road_r_off + 38.0, yg)
+            sf = _stage_x_fade(xg)
+            if sf > 0.12:
+              tg = _road_t(yg)
+              al_p = int(round(215 * sf * (1.0 - max(0.0, (tg - 0.65) / 0.35) ** 1.3)))
+              if al_p > 16:
+                da.line((xg, yg, xg, yg - 22.0 * pg), fill=(*post_c, al_p), width=max(1, int(3.4 * pg)))
+                rr = max(1.2, 2.4 * pg)
+                da.ellipse((xg - rr, yg - 23.0 * pg - rr, xg + rr, yg - 23.0 * pg + rr), fill=(241, 245, 249, min(255, al_p + 25)))
+          z_gp += gp_stride
+        # Metallic W-beam rail face + crisp top specular highlight
+        rail_c = (108, 124, 148) if theme == "dark" else (154, 168, 186)
+        rail_hi = (206, 220, 238) if theme == "dark" else (248, 250, 252)
+        for gk in range(gr_steps_r):
+          tg = (gk + 0.5) / gr_steps_r
+          sf = 0.5 * (gr_vis_r[gk] + gr_vis_r[gk + 1])
+          if sf <= 0.05:
+            continue
+          h_f = 1.0 if tg <= 0.65 else (1.0 - max(0.0, (tg - 0.65) / 0.35) ** 1.35)
+          al_g = int(round(230 * sf * h_f))
+          if al_g <= 14:
+            continue
+          da.polygon([gr_top_r[gk], gr_top_r[gk + 1], gr_bot_r[gk + 1], gr_bot_r[gk]], fill=(*rail_c, al_g))
+          da.line((gr_top_r[gk], gr_top_r[gk + 1]), fill=(*rail_hi, min(255, int(al_g * 0.92))), width=max(1, int(2.2 * (1.0 - 0.55 * tg))))
+
+    # --- LAYER 1.5: Tesla-Style 3D Curved Tunnel Arches & Highway Light Poles (seamless backdrop horizon!) ---
     s_bend_mag = abs(far_shift - mid_shift * 1.6)
     has_curve_posts = (curve_mag >= 105.0 or s_bend_mag >= 110.0) and not is_stop_hold
+
+    if st.adasis_tunnel_active and not is_stop_hold:
+      # --- REALISTIC KOREAN 3-LANE NATM 3D TUNNEL TUBE (RGB-Blended Zero-Artifact Vault, Ceramic Tile Dado, Cached <0.6ms!) ---
+      # Unified wide NATM highway tunnel cross-section relative to horizon eye-level:
+      #   curb toe: wx=±406, wy=-344 | curb top: wx=±414..±452, wy=-322 | glazed tile dado: wx=±452, wy=-322..-178
+      #   NATM elliptical concrete vault: wx=452*cos(th), wy=-178 + 360*sin(th) (th in [0, pi])
+      def _tun_cx(base_cx: float, p_a: float, vx_off: float) -> float:
+        y_fl = horizon_y + 344.0 * p_a
+        if y_fl >= y_bend:
+          return base_cx
+        u_t = max(0.0, min(1.0, (y_bend - y_fl) / (y_bend - horizon_y)))
+        return base_cx + vx_off * (u_t ** 1.62)
+
+      def _tun_vault_pt(cx_a: float, p_a: float, theta: float) -> tuple[float, float]:
+        wx_a = 452.0 * math.cos(theta)
+        wy_a = -178.0 + 360.0 * math.sin(theta)
+        return (cx_a + wx_a * p_a, horizon_y - wy_a * p_a)
+
+      def _tun_full_arch(cx_a: float, p_a: float, n_arch: int = 24) -> list[tuple[float, float]]:
+        y_curb = horizon_y + 322.0 * p_a
+        pts_r: list[tuple[float, float]] = [(cx_a - 452.0 * p_a, y_curb)]
+        for ak in range(n_arch + 1):
+          th = math.pi * (1.0 - ak / n_arch)
+          pts_r.append(_tun_vault_pt(cx_a, p_a, th))
+        pts_r.append((cx_a + 452.0 * p_a, y_curb))
+        return pts_r
+
+      vx_t = _road_center_x(horizon_y + 10.0)
+      vx_q = int(round((vx_t - cx_mid) / 16.0) * 16)
+      tun_x0, tun_tw = 518, 884  # covers x=518..1402 with wide silky 88px horizontal edge feather!
+
+      def _build_tunnel_tube_sprite() -> Image.Image:
+        tw, th_img = tun_tw, HUD_H
+        cx_base = cx_mid - float(tun_x0)
+        # Build on solid RGB first so ImageDraw("RGBA") performs TRUE alpha blending (never punches transparent holes!)
+        if theme == "dark":
+          c_near, c_mid, c_far = (11, 15, 23), (24, 31, 44), (72, 86, 108)
+          c_portal_edge, c_portal_mid, c_portal_core = (146, 174, 206), (206, 224, 242), (242, 248, 255)
+          tile_near, tile_mid, tile_far = (74, 84, 100), (54, 65, 82), (118, 134, 156)
+          curb_face, curb_top, curb_hi = (40, 48, 62), (62, 74, 92), (156, 174, 198)
+          lamp_tint = (255, 208, 132)
+        else:
+          c_near, c_mid, c_far = (26, 33, 45), (46, 56, 72), (108, 122, 142)
+          c_portal_edge, c_portal_mid, c_portal_core = (176, 198, 224), (224, 236, 248), (250, 253, 255)
+          tile_near, tile_mid, tile_far = (164, 174, 188), (124, 136, 152), (178, 192, 210)
+          curb_face, curb_top, curb_hi = (78, 88, 104), (114, 126, 144), (218, 228, 240)
+          lamp_tint = (255, 218, 152)
+
+        tube_rgb = Image.new("RGB", (tw, th_img), c_near)
+        dt = ImageDraw.Draw(tube_rgb, "RGBA")
+
+        # 22 smooth geometric depth slices from close foreground (p=1.42) to distant arched exit portal (p=0.135)
+        n_slices = 22
+        p_near_s, p_far_s = 1.42, 0.135
+        p_slices = [p_near_s * ((p_far_s / p_near_s) ** (i / float(n_slices - 1))) for i in range(n_slices)]
+        n_arch = 24
+        vault_rings: list[list[tuple[float, float]]] = []
+        for pv in p_slices:
+          cx_p = _tun_cx(cx_base, pv, float(vx_q))
+          vault_rings.append([_tun_vault_pt(cx_p, pv, math.pi * (1.0 - ak / n_arch)) for ak in range(n_arch + 1)])
+
+        # 1) Smooth cylindrically-lit NATM concrete vault panels (per-quad depth + overhead lamp + crown shadow + exit bloom!)
+        for si in range(n_slices - 1):
+          frac = si / max(1.0, float(n_slices - 2))
+          if frac < 0.56:
+            base_c = _lerp_rgb(c_near, c_mid, frac / 0.56)
+          else:
+            base_c = _lerp_rgb(c_mid, c_far, (frac - 0.56) / 0.44)
+          exit_boost = (frac ** 2.45) * 0.42
+          r_out = vault_rings[si]
+          r_in = vault_rings[si + 1]
+          for ak in range(n_arch):
+            deg = 180.0 * (1.0 - (ak + 0.5) / n_arch)
+            # Warm specular wash centered on the two ceiling LED rails (130 deg & 50 deg)
+            lamp_w = math.exp(-((deg - 130.0) / 18.0) ** 2) + math.exp(-((deg - 50.0) / 18.0) ** 2)
+            # Subtle crown darkening between rails & gentle lower-vault bounce from ceramic tile wall
+            crown_dim = 1.0 - 0.20 * math.exp(-((deg - 90.0) / 19.0) ** 2)
+            tile_bounce = 0.12 * (math.exp(-((deg - 172.0) / 16.0) ** 2) + math.exp(-((deg - 8.0) / 16.0) ** 2))
+            br = crown_dim + tile_bounce * (1.0 - 0.4 * frac)
+            qr = min(255, int(base_c[0] * br + lamp_tint[0] * 0.13 * lamp_w * (1.0 - 0.35 * frac) + c_portal_mid[0] * exit_boost))
+            qg = min(255, int(base_c[1] * br + lamp_tint[1] * 0.12 * lamp_w * (1.0 - 0.35 * frac) + c_portal_mid[1] * exit_boost))
+            qb = min(255, int(base_c[2] * br + lamp_tint[2] * 0.09 * lamp_w * (1.0 - 0.35 * frac) + c_portal_mid[2] * exit_boost))
+            dt.polygon([r_out[ak], r_out[ak + 1], r_in[ak + 1], r_in[ak]], fill=(qr, qg, qb))
+
+        # 2) Iconic Korean Lower Glazed Ceramic Tile Side Walls (타일 내벽) + Raised 3D Concrete Emergency Curbs (보도/연석)!
+        for t_side in (-1, 1):
+          for si in range(n_slices - 1):
+            p0, p1 = p_slices[si], p_slices[si + 1]
+            cx0, cx1 = _tun_cx(cx_base, p0, float(vx_q)), _tun_cx(cx_base, p1, float(vx_q))
+            frac = si / max(1.0, float(n_slices - 2))
+            if frac < 0.55:
+              tc = _lerp_rgb(tile_near, tile_mid, frac / 0.55)
+            else:
+              tc = _lerp_rgb(tile_mid, tile_far, (frac - 0.55) / 0.45)
+            cf = _lerp_rgb(curb_face, c_far, frac * 0.65)
+            ct = _lerp_rgb(curb_top, c_portal_edge, frac * 0.55)
+            # Lower glazed ceramic tile wall (wy=-322..-178) — crisp bright architectural dado!
+            y_bot0, y_bot1 = horizon_y + 322.0 * p0, horizon_y + 322.0 * p1
+            y_top0, y_top1 = horizon_y + 178.0 * p0, horizon_y + 178.0 * p1
+            x_w0, x_w1 = cx0 + t_side * 452.0 * p0, cx1 + t_side * 452.0 * p1
+            # Slight vertical shade across tile dado: brighter upper half catching ceiling lamps, slightly deeper base
+            y_mid0, y_mid1 = 0.5 * (y_bot0 + y_top0), 0.5 * (y_bot1 + y_top1)
+            tc_hi = tuple(min(255, int(v * 1.12)) for v in tc)
+            tc_lo = tuple(max(0, int(v * 0.86)) for v in tc)
+            dt.polygon([(x_w0, y_top0), (x_w1, y_top1), (x_w1, y_mid1), (x_w0, y_mid0)], fill=tc_hi)
+            dt.polygon([(x_w0, y_mid0), (x_w1, y_mid1), (x_w1, y_bot1), (x_w0, y_bot0)], fill=tc_lo)
+            # Concrete walkway ledge (wx=±414..±452) + vertical curb face (wx=±406..±414)
+            x_ct0, x_ct1 = cx0 + t_side * 414.0 * p0, cx1 + t_side * 414.0 * p1
+            x_fl0, x_fl1 = cx0 + t_side * 406.0 * p0, cx1 + t_side * 406.0 * p1
+            y_ct0, y_ct1 = horizon_y + 324.0 * p0, horizon_y + 324.0 * p1
+            y_fl0, y_fl1 = horizon_y + 344.0 * p0, horizon_y + 344.0 * p1
+            dt.polygon([(x_w0, y_bot0), (x_w1, y_bot1), (x_ct1, y_ct1), (x_ct0, y_ct0)], fill=ct)
+            dt.polygon([(x_ct0, y_ct0), (x_ct1, y_ct1), (x_fl1, y_fl1), (x_fl0, y_fl0)], fill=cf)
+          # Crisp architectural trim rail atop ceramic tile dado + bright concrete curb bevel lip
+          dado_cap = [(_tun_cx(cx_base, pv, float(vx_q)) + t_side * 452.0 * pv, horizon_y + 178.0 * pv) for pv in p_slices]
+          dado_mid = [(_tun_cx(cx_base, pv, float(vx_q)) + t_side * 452.0 * pv, horizon_y + 250.0 * pv) for pv in p_slices]
+          curb_lip = [(_tun_cx(cx_base, pv, float(vx_q)) + t_side * 414.0 * pv, horizon_y + 324.0 * pv) for pv in p_slices]
+          dt.line(dado_cap, fill=(14, 20, 30, 170), width=3)
+          dt.line(dado_mid, fill=(*curb_hi, 75), width=1)
+          dt.line(curb_lip, fill=(*curb_hi, 225), width=2)
+
+        # 3) Distant Sunlit Arched Horseshoe Exit Portal + Multi-Ring Daylight Atmospheric Bloom!
+        cx_end = _tun_cx(cx_base, p_far_s, float(vx_q))
+        portal_outer = _tun_full_arch(cx_end, p_far_s * 1.18, n_arch=20)
+        portal_main = _tun_full_arch(cx_end, p_far_s, n_arch=20)
+        portal_inner = _tun_full_arch(cx_end, p_far_s * 0.72, n_arch=16)
+        dt.polygon(portal_outer, fill=(*c_portal_edge, 78))
+        dt.polygon(portal_main, fill=(*c_portal_mid, 240))
+        dt.polygon(portal_inner, fill=(*c_portal_core, 248))
+        # Subtle warm-cool horizon glare spilling softly out of the tunnel exit
+        ex_r = 78.0
+        dt.ellipse((cx_end - ex_r, horizon_y - 24, cx_end + ex_r, horizon_y + 44), fill=(*c_portal_mid, 42))
+
+        # 4) Continuous Perspective Ceiling Light Channels & Warm LED Rail Glows (130 deg & 50 deg, clear of top banner!)
+        for th_l in (math.radians(130.0), math.radians(50.0)):
+          r_pts = [_tun_vault_pt(_tun_cx(cx_base, pv, float(vx_q)), pv, th_l) for pv in p_slices]
+          dt.line(r_pts, fill=(*lamp_tint, 44), width=14)
+          dt.line(r_pts, fill=(18, 24, 34, 155), width=5)
+          dt.line(r_pts, fill=(*lamp_tint, 138), width=3)
+          dt.line(r_pts, fill=(255, 248, 232, 165), width=1)
+
+        # 5) Convert to RGBA and apply ultra-silky 88px horizontal S-curve edge feather into Dark & Light wings!
+        tube = tube_rgb.convert("RGBA")
+        feather_w = 88
+        f_mask = Image.new("L", (tw, 1), 255)
+        fpx = [255] * tw
+        for fx_i in range(feather_w):
+          u_f = fx_i / float(feather_w)
+          v_a = int(round(255.0 * (u_f * u_f * (3.0 - 2.0 * u_f))))
+          fpx[fx_i] = v_a
+          fpx[tw - 1 - fx_i] = v_a
+        f_mask.putdata(fpx)
+        tube.putalpha(f_mask.resize((tw, th_img), Image.Resampling.NEAREST))
+        return tube
+
+      tun_tube_spr = self._sprite(("tun_tube_v4", theme, vx_q), _build_tunnel_tube_sprite)
+      im.paste(tun_tube_spr, (tun_x0, 0), tun_tube_spr)
+
+      # Re-paste crisp dark tunnel asphalt locked 100% to the exact tunnel curb toes (zero gap even on curved tunnels!)
+      tun_fl_p = [1.05 * ((0.145 / 1.05) ** (i / 18.0)) for i in range(19)]
+      tun_fl_l = [(_tun_cx(cx_mid, pv, float(vx_q)) - 407.0 * pv, min(bot_y, horizon_y + 344.0 * pv)) for pv in tun_fl_p]
+      tun_fl_r = [(_tun_cx(cx_mid, pv, float(vx_q)) + 407.0 * pv, min(bot_y, horizon_y + 344.0 * pv)) for pv in tun_fl_p]
+      _paste_vgrad_layers(
+        [(tun_fl_l + list(reversed(tun_fl_r)), 255)],
+        ("deck_tun_v4", theme),
+        (24, 29, 39) if theme == "dark" else (48, 56, 68),
+        (17, 22, 31) if theme == "dark" else (38, 46, 58),
+        (12, 17, 26) if theme == "dark" else (34, 42, 54),
+        250, mid_t=0.52, fade_start=0.82, fade_pow=1.55,
+      )
+
+      # 6) Speed-Synced Architectural Vault Lining Joints + Ceramic Tile Seams + Bright LED Ceiling Bars + Cat's-Eyes + 비상!
+      tun_stride = 18.0
+      z_tuns: list[tuple[int, float]] = []
+      base_slot = int(math.floor(phase_m / tun_stride))
+      slot_idx = base_slot
+      while True:
+        z_t = 12.2 + (slot_idx * tun_stride - phase_m)
+        if z_t >= 156.0:
+          break
+        if z_t >= 11.0:
+          z_tuns.append((slot_idx, z_t))
+        slot_idx += 1
+      for ring_id, zt in reversed(z_tuns):
+        yt = horizon_y - 22.0 + (12.0 / max(10.5, zt)) * (bot_y - horizon_y + 22.0)
+        if not (horizon_y + 6.0 <= yt <= bot_y + 44.0):
+          continue
+        yt_c = min(bot_y, yt)
+        pt = (yt - horizon_y) / max(1.0, (bot_y - horizon_y))
+        pt = 0.16 + 0.84 * (max(0.0, pt) ** 1.08)
+        tt = _road_t(yt_c)
+        al_t = int(round(235 * (1.0 - max(0.0, (tt - 0.74) / 0.26) ** 1.35)))
+        if al_t <= 14:
+          continue
+        cx_r = _tun_cx(cx_mid, pt, float(vx_q))
+        if 904.0 * pt < 108.0:
+          continue
+        # Refined architectural concrete lining joint (subtle recessed shadow + soft rim — sleek, never heavy cartoon hoop!)
+        rib_raw = _tun_full_arch(cx_r, pt, n_arch=18)
+        rib_pts = [(max(562.0, min(1358.0, x)), min(bot_y, y)) for (x, y) in rib_raw]
+        rib_w = max(1, int(4.6 * pt))
+        off_y = max(1.0, 1.8 * pt)
+        da.line([(x, y - off_y) for (x, y) in rib_pts], fill=(6, 9, 15, int(al_t * 0.52)), width=rib_w + 1)
+        da.line(rib_pts, fill=(32, 40, 54, int(al_t * 0.56)) if theme == "dark" else (48, 58, 74, int(al_t * 0.54)), width=rib_w)
+        da.line([(x, y + off_y) for (x, y) in rib_pts], fill=(158, 178, 204, int(al_t * 0.34)), width=1)
+
+        # Crisp vertical ceramic tile panel seam lines along both lower tiled walls (strong real-speed depth cue!)
+        y_dt0 = horizon_y + 178.0 * pt
+        y_dt1 = min(bot_y, horizon_y + 322.0 * pt)
+        if y_dt1 - y_dt0 >= 8.0:
+          for t_side in (-1, 1):
+            xw_t = cx_r + t_side * 452.0 * pt
+            if 570.0 <= xw_t <= 1350.0:
+              da.line((xw_t, y_dt0, xw_t, y_dt1), fill=(20, 28, 40, int(al_t * 0.44)), width=max(1, int(2.2 * pt)))
+
+        # Dual Recessed Warm-White/Golden LED Tunnel Ceiling Light Fixtures rushing smoothly along 130° & 50° rails!
+        for th_a, th_b in ((math.radians(135.0), math.radians(125.0)), (math.radians(55.0), math.radians(45.0))):
+          p0 = _tun_vault_pt(cx_r, pt, th_a)
+          p1 = _tun_vault_pt(cx_r, pt, th_b)
+          mx_l, my_l = 0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])
+          if 574.0 <= mx_l <= 1346.0 and 4.0 <= my_l <= bot_y - 24.0:
+            hr_w, hr_h = max(10.0, 36.0 * pt), max(6.0, 20.0 * pt)
+            da.ellipse((mx_l - hr_w, my_l - hr_h, mx_l + hr_w, my_l + hr_h), fill=(255, 208, 124, int(al_t * 0.30)))
+            da.line((p0, p1), fill=(255, 214, 134, int(al_t * 0.88)), width=max(3, int(9.5 * pt)))
+            da.line((p0, p1), fill=(255, 252, 240, min(255, int(al_t * 0.99))), width=max(2, int(4.2 * pt)))
+
+        # Crisp reflective yellow (left) & white (right) cat's-eye curb studs (표지병) seated squarely on curb lip!
+        y_st = horizon_y + 324.0 * pt
+        if horizon_y + 12.0 <= y_st <= bot_y - 4.0:
+          for w_s in (-1, 1):
+            wx_b = cx_r + w_s * 414.0 * pt
+            if 568.0 <= wx_b <= 1352.0:
+              stud_r = max(1.6, 3.6 * pt)
+              stud_c = (250, 204, 21, min(255, al_t)) if w_s < 0 else (248, 250, 252, min(255, al_t))
+              if w_s < 0:
+                da.ellipse((wx_b - stud_r * 2.4, y_st - stud_r * 1.6, wx_b + stud_r * 2.4, y_st + stud_r * 1.6), fill=(250, 204, 21, int(al_t * 0.28)))
+              da.ellipse((wx_b - stud_r * 1.4, y_st - stud_r, wx_b + stud_r * 1.4, y_st + stud_r), fill=stud_c)
+
+        # Backlit Korean "비상" Green Emergency Exit Wall Sign locked physically to every 2nd wall panel on right tile dado!
+        xr_w = cx_r + 448.0 * pt
+        ey_s = horizon_y + 248.0 * pt
+        if (ring_id % 2 == 1) and 0.34 <= pt <= 0.80 and ey_s <= bot_y - 20.0 and xr_w < 1346.0:
+          ew_s = max(22.0, 46.0 * pt)
+          eh_s = max(13.0, 24.0 * pt)
+          ex_s = xr_w - ew_s * 0.28
+          da.ellipse((ex_s - ew_s * 0.95, ey_s - eh_s * 1.2, ex_s + ew_s * 0.95, ey_s + eh_s * 1.2), fill=(16, 224, 148, int(al_t * 0.30)))
+          da.rounded_rectangle((ex_s - ew_s * 0.5, ey_s - eh_s * 0.5, ex_s + ew_s * 0.5, ey_s + eh_s * 0.5), radius=3, fill=(5, 148, 94, int(al_t * 0.98)), outline=(167, 243, 208, min(255, al_t)), width=1)
+          if pt >= 0.42:
+            self._text(d, (ex_s, ey_s), "비상", fill="#ECFDF5", size=max(10, int(14 * pt)), bold=True, anchor="mm")
+    elif not is_stop_hold and not toll_arch_active and st.v_kph >= 25.0:
+      # Ultra-lightweight Tesla-Style 3D Minimalist Roadside Highway Light Poles + Delineator Reflector Posts!
+      pole_stride = 34.0
+      z_poles: list[float] = []
+      z_lp = 24.0 - (phase_m % pole_stride)
+      while z_lp < 142.0:
+        if z_lp >= 20.0:
+          z_poles.append(z_lp)
+        z_lp += pole_stride
+      mast_rgb = (78, 96, 124) if theme == "dark" else (112, 128, 150)
+      lamp_rgb = (255, 232, 184) if theme == "dark" else (248, 250, 252)
+      for zp in reversed(z_poles):
+        yp = _z_m_to_y(zp)
+        if not (horizon_y + 14.0 <= yp <= 348.0):
+          continue
+        pp = _road_persp(yp)
+        tp = _road_t(yp)
+        al_p = int(round(205 * (1.0 - max(0.0, (tp - 0.65) / 0.35) ** 1.3)))
+        if al_p <= 16:
+          continue
+        pole_h = max(24.0, 122.0 * pp)
+        arm_l = max(8.0, 32.0 * pp)
+        mw = max(1, int(3.8 * pp))
+        for p_side in (-1, 1):
+          if tbt_branch_active and tbt_branch_side == p_side:
+            continue
+          if p_side < 0 and not true_left_edge:
+            continue
+          if p_side > 0 and not true_right_edge:
+            continue
+          pole_off = (road_l_off - 36.0) if p_side < 0 else (road_r_off + 46.0)
+          xp = _lane_x(pole_off, yp)
+          if not (544.0 <= xp <= 1376.0):
+            continue
+          y_top = max(86.0, yp - pole_h)
+          x_tip = xp - p_side * arm_l
+          da.ellipse((xp - 6 * pp, yp - 2, xp + 6 * pp, yp + 3), fill=(0, 0, 0, int(al_p * 0.42)))
+          da.line((xp, yp, xp, y_top + 6 * pp), fill=(*mast_rgb, al_p), width=mw)
+          da.line([(xp, y_top + 6 * pp), (xp - p_side * arm_l * 0.35, y_top), (x_tip, y_top + 2 * pp)], fill=(*mast_rgb, al_p), width=max(1, mw - 1))
+          if theme == "dark":
+            hr = max(3.0, 9.5 * pp)
+            da.ellipse((x_tip - hr, y_top + 2 * pp - hr * 0.7, x_tip + hr, y_top + 2 * pp + hr * 0.7), fill=(255, 214, 140, int(al_p * 0.30)))
+          lr = max(1.5, 3.2 * pp)
+          da.ellipse((x_tip - lr, y_top + 2 * pp - lr * 0.7, x_tip + lr, y_top + 2 * pp + lr * 0.7), fill=(*lamp_rgb, min(255, al_p + 25)))
+      # Compact glowing roadside delineator reflector posts midway between streetlamps on highways
+      if st.v_kph >= 55.0 and not has_curve_posts and not use_dyn_lanes:
+        del_stride = 17.0
+        z_d = 18.0 - (phase_m % del_stride)
+        while z_d < 120.0:
+          yd = _z_m_to_y(z_d)
+          if horizon_y + 18.0 <= yd <= 350.0:
+            pd = _road_persp(yd)
+            td = _road_t(yd)
+            al_d = int(round(190 * (1.0 - max(0.0, (td - 0.60) / 0.40) ** 1.3)))
+            if al_d > 18:
+              dh = max(6.0, 20.0 * pd)
+              for d_side in (-1, 1):
+                if tbt_branch_active and tbt_branch_side == d_side:
+                  continue
+                xd = _lane_x(d_side * 424.0, yd)
+                if 540.0 <= xd <= 1380.0:
+                  da.line((xd, yd, xd, yd - dh), fill=(116, 134, 160, al_d), width=max(1, int(2.6 * pd)))
+                  ref_c = (250, 204, 21, min(255, al_d + 40)) if d_side < 0 else (241, 245, 249, min(255, al_d + 40))
+                  rr = max(1.2, 2.4 * pd)
+                  da.ellipse((xd - rr, yd - dh - rr * 0.5, xd + rr, yd - dh + rr * 1.5), fill=ref_c)
+          z_d += del_stride
+
+    # Subtle 3D Road-Surface Painted Perspective Lane Arrows (↑ / ↗ / ↖) on Expressways & IC Approaches!
+    if tbt_branch_active and not is_stop_hold:
+      arr_stride = 38.0
+      z_a = 24.0 - (phase_m % arr_stride)
+      arr_rgb = (226, 236, 248) if theme == "dark" else (255, 255, 255)
+      while z_a < 105.0:
+        ya = _z_m_to_y(z_a)
+        if horizon_y + 38.0 <= ya <= 340.0:
+          pa = _road_persp(ya)
+          al_a = int(round((112 if theme == "dark" else 165) * (1.0 - max(0.0, (_road_t(ya) - 0.55) / 0.45))))
+          if al_a > 16:
+            # Straight-ahead painted arrow in opposite adjacent lane (shows straight vs exit bifurcation clearly!)
+            opp_s = -tbt_branch_side
+            xa_s = _lane_x(opp_s * 296.0, ya)
+            if 560.0 <= xa_s <= 1360.0:
+              aw = max(6.0, 22.0 * pa)
+              ah = max(10.0, 34.0 * pa)
+              da.line((xa_s, ya + ah * 0.45, xa_s, ya - ah * 0.25), fill=(*arr_rgb, al_a), width=max(2, int(5.5 * pa)))
+              da.polygon([(xa_s, ya - ah * 0.58), (xa_s - aw * 0.55, ya - ah * 0.14), (xa_s + aw * 0.55, ya - ah * 0.14)], fill=(*arr_rgb, al_a))
+        z_a += arr_stride
+
+    # --- LAYER 2: 3D Perspective Outer Guardrail + Roadside Curve Chevron Posts (IC & S-Curves!) ---
     if has_curve_posts:
       dom_turn_sgn = 1 if (far_shift if abs(far_shift) >= abs(mid_shift) else mid_shift) >= 0 else -1
       # Sleek metallic 3D outer guardrail rail along strong sharp bends!
@@ -3962,7 +4828,7 @@ class TurzxHudRenderer:
             (ox - local_sgn * pw_s * 0.17, by_mid + ph_s * 0.30),
           ], fill=chev_col, width=max(2, int(5.0 * persp_c)))
 
-    # --- LAYER 4 HELPER: Hero Genesis/ccNC Twin Coral-Pink S-Curve Guidance Ribbons (100% Seamless!) ---
+    # --- LAYER 4 HELPER: Sleek Single-Line Genesis/ccNC Coral-Pink Guidance Ribbon ---
     def _draw_tbt_pink_ribbon() -> None:
       if not pink_ribbon_active or "mid" not in tbt_ramp_state:
         return
@@ -3970,8 +4836,9 @@ class TurzxHudRenderer:
       r_in = tbt_ramp_state["inner"]
       r_out = tbt_ramp_state["outer"]
       r_steps = tbt_ramp_state["steps"]
-      y_ramp_end = tbt_ramp_state["y_end"]
-      sgn = tbt_ramp_state["sgn"]
+      y_nose_r = float(tbt_ramp_state["y_nose"])
+      y_ramp_end = float(tbt_ramp_state["y_end"])
+      sgn = int(tbt_ramp_state["sgn"])
 
       def _sample_pts(pts: list[tuple[float, float]], yr: float) -> float:
         u_r = max(0.0, min(1.0, (bot_y - yr) / max(1.0, (bot_y - y_ramp_end))))
@@ -3980,101 +4847,124 @@ class TurzxHudRenderer:
         frac = idx_f - i0
         return pts[i0][0] * (1.0 - frac) + pts[i0 + 1][0] * frac
 
-      rib_steps = 34
-      rib1_c: list[tuple[float, float, float]] = []
-      rib2_c: list[tuple[float, float, float]] = []
-      div_c: list[tuple[float, float]] = []
+      # Start cleanly beneath the EV4 chassis (never leaking below the GAP 3 bottom pill!)
+      y_start = 390.0
+      x_start = _road_center_x(y_start)
+      x_mid_nose = _sample_pts(r_mid, y_nose_r)
+      # Match actual ramp tangent right at y_nose (prevents any jog between entry arc and ramp centerline!)
+      y_probe = max(y_ramp_end, y_nose_r - 20.0)
+      raw_slope_per_px = (_sample_pts(r_mid, y_probe) - x_mid_nose) / max(1.0, (y_nose_r - y_probe))
+      dx_total = x_mid_nose - x_start
+      dy_entry = max(24.0, y_start - y_nose_r)
+      if abs(dx_total) > 1.0:
+        m_end_raw = raw_slope_per_px * dy_entry
+        k_slope = max(0.20, min(1.45, m_end_raw / dx_total)) if (m_end_raw * dx_total > 0.0) else 0.35
+        m_end = k_slope * dx_total
+      else:
+        m_end = 0.0
+
+      rib_steps = 44
+      rib_c: list[tuple[float, float, float]] = []
 
       for rk in range(rib_steps + 1):
         u = rk / rib_steps
-        yr = bot_y - (bot_y - y_ramp_end) * (u ** 0.96)
+        yr = y_start - (y_start - y_ramp_end) * u
         p_r = _road_persp(yr)
-        # Smooth cubic S-transition starting cleanly from bottom edge (y = bot_y = 458)!
-        s_blend = 3.0 * (u ** 2) - 2.0 * (u ** 3)
-        x_ego_c = _road_center_x(yr)
-        x_adj_c = _lane_x(sgn * 296.0, yr)
         x_in_r = _sample_pts(r_in, yr)
         x_mid_r = _sample_pts(r_mid, yr)
         x_out_r = _sample_pts(r_out, yr)
+        lane_hw_r = 0.5 * abs(x_out_r - x_in_r)
 
-        # Hero Ribbon 1 (Ego lane -> Inner exit lane of 2-lane ramp)
-        x_lane1_t = 0.5 * (x_in_r + x_mid_r)
-        x_rib1 = max(544.0, min(1376.0, x_ego_c * (1.0 - s_blend) + x_lane1_t * s_blend))
-        hw_1 = max(10.0, 52.0 * p_r * (1.0 - 0.12 * u))
-        rib1_c.append((x_rib1, yr, hw_1))
+        if yr >= y_nose_r:
+          # Strictly monotonic C1 cubic Hermite arc from EV4 center smoothly into exit ramp center!
+          s = max(0.0, min(1.0, (y_start - yr) / dy_entry))
+          x_rib = x_start + dx_total * (3.0 * (s ** 2) - 2.0 * (s ** 3)) + m_end * ((s ** 3) - (s ** 2))
+          hw = max(8.0, min(46.0 * p_r, lane_hw_r * 0.52) * (0.86 + 0.14 * s))
+        else:
+          # Rides dead-center inside the single 1-lane exit ramp with clean equal dark-asphalt margins on both sides!
+          peel_r = max(0.0, min(1.0, (y_nose_r - yr) / max(1.0, y_nose_r - y_ramp_end)))
+          x_rib = x_mid_r
+          hw = max(5.5, min(44.0 * p_r, lane_hw_r * 0.56) * (1.0 - 0.30 * peel_r))
 
-        # Twin Companion Ribbon 2 (Adjacent exit lane -> Outer exit lane of 2-lane ramp, ZERO blunt cut!)
-        x_lane2_t = 0.5 * (x_mid_r + x_out_r)
-        x_rib2 = max(544.0, min(1376.0, x_adj_c * (1.0 - s_blend) + x_lane2_t * s_blend))
-        hw_2 = max(8.5, 44.0 * p_r * (1.0 - 0.14 * u))
-        rib2_c.append((x_rib2, yr, hw_2))
+        x_rib = max(544.0, min(1376.0, x_rib))
+        rib_c.append((x_rib, yr, hw))
 
-        # Curving white dashed lane divider cleanly separating Ribbon 1 & Ribbon 2!
-        x_div = 0.5 * (x_rib1 + x_rib2)
-        div_c.append((x_div, yr))
+      # 6-pass binomial smoothing on ribbon centerline across y_nose -> 100% seamless single liquid arc (zero jog!)
+      for _ in range(6):
+        sm_c = [rib_c[0]]
+        for rk in range(1, rib_steps):
+          xr = 0.25 * rib_c[rk - 1][0] + 0.50 * rib_c[rk][0] + 0.25 * rib_c[rk + 1][0]
+          yr_k = rib_c[rk][1]
+          if yr_k <= y_nose_r:
+            xi_k = _sample_pts(r_in, yr_k)
+            xo_k = _sample_pts(r_out, yr_k)
+            lo_x, hi_x = min(xi_k, xo_k), max(xi_k, xo_k)
+            pad_x = 0.24 * (hi_x - lo_x)
+            xr = max(lo_x + pad_x, min(hi_x - pad_x, xr))
+          sm_c.append((xr, yr_k, rib_c[rk][2]))
+        sm_c.append(rib_c[-1])
+        rib_c = sm_c
 
       def _build_ribbon_poly(centers: list[tuple[float, float, float]], w_scale: float = 1.0) -> list[tuple[float, float]]:
         lp: list[tuple[float, float]] = []
         rp: list[tuple[float, float]] = []
         n_c = len(centers)
         for ci, (xc, yc, hw) in enumerate(centers):
-          # Slight curve-normal thickness compensation so angled S-curve stays lush and never pinches!
           x_prev, y_prev, _ = centers[max(0, ci - 1)]
           x_next, y_next, _ = centers[min(n_c - 1, ci + 1)]
           dx_t, dy_t = x_next - x_prev, y_next - y_prev
-          slope_boost = min(1.38, math.hypot(dx_t, dy_t) / max(1.0, abs(dy_t)))
-          hw_eff = hw * w_scale * (0.65 + 0.35 * slope_boost)
+          slope_boost = min(1.32, math.hypot(dx_t, dy_t) / max(1.0, abs(dy_t)))
+          hw_eff = hw * w_scale * (0.78 + 0.22 * slope_boost)
+          # Clamp gently inside ramp borders once past y_nose so ribbon NEVER pokes outside white road edges
+          if yc <= y_nose_r:
+            x_in_c = _sample_pts(r_in, yc)
+            x_out_c = _sample_pts(r_out, yc)
+            max_hw = max(4.0, 0.44 * abs(x_out_c - x_in_c)) * (1.16 if w_scale > 1.05 else 1.0)
+            hw_eff = min(hw_eff, max_hw)
           lp.append((xc - hw_eff, yc))
           rp.append((xc + hw_eff, yc))
         return lp + list(reversed(rp))
 
-      # 1) Single merged tight-cropped pass for bloom + companion ribbon + hero ribbon (3x fewer pixels, ZERO double-blend!)
+      # 1) Single merged tight-cropped pass: soft coral bloom + sleek single hero ribbon
       _paste_vgrad_layers(
         [
-          (_build_ribbon_poly(rib1_c, 1.32), 92 if theme == "dark" else 68),
-          (_build_ribbon_poly(rib2_c, 1.18), 84 if theme == "dark" else 62),
-          (_build_ribbon_poly(rib2_c, 0.96), 196 if theme == "dark" else 190),
-          (_build_ribbon_poly(rib1_c, 1.00), 255),
+          (_build_ribbon_poly(rib_c, 1.32), 78 if theme == "dark" else 56),
+          (_build_ribbon_poly(rib_c, 1.00), 255),
         ],
-        ("pink_merged", theme),
-        (255, 134, 158), (255, 94, 130), (232, 62, 108),
-        240 if theme == "dark" else 234, mid_t=0.50, fade_start=0.71, fade_pow=1.4,
+        ("pink_single", theme),
+        (255, 124, 156), (250, 76, 122), (218, 46, 96),
+        234 if theme == "dark" else 224, mid_t=0.52, fade_start=0.68, fade_pow=1.45,
       )
-      # 2) Fast zero-mask center specular sheen strip along Hero Ribbon 1 (tapers cleanly before horizon mist!)
-      sheen_end = int(rib_steps * 0.84)
-      sheen_pts = _build_ribbon_poly(rib1_c[: sheen_end + 1], 0.23)
-      da.polygon(sheen_pts, fill=(255, 224, 234, 128 if theme == "dark" else 120))
+      # 2) Subtle bright specular center sheen strip along the single ribbon
+      sheen_end = int(rib_steps * 0.80)
+      sheen_pts = _build_ribbon_poly(rib_c[: sheen_end + 1], 0.20)
+      da.polygon(sheen_pts, fill=(255, 228, 238, 114 if theme == "dark" else 108))
 
-      # 4) Crisp speed-synced white dashed lane divider curving cleanly between the two pink ribbons!
-      for k in range(rib_steps):
-        ym = 0.5 * (div_c[k][1] + div_c[k + 1][1])
-        z_m = _y_to_z_m(ym)
-        if ((z_m + phase_m) % 13.5) < 6.4:
-          t_d = _road_t(ym)
-          al_d = int(round(238 * (1.0 - max(0.0, (t_d - 0.72) / 0.28))))
-          if al_d > 16:
-            da.line((div_c[k], div_c[k + 1]), fill=(250, 252, 255, al_d), width=max(2, int(5.0 * _road_persp(ym))))
-
-      # 5) Animated flowing crisp white directional chevrons gliding forward along Hero Pink S-Ribbon!
-      flow_shift = (phase_m * 0.52) % 7.0
-      for base_k in (3.0, 10.0, 17.0, 24.0):
+      # 3) Animated flowing crisp white directional chevrons gliding smoothly along the single arc!
+      flow_shift = (phase_m * 0.52) % 8.5
+      for base_k in (4.0, 12.5, 21.0, 29.5):
         kf = base_k + flow_shift
-        if kf < 4.0 or kf > rib_steps - 3.0:
+        if kf < 5.0 or kf > rib_steps - 6.0:
           continue
         ki = int(kf)
         fr = kf - ki
-        xc = rib1_c[ki][0] * (1.0 - fr) + rib1_c[ki + 1][0] * fr
-        yc_r = rib1_c[ki][1] * (1.0 - fr) + rib1_c[ki + 1][1] * fr
-        hw = rib1_c[ki][2] * (1.0 - fr) + rib1_c[ki + 1][2] * fr
-        xn, yn_r, _ = rib1_c[min(rib_steps, ki + 2)]
+        xc = rib_c[ki][0] * (1.0 - fr) + rib_c[ki + 1][0] * fr
+        yc_r = rib_c[ki][1] * (1.0 - fr) + rib_c[ki + 1][1] * fr
+        hw = rib_c[ki][2] * (1.0 - fr) + rib_c[ki + 1][2] * fr
+        xn, yn_r, _ = rib_c[min(rib_steps, ki + 2)]
         dx_r, dy_r = xn - xc, yn_r - yc_r
         mag = math.hypot(dx_r, dy_r) or 1.0
         ux, uy = dx_r / mag, dy_r / mag
         px_n, py_n = -uy, ux
-        tip = (xc + ux * hw * 0.44, yc_r + uy * hw * 0.44)
-        lpt = (xc - ux * hw * 0.22 + px_n * hw * 0.54, yc_r - uy * hw * 0.22 + py_n * hw * 0.54)
-        rpt = (xc - ux * hw * 0.22 - px_n * hw * 0.54, yc_r - uy * hw * 0.22 - py_n * hw * 0.54)
-        da.line([lpt, tip, rpt], fill=(255, 255, 255, 242), width=max(2, int(hw * 0.14)))
+        t_ch = _road_t(yc_r)
+        al_ch = int(round(240 * (1.0 - max(0.0, (t_ch - 0.64) / 0.36) ** 1.35)))
+        if al_ch <= 24:
+          continue
+        c_sz = min(hw, 26.0)
+        tip = (xc + ux * c_sz * 0.48, yc_r + uy * c_sz * 0.48)
+        lpt = (xc - ux * c_sz * 0.22 + px_n * c_sz * 0.52, yc_r - uy * c_sz * 0.22 + py_n * c_sz * 0.52)
+        rpt = (xc - ux * c_sz * 0.22 - px_n * c_sz * 0.52, yc_r - uy * c_sz * 0.22 - py_n * c_sz * 0.52)
+        da.line([lpt, tip, rpt], fill=(255, 255, 255, al_ch), width=max(2, int(c_sz * 0.14)))
 
     # --- LAYER 5 HELPER: True 3D Embossed Convex Speed Bump + Korean Road Approach Triangles (▲ ▲ ▲) ---
     def _draw_road_speed_bump() -> None:
@@ -4229,6 +5119,251 @@ class TurzxHudRenderer:
         if is_hp and abs(scx - _road_center_x(y_base)) < 40:
           da.polygon([(scx - 7, y_beam_bot + 1), (scx + 7, y_beam_bot + 1), (scx, y_beam_bot + 9)], fill=(56, 239, 175, 255))
 
+    # --- LAYER 5.6 HELPER: 3D Tesla/ccNC C-ITS Traffic Light Mast + Ground Stop Line & Zebra Crosswalk ---
+    def _draw_road_3d_cits_signal() -> None:
+      has_sig = bool(st.ts_red or st.ts_green or st.ts_left or st.ts_distance > 0 or st.cits_stop_active)
+      if not has_sig or toll_arch_active:
+        return
+      d_sig = st.cits_stop_dist_m if (st.cits_stop_active and st.cits_stop_dist_m > 0.0) else float(st.ts_distance)
+      if d_sig <= 0.0:
+        d_sig = 10.0
+      if d_sig > 165.0:
+        return
+      t_sig = min(1.0, max(0.0, (d_sig / 135.0) ** 0.60))
+      y_stop = 318.0 - (318.0 - (horizon_y + 42.0)) * t_sig
+      if is_stop_hold and st.lead_present:
+        # Tuck stop line cleanly beyond the stopped lead vehicle when holding behind a car
+        y_stop = min(y_stop, 168.0)
+      p_s = _road_persp(y_stop)
+      cx_s = _road_center_x(y_stop)
+      xl_s = _lane_x(-ego_lane_hw * 1.08, y_stop)
+      xr_s = _lane_x(ego_lane_hw * 1.08, y_stop)
+
+      # 1) Perspective 3D Zebra Crosswalk Stripes just ahead of stop line
+      y_z0 = y_stop - max(4.0, 8.0 * p_s)
+      y_z1 = max(horizon_y + 6.0, y_z0 - max(8.0, 22.0 * p_s))
+      if y_z0 - y_z1 >= 3.0:
+        z_col = (226, 232, 240, 145) if theme == "dark" else (255, 255, 255, 215)
+        n_bars = 6
+        for bi in range(n_bars):
+          f0 = -1.0 + (2.0 * bi + 0.25) / n_bars
+          f1 = -1.0 + (2.0 * bi + 0.78) / n_bars
+          b_lx0 = _lane_x(f0 * ego_lane_hw * 1.12, y_z0)
+          b_rx0 = _lane_x(f1 * ego_lane_hw * 1.12, y_z0)
+          b_lx1 = _lane_x(f0 * ego_lane_hw * 1.12, y_z1)
+          b_rx1 = _lane_x(f1 * ego_lane_hw * 1.12, y_z1)
+          da.polygon([(b_lx0, y_z0), (b_rx0, y_z0), (b_rx1, y_z1), (b_lx1, y_z1)], fill=z_col)
+
+      # 2) Crisp White Ground Stop Line + Tesla FSD Holographic Red/Amber Stop Energy Bar + Asphalt STOP Marking
+      bar_h = max(3.0, 8.0 * p_s)
+      da.line((xl_s, y_stop, xr_s, y_stop), fill=(248, 250, 252, 235), width=max(3, int(bar_h)))
+      is_red_wall = bool(st.cits_stop_state == "stop" or (st.ts_red and not st.ts_green))
+      is_pre_wall = bool(st.cits_stop_state == "pre_red")
+      if is_red_wall or is_pre_wall:
+        w_rgb = (244, 63, 94) if is_red_wall else (245, 158, 11)
+        wall_h = max(10.0, 28.0 * p_s)
+        # Soft ground crimson aura ahead of stop bar + rising translucent holographic energy barrier!
+        da.ellipse((xl_s - 6, y_stop - 5 * p_s, xr_s + 6, y_stop + 9 * p_s), fill=(*w_rgb, 48 if st.cits_stop_active else 30))
+        da.polygon(
+          [(xl_s, y_stop), (xr_s, y_stop), (xr_s - 4 * p_s, y_stop - wall_h), (xl_s + 4 * p_s, y_stop - wall_h)],
+          fill=(*w_rgb, 78 if st.cits_stop_active else 52),
+        )
+        da.line((xl_s, y_stop, xr_s, y_stop), fill=(*w_rgb, 252), width=max(3, int(bar_h * 0.90)))
+        da.line((xl_s + 4 * p_s, y_stop - wall_h, xr_s - 4 * p_s, y_stop - wall_h), fill=(255, 165, 180, 175) if is_red_wall else (254, 240, 138, 175), width=max(1, int(2.2 * p_s)))
+        # Subtle painted STOP marking on asphalt just before stop bar
+        y_sm = y_stop + max(12.0, 22.0 * p_s)
+        if y_sm < 312.0 and p_s >= 0.34:
+          self._text(d, (_road_center_x(y_sm), y_sm), "STOP", fill="#FCA5A5" if theme == "dark" else "#DC2626", size=max(12, int(20 * p_s)), bold=True, anchor="mm")
+      elif st.ts_green or st.ts_left:
+        da.ellipse((xl_s - 4, y_stop - 4 * p_s, xr_s + 4, y_stop + 7 * p_s), fill=(16, 224, 150, 42))
+        da.line((xl_s, y_stop, xr_s, y_stop), fill=(16, 224, 150, 235), width=max(3, int(bar_h * 0.80)))
+
+      # Compact roadside intersection bollards framing the crosswalk
+      for b_side in (-1, 1):
+        xb_c = _lane_x(b_side * (ego_lane_hw * 1.18), y_stop)
+        if 545.0 <= xb_c <= 1375.0:
+          bh_b = max(6.0, 16.0 * p_s)
+          da.line((xb_c, y_stop + 2, xb_c, y_stop - bh_b), fill=(244, 63, 94, 210) if is_red_wall else (148, 163, 184, 200), width=max(2, int(3.8 * p_s)))
+          da.ellipse((xb_c - 2.5 * p_s, y_stop - bh_b - 2, xb_c + 2.5 * p_s, y_stop - bh_b + 2), fill=(255, 255, 255, 230))
+
+      # Floating stop-line distance chip cleanly on LEFT edge of stop line (zero overlap with right-curb signal mast!)
+      if d_sig >= 2.0 and y_stop > 145.0:
+        sl_txt = f"정지선 {int(round(d_sig))}m" if (is_red_wall or is_pre_wall) else f"신호 {int(round(d_sig))}m"
+        sl_fg = "#FDA4AF" if is_red_wall else ("#FDE047" if is_pre_wall else "#6EE7B7")
+        sl_bg = "#3B0D18" if is_red_wall else ("#3B2606" if is_pre_wall else "#062E22")
+        sl_bd = "#F43F5E" if is_red_wall else ("#F59E0B" if is_pre_wall else "#10B981")
+        fo_sl, _ = self._smart_font(sl_txt, 17, bold=True)
+        sl_w = d.textbbox((0, 0), sl_txt, font=fo_sl)[2] + 18
+        sl_x = int(max(548, xl_s - sl_w - 12))
+        self._pill(d, sl_x, int(y_stop - 16), sl_txt, sl_bg, sl_fg, sl_bd, size=17, pad_x=9, pad_y=2, radius=8, border_w=1, min_h=26)
+
+      # 3) 3D Overhead Korean 4-Bulb Traffic Signal Mast (standing on right curb, clear of center lead bubble!)
+      x_mast = min(1362.0, _lane_x(412.0, y_stop))
+      y_arm = max(112.0, y_stop - max(56.0, 134.0 * p_s))
+      # Offset signal housing cleanly onto the right side of the arm so center lead car & bubble remain 100% clear
+      x_box_c = min(x_mast - 30.0, max(cx_s + 78.0 * p_s, cx_s + 54.0)) if st.lead_present else cx_s
+      x_arm_end = x_box_c - max(28.0, 50.0 * p_s)
+      steel_c = (94, 112, 140, 240) if theme == "dark" else (71, 85, 105, 232)
+      steel_hi = (176, 194, 218, 220)
+      mw_s = max(4, int(8.0 * p_s))
+      da.ellipse((x_mast - 11 * p_s, y_stop - 3, x_mast + 11 * p_s, y_stop + 5), fill=(0, 0, 0, 140))
+      da.line((x_mast, y_stop, x_mast, y_arm), fill=steel_c, width=mw_s)
+      da.line((x_mast - 1, y_stop - 2, x_mast - 1, y_arm + 2), fill=steel_hi, width=max(1, mw_s // 3))
+      da.line((x_mast, y_arm, x_arm_end, y_arm), fill=steel_c, width=max(3, int(5.4 * p_s)))
+      # Diagonal gusset brace at mast elbow for authentic 3D steel structure
+      da.line((x_mast, y_arm + max(10.0, 20.0 * p_s), x_mast - max(12.0, 24.0 * p_s), y_arm), fill=steel_c, width=max(2, int(3.0 * p_s)))
+
+      # Horizontal 4-bulb signal housing: [Red] [Amber] [Left] [Green] + Smart C-ITS LED Countdown Module!
+      bw_h = max(58.0, 100.0 * p_s)
+      bh_h = max(19.0, 31.0 * p_s)
+      bx0_h, by0_h = x_box_c - bw_h * 0.5, y_arm - bh_h * 0.5
+      bx1_h, by1_h = x_box_c + bw_h * 0.5, y_arm + bh_h * 0.5
+      # Sun visor top lip + crisp signal box
+      da.rounded_rectangle((bx0_h - 1, by0_h - 3, bx1_h + 1, by0_h + 4), radius=3, fill=(30, 41, 59, 245))
+      da.rounded_rectangle((bx0_h, by0_h, bx1_h, by1_h), radius=max(4, int(6 * p_s)), fill=(10, 16, 28, 250), outline=(116, 134, 158, 232), width=max(1, int(2.0 * p_s)))
+      bulbs = (
+        (bool(st.ts_red), (244, 63, 94), (68, 20, 30)),
+        (bool(is_pre_wall and not st.ts_red), (250, 204, 21), (62, 48, 16)),
+        (bool(st.ts_left), (34, 211, 238), (18, 48, 56)),
+        (bool(st.ts_green), (16, 230, 148), (16, 52, 38)),
+      )
+      br = max(3.6, bh_h * 0.30)
+      for bi, (lit, on_c, off_c) in enumerate(bulbs):
+        bcx = bx0_h + bw_h * (0.14 + 0.24 * bi)
+        bcy = y_arm
+        if lit:
+          hr_b = br * 2.35
+          da.ellipse((bcx - hr_b, bcy - hr_b, bcx + hr_b, bcy + hr_b), fill=(*on_c, 82))
+          da.ellipse((bcx - br, bcy - br, bcx + br, bcy + br), fill=(*on_c, 255))
+          da.ellipse((bcx - br * 0.42, bcy - br * 0.42, bcx + br * 0.42, bcy + br * 0.42), fill=(255, 255, 255, 195))
+        else:
+          da.ellipse((bcx - br, bcy - br, bcx + br, bcy + br), fill=(*off_c, 230))
+      # Smart C-ITS LED Countdown Timer Box mounted right beside the 4 bulbs on the mast arm!
+      rem_live = int(st.ts_red_s if st.ts_red else (st.ts_green_s if st.ts_green else (st.ts_left_s if st.ts_left else st.cits_stop_remain_s)))
+      if rem_live > 0:
+        cd_w = max(24.0, 34.0 * p_s)
+        cd_x0 = bx1_h + 4.0
+        cd_x1 = min(x_mast - 6.0, cd_x0 + cd_w)
+        if cd_x1 - cd_x0 >= 20.0:
+          cd_col = "#FB7185" if st.ts_red else ("#34D399" if st.ts_green else "#38BDF8")
+          da.rounded_rectangle((cd_x0, by0_h, cd_x1, by1_h), radius=max(3, int(5 * p_s)), fill=(10, 16, 28, 250), outline=(100, 116, 139, 225), width=1)
+          self._text(d, ((cd_x0 + cd_x1) * 0.5, y_arm), f"{rem_live}", fill=cd_col, size=max(12, int(bh_h * 0.64)), bold=True, anchor="mm", prefer_mono=True)
+
+    # --- LAYER 5.7 HELPER: 3D Korean Expressway Cantilevered Exit Sign (편지식 초록/파랑 이정표) ---
+    def _draw_road_3d_overhead_sign() -> None:
+      if not (tbt_show and tbt_branch_active) or toll_arch_active or is_stop_hold:
+        return
+      if branch_dist_m <= 35 or branch_dist_m > 950 or "outer" not in tbt_ramp_state:
+        return
+      sgn = tbt_branch_side
+      y_nose_g = float(tbt_ramp_state["y_nose"])
+      y_end_g = float(tbt_ramp_state["y_end"])
+      r_out_g = tbt_ramp_state["outer"]
+      r_st_g = int(tbt_ramp_state["steps"])
+      # Anchor pole strictly along the outer curb right near the bifurcation split (NEVER inside the pink ramp!)
+      y_gn = max(y_end_g + 26.0, min(290.0, y_nose_g + 16.0))
+      p_g = _road_persp(y_gn)
+      if not (0.24 <= p_g <= 0.88):
+        return
+      u_og = max(0.0, min(1.0, (bot_y - y_gn) / max(1.0, (bot_y - y_end_g))))
+      idx_og = u_og * r_st_g
+      i_og = min(r_st_g - 1, int(idx_og))
+      fr_og = idx_og - i_og
+      x_outer_g = r_out_g[i_og][0] * (1.0 - fr_og) + r_out_g[i_og + 1][0] * fr_og
+      x_pole = min(1366.0, max(554.0, x_outer_g + sgn * max(18.0, 28.0 * p_g)))
+      y_beam = max(118.0, y_gn - max(58.0, 126.0 * p_g))
+
+      # Compute Korean Expressway Green (highway/NDA2) or National Road Blue plaque geometry FIRST
+      is_hwy_sign = bool(st.is_nda2 or st.road_limit_kph >= 80 or st.v_kph >= 75.0)
+      bg_sign = (5, 118, 72, 250) if is_hwy_sign else (2, 98, 174, 250)
+      bd_sign = (232, 250, 240, 248) if is_hwy_sign else (224, 242, 254, 248)
+      short_lbl = (st.tbt_label or "분기").split(",")[0].split("(")[0].strip()[:6] or "분기"
+      arr_sym = "↗" if sgn > 0 else "↖"
+      sign_txt = f"{short_lbl} {arr_sym}" if sgn > 0 else f"{arr_sym} {short_lbl}"
+      dist_sub = _fmt_cam_dist(int(branch_dist_m))
+      f_sz = max(15, min(21, int(round(27.0 * max(0.56, p_g)))))
+      fo_sg, _ = self._smart_font(sign_txt, f_sz, bold=True)
+      tw_sg = d.textbbox((0, 0), sign_txt, font=fo_sg)[2]
+      sw_sg = max(92, tw_sg + 28)
+      sh_sg = max(42, int(round(56.0 * max(0.72, p_g))))
+      # Position cantilevered plaque cleanly on the exit side (clear of center lead car bubble!)
+      if sgn > 0:
+        sx0 = int(max(cx_mid + 126, min(1372 - sw_sg, x_pole - sw_sg * 0.72)))
+        sx1 = int(min(1374, sx0 + sw_sg))
+      else:
+        sx1 = int(min(cx_mid - 126, max(548 + sw_sg, x_pole + sw_sg * 0.72)))
+        sx0 = int(max(546, sx1 - sw_sg))
+      if sx1 - sx0 < 66:
+        return
+      sy0 = int(y_beam - sh_sg * 0.56)
+      sy1 = sy0 + sh_sg
+
+      # Draw brushed steel pillar + yellow safety collar + horizontal arm + gusset + 3D extruded sign plaque
+      p_w = max(4, int(7.8 * p_g))
+      da.ellipse((x_pole - 10 * p_g, y_gn - 3, x_pole + 10 * p_g, y_gn + 5), fill=(0, 0, 0, 130))
+      da.line((x_pole, y_gn, x_pole, y_beam), fill=(96, 114, 140, 240), width=p_w)
+      da.line((x_pole - sgn * 1, y_gn - 2, x_pole - sgn * 1, y_beam + 2), fill=(192, 206, 224, 215), width=max(1, p_w // 3))
+      da.rectangle((x_pole - p_w * 0.8, y_gn - max(7, int(15 * p_g)), x_pole + p_w * 0.8, y_gn), fill=(245, 158, 11, 240))
+      arm_target = sx0 if sgn > 0 else sx1
+      da.line((x_pole, y_beam, arm_target, y_beam), fill=(104, 122, 148, 235), width=max(3, int(5.0 * p_g)))
+      da.line((x_pole, y_beam + max(10.0, 18.0 * p_g), x_pole - sgn * max(12.0, 20.0 * p_g), y_beam), fill=(96, 114, 140, 225), width=max(2, int(3.0 * p_g)))
+      # 3D drop depth shadow + crisp sign plaque + top overhead sign floodlight accent + distance sub-label
+      rad_s = max(5, int(7 * max(0.7, p_g)))
+      da.rounded_rectangle((sx0 + sgn * 3, sy0 + 4, sx1 + sgn * 3, sy1 + 4), radius=rad_s, fill=(4, 10, 20, 155))
+      da.rounded_rectangle((sx0, sy0, sx1, sy1), radius=rad_s, fill=bg_sign, outline=bd_sign, width=2)
+      # Subtle top white overhead floodlight highlight strip on sign board
+      da.line((sx0 + 10, sy0 + 3, sx1 - 10, sy0 + 3), fill=(255, 255, 255, 125), width=2)
+      scx_sg = (sx0 + sx1) // 2
+      self._text(d, (scx_sg, sy0 + int(sh_sg * 0.36)), sign_txt, fill="#FFFFFF", size=f_sz, bold=True, anchor="mm")
+      self._text(d, (scx_sg, sy0 + int(sh_sg * 0.76)), dist_sub, fill="#A7F3D0" if is_hwy_sign else "#BAE6FD", size=max(11, f_sz - 5), bold=True, anchor="mm", prefer_mono=True)
+
+    # --- LAYER 5.8 HELPER: 3D Expressway 구간단속 Camera Gate Arch (approaching Section START or END <= 350m!) ---
+    def _draw_road_3d_section_gate() -> None:
+      if toll_arch_active or is_stop_hold or st.adasis_tunnel_active:
+        return
+      is_start_gate = bool(eff_cam_type == 4 and has_point_cam and 15 <= eff_cam_dist <= 350 and eff_sec_avg <= 0)
+      is_end_gate = bool(has_section_cam and not is_start_gate and 15 <= eff_sec_dist <= 350)
+      if not (is_start_gate or is_end_gate):
+        return
+      g_dist = float(eff_cam_dist if is_start_gate else eff_sec_dist)
+      t_sg = min(1.0, max(0.0, ((g_dist - 15.0) / 335.0) ** 0.60))
+      y_gb = 305.0 - (305.0 - (horizon_y + 42.0)) * t_sg
+      p_gb = _road_persp(y_gb)
+      xl_g = max(550.0, _lane_x(-426.0, y_gb))
+      xr_g = min(1370.0, _lane_x(426.0, y_gb))
+      if xr_g - xl_g < 180.0:
+        return
+      y_truss = max(108.0, y_gb - max(58.0, 138.0 * p_gb))
+      pw_g = max(4, int(9.0 * p_gb))
+      # Metallic truss pillars + overhead crossbar
+      for px_g in (xl_g, xr_g):
+        da.ellipse((px_g - 10 * p_gb, y_gb - 3, px_g + 10 * p_gb, y_gb + 5), fill=(0, 0, 0, 130))
+        da.line((px_g, y_gb, px_g, y_truss), fill=(86, 102, 128, 240), width=pw_g)
+        da.rectangle((px_g - pw_g * 0.75, y_gb - max(7, int(16 * p_gb)), px_g + pw_g * 0.75, y_gb), fill=(245, 158, 11, 235))
+      da.line((xl_g - 6, y_truss, xr_g + 6, y_truss), fill=(72, 88, 114, 242), width=max(4, int(8.5 * p_gb)))
+      da.line((xl_g - 6, y_truss + max(4, int(8 * p_gb)), xr_g + 6, y_truss + max(4, int(8 * p_gb))), fill=(120, 138, 166, 190), width=max(2, int(3.0 * p_gb)))
+
+      # Dual Overhead Speed-Enforcement Camera Pods + Glowing Cyan/Red Lenses + Center Gate Tag
+      gate_accent = (244, 63, 94) if (eff_sec_avg > eff_sec_kph + 5) else ((245, 158, 11) if is_start_gate else (56, 217, 245))
+      for cam_off in (-160.0, 160.0):
+        cx_cam = _lane_x(cam_off, y_gb)
+        if xl_g + 28 <= cx_cam <= xr_g - 28:
+          cw_p, ch_p = max(14.0, 26.0 * p_gb), max(10.0, 18.0 * p_gb)
+          da.rounded_rectangle((cx_cam - cw_p * 0.5, y_truss - ch_p * 0.4, cx_cam + cw_p * 0.5, y_truss + ch_p * 0.8), radius=3, fill=(14, 20, 32, 248), outline=(148, 163, 184, 225), width=1)
+          lr_c = max(2.5, 4.8 * p_gb)
+          da.ellipse((cx_cam - lr_c * 2.0, y_truss + ch_p * 0.2 - lr_c * 2.0, cx_cam + lr_c * 2.0, y_truss + ch_p * 0.2 + lr_c * 2.0), fill=(*gate_accent, 78))
+          da.ellipse((cx_cam - lr_c, y_truss + ch_p * 0.2 - lr_c, cx_cam + lr_c, y_truss + ch_p * 0.2 + lr_c), fill=(*gate_accent, 255))
+
+      # Crisp Gate Plaque offset right of center (or centered if no lead car)
+      g_lbl = f"구간 시점 {int(eff_sec_kph)}" if is_start_gate else f"구간 종점 {int(eff_sec_kph)}"
+      gx_c = _lane_x(195.0, y_gb) if st.lead_present else _road_center_x(y_gb)
+      gx_c = max(xl_g + 64, min(xr_g - 64, gx_c))
+      fo_gt, _ = self._smart_font(g_lbl, max(13, int(18 * max(0.7, p_gb))), bold=True)
+      gt_w = d.textbbox((0, 0), g_lbl, font=fo_gt)[2] + 20
+      gt_h = max(22, int(30 * max(0.7, p_gb)))
+      da.rounded_rectangle((gx_c - gt_w * 0.5, y_truss - gt_h * 0.55, gx_c + gt_w * 0.5, y_truss + gt_h * 0.45), radius=6, fill=(12, 18, 30, 248), outline=(*gate_accent, 235), width=2)
+      self._text(d, (gx_c, y_truss - gt_h * 0.05), g_lbl, fill="#FFFFFF", size=max(13, int(18 * max(0.7, p_gb))), bold=True, anchor="mm")
+
     # Option 1 (BSD/BCW): Smooth 1px-gradient adjacent-lane warning glow when blindspot is occupied
     if st.left_blindspot or st.right_blindspot:
       for b_side, b_on, b_blk in ((-1, st.left_blindspot, st.left_blinker), (1, st.right_blindspot, st.right_blinker)):
@@ -4238,14 +5373,66 @@ class TurzxHudRenderer:
         a_max = (76 if theme == "dark" else 54) if b_blk else (58 if theme == "dark" else 42)
         b_ys = [bot_y - (bot_y - horizon_y) * (bi / 20.0) for bi in range(21)]
         b_in = [(_lane_x(b_side * ego_lane_hw, y), y) for y in b_ys]
-        b_out = [(_lane_x(b_side * 405.0, y), y) for y in b_ys]
+        b_out = [(_lane_x(b_side * (ego_lane_hw + adj_w), y), y) for y in b_ys]
         _paste_vgrad_polys(
           [b_in + list(reversed(b_out))],
           ("bsd_glow2", b_blk, theme),
           rgb_w, rgb_w, rgb_w, a_max, mid_t=0.30, fade_start=0.05, fade_pow=2.1,
         )
 
-    # Primary left & right ego lanes: reflect true EV4 0x161 solid/yellow/dashed lane types!
+    # Tesla FSD-Style 3D Auto Lane-Change Target Lane Glowing Carpet + Animated Transfer Chevrons (» / «)!
+    if (lc_is_active or lc_is_pre) and not is_stop_hold and not tbt_branch_active:
+      lc_has_target_lane = (vis_l >= 1) if lc_dir < 0 else (vis_r >= 1)
+      lc_blocked = (st.left_blindspot or st.front_left_blocking or (solid_block_enabled and st.lane_left_solid)) if lc_dir < 0 else (
+        st.right_blindspot or st.front_right_blocking or (solid_block_enabled and st.lane_right_solid)
+      )
+      if lc_has_target_lane and not lc_blocked:
+        # During laneChangeFinishing (just entered new lane), target lane IS now the ego lane (settling in!)
+        if lc_state == "laneChangeFinishing":
+          t_in_off, t_out_off = -ego_lane_hw, +ego_lane_hw
+        else:
+          t_in_off = lc_dir * ego_lane_hw
+          t_out_off = lc_dir * (ego_lane_hw + adj_w)
+        lc_ys = [bot_y - (bot_y - horizon_y) * (bi / 20.0) for bi in range(21)]
+        lc_in_pts = [(_lane_x(t_in_off, y), y) for y in lc_ys]
+        lc_out_pts = [(_lane_x(t_out_off, y), y) for y in lc_ys]
+        if lc_is_active:
+          lc_rgb = (16, 226, 178) if theme == "dark" else (2, 132, 199)
+          lc_a = 88 if theme == "dark" else 68
+        else:
+          lc_rgb = (56, 189, 248) if theme == "dark" else (14, 165, 233)
+          lc_a = 44 if theme == "dark" else 36
+        _paste_vgrad_polys(
+          [lc_in_pts + list(reversed(lc_out_pts))],
+          ("lc_carpet", lc_is_active, theme),
+          lc_rgb, lc_rgb, lc_rgb, lc_a, mid_t=0.45, fade_start=0.62, fade_pow=1.55,
+        )
+        # Animated glowing lane-change transfer chevrons gliding diagonally from EV4 into target lane!
+        if lc_state == "laneChangeStarting":
+          lc_edge_col = "#38E8FF" if theme == "dark" else "#0284C7"
+          _draw_tapered_lane(t_out_off, lc_edge_col, 5.6, 1.6, dashed=False)
+          anim_u = (time.monotonic() * 1.65) % 1.0
+          for ci in range(3):
+            u_c = (anim_u + ci / 3.0) % 1.0
+            y_ch = 342.0 - 148.0 * u_c
+            p_ch = _road_persp(y_ch)
+            # Arc smoothly from ego centerline (0) across the dashed line into target lane center!
+            off_ch = lc_dir * (ego_lane_hw + 0.45 * adj_w) * (u_c ** 0.85)
+            x_ch = _lane_x(off_ch, y_ch)
+            if 554.0 <= x_ch <= 1366.0:
+              al_ch = int(round(235 * math.sin(u_c * math.pi)))
+              if al_ch > 24:
+                cw_c = max(8.0, 22.0 * p_ch)
+                ch_c = max(6.0, 14.0 * p_ch)
+                tip_x = x_ch + lc_dir * cw_c * 0.65
+                back_x = x_ch - lc_dir * cw_c * 0.45
+                col_ch = (92, 248, 255, al_ch) if theme == "dark" else (255, 255, 255, al_ch)
+                col_gl = (16, 224, 172, int(al_ch * 0.45)) if theme == "dark" else (2, 132, 199, int(al_ch * 0.42))
+                pts_ch = [(back_x, y_ch - ch_c), (tip_x, y_ch - ch_c * 0.25), (back_x, y_ch + ch_c * 0.55)]
+                da.line(pts_ch, fill=col_gl, width=max(5, int(9.0 * p_ch)), joint="curve")
+                da.line(pts_ch, fill=col_ch, width=max(2, int(4.0 * p_ch)), joint="curve")
+
+    # Primary left & right ego lanes: reflect true EV4 0x161 lane types + 1차로 median / 끝차로 shoulder solid lines!
     ego_lane_white = "#F1F5F9" if theme == "dark" else "#FFFFFF"
     yellow_lane_col = "#F59E0B"
     if st.left_blindspot:
@@ -4257,6 +5444,11 @@ class TurzxHudRenderer:
         _draw_tapered_lane(-ego_lane_hw + 7.0, yellow_lane_col, 4.6, 1.4, dashed=False)
         if solid_block_enabled and st.left_blinker:
           _draw_tapered_lane(-ego_lane_hw + 18.0, "#EF4444", 6.0, 1.5, dashed=False)
+      elif use_dyn_lanes and vis_l == 0:
+        # Ego is in Lane 1 (1차로): solid amber-yellow highway median line right alongside concrete barrier!
+        _draw_tapered_lane(-ego_lane_hw, hwy_median_col, 7.6, 2.1, dashed=False)
+        if solid_block_enabled and st.left_blinker:
+          _draw_tapered_lane(-ego_lane_hw + 14.0, "#EF4444", 5.5, 1.4, dashed=False)
       elif st.lane_left_style == "solid_white":
         _draw_tapered_lane(-ego_lane_hw, ego_lane_white, 7.2, 2.0, dashed=False)
         if solid_block_enabled and st.left_blinker:
@@ -4274,8 +5466,9 @@ class TurzxHudRenderer:
         _draw_tapered_lane(ego_lane_hw + 7.0, yellow_lane_col, 4.6, 1.4, dashed=False)
         if solid_block_enabled and st.right_blinker:
           _draw_tapered_lane(ego_lane_hw - 18.0, "#EF4444", 6.0, 1.5, dashed=False)
-      elif st.lane_right_style == "solid_white":
-        _draw_tapered_lane(ego_lane_hw, ego_lane_white, 7.2, 2.0, dashed=False)
+      elif (use_dyn_lanes and vis_r == 0) or st.lane_right_style == "solid_white":
+        # Ego is in rightmost lane (끝차로) or solid white border: crisp solid white shoulder line!
+        _draw_tapered_lane(ego_lane_hw, ego_lane_white, 7.4, 2.0, dashed=False)
         if solid_block_enabled and st.right_blinker:
           _draw_tapered_lane(ego_lane_hw - 14.0, "#F59E0B", 5.5, 1.4, dashed=False)
       else:
@@ -4283,8 +5476,8 @@ class TurzxHudRenderer:
         _draw_tapered_lane(ego_lane_hw, right_c, 6.8, 1.8, dashed=True, scrolling=True)
 
     # Option 2 (Bus 1 Multi-Radar) + Option 1 (BSD) helper to draw adjacent-lane vehicles cleanly
-    adj_lane_mid_offset = 296.0
-    adj_lane_full_w = 405.0 - ego_lane_hw
+    adj_lane_mid_offset = ego_lane_hw + adj_w * 0.5
+    adj_lane_full_w = adj_w
 
     def _draw_side_vehicles_and_bsd() -> None:
       has_close_radar: dict[int, bool] = {-1: False, 1: False}
@@ -4322,7 +5515,7 @@ class TurzxHudRenderer:
           car_y0 = int(round(sv_tire_y - sh_c * 0.86))
           im.paste(sv_spr, (int(round(sx_c - sw_c / 2.0)), car_y0), sv_spr)
           if d_sv >= 3.0 and car_y0 > 100:
-            lbl_c = (pal["red"] if alert_lvl == "red" else pal["amber"]) if alert_lvl != "normal" else ("#94A3B8" if theme == "dark" else "#475569")
+            lbl_c = (pal["red"] if alert_lvl == "red" else pal["amber"]) if alert_lvl != "normal" else ("#CBD5E1" if (theme == "dark" or st.adasis_tunnel_active) else "#475569")
             self._text(d, (sx_c, car_y0 - 4), f"{d_sv:.0f}m", fill=lbl_c, size=20, bold=True, anchor="mb", prefer_mono=True)
 
       # Option 1 (BSD/BCW): Glowing corner radar arcs + blindspot car if corner radar has no close track (x <= 0)
@@ -4363,7 +5556,8 @@ class TurzxHudRenderer:
         self._pill(d, fx0, 326, f_txt, f_bg, f_col, f_col, size=18, pad_x=12, pad_y=4, radius=10, border_w=2, min_h=36)
 
     if is_stop_hold and st.lead_present:
-      # Auto-Hold Stop View: Ego EV4 + Lead car dead-center in lane + glowing concentric radar arcs
+      # Auto-Hold Stop View: 3D C-ITS Signal (if active) + Ego EV4 + Lead car dead-center + radar arcs
+      _draw_road_3d_cits_signal()
       _draw_side_vehicles_and_bsd()
       lead_tire_y = 222.0
       lane_w_lead = 2.0 * ego_lane_hw * _road_persp(lead_tire_y)
@@ -4399,7 +5593,15 @@ class TurzxHudRenderer:
         p_near, p_mid, p_far = _hex_rgb("#F59E0B"), _hex_rgb("#FBBF24"), _hex_rgb(pal["road_top"])
         edge_near, edge_far = _hex_rgb("#FDE68A"), _hex_rgb(pal["road_top"])
       elif st.lat_active:
-        if is_sharp_curve:
+        if st.cits_stop_active:
+          p_mode = "cits_stop"
+          if theme == "dark":
+            p_near, p_mid, p_far = (16, 212, 168), (244, 63, 94), (136, 19, 55)
+            edge_near, edge_far = (125, 255, 224), (251, 113, 133)
+          else:
+            p_near, p_mid, p_far = (20, 196, 148), (244, 63, 94), (225, 29, 72)
+            edge_near, edge_far = (12, 168, 108), (225, 29, 72)
+        elif is_sharp_curve:
           p_mode = "sharp"
           if theme == "dark":
             p_near, p_mid, p_far = (16, 224, 146), (245, 158, 11), (185, 56, 36)
@@ -4424,19 +5626,39 @@ class TurzxHudRenderer:
 
       steps = 34
       path_top_y = horizon_y + 6.0
+      lc_path_shift_w = 0.0
+      if use_dyn_lanes and not tbt_branch_active:
+        lc_tgt_ok = ((vis_l >= 1) if lc_dir < 0 else (vis_r >= 1)) if lc_dir in (-1, 1) else False
+        lc_blk_p = (st.left_blindspot or st.front_left_blocking or (solid_block_enabled and st.lane_left_solid)) if lc_dir < 0 else (
+          st.right_blindspot or st.front_right_blocking or (solid_block_enabled and st.lane_right_solid)
+        )
+        if lc_state == "laneChangeStarting" and lc_tgt_ok and not lc_blk_p:
+          lc_path_shift_w = lc_dir * lane_pitch_w + road_lat_shift_w
+        elif lc_state == "laneChangeFinishing" and abs(road_lat_shift_w) > 2.0:
+          lc_path_shift_w = road_lat_shift_w
+
+      def _ego_path_cx(yy: float) -> float:
+        base_x = _road_center_x(yy)
+        if abs(lc_path_shift_w) <= 1.0:
+          return base_x
+        t_p = _road_t(yy)
+        u_p = max(0.0, min(1.0, (t_p - 0.14) / 0.58))
+        u_s = u_p * u_p * (3.0 - 2.0 * u_p)
+        return base_x + lc_path_shift_w * u_s * _road_persp(yy)
+
       left_edge_pts: list[tuple[float, float]] = []
       right_edge_pts: list[tuple[float, float]] = []
       for k in range(steps + 1):
         tk = k / steps
         yk = bot_y - (bot_y - path_top_y) * tk
-        cxk = _road_center_x(yk)
+        cxk = _ego_path_cx(yk)
         hwk = 96.0 * _road_persp(yk)
         left_edge_pts.append((cxk - hwk, yk))
         right_edge_pts.append((cxk + hwk, yk))
 
       # When ccNC branching pink ribbon is active, dim straight ego path cleanly so pink ribbon leads!
       if not pink_ribbon_active:
-        path_alpha = 204 if theme == "dark" else 192
+        path_alpha = 166 if theme == "dark" else 164
         _paste_vgrad_polys(
           [left_edge_pts + list(reversed(right_edge_pts))],
           ("ego_path", p_mode, theme, False),
@@ -4466,8 +5688,8 @@ class TurzxHudRenderer:
           yc_f = _z_m_to_y(z_c)
           if path_top_y + 18.0 < yc_f < 352.0:
             pc = _road_persp(yc_f)
-            xc0 = _road_center_x(yc_f)
-            xc1 = _road_center_x(yc_f - 14.0 * pc)
+            xc0 = _ego_path_cx(yc_f)
+            xc1 = _ego_path_cx(yc_f - 14.0 * pc)
             hw_c = 54.0 * pc
             al_c = int(round(160 * (1.0 - _road_t(yc_f) * 0.65)))
             c_ch = (255, 245, 210, al_c) if is_sharp_curve else (232, 255, 250, al_c)
@@ -4484,13 +5706,18 @@ class TurzxHudRenderer:
       # 3D approaching speed bump bar on road surface (drawn over path ribbon, under vehicles)
       _draw_road_speed_bump()
 
-      # 3D Korean Expressway Hi-Pass Tollgate Gantry Arch (drawn over road/ribbon, under lead & ego cars)
+      # 3D C-ITS Overhead Traffic Light Mast + Ground Stop Line & Zebra Crosswalk (drawn under vehicles)
+      _draw_road_3d_cits_signal()
+
+      # 3D Korean Expressway Hi-Pass Tollgate Gantry Arch, Cantilevered Exit Sign & Section Speed Camera Gate
       _draw_road_tollgate_arch()
+      _draw_road_3d_overhead_sign()
+      _draw_road_3d_section_gate()
 
       # Adjacent-lane multi-radar vehicles + BSD blindspot waves & cars
       _draw_side_vehicles_and_bsd()
 
-      # Lead Vehicle Sprite + Floating Callout Bubble (locked dead-center on _road_center_x!)
+      # Lead Vehicle Sprite + 3D Radar/Vision Ground Lock Ring + Floating Callout Bubble
       if st.lead_present:
         dist = max(2.0, min(110.0, st.lead_d_rel))
         t_dist = min(1.0, max(0.0, (dist / 95.0) ** 0.65))
@@ -4510,55 +5737,161 @@ class TurzxHudRenderer:
           ("lead_scaled", theme, braking, scale_w),
           lambda: lead_base.resize((scale_w, scale_h), Image.Resampling.LANCZOS),
         )
-        # Anchor horizontal center at the rear bumper/body visual midpoint so left & right lane gaps match!
-        lx = _road_center_x(lead_tire_y - scale_h * 0.28)
+        # Anchor horizontal center to the lane centerline (tracks smooth road slide so lead car never straddles a lane line!)
+        lx = _lane_x(0.0, lead_tire_y - scale_h * 0.28)
         car_top = int(round(lead_tire_y - scale_h * 0.857))
+        # Tesla-Style 3D Ground Sensor Lock Ring + Corner Target Brackets beneath Lead Car (Cyan = RADAR, Violet = VISION!)
+        ring_rx = scale_w * 0.56
+        ring_ry = max(6.5, scale_h * 0.145)
+        ring_rgb = (56, 232, 255) if st.lead_radar else (192, 132, 252)
+        # Subtle animated radar scan pulse arc traveling from EV4 toward locked RADAR lead car!
+        if st.lead_radar and not is_stop_hold and lead_tire_y < ego_tire_y - 68.0:
+          pulse_u = (phase_m * 0.085) % 1.0
+          py_scan = (ego_tire_y - 62.0) - ((ego_tire_y - 62.0) - (lead_tire_y + 8.0)) * pulse_u
+          ps_sc = _road_persp(py_scan)
+          px_sc = _road_center_x(py_scan)
+          pw_sc = max(24.0, 74.0 * ps_sc)
+          ph_sc = max(5.0, 14.0 * ps_sc)
+          al_sc = int(round(125 * math.sin(pulse_u * math.pi)))
+          if al_sc > 14:
+            da.arc((px_sc - pw_sc, py_scan - ph_sc, px_sc + pw_sc, py_scan + ph_sc), start=200, end=340, fill=(56, 232, 255, al_sc), width=max(2, int(3.0 * ps_sc)))
+        da.ellipse(
+          (lx - ring_rx, lead_tire_y - ring_ry * 0.9, lx + ring_rx, lead_tire_y + ring_ry * 1.1),
+          fill=(*ring_rgb, 36 if theme == "dark" else 28),
+          outline=(*ring_rgb, 210 if theme == "dark" else 180),
+          width=max(2, int(scale_w * 0.025)),
+        )
+        # Crisp 3D corner target-lock brackets flanking the lead car ground ring
+        bk_w = max(5.0, scale_w * 0.10)
+        for bk_s in (-1, 1):
+          bx_o = lx + bk_s * (ring_rx + 5.0)
+          da.line([(bx_o - bk_s * bk_w, lead_tire_y - ring_ry * 0.85), (bx_o, lead_tire_y - ring_ry * 0.35), (bx_o, lead_tire_y + ring_ry * 0.65), (bx_o - bk_s * bk_w, lead_tire_y + ring_ry * 1.05)], fill=(*ring_rgb, 225), width=2)
+        if braking and theme == "dark":
+          da.ellipse(
+            (lx - scale_w * 0.38, lead_tire_y - 3, lx + scale_w * 0.38, lead_tire_y + max(9, scale_h * 0.20)),
+            fill=(244, 63, 94, 58),
+          )
         im.paste(lead_spr, (int(round(lx - scale_w / 2.0)), car_top), lead_spr)
 
-        # Callout bubble above lead vehicle with embedded R (Radar) / V (Vision) badge
+        # Luxury Smoked-Glass Floating Callout Pill above Lead Vehicle (Genesis / Tesla Highland finish!)
         if st.standstill:
           b_txt = f"정차  {st.lead_d_rel:.1f}m"
-          b_bg, b_fg = pal["green"], ("#041E14" if theme == "dark" else "#FFFFFF")
-          fo_b, _ = self._smart_font(b_txt, 26, bold=True)
+          b_bg = "#0C211C" if theme == "dark" else "#FFFFFF"
+          b_bd = pal["green"]
+          b_fg = pal["green_bright"] if theme == "dark" else pal["green"]
+          fo_b, _ = self._smart_font(b_txt, 24, bold=True)
           bw = (d.textbbox((0, 0), b_txt, font=fo_b)[2]) + 36
           bx = int(max(570, min(1350 - bw, lx - bw // 2)))
           min_by = 132 if toll_arch_active else (88 if (ts_visible or tbt_show) else 24)
-          by_box = max(min_by, car_top - 54)
-          self._pill(d, bx, by_box, b_txt, b_bg, b_fg, None, size=26, pad_x=18, pad_y=6, radius=15, min_h=46)
+          by_box = max(min_by, car_top - 52)
+          d.rounded_rectangle((bx, by_box, bx + bw, by_box + 44), radius=15, fill=b_bg, outline=b_bd, width=2)
+          self._text(d, (bx + bw // 2, by_box + 22), b_txt, fill=b_fg, size=24, bold=True, anchor="mm")
         else:
           b_txt = f"{st.lead_d_rel:.0f}m · {st.lead_v_kph:.0f}"
-          if dist < 10.0 and st.v_kph > 25.0:
-            b_bg, b_fg = pal["amber"], "#0B101A"
+          is_close_warn = dist < 10.0 and st.v_kph > 25.0
+          if is_close_warn:
+            b_bg = "#2B1B08" if theme == "dark" else "#FFFBEB"
+            b_bd = pal["amber"]
+            b_fg = "#FDE68A" if theme == "dark" else "#92400E"
           elif theme == "dark":
-            b_bg, b_fg = pal["accent"], "#041924"
+            b_bg = "#0B111E"
+            b_bd = "#38D9F5" if st.lead_radar else "#A855F7"
+            b_fg = "#F8FAFC"
           else:
-            b_bg, b_fg = "#0F172A", "#FFFFFF"
-          fo_b, _ = self._smart_font(b_txt, 26, bold=True)
+            b_bg = "#FFFFFF"
+            b_bd = "#0EA5E9" if st.lead_radar else "#7C3AED"
+            b_fg = "#0F172A"
+          fo_b, _ = self._smart_font(b_txt, 24, bold=True)
           tw_main = d.textbbox((0, 0), b_txt, font=fo_b)[2]
-          tag_w = 32
+          tag_w = 30
           bw = 10 + tag_w + 10 + tw_main + 18
           bx = int(max(570, min(1350 - bw, lx - bw // 2)))
           min_by = 132 if toll_arch_active else (88 if (ts_visible or tbt_show) else 24)
-          by_box = max(min_by, car_top - 54)
-          d.rounded_rectangle((bx, by_box, bx + bw, by_box + 46), radius=15, fill=b_bg)
-          # Crisp R (Radar) / V (Vision) mini sensor chip inside bubble
+          by_box = max(min_by, car_top - 52)
+          d.rounded_rectangle((bx, by_box, bx + bw, by_box + 44), radius=14, fill=b_bg, outline=b_bd, width=2)
+          if theme == "dark":
+            d.line((bx + 12, by_box + 1, bx + bw - 12, by_box + 1), fill="#334966", width=1)
+          # Refined R (Radar) / V (Vision) jewel chip inside smoked-glass pill
           rv_ch = "R" if st.lead_radar else "V"
-          rv_bg = ("#062636" if theme == "dark" else "#10B981") if st.lead_radar else ("#3B1F5E" if theme == "dark" else "#7C3AED")
-          rv_fg = ("#38E8FF" if theme == "dark" else "#FFFFFF") if st.lead_radar else "#E9D5FF"
-          d.rounded_rectangle((bx + 8, by_box + 6, bx + 8 + tag_w, by_box + 40), radius=9, fill=rv_bg)
-          self._text(d, (bx + 8 + tag_w // 2, by_box + 23), rv_ch, fill=rv_fg, size=20, bold=True, anchor="mm")
-          self._text(d, (bx + 8 + tag_w + 10, by_box + 23), b_txt, fill=b_fg, size=26, bold=True, anchor="lm")
+          rv_bg = ("#0B3042" if theme == "dark" else "#E0F2FE") if st.lead_radar else ("#2E184A" if theme == "dark" else "#F3E8FF")
+          rv_fg = ("#38E8FF" if theme == "dark" else "#0284C7") if st.lead_radar else ("#D8B4FE" if theme == "dark" else "#7C3AED")
+          d.rounded_rectangle((bx + 8, by_box + 7, bx + 8 + tag_w, by_box + 37), radius=8, fill=rv_bg)
+          self._text(d, (bx + 8 + tag_w // 2, by_box + 22), rv_ch, fill=rv_fg, size=18, bold=True, anchor="mm")
+          self._text(d, (bx + 8 + tag_w + 10, by_box + 22), b_txt, fill=b_fg, size=24, bold=True, anchor="lm")
         px_tip = int(max(bx + 18, min(bx + bw - 18, lx)))
-        d.polygon([(px_tip - 8, by_box + 45), (px_tip + 8, by_box + 45), (px_tip, by_box + 54)], fill=b_bg)
+        d.polygon([(px_tip - 7, by_box + 43), (px_tip + 7, by_box + 43), (px_tip, by_box + 51)], fill=b_bd)
 
-      # Foreground Ego Vehicle: My Kia EV4 Fastback (locked dead-center at _road_center_x(ego_tire_y)!)
+      # Foreground Ego Vehicle: My Kia EV4 Fastback with Tesla-Style 3D Headlight Cones, Dynamic Tilt & Blinkers!
       ego_braking = bool(st.chassis_brake_light) if st.chassis_tcs_available else bool(st.brake_pressed or st.standstill or st.a_ego < -0.55)
       ego_base = self._sprite(("ev4_rear", theme, ego_braking), lambda: self._make_ev4_rear_sprite(theme, braking=ego_braking))
       ew = 144
       eh = int(ego_base.height * ew / ego_base.width)
-      ego_spr = self._sprite(("ev4_rear_sc", theme, ego_braking, ew), lambda: ego_base.resize((ew, eh), Image.Resampling.LANCZOS))
-      ex = _road_center_x(ego_tire_y)
-      im.paste(ego_spr, (int(round(ex - ew / 2.0)), int(round(ego_tire_y - eh * 0.881))), ego_spr)
+      # Subtle dynamic steering lateral micro-shift & body yaw tilt (quantized to 0.5 deg -> cached 0ms!)
+      steer_shift = max(-9.0, min(9.0, -_finite(st.act_angle_deg, 0.0) * 0.18))
+      if st.left_blinker and not st.right_blinker:
+        steer_shift -= 4.0
+      elif st.right_blinker and not st.left_blinker:
+        steer_shift += 4.0
+      tilt_deg = round(max(-3.5, min(3.5, -_finite(st.act_angle_deg, 0.0) * 0.065)) * 2.0) / 2.0
+      if abs(tilt_deg) >= 0.5:
+        ego_spr = self._sprite(
+          ("ev4_rear_rot", theme, ego_braking, ew, tilt_deg),
+          lambda: ego_base.resize((ew, eh), Image.Resampling.LANCZOS).rotate(-tilt_deg, resample=Image.Resampling.BICUBIC, expand=True),
+        )
+      else:
+        ego_spr = self._sprite(("ev4_rear_sc", theme, ego_braking, ew), lambda: ego_base.resize((ew, eh), Image.Resampling.LANCZOS))
+      ex = _road_center_x(ego_tire_y) + steer_shift
+
+      # 1) Dual-Layered Feathered EV4 LED Headlight Beams projecting smoothly along road curve in Dark/Tunnel mode!
+      if theme == "dark":
+        hl_y0 = ego_tire_y - eh * 0.42
+        hl_y1 = max(horizon_y + 38.0, hl_y0 - (142.0 if st.adasis_tunnel_active else 124.0))
+        cx_hl1 = _road_center_x(hl_y1)
+        p_hl1 = _road_persp(hl_y1)
+        a_flood = 34 if st.adasis_tunnel_active else 20
+        a_core = 44 if st.adasis_tunnel_active else 26
+        for hl_side in (-1, 1):
+          hx0 = ex + hl_side * 36.0
+          # Wide soft outer floodlight cone
+          hx1_in = cx_hl1 + hl_side * (12.0 * p_hl1)
+          hx1_out = cx_hl1 + hl_side * (178.0 * p_hl1)
+          da.polygon([(hx0 - 10, hl_y0), (hx0 + 10, hl_y0), (hx1_out, hl_y1), (hx1_in, hl_y1)], fill=(186, 224, 255, a_flood))
+          # Crisp brighter inner LED projector beam core
+          hx1_ci = cx_hl1 + hl_side * (24.0 * p_hl1)
+          hx1_co = cx_hl1 + hl_side * (104.0 * p_hl1)
+          da.polygon([(hx0 - 5, hl_y0), (hx0 + 5, hl_y0), (hx1_co, hl_y1 + 18), (hx1_ci, hl_y1 + 18)], fill=(224, 244, 255, a_core))
+      # 2) Tesla-Style EV4 Ground Autopilot Halo Ring (Cyan-Mint = Engaged, Amber = Override, Crimson = Braking!)
+      if ego_braking:
+        ego_ring_rgb = (244, 63, 94)
+      elif st.steer_pressed:
+        ego_ring_rgb = (245, 158, 11)
+      elif st.lat_active:
+        ego_ring_rgb = (16, 230, 168) if st.long_active else (56, 189, 248)
+      else:
+        ego_ring_rgb = (100, 116, 139)
+      da.ellipse(
+        (ex - 78, ego_tire_y - 17, ex + 78, ego_tire_y + 13),
+        fill=(*ego_ring_rgb, 34 if theme == "dark" else 22),
+        outline=(*ego_ring_rgb, 165 if theme == "dark" else 135),
+        width=2,
+      )
+      if ego_braking and theme == "dark":
+        da.ellipse((ex - 56, ego_tire_y - 9, ex + 56, ego_tire_y + 13), fill=(244, 63, 94, 58))
+
+      ey0 = int(round(ego_tire_y - ego_spr.height * 0.881))
+      im.paste(ego_spr, (int(round(ex - ego_spr.width / 2.0)), ey0), ego_spr)
+
+      # 3) Active Amber LED Rear Turn Signal Blinkers on EV4 tail corners!
+      if st.left_blinker or st.right_blinker:
+        blink_on = (int(time.monotonic() * 2.6) % 2 == 0) or (phase_m < 0.01)
+        if blink_on:
+          by_tail = ego_tire_y - eh * 0.37
+          for blk_side, blk_active in ((-1, st.left_blinker), (1, st.right_blinker)):
+            if not blk_active:
+              continue
+            bx_tail = ex + blk_side * 46.0
+            da.ellipse((bx_tail - 20, by_tail - 13, bx_tail + 20, by_tail + 13), fill=(245, 158, 11, 108))
+            da.rounded_rectangle((bx_tail - 10, by_tail - 3.5, bx_tail + 10, by_tail + 3.5), radius=2, fill=(254, 240, 138, 255))
 
     # Overhead ccNC AR Style TBT Banner (Dirty-cached RGBA sprite — 0.05ms paste across frames!)
     if tbt_show:
@@ -4585,54 +5918,149 @@ class TurzxHudRenderer:
         bh_t = by1 - by0 + 2
         tbt_spr = Image.new("RGBA", (bw_t, bh_t), (0, 0, 0, 0))
         dt_b = ImageDraw.Draw(tbt_spr)
-        tbt_bg = "#0C1526" if theme == "dark" else "#0F172A"
-        tbt_bd = "#38BDF8" if theme == "dark" else "#1E293B"
-        dt_b.rounded_rectangle((0, 0, bx1 - bx0, by1 - by0), radius=18, fill=tbt_bg, outline=tbt_bd, width=2)
+        tbt_bg = "#0A101C" if theme == "dark" else "#FFFFFF"
+        tbt_bd = "#2B4662" if theme == "dark" else "#CBD5E1"
+        dt_b.rounded_rectangle((0, 0, bx1 - bx0, by1 - by0), radius=18, fill=tbt_bg, outline=tbt_bd, width=1)
+        if theme == "dark":
+          dt_b.line((18, 1, (bx1 - bx0) - 18, 1), fill="#42678C", width=1)
         bcy_l = (by1 - by0) // 2
         tbt_spr.paste(arr_spr, (10, bcy_l - arr_spr.height // 2), arr_spr)
         tx_cur = 72
         if dist_part:
           fo_d, _ = self._smart_font(dist_part, 30 if ts_visible else 34, bold=True)
-          d_col = "#38F5FF" if theme == "dark" else "#38BDF8"
+          d_col = "#38E8FF" if theme == "dark" else "#0284C7"
           self._text(dt_b, (tx_cur, bcy_l), dist_part, fill=d_col, size=30 if ts_visible else 34, bold=True, anchor="lm")
           tx_cur += dt_b.textbbox((0, 0), dist_part, font=fo_d)[2] + 12
           if lbl_part:
-            dt_b.line((tx_cur, 16, tx_cur, (by1 - by0) - 16), fill="#475569", width=2)
+            dt_b.line((tx_cur, 16, tx_cur, (by1 - by0) - 16), fill="#2E3D56" if theme == "dark" else "#CBD5E1", width=1)
             tx_cur += 12
         if lbl_part:
           max_lbl = lbl_part[:13] if ts_visible else lbl_part[:22]
-          self._text(dt_b, (tx_cur, bcy_l), max_lbl, fill="#F8FAFC", size=24 if ts_visible else 28, bold=True, anchor="lm")
+          self._text(dt_b, (tx_cur, bcy_l), max_lbl, fill="#F8FAFC" if theme == "dark" else "#0F172A", size=24 if ts_visible else 28, bold=True, anchor="lm")
         if (not ts_visible) and tbt_branch_side != 0 and (bx1 - bx0) >= 340:
           chips = [("↖", True), ("↑", False), ("↑", False)] if tbt_branch_side < 0 else [("↑", False), ("↑", False), ("↗", True)]
           cx_chip = (bx1 - bx0) - 102
           for ci, (ch, hi_c) in enumerate(chips):
             x_c = cx_chip + ci * 30
-            c_bg = "#BE123C" if hi_c else "#1E293B"
-            c_fg = "#FFFFFF" if hi_c else "#64748B"
-            dt_b.rounded_rectangle((x_c, bcy_l - 16, x_c + 26, bcy_l + 16), radius=6, fill=c_bg, outline="#FB7185" if hi_c else "#334155", width=1)
-            self._text(dt_b, (x_c + 13, bcy_l), ch, fill=c_fg, size=18, bold=True, anchor="mm")
+            c_bg = "#BE123C" if hi_c else ("#162030" if theme == "dark" else "#F1F5F9")
+            c_fg = "#FFFFFF" if hi_c else ("#64748B" if theme == "dark" else "#94A3B8")
+            dt_b.rounded_rectangle((x_c, bcy_l - 15, x_c + 26, bcy_l + 15), radius=6, fill=c_bg, outline="#FB7185" if hi_c else ("#2A3950" if theme == "dark" else "#CBD5E1"), width=1)
+            self._text(dt_b, (x_c + 13, bcy_l), ch, fill=c_fg, size=17, bold=True, anchor="mm")
         self._p1_tbt_cache = (tbt_key, (bx0, by0), tbt_spr)
       im.paste(tbt_spr, (bx0, by0), tbt_spr)
 
-    # Bottom Center Floating Telemetry Dock (Cached shell + GAP bars + Quantized Steer Icon!)
-    dock_x0, dock_y0, dock_x1, dock_y1 = 646, 390, 1274, 448
+    # Bottom Center Floating Telemetry Dock (Cached shell + GAP bars + Real Multi-Lane Strip + Quantized Steer Icon!)
+    has_lane_strip = bool(ego_lane_tot >= 2 and 1 <= ego_lane_cur <= ego_lane_tot)
+    dock_lc_mode = 2 if (lc_state == "laneChangeStarting" and lc_dir in (-1, 1)) else (
+      3 if (lc_state == "laneChangeFinishing" and lc_dir in (-1, 1)) else (1 if blk_lane_dir != 0 else 0)
+    )
+    dock_lc_dir = lc_dir if dock_lc_mode >= 2 else blk_lane_dir
+    if has_lane_strip:
+      dock_x0, dock_y0, dock_x1, dock_y1 = 548, 390, 1372, 448
+      steer_ic_x = 1166
+      steer_tx_x = 1208
+      steer_ovr_x = 1300
+      steer_tx_sz = 26
+    else:
+      dock_x0, dock_y0, dock_x1, dock_y1 = 646, 390, 1274, 448
+      steer_ic_x = 992
+      steer_tx_x = 1038
+      steer_ovr_x = 1180
+      steer_tx_sz = 30
     dock_cy = (dock_y0 + dock_y1) // 2
-    dock_key = (theme, int(st.gap_bars))
+    dock_key = (theme, int(st.gap_bars), ego_lane_cur if has_lane_strip else 0, ego_lane_tot if has_lane_strip else 0, dock_lc_dir if has_lane_strip else 0, dock_lc_mode if has_lane_strip else 0)
     dock_spr = self._p1_dock_cache.get(dock_key)
     if dock_spr is None:
       dw_s = dock_x1 - dock_x0 + 2
       dh_s = dock_y1 - dock_y0 + 2
       dock_spr = Image.new("RGBA", (dw_s, dh_s), (0, 0, 0, 0))
       dd = ImageDraw.Draw(dock_spr)
-      dd.rounded_rectangle((0, 0, dock_x1 - dock_x0, dock_y1 - dock_y0), radius=29, fill=pal["dock"], outline=pal["dock_border"], width=2)
+      dd.rounded_rectangle((0, 0, dock_x1 - dock_x0, dock_y1 - dock_y0), radius=29, fill=pal["dock"], outline=pal["dock_border"], width=1)
+      if theme == "dark":
+        dd.line((28, 1, (dock_x1 - dock_x0) - 28, 1), fill="#334560", width=1)
       dcy_l = (dock_y1 - dock_y0) // 2
-      self._text(dd, (24, dcy_l), f"GAP {st.gap_bars}", fill=pal["text"], size=27, bold=True, anchor="lm")
-      for b_idx in range(4):
-        bx = 136 + b_idx * 40
-        bar_c = pal["accent"] if (b_idx < st.gap_bars) else pal["track"]
-        dd.rounded_rectangle((bx, dcy_l - 9, bx + 32, dcy_l + 9), radius=5, fill=bar_c)
-      dd.line((972 - dock_x0, 11, 972 - dock_x0, (dock_y1 - dock_y0) - 11), fill=pal["border"], width=2)
-      if len(self._p1_dock_cache) > 16:
+      if has_lane_strip:
+        # Left zone: compact GAP indicator
+        self._text(dd, (22, dcy_l), f"GAP {st.gap_bars}", fill=pal["sub"], size=21, bold=True, anchor="lm")
+        for b_idx in range(4):
+          bx = 104 + b_idx * 36
+          bar_c = pal["accent"] if (b_idx < st.gap_bars) else pal["track"]
+          dd.rounded_rectangle((bx, dcy_l - 4, bx + 28, dcy_l + 5), radius=4, fill=bar_c)
+        dd.line((258, 14, 258, (dock_y1 - dock_y0) - 14), fill=pal["border"], width=1)
+
+        # Center zone (x=270..594): Luxury Genesis/ccIC Multi-Lane Real Position Bay Strip!
+        n_disp = min(ego_lane_tot, 8)
+        cur_disp = max(1, min(n_disp, ego_lane_cur))
+        tgt_slot = (cur_disp + dock_lc_dir) if (dock_lc_mode in (1, 2) and dock_lc_dir != 0 and 1 <= cur_disp + dock_lc_dir <= n_disp) else 0
+        slot_w = min(36, max(22, int(202 // n_disp)))
+        bays_w = n_disp * slot_w
+        if dock_lc_mode == 2 and tgt_slot > 0:
+          lbl_main = f"{ego_lane_cur}→{ego_lane_cur + dock_lc_dir}"
+          lbl_suf = "차로"
+        else:
+          lbl_main = str(ego_lane_cur)
+          lbl_suf = f"/{ego_lane_tot}차로"
+        fo_lc, _ = self._smart_font(lbl_main, 22 if dock_lc_mode == 2 else 23, bold=True)
+        fo_ls, _ = self._smart_font(lbl_suf, 18, bold=True)
+        w_lc = dd.textbbox((0, 0), lbl_main, font=fo_lc)[2]
+        w_ls = dd.textbbox((0, 0), lbl_suf, font=fo_ls)[2]
+        grp_w = bays_w + 14 + w_lc + 1 + w_ls
+        gx0 = 270 + max(0, (324 - grp_w) // 2)
+        by0_l, by1_l = 10, 48
+        # Inset dark/cool road tray behind lane bays
+        tray_bg = "#0C1422" if theme == "dark" else "#E2E8F0"
+        tray_bd = "#26364D" if theme == "dark" else "#CBD5E1"
+        dd.rounded_rectangle((gx0 - 4, by0_l - 1, gx0 + bays_w + 4, by1_l + 1), radius=9, fill=tray_bg, outline=tray_bd, width=1)
+        # Left amber-yellow median edge & right white/slate outer shoulder edge
+        dd.line((gx0 - 1, by0_l + 4, gx0 - 1, by1_l - 4), fill="#F59E0B", width=2)
+        dd.line((gx0 + bays_w + 1, by0_l + 4, gx0 + bays_w + 1, by1_l - 4), fill="#CBD5E1" if theme == "dark" else "#64748B", width=2)
+        for li in range(1, n_disp + 1):
+          sx0_l = gx0 + (li - 1) * slot_w
+          sx1_l = sx0_l + slot_w
+          scx_l = (sx0_l + sx1_l) // 2
+          if li > 1:
+            div_c = "#334763" if theme == "dark" else "#94A3B8"
+            for dy_t in (by0_l + 5, by0_l + 15, by0_l + 25):
+              dd.line((sx0_l, dy_t, sx0_l, dy_t + 6), fill=div_c, width=1)
+          if li == cur_disp:
+            hi_fill = "#0D3B56" if theme == "dark" else "#0284C7"
+            hi_rim = "#10E69E" if (dock_lc_mode == 3 and theme == "dark") else ("#38E8FF" if theme == "dark" else "#0369A1")
+            dd.rounded_rectangle((sx0_l + 3, by0_l + 3, sx1_l - 3, by1_l - 3), radius=6, fill=hi_fill, outline=hi_rim, width=2)
+            dd.polygon([(scx_l, by0_l + 10), (scx_l - 7, by1_l - 10), (scx_l, by1_l - 14), (scx_l + 7, by1_l - 10)], fill="#FFFFFF" if theme == "light" else "#5CF2FF")
+          elif li == tgt_slot:
+            if dock_lc_mode == 2:
+              # Active Auto Lane Change target bay: vivid emerald-cyan glowing destination!
+              dd.rounded_rectangle((sx0_l + 3, by0_l + 3, sx1_l - 3, by1_l - 3), radius=6, fill="#084738" if theme == "dark" else "#0EA5E9", outline="#34D399" if theme == "dark" else "#0284C7", width=2)
+              dd.polygon([(scx_l, by0_l + 11), (scx_l - 6, by1_l - 11), (scx_l, by1_l - 14), (scx_l + 6, by1_l - 11)], fill="#6EE7B7" if theme == "dark" else "#FFFFFF")
+            else:
+              # Blinker preview target bay: subtle warm amber highlight
+              dd.rounded_rectangle((sx0_l + 3, by0_l + 4, sx1_l - 3, by1_l - 4), radius=6, fill="#3D2607" if theme == "dark" else "#FEF3C7", outline="#F59E0B", width=1)
+              dd.polygon([(scx_l, by0_l + 13), (scx_l - 5, by1_l - 13), (scx_l + 5, by1_l - 13)], fill="#FBBF24" if theme == "dark" else "#D97706")
+          else:
+            dot_c = "#3B4F6B" if theme == "dark" else "#94A3B8"
+            dd.ellipse((scx_l - 2, dcy_l - 2, scx_l + 2, dcy_l + 2), fill=dot_c)
+        # Crisp glowing transfer arrow right across the divider between current & target bay during active ALC!
+        if dock_lc_mode == 2 and tgt_slot > 0:
+          div_x = gx0 + (max(cur_disp, tgt_slot) - 1) * slot_w
+          ar_c = "#34D399" if theme == "dark" else "#0284C7"
+          if dock_lc_dir > 0:
+            dd.polygon([(div_x - 3, dcy_l - 6), (div_x + 5, dcy_l), (div_x - 3, dcy_l + 6)], fill=ar_c)
+          else:
+            dd.polygon([(div_x + 3, dcy_l - 6), (div_x - 5, dcy_l), (div_x + 3, dcy_l + 6)], fill=ar_c)
+        tx_l = gx0 + bays_w + 14
+        cur_col = "#34D399" if (dock_lc_mode >= 2 and theme == "dark") else ("#38E8FF" if theme == "dark" else "#0284C7")
+        self._text(dd, (tx_l, dcy_l), lbl_main, fill=cur_col, size=22 if dock_lc_mode == 2 else 23, bold=True, anchor="lm")
+        self._text(dd, (tx_l + w_lc + 1, dcy_l + 1), lbl_suf, fill=pal["sub"], size=18, bold=True, anchor="lm")
+
+        dd.line((602, 14, 602, (dock_y1 - dock_y0) - 14), fill=pal["border"], width=1)
+      else:
+        self._text(dd, (26, dcy_l), f"GAP {st.gap_bars}", fill=pal["sub"], size=23, bold=True, anchor="lm")
+        for b_idx in range(4):
+          bx = 128 + b_idx * 42
+          bar_c = pal["accent"] if (b_idx < st.gap_bars) else pal["track"]
+          dd.rounded_rectangle((bx, dcy_l - 5, bx + 34, dcy_l + 5), radius=4, fill=bar_c)
+        dd.line((972 - dock_x0, 14, 972 - dock_x0, (dock_y1 - dock_y0) - 14), fill=pal["border"], width=1)
+      if len(self._p1_dock_cache) > 64:
         self._p1_dock_cache.clear()
       self._p1_dock_cache[dock_key] = dock_spr
     im.paste(dock_spr, (dock_x0, dock_y0), dock_spr)
@@ -4650,11 +6078,11 @@ class TurzxHudRenderer:
       if len(self._steer_rot_cache) > 256:
         self._steer_rot_cache.clear()
       self._steer_rot_cache[srot_key] = wheel_ic
-    im.paste(wheel_ic, (992, dock_cy - wheel_ic.height // 2), wheel_ic)
+    im.paste(wheel_ic, (steer_ic_x, dock_cy - wheel_ic.height // 2), wheel_ic)
     steer_lbl = f"{act_ang_s:+.1f}°"
-    self._text(d, (1038, dock_cy), steer_lbl, fill=steer_col if st.steer_pressed else pal["text"], size=30, bold=True, anchor="lm")
+    self._text(d, (steer_tx_x, dock_cy), steer_lbl, fill=steer_col if st.steer_pressed else pal["text"], size=steer_tx_sz, bold=True, anchor="lm")
     if st.steer_pressed:
-      self._pill(d, 1180, dock_cy - 16, "개입", pal["amber_soft"], pal["amber"], pal["amber"], size=19, pad_x=11, pad_y=2, min_h=32)
+      self._pill(d, steer_ovr_x, dock_cy - 15, "개입", pal["amber_soft"], pal["amber"], pal["amber"], size=17 if has_lane_strip else 19, pad_x=9 if has_lane_strip else 11, pad_y=2, min_h=30 if has_lane_strip else 32)
 
     # --- EV4 CAN Overhead Status / Safety Capsule (strictly when overhead sky is free of TBT & C-ITS signals) ---
     blk_left_fc = solid_block_enabled and st.left_blinker and not st.right_blinker and st.front_left_blocking
@@ -4716,7 +6144,8 @@ class TurzxHudRenderer:
           self._text(d, (cx1 - 96, (cy0 + cy1) // 2), "과속 점멸", fill="#FDE68A", size=18, bold=True, anchor="mm")
       elif st.adasis_tunnel_active:
         tx0, ty0, tx1, ty1 = 648, 18, 1272, 76
-        da.rounded_rectangle((tx0, ty0, tx1, ty1), radius=29, fill=(14, 23, 41, 242), outline=(56, 189, 248, 255), width=2)
+        da.rounded_rectangle((tx0, ty0, tx1, ty1), radius=29, fill=(10, 16, 28, 240), outline=(56, 189, 248, 130), width=1)
+        da.line((tx0 + 28, ty0 + 1, tx1 - 28, ty0 + 1), fill=(96, 165, 250, 95), width=1)
         ax, ay = tx0 + 36, ty0 + 44
         da.pieslice((ax - 16, ay - 28, ax + 16, ay + 4), 180, 360, fill=(245, 158, 11, 255))
         da.rectangle((ax - 16, ay - 12, ax + 16, ay), fill=(245, 158, 11, 255))
@@ -4731,6 +6160,23 @@ class TurzxHudRenderer:
         da.rounded_rectangle((tx0, ty0, tx1, ty1), radius=28, fill=(11, 24, 46, 242), outline=(56, 189, 248, 255), width=2)
         self._pill(d, tx0 + 14, ty0 + 11, "hi-pass 톨게이트", "#0284C7", "#FFFFFF", None, size=19, pad_x=12, pad_y=3, radius=14, min_h=34)
         self._text(d, (tx0 + 188, (ty0 + ty1) // 2), "요금소 진입 · 감속 주의", fill="#E0F2FE", size=22, bold=True, anchor="lm")
+      elif has_section_cam:
+        # Luxury Overhead Smoked-Glass 구간단속 Live Status Capsule (when sky is free of TBT/C-ITS/tunnel!)
+        sx0, sy0, sx1, sy1 = 598, 18, 1322, 74
+        over_o = (eff_sec_avg - eff_sec_kph) if eff_sec_avg > 0 else 0
+        s_accent = (244, 67, 102) if over_o > 5 else ((245, 166, 35) if over_o > 0 else (24, 220, 150))
+        da.rounded_rectangle((sx0, sy0, sx1, sy1), radius=28, fill=(10, 16, 28, 242) if theme == "dark" else (255, 255, 255, 244), outline=(*s_accent, 185), width=1)
+        if theme == "dark":
+          da.line((sx0 + 26, sy0 + 1, sx1 - 26, sy0 + 1), fill=(*s_accent, 110), width=1)
+        cy_sc = (sy0 + sy1) // 2
+        da.ellipse((sx0 + 20, cy_sc - 5, sx0 + 30, cy_sc + 5), fill=(*s_accent, 255))
+        s_tag = "구간단속 초과" if over_o > 5 else ("구간단속 주의" if over_o > 0 else "구간단속 측정 중")
+        s_hex = pal["red"] if over_o > 5 else (pal["amber"] if over_o > 0 else pal["green"])
+        self._text(d, (sx0 + 40, cy_sc), s_tag, fill=s_hex, size=21, bold=True, anchor="lm")
+        avg_seg = f"평균 {int(eff_sec_avg)} / 제한 {int(eff_sec_kph)} km/h" if eff_sec_avg > 0 else f"제한 {int(eff_sec_kph)} km/h"
+        self._text(d, ((sx0 + sx1) // 2 + 12, cy_sc), avg_seg, fill=pal["text"], size=22, bold=True, anchor="mm")
+        rem_seg = f"{sec_dist_txt}" + (f" · {sec_t_txt}" if sec_t_txt else "")
+        self._text(d, (sx1 - 22, cy_sc), rem_seg, fill=pal["sub"], size=20, bold=True, anchor="rm")
       elif adasis_exit_active:
         ex0, ey0, ex1, ey1 = 640, 18, 1280, 74
         is_ex_pink = bool(pink_ribbon_active)
@@ -6442,6 +7888,7 @@ class TurzxHudController:
             peripheral_state=sm["peripheralState"] if sm.alive["peripheralState"] else None,
             navi_data=sm["naviData"] if sm.alive["naviData"] else None,
             driving_model=sm["drivingModelData"] if sm.alive["drivingModelData"] else None,
+            model_v2=sm["modelV2"] if sm.alive["modelV2"] else None,
             now_mono=now,
           )
           show_park = in_park_grace or (bool(cfg["auto_park_summary"]) and self.telemetry.gear == "P" and not offroad)
