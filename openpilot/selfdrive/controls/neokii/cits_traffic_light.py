@@ -11,7 +11,7 @@ from opendbc.car.interfaces import ACCEL_MIN
 
 CITS_STOP_SHM_PATH = "/dev/shm/cits_stop_status.json"
 CITS_MAX_ENGAGE_DIST_M = 180.0
-CITS_BASE_STOP_LINE_MARGIN_M = 6.5   # Calibrated on ACADOS MPC (40/50/65 km/h) -> stops cleanly at +1.2 m before stop line (+/- 0.05 m)
+CITS_BASE_STOP_LINE_MARGIN_M = 3.0   # Calibrated on real compiled ACADOS MPC (40/50/65 km/h -> stops at +1.25..+1.49 m before stop line)
 CITS_NEW_INTERSECTION_JUMP_M = 20.0
 CITS_SIGNAL_TIMEOUT_S = 2.5
 CITS_CONFIRM_FRAMES = 2              # 0.10 s @ 20 Hz debounce against 1-frame glitches
