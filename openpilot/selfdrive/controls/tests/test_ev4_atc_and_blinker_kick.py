@@ -540,7 +540,7 @@ class TestEv4AtcControllerAndDesireHelper(unittest.TestCase):
     atc = Ev4AtcController()
 
     # 1. Roundabout: smooth kinematic pre-deceleration without blind steering; right exit blinker ONLY on explicit exit
-    ev4_rb = _make_ev4_shm(tbt_dir="roundabout", tbt_dist_m=60.0, current_lane=1, lane_count=2, link_class=4, road_class=3)
+    ev4_rb = _make_ev4_shm(tbt_dir="roundabout", tbt_dist_m=60.0, current_lane=1, lane_count=2, link_class=4)
     d_rb = atc.update(_make_cs(v_ego=13.9), True, now=600.0, ev4_shm=ev4_rb, nda_shm={}, atc_mode=ATC_MODE_FULL, publish_shm=False)
     self.assertTrue(d_rb.active)
     self.assertEqual(d_rb.action, "roundabout")
@@ -549,7 +549,7 @@ class TestEv4AtcControllerAndDesireHelper(unittest.TestCase):
     self.assertGreater(d_rb.target_speed_kph, 27.0)
     self.assertLess(d_rb.target_speed_kph, 50.0)
 
-    ev4_rb_exit = _make_ev4_shm(tbt_dir="roundabout", tbt_dist_m=22.0, current_lane=1, lane_count=2, link_class=6, road_class=3)
+    ev4_rb_exit = _make_ev4_shm(tbt_dir="roundabout", tbt_dist_m=22.0, current_lane=1, lane_count=2, link_class=6)
     ev4_rb_exit["tbt"]["roundabout_exiting"] = True
     d_rb_ex = atc.update(_make_cs(v_ego=7.5), True, now=602.0, ev4_shm=ev4_rb_exit, nda_shm={}, atc_mode=ATC_MODE_FULL, publish_shm=False)
     self.assertEqual(d_rb_ex.action, "roundabout")
@@ -557,7 +557,7 @@ class TestEv4AtcControllerAndDesireHelper(unittest.TestCase):
     self.assertIn("탈출", d_rb_ex.hud_badge)
 
     # 2. U-Turn: auto pre-lane move to Lane 1 at 320m (FULL mode), then smooth 20kph decel + left blinker + driver steer <=60m
-    ev4_ut_pre = _make_ev4_shm(tbt_dir="uturn", tbt_dist_m=320.0, current_lane=2, lane_count=3, left_style="dashed", link_class=4, road_class=3)
+    ev4_ut_pre = _make_ev4_shm(tbt_dir="uturn", tbt_dist_m=320.0, current_lane=2, lane_count=3, left_style="dashed", link_class=4)
     for step in range(4):
       d_ut_pre = atc.update(_make_cs(v_ego=13.9), True, now=610.0 + step * 0.1, ev4_shm=ev4_ut_pre, nda_shm={}, atc_mode=ATC_MODE_FULL, publish_shm=False)
     self.assertTrue(d_ut_pre.active)
@@ -565,7 +565,7 @@ class TestEv4AtcControllerAndDesireHelper(unittest.TestCase):
     self.assertEqual(d_ut_pre.desire_type, "lane_change")
     self.assertEqual(d_ut_pre.blinker_req, "left")
 
-    ev4_ut_near = _make_ev4_shm(tbt_dir="uturn", tbt_dist_m=45.0, current_lane=1, lane_count=3, left_style="solid_yellow", link_class=4, road_class=3)
+    ev4_ut_near = _make_ev4_shm(tbt_dir="uturn", tbt_dist_m=45.0, current_lane=1, lane_count=3, left_style="solid_yellow", link_class=4)
     d_ut_near = atc.update(_make_cs(v_ego=9.0), True, now=615.0, ev4_shm=ev4_ut_near, nda_shm={}, atc_mode=ATC_MODE_FULL, publish_shm=False)
     self.assertTrue(d_ut_near.active)
     self.assertEqual(d_ut_near.action, "uturn")
@@ -575,14 +575,14 @@ class TestEv4AtcControllerAndDesireHelper(unittest.TestCase):
     self.assertLess(d_ut_near.target_speed_kph, 42.0)
 
     # 3. Tollgate: smooth 55kph pre-deceleration on TBT toll AND passive ADASIS toll_active
-    ev4_toll = _make_ev4_shm(tbt_dir="toll", tbt_dist_m=150.0, current_lane=2, lane_count=4, link_class=1, road_class=1)
+    ev4_toll = _make_ev4_shm(tbt_dir="toll", tbt_dist_m=150.0, current_lane=2, lane_count=4, link_class=1)
     d_toll = atc.update(_make_cs(v_ego=27.8), True, now=620.0, ev4_shm=ev4_toll, nda_shm={}, atc_mode=ATC_MODE_HIGHWAY, publish_shm=False)
     self.assertTrue(d_toll.active)
     self.assertEqual(d_toll.action, "toll")
     self.assertGreater(d_toll.target_speed_kph, 54.0)
     self.assertLess(d_toll.target_speed_kph, 85.0)
 
-    ev4_adasis_toll = _make_ev4_shm(tbt_dir="none", tbt_dist_m=0.0, current_lane=2, lane_count=4, link_class=1, road_class=1)
+    ev4_adasis_toll = _make_ev4_shm(tbt_dir="none", tbt_dist_m=0.0, current_lane=2, lane_count=4, link_class=1)
     ev4_adasis_toll["tbt"]["active"] = False
     ev4_adasis_toll["adasis"]["toll_active"] = True
     d_ad_toll = atc.update(_make_cs(v_ego=25.0), True, now=622.0, ev4_shm=ev4_adasis_toll, nda_shm={}, atc_mode=ATC_MODE_HIGHWAY, publish_shm=False)
