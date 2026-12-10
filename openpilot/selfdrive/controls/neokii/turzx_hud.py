@@ -1592,6 +1592,126 @@ def _has_kr(text: str) -> bool:
   return False
 
 
+class _SSAA2Draw:
+  """2x supersampled RGBA drawing wrapper with tight-bbox .reduce(2) anti-aliased flush."""
+
+  __slots__ = ("_target", "_buf", "_draw", "_x0", "_y0", "_w", "_h", "_dirty", "_min_x", "_min_y", "_max_x", "_max_y")
+
+  def __init__(self, target_im: Image.Image, buf_2x: Image.Image, x0: int, y0: int, w: int, h: int) -> None:
+    self._target = target_im
+    self._buf = buf_2x
+    self._draw = ImageDraw.Draw(buf_2x, "RGBA")
+    self._x0 = int(x0)
+    self._y0 = int(y0)
+    self._w = int(w)
+    self._h = int(h)
+    self._dirty = False
+    self._min_x = self._w
+    self._min_y = self._h
+    self._max_x = 0
+    self._max_y = 0
+
+  def _scale_xy(self, xy: Any, pad: float = 3.0) -> Any:
+    x0, y0 = self._x0, self._y0
+    if not xy:
+      return xy
+    first = xy[0]
+    if isinstance(first, (int, float)):
+      # Flat sequence [x0, y0, x1, y1, ...]
+      out: list[float] = []
+      n = len(xy)
+      for i in range(0, n - 1, 2):
+        lx = float(xy[i]) - x0
+        ly = float(xy[i + 1]) - y0
+        if lx - pad < self._min_x:
+          self._min_x = lx - pad
+        if lx + pad > self._max_x:
+          self._max_x = lx + pad
+        if ly - pad < self._min_y:
+          self._min_y = ly - pad
+        if ly + pad > self._max_y:
+          self._max_y = ly + pad
+        out.append(lx * 2.0)
+        out.append(ly * 2.0)
+      self._dirty = True
+      return out
+    out_pts: list[tuple[float, float]] = []
+    for pt in xy:
+      lx = float(pt[0]) - x0
+      ly = float(pt[1]) - y0
+      if lx - pad < self._min_x:
+        self._min_x = lx - pad
+      if lx + pad > self._max_x:
+        self._max_x = lx + pad
+      if ly - pad < self._min_y:
+        self._min_y = ly - pad
+      if ly + pad > self._max_y:
+        self._max_y = ly + pad
+      out_pts.append((lx * 2.0, ly * 2.0))
+    self._dirty = True
+    return out_pts
+
+  def line(self, xy: Any, fill: Any = None, width: int = 1, joint: str | None = None) -> None:
+    w = max(1, int(width))
+    sxy = self._scale_xy(xy, pad=w * 0.75 + 2.5)
+    if joint is not None:
+      self._draw.line(sxy, fill=fill, width=w * 2, joint=joint)
+    else:
+      self._draw.line(sxy, fill=fill, width=w * 2)
+
+  def polygon(self, xy: Any, fill: Any = None, outline: Any = None, width: int = 1) -> None:
+    w = max(1, int(width))
+    sxy = self._scale_xy(xy, pad=w + 2.5)
+    self._draw.polygon(sxy, fill=fill, outline=outline, width=w * 2)
+
+  def ellipse(self, xy: Any, fill: Any = None, outline: Any = None, width: int = 1) -> None:
+    w = max(1, int(width))
+    sxy = self._scale_xy(xy, pad=w + 2.5)
+    self._draw.ellipse(sxy, fill=fill, outline=outline, width=w * 2)
+
+  def rectangle(self, xy: Any, fill: Any = None, outline: Any = None, width: int = 1) -> None:
+    w = max(1, int(width))
+    sxy = self._scale_xy(xy, pad=w + 2.5)
+    self._draw.rectangle(sxy, fill=fill, outline=outline, width=w * 2)
+
+  def rounded_rectangle(self, xy: Any, radius: float = 0, fill: Any = None, outline: Any = None, width: int = 1, corners: Any = None) -> None:
+    w = max(1, int(width))
+    sxy = self._scale_xy(xy, pad=w + 2.5)
+    if corners is not None:
+      self._draw.rounded_rectangle(sxy, radius=float(radius) * 2.0, fill=fill, outline=outline, width=w * 2, corners=corners)
+    else:
+      self._draw.rounded_rectangle(sxy, radius=float(radius) * 2.0, fill=fill, outline=outline, width=w * 2)
+
+  def arc(self, xy: Any, start: float, end: float, fill: Any = None, width: int = 1) -> None:
+    w = max(1, int(width))
+    sxy = self._scale_xy(xy, pad=w + 2.5)
+    self._draw.arc(sxy, start=start, end=end, fill=fill, width=w * 2)
+
+  def pieslice(self, xy: Any, start: float, end: float, fill: Any = None, outline: Any = None, width: int = 1) -> None:
+    w = max(1, int(width))
+    sxy = self._scale_xy(xy, pad=w + 2.5)
+    self._draw.pieslice(sxy, start=start, end=end, fill=fill, outline=outline, width=w * 2)
+
+  def flush(self) -> None:
+    if not self._dirty:
+      return
+    bx0 = max(0, int(math.floor(self._min_x)))
+    by0 = max(0, int(math.floor(self._min_y)))
+    bx1 = min(self._w, int(math.ceil(self._max_x)))
+    by1 = min(self._h, int(math.ceil(self._max_y)))
+    self._dirty = False
+    self._min_x = self._w
+    self._min_y = self._h
+    self._max_x = 0
+    self._max_y = 0
+    if bx1 - bx0 <= 0 or by1 - by0 <= 0:
+      return
+    box2 = (bx0 * 2, by0 * 2, bx1 * 2, by1 * 2)
+    aa = self._buf.crop(box2).reduce(2)
+    self._target.paste(aa, (self._x0 + bx0, self._y0 + by0), aa)
+    self._buf.paste((0, 0, 0, 0), box2)
+
+
 class TurzxHudRenderer:
   """Ultra-lightweight 1920x462 automotive-grade vector + cached-sprite renderer for TURZX 9.2" HUD."""
 
@@ -1607,6 +1727,8 @@ class TurzxHudRenderer:
     self._p1_dock_cache: dict[tuple[Any, ...], Image.Image] = {}
     self._p6_frame_cache: tuple[Any, Image.Image] | None = None
     self._preview_buf = BytesIO()
+    self._ssaa_stage_buf = Image.new("RGBA", (864 * 2, HUD_H * 2), (0, 0, 0, 0))
+    self._ssaa_side_buf = Image.new("RGBA", (526 * 2, HUD_H * 2), (0, 0, 0, 0))
     self._lc_prev_lane: tuple[int, int] = (0, 0)
     self._lc_snap_slide: float = 0.0
     self._lc_prev_total_slide: float = 0.0
@@ -2788,7 +2910,26 @@ class TurzxHudRenderer:
     rw = tw + pad_x * 2
     rh = max(min_h, th + pad_y * 2 + 2)
     rad = radius if radius is not None else rh // 2
-    d.rounded_rectangle((x, y, x + rw, y + rh), radius=rad, fill=bg, outline=border, width=border_w if border else 0)
+    rw_i, rh_i = int(round(rw)), int(round(rh))
+    tgt_im = getattr(d, "_image", None)
+    if tgt_im is not None and rw_i > 2 and rh_i > 2:
+      bw_i = int(border_w) if border else 0
+      p_key = ("aa_pill", rw_i, rh_i, int(round(rad)), str(bg), str(border), bw_i)
+      def _build_pill() -> Image.Image:
+        p2 = Image.new("RGBA", ((rw_i + 2) * 2, (rh_i + 2) * 2), (0, 0, 0, 0))
+        dp2 = ImageDraw.Draw(p2, "RGBA")
+        dp2.rounded_rectangle(
+          (2, 2, (rw_i + 1) * 2, (rh_i + 1) * 2),
+          radius=float(rad) * 2.0,
+          fill=bg,
+          outline=border if bw_i else None,
+          width=bw_i * 2,
+        )
+        return p2.reduce(2)
+      p_spr = self._sprite(p_key, _build_pill)
+      tgt_im.paste(p_spr, (int(round(x)) - 1, int(round(y)) - 1), p_spr)
+    else:
+      d.rounded_rectangle((x, y, x + rw, y + rh), radius=rad, fill=bg, outline=border, width=border_w if border else 0)
     cx = x + rw / 2.0
     cy = y + rh / 2.0
     kwargs: dict[str, Any] = {"fill": fg, "font": fo, "anchor": "mm"}
@@ -2861,15 +3002,19 @@ class TurzxHudRenderer:
   # ------------------------------------------------------------------
   def _build_p1_base(self, pal: dict[str, str], theme: str) -> Image.Image:
     im = self._make_p1_backdrop(theme, pal)
-    # Architectural showroom pedestal glow rings behind the top-down EV4 chassis (0ms per-frame!)
-    db = ImageDraw.Draw(im, "RGBA")
-    cx_p, cy_p = 1562, 160
+    # Architectural showroom pedestal glow rings behind the top-down EV4 chassis (2x SSAA, 0ms per-frame!)
+    ped_w, ped_h = 200, 280
+    ped_2x = Image.new("RGBA", (ped_w * 2, ped_h * 2), (0, 0, 0, 0))
+    db = ImageDraw.Draw(ped_2x, "RGBA")
+    cx_p, cy_p = ped_w, ped_h
     if theme == "dark":
-      db.ellipse((cx_p - 86, cy_p - 126, cx_p + 86, cy_p + 126), fill=(24, 38, 60, 44), outline=(56, 189, 248, 34), width=1)
-      db.ellipse((cx_p - 64, cy_p - 102, cx_p + 64, cy_p + 102), fill=(36, 56, 84, 38), outline=(148, 163, 184, 26), width=1)
+      db.ellipse((cx_p - 172, cy_p - 252, cx_p + 172, cy_p + 252), fill=(24, 38, 60, 44), outline=(56, 189, 248, 34), width=2)
+      db.ellipse((cx_p - 128, cy_p - 204, cx_p + 128, cy_p + 204), fill=(36, 56, 84, 38), outline=(148, 163, 184, 26), width=2)
     else:
-      db.ellipse((cx_p - 86, cy_p - 126, cx_p + 86, cy_p + 126), fill=(219, 230, 245, 76), outline=(148, 163, 184, 58), width=1)
-      db.ellipse((cx_p - 64, cy_p - 102, cx_p + 64, cy_p + 102), fill=(235, 242, 250, 96), outline=(148, 163, 184, 42), width=1)
+      db.ellipse((cx_p - 172, cy_p - 252, cx_p + 172, cy_p + 252), fill=(219, 230, 245, 76), outline=(148, 163, 184, 58), width=2)
+      db.ellipse((cx_p - 128, cy_p - 204, cx_p + 128, cy_p + 204), fill=(235, 242, 250, 96), outline=(148, 163, 184, 42), width=2)
+    ped_aa = ped_2x.reduce(2)
+    im.paste(ped_aa, (1562 - ped_w // 2, 160 - ped_h // 2), ped_aa)
     ev4_top = self._sprite(("ev4_top", theme), lambda: self._make_ev4_topdown_sprite(theme))
     im.paste(ev4_top, (1562 - ev4_top.width // 2, 158 - ev4_top.height // 2), ev4_top)
     return im
@@ -3357,7 +3502,8 @@ class TurzxHudRenderer:
     else:
       left_tile = base_ro.crop((0, 0, 526, HUD_H))
       dl = ImageDraw.Draw(left_tile)
-      # Genesis / Kia EV9 Luxury Smoked-Glass Mode Micro-Badges (refined jewel LED dot + hairline rim)
+      dla = _SSAA2Draw(left_tile, self._ssaa_side_buf, 0, 0, 526, HUD_H)
+      # Genesis / Kia EV9 Luxury Smoked-Glass Mode Micro-Badges (2x SSAA jewel LED dot + hairline rim)
       def _lux_chip(cx: int, cy: int, text: str, dot_col: str | None, active_fg: str, rim_col: str) -> int:
         fo_c, _ = self._smart_font(text, 21, bold=True)
         tw_c = dl.textbbox((0, 0), text, font=fo_c)[2]
@@ -3365,13 +3511,14 @@ class TurzxHudRenderer:
         w_c = tw_c + 26 + dot_pad
         h_c = 42
         bg_c = pal["card"] if theme == "dark" else "#FFFFFF"
-        dl.rounded_rectangle((cx, cy, cx + w_c, cy + h_c), radius=12, fill=bg_c, outline=rim_col, width=1)
+        dla.rounded_rectangle((cx, cy, cx + w_c, cy + h_c), radius=12, fill=bg_c, outline=rim_col, width=1)
         if theme == "dark":
-          dl.line((cx + 12, cy + 1, cx + w_c - 12, cy + 1), fill="#2E3D56", width=1)
+          dla.line((cx + 12, cy + 1, cx + w_c - 12, cy + 1), fill="#2E3D56", width=1)
         tx_c = cx + 13
         if dot_col:
-          dl.ellipse((cx + 12, cy + h_c // 2 - 4, cx + 20, cy + h_c // 2 + 4), fill=dot_col)
+          dla.ellipse((cx + 12, cy + h_c // 2 - 4, cx + 20, cy + h_c // 2 + 4), fill=dot_col)
           tx_c += 18
+        dla.flush()
         self._text(dl, (tx_c, cy + h_c // 2), text, fill=active_fg, size=21, bold=True, anchor="lm")
         return w_c
 
@@ -3406,10 +3553,12 @@ class TurzxHudRenderer:
       gear_str = st.gear or "-"
       g_col = pal["green"] if gear_str == "D" else (pal["amber"] if gear_str == "P" else pal["text"])
       if theme == "light":
-        dl.rounded_rectangle((x, 28, x + 44, 70), radius=12, fill="#0F172A")
+        dla.rounded_rectangle((x, 28, x + 44, 70), radius=12, fill="#0F172A")
+        dla.flush()
         self._text(dl, (x + 22, 49), gear_str, fill="#FFFFFF", size=26, bold=True, anchor="mm")
       else:
-        dl.rounded_rectangle((x, 28, x + 44, 70), radius=12, fill=pal["card"], outline="#2A3A54", width=1)
+        dla.rounded_rectangle((x, 28, x + 44, 70), radius=12, fill=pal["card"], outline="#2A3A54", width=1)
+        dla.flush()
         self._text(dl, (x + 22, 49), gear_str, fill=g_col, size=29, bold=True, anchor="mm")
 
       self._text(dl, (spd_x, 270), "km/h", fill=pal["muted"], size=25, bold=True, anchor="rm")
@@ -3424,26 +3573,28 @@ class TurzxHudRenderer:
         self._text(dl, (286, 228), f"출발 시 자동 재개 · {set_txt}", fill=pal["sub"], size=20, bold=True)
       else:
         cx0, cw = 282, 228
-        # Genesis Smoked-Glass SET Capsule with subtle left accent bar & hairline sheen
+        # Genesis Smoked-Glass SET Capsule with subtle left accent bar & hairline sheen (2x SSAA!)
         set_bd = ("#1F5B48" if theme == "dark" else "#86EFAC") if st.enabled else pal["border"]
         set_bg = ("#0D191A" if theme == "dark" else "#FFFFFF") if st.enabled else pal["card"]
-        dl.rounded_rectangle((cx0, 118, cx0 + cw, 184), radius=18, fill=set_bg, outline=set_bd, width=1)
+        dla.rounded_rectangle((cx0, 118, cx0 + cw, 184), radius=18, fill=set_bg, outline=set_bd, width=1)
         if theme == "dark":
-          dl.line((cx0 + 16, 119, cx0 + cw - 16, 119), fill="#2B4646" if st.enabled else "#263348", width=1)
+          dla.line((cx0 + 16, 119, cx0 + cw - 16, 119), fill="#2B4646" if st.enabled else "#263348", width=1)
         if st.enabled:
-          dl.rounded_rectangle((cx0 + 1, 132, cx0 + 6, 170), radius=3, fill=pal["green"])
-        self._text(dl, (cx0 + 20, 151), "SET", fill=pal["green"] if st.enabled else pal["muted"], size=22, bold=True, anchor="lm")
-        set_val = f"{int(round(set_kph_safe))}" if set_kph_safe > 0 else "--"
-        self._text(dl, (cx0 + cw - 20, 151), set_val, fill=pal["text"], size=42, bold=True, anchor="rm")
+          dla.rounded_rectangle((cx0 + 1, 132, cx0 + 6, 170), radius=3, fill=pal["green"])
 
         crv_on = disp_crv_kph > 0
         crv_bd = ("#1F4E66" if theme == "dark" else "#93C5FD") if crv_on else pal["border"]
         crv_bg = ("#0D1824" if theme == "dark" else "#FFFFFF") if crv_on else (pal["card"] if theme == "dark" else "#F8FAFC")
-        dl.rounded_rectangle((cx0, 198, cx0 + cw, 264), radius=18, fill=crv_bg, outline=crv_bd, width=1)
+        dla.rounded_rectangle((cx0, 198, cx0 + cw, 264), radius=18, fill=crv_bg, outline=crv_bd, width=1)
         if theme == "dark":
-          dl.line((cx0 + 16, 199, cx0 + cw - 16, 199), fill="#2B495E" if crv_on else "#222E42", width=1)
+          dla.line((cx0 + 16, 199, cx0 + cw - 16, 199), fill="#2B495E" if crv_on else "#222E42", width=1)
         if crv_on:
-          dl.rounded_rectangle((cx0 + 1, 212, cx0 + 6, 250), radius=3, fill=pal["accent"])
+          dla.rounded_rectangle((cx0 + 1, 212, cx0 + 6, 250), radius=3, fill=pal["accent"])
+        dla.flush()
+
+        self._text(dl, (cx0 + 20, 151), "SET", fill=pal["green"] if st.enabled else pal["muted"], size=22, bold=True, anchor="lm")
+        set_val = f"{int(round(set_kph_safe))}" if set_kph_safe > 0 else "--"
+        self._text(dl, (cx0 + cw - 20, 151), set_val, fill=pal["text"], size=42, bold=True, anchor="rm")
         self._text(dl, (cx0 + 20, 231), crv_lbl, fill=pal["accent"] if crv_on else pal["muted"], size=21, bold=True, anchor="lm")
         crv_val = f"{int(round(disp_crv_kph))}" if crv_on else "--"
         self._text(dl, (cx0 + cw - 20, 231), crv_val, fill=pal["text"] if crv_on else pal["muted"], size=40, bold=True, anchor="rm")
@@ -3458,9 +3609,10 @@ class TurzxHudRenderer:
         cam_lbl = _camera_type_title(eff_cam_type, False, st.cam_rear_passed)
         arrow_x = 150
         ac = pal["red"] if (eff_cam_type in _REAR_CAMERA_TYPES and st.cam_rear_passed) else pal["amber"]
-        dl.line((arrow_x, 412, arrow_x + 22, 390), fill=ac, width=5)
-        dl.line((arrow_x + 8, 390, arrow_x + 22, 390), fill=ac, width=5)
-        dl.line((arrow_x + 22, 390, arrow_x + 22, 404), fill=ac, width=5)
+        dla.line((arrow_x, 412, arrow_x + 22, 390), fill=ac, width=5)
+        dla.line((arrow_x + 8, 390, arrow_x + 22, 390), fill=ac, width=5)
+        dla.line((arrow_x + 22, 390, arrow_x + 22, 404), fill=ac, width=5)
+        dla.flush()
         self._text(dl, (arrow_x + 34, 402), cam_dist_txt, fill=ac, size=50, bold=True, anchor="lm")
         lbl_x = arrow_x
         if eff_cam_type == 4 or eff_cam_type in _REAR_CAMERA_TYPES:
@@ -3473,7 +3625,7 @@ class TurzxHudRenderer:
           avg_c = pal["red"] if eff_sec_avg > eff_sec_kph + 5 else (pal["amber"] if eff_sec_avg > eff_sec_kph else pal["green"])
           self._text(dl, (lbl_x, 350), f"구간 평균 {eff_sec_avg}", fill=avg_c, size=21, bold=True, anchor="lm")
       elif has_section_cam:
-        # Dedicated Luxury Smoked-Glass 구간단속 Card (Limit Sign + Status + Live Avg vs Limit Gauge + Dist/Time!)
+        # Dedicated Luxury Smoked-Glass 구간단속 Card (2x SSAA Limit Sign + Status + Gauge!)
         sc_x0, sc_y0, sc_x1, sc_y1 = 36, 326, 512, 444
         is_sec_entering = bool(eff_cam_type == 4 and has_point_cam and eff_sec_avg <= 0 and eff_cam_dist > 0)
         if eff_sec_avg > 0:
@@ -3487,41 +3639,40 @@ class TurzxHudRenderer:
           sec_col = pal["amber"]
           sec_status = "구간단속 중"
         sc_bg = pal["card"] if theme == "dark" else "#FFFFFF"
-        dl.rounded_rectangle((sc_x0, sc_y0, sc_x1, sc_y1), radius=16, fill=sc_bg, outline=sec_col if (eff_sec_avg > eff_sec_kph) else pal["border"], width=1)
+        dla.rounded_rectangle((sc_x0, sc_y0, sc_x1, sc_y1), radius=16, fill=sc_bg, outline=sec_col if (eff_sec_avg > eff_sec_kph) else pal["border"], width=1)
         if theme == "dark":
-          dl.line((sc_x0 + 16, sc_y0 + 1, sc_x1 - 16, sc_y0 + 1), fill="#2B3A52", width=1)
+          dla.line((sc_x0 + 16, sc_y0 + 1, sc_x1 - 16, sc_y0 + 1), fill="#2B3A52", width=1)
         # Left glowing status accent bar (Genesis style)
-        dl.rounded_rectangle((sc_x0 + 1, sc_y0 + 16, sc_x0 + 6, sc_y1 - 16), radius=3, fill=sec_col)
+        dla.rounded_rectangle((sc_x0 + 1, sc_y0 + 16, sc_x0 + 6, sc_y1 - 16), radius=3, fill=sec_col)
 
         # Compact speed limit sign with "구간" header badge on left of card
         sx_c, sy_c, sr_c = sc_x0 + 52, sc_y0 + 62, 34
-        dl.ellipse((sx_c - sr_c, sy_c - sr_c, sx_c + sr_c, sy_c + sr_c), fill="#FFFFFF", outline="#DC2626", width=6)
+        dla.ellipse((sx_c - sr_c, sy_c - sr_c, sx_c + sr_c, sy_c + sr_c), fill="#FFFFFF", outline="#DC2626", width=6)
+
+        # Row 1 dot & Row 2 Live Average-Speed vs Limit Precision Gauge Bar
+        ix0, ix1 = sc_x0 + 100, sc_x1 - 16
+        dla.ellipse((ix0, sc_y0 + 21, ix0 + 8, sc_y0 + 29), fill=sec_col)
+        gx0, gx1, gy0, gy1 = ix0, ix1, sc_y0 + 52, sc_y0 + 60
+        gw_s = gx1 - gx0
+        lim_pos_frac = 0.78
+        lim_x = gx0 + int(round(gw_s * lim_pos_frac))
+        dla.rounded_rectangle((gx0, gy0, gx1, gy1), radius=4, fill=pal["track"])
+        if eff_sec_avg > 0 and eff_sec_kph > 0:
+          ratio_g = min(1.0, max(0.06, (eff_sec_avg / float(eff_sec_kph)) * lim_pos_frac))
+          fill_gx = gx0 + max(8, int(round(gw_s * ratio_g)))
+          dla.rounded_rectangle((gx0, gy0, fill_gx, gy1), radius=4, fill=sec_col)
+        elif is_sec_entering:
+          dla.rounded_rectangle((gx0, gy0, gx0 + int(gw_s * 0.28), gy1), radius=4, fill=pal["amber"])
+        dla.line((lim_x, gy0 - 3, lim_x, gy1 + 3), fill="#F8FAFC" if theme == "dark" else "#0F172A", width=2)
+        dla.flush()
+
         self._text(dl, (sx_c, sy_c - 4), f"{int(eff_sec_kph)}", fill="#0F172A", size=26 if eff_sec_kph >= 100 else 30, bold=True, anchor="mm")
         self._text(dl, (sx_c, sy_c + 17), "구간", fill="#DC2626", size=12, bold=True, anchor="mm")
-
-        # Row 1: Status pill/dot + Live Average Speed readout
-        ix0, ix1 = sc_x0 + 100, sc_x1 - 16
-        dl.ellipse((ix0, sc_y0 + 21, ix0 + 8, sc_y0 + 29), fill=sec_col)
         self._text(dl, (ix0 + 14, sc_y0 + 25), sec_status, fill=sec_col, size=19, bold=True, anchor="lm")
         if eff_sec_avg > 0:
           self._text(dl, (ix1, sc_y0 + 25), f"평균 {int(eff_sec_avg)} km/h", fill=sec_col, size=23, bold=True, anchor="rm")
         else:
           self._text(dl, (ix1, sc_y0 + 25), f"제한 {int(eff_sec_kph)} km/h", fill=pal["sub"], size=21, bold=True, anchor="rm")
-
-        # Row 2: Live Average-Speed vs Limit Precision Gauge Bar (white tick = speed limit!)
-        gx0, gx1, gy0, gy1 = ix0, ix1, sc_y0 + 52, sc_y0 + 60
-        gw_s = gx1 - gx0
-        lim_pos_frac = 0.78
-        lim_x = gx0 + int(round(gw_s * lim_pos_frac))
-        dl.rounded_rectangle((gx0, gy0, gx1, gy1), radius=4, fill=pal["track"])
-        if eff_sec_avg > 0 and eff_sec_kph > 0:
-          ratio_g = min(1.0, max(0.06, (eff_sec_avg / float(eff_sec_kph)) * lim_pos_frac))
-          fill_gx = gx0 + max(8, int(round(gw_s * ratio_g)))
-          dl.rounded_rectangle((gx0, gy0, fill_gx, gy1), radius=4, fill=sec_col)
-        elif is_sec_entering:
-          dl.rounded_rectangle((gx0, gy0, gx0 + int(gw_s * 0.28), gy1), radius=4, fill=pal["amber"])
-        # Crisp limit speed marker tick
-        dl.line((lim_x, gy0 - 3, lim_x, gy1 + 3), fill="#F8FAFC" if theme == "dark" else "#0F172A", width=2)
 
         # Row 3: Remaining Distance + Remaining Time + Endpoint tag
         dist_disp = cam_dist_txt if is_sec_entering else sec_dist_txt
@@ -3539,14 +3690,16 @@ class TurzxHudRenderer:
         self._text(dl, (150, 398), f"{eff_cam_kph} km/h", fill=pal["amber"], size=38, bold=True, anchor="lm")
       else:
         if eff_road_lim > 0 and (use_tsr_backup or tsr_aux_tag):
-          # Front Camera TSR Sign + Yellow Auxiliary Sub-Sign (0x1FA / 0x162)
+          # Front Camera TSR Sign + Yellow Auxiliary Sub-Sign (2x SSAA!)
           sx, sy, sr = 78, 366, 38
-          dl.ellipse((sx - sr, sy - sr, sx + sr, sy + sr), fill="#DC2626")
-          dl.ellipse((sx - sr + 8, sy - sr + 8, sx + sr - 8, sy + sr - 8), fill="#FFFFFF")
+          dla.ellipse((sx - sr, sy - sr, sx + sr, sy + sr), fill="#DC2626")
+          dla.ellipse((sx - sr + 8, sy - sr + 8, sx + sr - 8, sy + sr - 8), fill="#FFFFFF")
+          if tsr_aux_tag:
+            dla.rounded_rectangle((34, 408, 122, 436), radius=6, fill="#FACC15", outline="#CA8A04", width=2)
+          dla.flush()
           self._text(dl, (sx, sy - 4), str(eff_road_lim), fill="#0F172A", size=30, bold=True, anchor="mm")
           self._text(dl, (sx, sy + 16), "km/h", fill="#64748B", size=11, bold=True, anchor="mm")
           if tsr_aux_tag:
-            dl.rounded_rectangle((34, 408, 122, 436), radius=6, fill="#FACC15", outline="#CA8A04", width=2)
             self._text(dl, (78, 422), tsr_aux_tag[:5], fill="#0F172A", size=15, bold=True, anchor="mm")
           tx = 136
           if use_tsr_backup:
@@ -3563,18 +3716,20 @@ class TurzxHudRenderer:
             self._text(dl, (tx, 354), rd_title, fill=pal["amber"] if st.adasis_toll_active else pal["muted"], size=19, bold=True, anchor="lm")
             self._text(dl, (tx, 396), rd_txt, fill=pal["green"] if (is_stop_hold or st.enabled) else pal["sub"], size=28, bold=True, anchor="lm")
         else:
-          # Unified Smoked-Glass Current Road & Legal Speed-Limit Card (unmistakably shows km/h limit, NOT road #!)
+          # Unified Smoked-Glass Current Road & Legal Speed-Limit Card (2x SSAA!)
           rc_x0, rc_y0, rc_x1, rc_y1 = 36, 332, 512, 438
-          dl.rounded_rectangle((rc_x0, rc_y0, rc_x1, rc_y1), radius=16, fill=pal["card"] if theme == "dark" else "#FFFFFF", outline=pal["border"], width=1)
+          dla.rounded_rectangle((rc_x0, rc_y0, rc_x1, rc_y1), radius=16, fill=pal["card"] if theme == "dark" else "#FFFFFF", outline=pal["border"], width=1)
           if theme == "dark":
-            dl.line((rc_x0 + 16, rc_y0 + 1, rc_x1 - 16, rc_y0 + 1), fill="#263348", width=1)
+            dla.line((rc_x0 + 16, rc_y0 + 1, rc_x1 - 16, rc_y0 + 1), fill="#263348", width=1)
           if eff_road_lim > 0:
             sx_r, sy_r, sr_r = rc_x0 + 50, (rc_y0 + rc_y1) // 2, 34
-            dl.ellipse((sx_r - sr_r, sy_r - sr_r, sx_r + sr_r, sy_r + sr_r), fill="#FFFFFF", outline="#DC2626", width=6)
+            dla.ellipse((sx_r - sr_r, sy_r - sr_r, sx_r + sr_r, sy_r + sr_r), fill="#FFFFFF", outline="#DC2626", width=6)
+            dla.flush()
             self._text(dl, (sx_r, sy_r - 4), str(eff_road_lim), fill="#0F172A", size=26 if eff_road_lim >= 100 else 30, bold=True, anchor="mm")
             self._text(dl, (sx_r, sy_r + 17), "km/h", fill="#64748B", size=11, bold=True, anchor="mm")
             tx = rc_x0 + 100
           else:
+            dla.flush()
             tx = rc_x0 + 20
           rd_type_s = f" · {st.adasis_road_type}" if st.adasis_road_type else ""
           lane_s = f" · {lane_badge}" if lane_badge else ""
@@ -3595,7 +3750,7 @@ class TurzxHudRenderer:
     spd_size = 132 if is_3digit else 156
     self._text(d, (spd_x, 178), f"{spd_int}", fill=pal["text"], size=spd_size, bold=True, anchor="rm")
 
-    # Tesla Highland / EV9 Ultra-Slim 6px Precision Power & Regen Meter Bar (y=297..303, x=42..506)
+    # Tesla Highland / EV9 Ultra-Slim 6px Precision Power & Regen Meter Bar (2x SSAA tight-strip <0.15ms!)
     bar_x0, bar_x1, bar_y0, bar_y1 = 42, 506, 297, 303
     bar_mid = (bar_x0 + bar_x1) // 2
     bar_half = (bar_x1 - bar_x0) // 2
@@ -3605,21 +3760,23 @@ class TurzxHudRenderer:
     else:
       pwr_norm = max(-1.0, min(1.0, _finite(st.a_ego, 0.0) / 2.6))
     track_col = "#151D2B" if theme == "dark" else "#DCE4F0"
-    d.rounded_rectangle((bar_x0, bar_y0, bar_x1, bar_y1), radius=3, fill=track_col)
+    bar_aa = _SSAA2Draw(im, self._ssaa_side_buf, 0, 0, 526, HUD_H)
+    bar_aa.rounded_rectangle((bar_x0, bar_y0, bar_x1, bar_y1), radius=3, fill=track_col)
     # Subtle 50% precision quartile ticks
     for qx in (bar_x0 + bar_half // 2, bar_mid + bar_half // 2):
-      d.line((qx, bar_y0, qx, bar_y1), fill="#263248" if theme == "dark" else "#CBD5E1", width=1)
+      bar_aa.line((qx, bar_y0, qx, bar_y1), fill="#263248" if theme == "dark" else "#CBD5E1", width=1)
     if abs(pwr_norm) >= 0.02:
       fill_px = max(4, int(round(abs(pwr_norm) * (bar_half - 2))))
       if pwr_norm < 0.0:
         reg_c = "#18DC96" if theme == "dark" else "#059669"
-        d.rounded_rectangle((bar_mid - fill_px, bar_y0, bar_mid, bar_y1), radius=3, fill=reg_c)
-        d.ellipse((bar_mid - fill_px - 2, bar_y0 - 1, bar_mid - fill_px + 4, bar_y1 + 1), fill="#A7F3D0" if theme == "dark" else "#10B981")
+        bar_aa.rounded_rectangle((bar_mid - fill_px, bar_y0, bar_mid, bar_y1), radius=3, fill=reg_c)
+        bar_aa.ellipse((bar_mid - fill_px - 2, bar_y0 - 1, bar_mid - fill_px + 4, bar_y1 + 1), fill="#A7F3D0" if theme == "dark" else "#10B981")
       else:
         pwr_c = ("#F5A623" if pwr_norm > 0.72 else "#38D9F5") if theme == "dark" else ("#D97706" if pwr_norm > 0.72 else "#1D63ED")
-        d.rounded_rectangle((bar_mid, bar_y0, bar_mid + fill_px, bar_y1), radius=3, fill=pwr_c)
-        d.ellipse((bar_mid + fill_px - 4, bar_y0 - 1, bar_mid + fill_px + 2, bar_y1 + 1), fill="#BAE6FD" if theme == "dark" else "#2563EB")
-    d.line((bar_mid, bar_y0 - 3, bar_mid, bar_y1 + 3), fill="#94A3B8" if theme == "dark" else "#64748B", width=2)
+        bar_aa.rounded_rectangle((bar_mid, bar_y0, bar_mid + fill_px, bar_y1), radius=3, fill=pwr_c)
+        bar_aa.ellipse((bar_mid + fill_px - 4, bar_y0 - 1, bar_mid + fill_px + 2, bar_y1 + 1), fill="#BAE6FD" if theme == "dark" else "#2563EB")
+    bar_aa.line((bar_mid, bar_y0 - 3, bar_mid, bar_y1 + 3), fill="#94A3B8" if theme == "dark" else "#64748B", width=2)
+    bar_aa.flush()
     lbl_col_pr = pal["muted"]
     self._text(d, (bar_x0 + 2, bar_y0 - 6), "REGEN", fill="#18DC96" if pwr_norm < -0.05 else lbl_col_pr, size=11, bold=True, anchor="lb")
     self._text(d, (bar_x1 - 2, bar_y0 - 6), "POWER", fill="#38D9F5" if pwr_norm > 0.05 else lbl_col_pr, size=11, bold=True, anchor="rb")
@@ -3656,6 +3813,7 @@ class TurzxHudRenderer:
     else:
       right_tile = base_ro.crop((right_x0, 0, HUD_W, HUD_H))
       dr = ImageDraw.Draw(right_tile)
+      dra = _SSAA2Draw(right_tile, self._ssaa_side_buf, 0, 0, HUD_W - right_x0, HUD_H)
       car_cx, car_cy = 1562 - right_x0, 158
       wheels = (
         (car_cx - 47, car_cy - 64, car_cx - 76, tp_fl, "rm"),
@@ -3690,6 +3848,7 @@ class TurzxHudRenderer:
         ("LONG", "ON" if st.long_active else "OFF", st.long_active, pal["green"], "#0D2420"),
         tile3,
       )
+      tile_txt_items: list[tuple[int, str, str, str, str]] = []
       for idx, (t1, t2, active, act_col, act_bg_dark) in enumerate(tiles):
         ty = 30 + idx * 82
         if active:
@@ -3702,42 +3861,55 @@ class TurzxHudRenderer:
           t_bd = pal["border"]
           t_fg1 = pal["muted"]
           t_fg2 = pal["muted"]
-        dr.rounded_rectangle((tx0, ty, tx0 + tw, ty + th), radius=15, fill=t_bg, outline=t_bd, width=1)
+        dra.rounded_rectangle((tx0, ty, tx0 + tw, ty + th), radius=15, fill=t_bg, outline=t_bd, width=1)
         if theme == "dark":
-          dr.line((tx0 + 14, ty + 1, tx0 + tw - 14, ty + 1), fill="#2C4448" if active else "#222D40", width=1)
+          dra.line((tx0 + 14, ty + 1, tx0 + tw - 14, ty + 1), fill="#2C4448" if active else "#222D40", width=1)
         if active:
           # Genesis signature vertical glowing indicator bar along left bezel!
-          dr.rounded_rectangle((tx0 + 2, ty + 14, tx0 + 7, ty + th - 14), radius=3, fill=act_col)
-        self._text(dr, (tx0 + tw // 2 + 2, ty + 24), t1, fill=t_fg1, size=21, bold=True, anchor="mm")
-        self._text(dr, (tx0 + tw // 2 + 2, ty + 51), t2, fill=t_fg2, size=23, bold=True, anchor="mm")
+          dra.rounded_rectangle((tx0 + 2, ty + 14, tx0 + 7, ty + th - 14), radius=3, fill=act_col)
+        tile_txt_items.append((ty, t1, t2, t_fg1, t_fg2))
 
-      # Unified Luxury Smoked-Glass EV Battery & Power Telemetry Tray (y=298..354)
+      # Unified Luxury Smoked-Glass EV Battery & Power Telemetry Tray (2x SSAA, y=298..354)
       tray_x0, tray_y0, tray_x1, tray_y1 = 1418 - right_x0, 298, 1894 - right_x0, 354
-      dr.rounded_rectangle((tray_x0, tray_y0, tray_x1, tray_y1), radius=15, fill=pal["card"], outline=pal["border"], width=1)
+      dra.rounded_rectangle((tray_x0, tray_y0, tray_x1, tray_y1), radius=15, fill=pal["card"], outline=pal["border"], width=1)
       if theme == "dark":
-        dr.line((tray_x0 + 16, tray_y0 + 1, tray_x1 - 16, tray_y0 + 1), fill="#263348", width=1)
+        dra.line((tray_x0 + 16, tray_y0 + 1, tray_x1 - 16, tray_y0 + 1), fill="#263348", width=1)
       by_b = (tray_y0 + tray_y1) // 2
+      batt_draw_info: tuple[float, str, int, int, str | None, int, str] | None = None
       if soc_safe is not None:
         soc = max(0.0, min(100.0, soc_safe))
         b_col = pal["red"] if soc <= 15.0 else (pal["amber"] if soc < 30.0 else pal["green"])
         rx_cur = tray_x1 - 16
+        dte_str: str | None = None
+        dte_rx = rx_cur
         if dte_safe is not None and dte_safe > 0:
           dte_str = f"{int(dte_safe)}km"
           fo_dte, _ = self._smart_font(dte_str, 24, bold=True)
           w_dte = dr.textbbox((0, 0), dte_str, font=fo_dte)[2]
-          self._text(dr, (rx_cur, by_b + 1), dte_str, fill=pal["sub"], size=24, bold=True, anchor="rm")
           rx_cur -= w_dte + 12
         soc_str = f"{soc:.0f}%"
         fo_soc, _ = self._smart_font(soc_str, 30, bold=True)
         w_soc = dr.textbbox((0, 0), soc_str, font=fo_soc)[2]
-        self._text(dr, (rx_cur, by_b), soc_str, fill=pal["text"], size=30, bold=True, anchor="rm")
+        soc_rx = rx_cur
         rx_cur -= w_soc + 10
         bx1 = rx_cur - 4
         bx0 = bx1 - 38
-        dr.rounded_rectangle((bx0, by_b - 9, bx1, by_b + 9), radius=4, fill=pal["card2"], outline=b_col, width=2)
-        dr.rounded_rectangle((bx1, by_b - 4, bx1 + 4, by_b + 4), radius=1, fill=b_col)
+        dra.rounded_rectangle((bx0, by_b - 9, bx1, by_b + 9), radius=4, fill=pal["card2"], outline=b_col, width=2)
+        dra.rounded_rectangle((bx1, by_b - 4, bx1 + 4, by_b + 4), radius=1, fill=b_col)
         fill_w = max(2, int(round(30.0 * soc / 100.0)))
-        dr.rounded_rectangle((bx0 + 4, by_b - 5, bx0 + 4 + fill_w, by_b + 5), radius=2, fill=b_col)
+        dra.rounded_rectangle((bx0 + 4, by_b - 5, bx0 + 4 + fill_w, by_b + 5), radius=2, fill=b_col)
+        batt_draw_info = (soc, b_col, dte_rx, soc_rx, dte_str, bx0, soc_str)
+      dra.flush()
+
+      for ty, t1, t2, t_fg1, t_fg2 in tile_txt_items:
+        self._text(dr, (tx0 + tw // 2 + 2, ty + 24), t1, fill=t_fg1, size=21, bold=True, anchor="mm")
+        self._text(dr, (tx0 + tw // 2 + 2, ty + 51), t2, fill=t_fg2, size=23, bold=True, anchor="mm")
+
+      if batt_draw_info is not None:
+        _soc, _b_col, dte_rx, soc_rx, dte_str, _bx0, soc_str = batt_draw_info
+        if dte_str is not None:
+          self._text(dr, (dte_rx, by_b + 1), dte_str, fill=pal["sub"], size=24, bold=True, anchor="rm")
+        self._text(dr, (soc_rx, by_b), soc_str, fill=pal["text"], size=30, bold=True, anchor="rm")
         if kw_safe is not None:
           kw = kw_safe
           kw_txt = f"{kw:+.1f} kW"
@@ -4026,9 +4198,9 @@ class TurzxHudRenderer:
     lane_pitch_w = ego_lane_hw + 0.5 * adj_w
     road_lat_shift_w = total_slide_lanes * lane_pitch_w
 
-    # --- LIGHTWEIGHT 1PX-GRADIENT STAGE COMPOSITOR (tight-bbox crop + merged multi-alpha masks!) ---
+    # --- 2x SUPERSAMPLED ANTI-ALIASED 3D STAGE COMPOSITOR (tight-bbox .reduce(2) masks + 2x SSAA vectors!) ---
     stage_x0, stage_y0, stage_w, stage_h = 528, 106, 864, 356
-    da = ImageDraw.Draw(im, "RGBA")
+    da = _SSAA2Draw(im, self._ssaa_stage_buf, stage_x0, 0, stage_w, HUD_H)
 
     def _paste_vgrad_layers(
       layers: list[tuple[list[tuple[float, float]], int]],
@@ -4042,9 +4214,10 @@ class TurzxHudRenderer:
       fade_pow: float = 1.45,
       h_feather: int = 0,
     ) -> None:
-      """Composite one or more (polygon, weight_0_255) layers in ONE tight-cropped pass."""
+      """Composite one or more (polygon, weight_0_255) layers in ONE tight-cropped 2x-SSAA pass."""
       if not layers:
         return
+      da.flush()
       min_x, min_y = stage_w, stage_h
       max_x, max_y = 0, 0
       use_mult = False
@@ -4078,10 +4251,11 @@ class TurzxHudRenderer:
       bh = by1 - by0
       if bw <= 1 or bh <= 1:
         return
-      m = Image.new("L", (bw, bh), 0)
-      dm = ImageDraw.Draw(m)
+      m2 = Image.new("L", (bw * 2, bh * 2), 0)
+      dm = ImageDraw.Draw(m2)
       for lpts, wt in local_layers:
-        dm.polygon([(lx - bx0, ly - by0) for (lx, ly) in lpts], fill=wt)
+        dm.polygon([((lx - bx0) * 2.0, (ly - by0) * 2.0) for (lx, ly) in lpts], fill=wt)
+      m = m2.reduce(2)
       grad_rgb, grad_a = self._get_stage_vgrad(
         vgrad_key, stage_w, stage_h, stage_y0, horizon_y, bot_y,
         c_bot, c_mid, c_top, a_bot, mid_t=mid_t, fade_start=fade_start, fade_pow=fade_pow,
@@ -4193,14 +4367,17 @@ class TurzxHudRenderer:
       ry_in = 30.0 * sc_rb
       arm_top = yc_rb - ry_out * 0.48
       arm_bot = yc_rb + ry_out * 0.56
+      y_sf = min(bot_y - 16.0, yc_rb + ry_out * 1.18)
+      y_nf = max(horizon_y + 10.0, yc_rb - ry_out * 1.14)
       rb_g = {
         "xc": xc_rb, "yc": yc_rb, "sc": sc_rb,
         "rx_out": rx_out, "ry_out": ry_out,
         "rx_mid": rx_mid, "ry_mid": ry_mid,
         "rx_in": rx_in, "ry_in": ry_in,
         "arm_top": arm_top, "arm_bot": arm_bot,
+        "y_sf": y_sf, "y_nf": y_nf,
       }
-      road_cut_y = (yc_rb - ry_out * 1.02, yc_rb + ry_out * 0.96)
+      road_cut_y = (y_nf, y_sf)
     elif uturn_3d_active:
       ut_dist = float(st.tbt_dist_m) if st.tbt_dist_m > 0 else 65.0
       t_ut = max(0.0, min(1.0, (ut_dist - 12.0) / 148.0))
@@ -4263,26 +4440,29 @@ class TurzxHudRenderer:
         n_hw = 0.5 * (road_r_off - road_l_off)
         n_c = 0.5 * (road_l_off + road_r_off)
         deck_layers.append(([(_lane_x(n_c - n_hw, y), y) for y in n_ys] + list(reversed([(_lane_x(n_c + n_hw, y), y) for y in n_ys])), 255))
-      # 3) Wide West & East horizontal exit road arms extending seamlessly to stage edges
-      deck_layers.append(([(530.0, arm_top + 6.0), (xc_rb - rx_out * 0.45, arm_top), (xc_rb - rx_out * 0.45, arm_bot), (530.0, arm_bot + 14.0)], 255))
-      deck_layers.append(([(xc_rb + rx_out * 0.45, arm_top), (1390.0, arm_top + 6.0), (1390.0, arm_bot + 14.0), (xc_rb + rx_out * 0.45, arm_bot)], 255))
-      # 4) Sculpted Smooth Concave Corner Flare Fillets (SW, SE, NW, NE) merging all 4 arms naturally into the ring!
-      def _qbez_pts(p0: tuple[float, float], p1: tuple[float, float], p2: tuple[float, float], n: int = 10) -> list[tuple[float, float]]:
+      # 3) Wide West & East horizontal exit road arms extending seamlessly to stage edges (true 1-point perspective horizontal!)
+      deck_layers.append(([(530.0, arm_top), (xc_rb - rx_out * 0.45, arm_top), (xc_rb - rx_out * 0.45, arm_bot), (530.0, arm_bot)], 255))
+      deck_layers.append(([(xc_rb + rx_out * 0.45, arm_top), (1390.0, arm_top), (1390.0, arm_bot), (xc_rb + rx_out * 0.45, arm_bot)], 255))
+      # 4) C1 Tangent-Continuous Concave Corner Flare Fillets (SW, SE, NW, NE) merging all 4 arms naturally into the ring!
+      def _qbez_pts(p0: tuple[float, float], p1: tuple[float, float], p2: tuple[float, float], n: int = 12) -> list[tuple[float, float]]:
         return [
           ((1 - k / n) ** 2 * p0[0] + 2 * (1 - k / n) * (k / n) * p1[0] + (k / n) ** 2 * p2[0],
            (1 - k / n) ** 2 * p0[1] + 2 * (1 - k / n) * (k / n) * p1[1] + (k / n) ** 2 * p2[1])
           for k in range(n + 1)
         ]
-      y_sf = min(bot_y - 16.0, yc_rb + ry_out * 1.24)
-      y_nf = max(horizon_y + 10.0, yc_rb - ry_out * 1.18)
+      y_sf = rb_g["y_sf"]
+      y_nf = rb_g["y_nf"]
       xl_s, xr_s = _lane_x(road_l_off, y_sf), _lane_x(road_r_off, y_sf)
       xl_n, xr_n = _lane_x(road_l_off, y_nf), _lane_x(road_r_off, y_nf)
-      x_wf = max(540.0, xc_rb - rx_out * 1.14)
-      x_ef = min(1380.0, xc_rb + rx_out * 1.14)
-      rb_fl_sw = _qbez_pts((xl_s, y_sf), (xc_rb - rx_out * 0.62, yc_rb + ry_out * 0.88), (x_wf, arm_bot + 4.0))
-      rb_fl_se = _qbez_pts((xr_s, y_sf), (xc_rb + rx_out * 0.62, yc_rb + ry_out * 0.88), (x_ef, arm_bot + 4.0))
-      rb_fl_nw = _qbez_pts((xl_n, y_nf), (xc_rb - rx_out * 0.62, yc_rb - ry_out * 0.84), (x_wf, arm_top + 2.0))
-      rb_fl_ne = _qbez_pts((xr_n, y_nf), (xc_rb + rx_out * 0.62, yc_rb - ry_out * 0.84), (x_ef, arm_top + 2.0))
+      # Exact projective tangent intersections of diagonal road curbs with horizontal arm curbs -> 100% C1 smooth!
+      xl_s_arm, xr_s_arm = _lane_x(road_l_off, arm_bot), _lane_x(road_r_off, arm_bot)
+      xl_n_arm, xr_n_arm = _lane_x(road_l_off, arm_top), _lane_x(road_r_off, arm_top)
+      x_wf = max(540.0, min(xc_rb - rx_out * 1.16, min(xl_s_arm, xl_n_arm) - 48.0 * sc_rb))
+      x_ef = min(1380.0, max(xc_rb + rx_out * 1.16, max(xr_s_arm, xr_n_arm) + 48.0 * sc_rb))
+      rb_fl_sw = _qbez_pts((xl_s, y_sf), (xl_s_arm, arm_bot), (x_wf, arm_bot))
+      rb_fl_se = _qbez_pts((xr_s, y_sf), (xr_s_arm, arm_bot), (x_ef, arm_bot))
+      rb_fl_nw = _qbez_pts((xl_n, y_nf), (xl_n_arm, arm_top), (x_wf, arm_top))
+      rb_fl_ne = _qbez_pts((xr_n, y_nf), (xr_n_arm, arm_top), (x_ef, arm_top))
       rb_g["fl_sw"] = rb_fl_sw  # type: ignore[assignment]
       rb_g["fl_se"] = rb_fl_se  # type: ignore[assignment]
       rb_g["fl_nw"] = rb_fl_nw  # type: ignore[assignment]
@@ -4542,17 +4722,19 @@ class TurzxHudRenderer:
           al_s = int(round(rgba[3] * sf))
           if al_s > 12:
             da.line((sx0, sy0, sx1, sy1), fill=(rgba[0], rgba[1], rgba[2], al_s), width=width)
-      # 1) Smooth feathered West & East arm curbs starting right at the flared Bezier fillets + double yellow centerline!
+      # 1) Smooth feathered West & East arm curbs starting right at the C1 Bezier fillets + double yellow centerline!
       if x_wf > 542.0:
-        _draw_h_feathered_line(536.0, arm_top + 6.0, x_wf, arm_top + 2.0, w_edge, max(2, int(3.0 * sc_rb)))
-        _draw_h_feathered_line(536.0, arm_bot + 14.0, x_wf, arm_bot + 4.0, w_edge, max(2, int(3.6 * sc_rb)))
-        _draw_h_feathered_line(536.0, y_arm_mid + 4.0, xc_rb - rx_out * 0.96, y_arm_mid, y_ctr_c, max(2, int(2.2 * sc_rb)))
-        _draw_h_feathered_line(536.0, y_arm_mid + 8.0, xc_rb - rx_out * 0.96, y_arm_mid + 4.0, y_ctr_c, max(2, int(2.2 * sc_rb)))
+        _draw_h_feathered_line(536.0, arm_top, x_wf, arm_top, w_edge, max(2, int(3.0 * sc_rb)))
+        _draw_h_feathered_line(536.0, arm_bot, x_wf, arm_bot, w_edge, max(2, int(3.6 * sc_rb)))
+        x_wy = min(x_wf, xc_rb - rx_out * 0.96)
+        _draw_h_feathered_line(536.0, y_arm_mid - 2.0, x_wy, y_arm_mid - 2.0, y_ctr_c, max(2, int(2.2 * sc_rb)))
+        _draw_h_feathered_line(536.0, y_arm_mid + 2.5, x_wy, y_arm_mid + 2.5, y_ctr_c, max(2, int(2.2 * sc_rb)))
       if x_ef < 1378.0:
-        _draw_h_feathered_line(x_ef, arm_top + 2.0, 1384.0, arm_top + 6.0, w_edge, max(2, int(3.0 * sc_rb)))
-        _draw_h_feathered_line(x_ef, arm_bot + 4.0, 1384.0, arm_bot + 14.0, w_edge, max(2, int(3.6 * sc_rb)))
-        _draw_h_feathered_line(xc_rb + rx_out * 0.96, y_arm_mid, 1384.0, y_arm_mid + 4.0, y_ctr_c, max(2, int(2.2 * sc_rb)))
-        _draw_h_feathered_line(xc_rb + rx_out * 0.96, y_arm_mid + 4.0, 1384.0, y_arm_mid + 8.0, y_ctr_c, max(2, int(2.2 * sc_rb)))
+        _draw_h_feathered_line(x_ef, arm_top, 1384.0, arm_top, w_edge, max(2, int(3.0 * sc_rb)))
+        _draw_h_feathered_line(x_ef, arm_bot, 1384.0, arm_bot, w_edge, max(2, int(3.6 * sc_rb)))
+        x_ey = max(x_ef, xc_rb + rx_out * 0.96)
+        _draw_h_feathered_line(x_ey, y_arm_mid - 2.0, 1384.0, y_arm_mid - 2.0, y_ctr_c, max(2, int(2.2 * sc_rb)))
+        _draw_h_feathered_line(x_ey, y_arm_mid + 2.5, 1384.0, y_arm_mid + 2.5, y_ctr_c, max(2, int(2.2 * sc_rb)))
       # 2) Glass-smooth continuous Bezier corner flare curbs (SW, SE, NW, NE) — ZERO harsh circle-vs-stick seams!
       for fl_key, w_fl in (("fl_sw", 3.6), ("fl_se", 3.6), ("fl_nw", 2.8), ("fl_ne", 2.8)):
         fl_pts: Any = rb_g.get(fl_key)
@@ -4817,8 +4999,13 @@ class TurzxHudRenderer:
           curb_face, curb_top, curb_hi = (78, 88, 104), (114, 126, 144), (218, 228, 240)
           lamp_tint = (255, 218, 152)
 
-        tube_rgb = Image.new("RGB", (tw, th_img), c_near)
-        dt = ImageDraw.Draw(tube_rgb, "RGBA")
+        tube_rgb2 = Image.new("RGB", (tw * 2, th_img * 2), c_near)
+        dt2 = ImageDraw.Draw(tube_rgb2, "RGBA")
+
+        def _s2(pts: Any) -> Any:
+          if isinstance(pts[0], (int, float)):
+            return [float(v) * 2.0 for v in pts]
+          return [(float(p[0]) * 2.0, float(p[1]) * 2.0) for p in pts]
 
         # 22 smooth geometric depth slices from close foreground (p=1.42) to distant arched exit portal (p=0.135)
         n_slices = 22
@@ -4830,7 +5017,7 @@ class TurzxHudRenderer:
           cx_p = _tun_cx(cx_base, pv, float(vx_q))
           vault_rings.append([_tun_vault_pt(cx_p, pv, math.pi * (1.0 - ak / n_arch)) for ak in range(n_arch + 1)])
 
-        # 1) Smooth cylindrically-lit NATM concrete vault panels (per-quad depth + overhead lamp + crown shadow + exit bloom!)
+        # 1) Smooth cylindrically-lit NATM concrete vault panels (2x SSAA per-quad depth + lamp + crown shadow + bloom!)
         for si in range(n_slices - 1):
           frac = si / max(1.0, float(n_slices - 2))
           if frac < 0.56:
@@ -4842,16 +5029,14 @@ class TurzxHudRenderer:
           r_in = vault_rings[si + 1]
           for ak in range(n_arch):
             deg = 180.0 * (1.0 - (ak + 0.5) / n_arch)
-            # Warm specular wash centered on the two ceiling LED rails (130 deg & 50 deg)
             lamp_w = math.exp(-((deg - 130.0) / 18.0) ** 2) + math.exp(-((deg - 50.0) / 18.0) ** 2)
-            # Subtle crown darkening between rails & gentle lower-vault bounce from ceramic tile wall
             crown_dim = 1.0 - 0.20 * math.exp(-((deg - 90.0) / 19.0) ** 2)
             tile_bounce = 0.12 * (math.exp(-((deg - 172.0) / 16.0) ** 2) + math.exp(-((deg - 8.0) / 16.0) ** 2))
             br = crown_dim + tile_bounce * (1.0 - 0.4 * frac)
             qr = min(255, int(base_c[0] * br + lamp_tint[0] * 0.13 * lamp_w * (1.0 - 0.35 * frac) + c_portal_mid[0] * exit_boost))
             qg = min(255, int(base_c[1] * br + lamp_tint[1] * 0.12 * lamp_w * (1.0 - 0.35 * frac) + c_portal_mid[1] * exit_boost))
             qb = min(255, int(base_c[2] * br + lamp_tint[2] * 0.09 * lamp_w * (1.0 - 0.35 * frac) + c_portal_mid[2] * exit_boost))
-            dt.polygon([r_out[ak], r_out[ak + 1], r_in[ak + 1], r_in[ak]], fill=(qr, qg, qb))
+            dt2.polygon(_s2([r_out[ak], r_out[ak + 1], r_in[ak + 1], r_in[ak]]), fill=(qr, qg, qb))
 
         # 2) Iconic Korean Lower Glazed Ceramic Tile Side Walls (타일 내벽) + Raised 3D Concrete Emergency Curbs (보도/연석)!
         for t_side in (-1, 1):
@@ -4865,53 +5050,48 @@ class TurzxHudRenderer:
               tc = _lerp_rgb(tile_mid, tile_far, (frac - 0.55) / 0.45)
             cf = _lerp_rgb(curb_face, c_far, frac * 0.65)
             ct = _lerp_rgb(curb_top, c_portal_edge, frac * 0.55)
-            # Lower glazed ceramic tile wall (wy=-322..-178) — crisp bright architectural dado!
             y_bot0, y_bot1 = horizon_y + 322.0 * p0, horizon_y + 322.0 * p1
             y_top0, y_top1 = horizon_y + 178.0 * p0, horizon_y + 178.0 * p1
             x_w0, x_w1 = cx0 + t_side * 452.0 * p0, cx1 + t_side * 452.0 * p1
-            # Slight vertical shade across tile dado: brighter upper half catching ceiling lamps, slightly deeper base
             y_mid0, y_mid1 = 0.5 * (y_bot0 + y_top0), 0.5 * (y_bot1 + y_top1)
             tc_hi = tuple(min(255, int(v * 1.12)) for v in tc)
             tc_lo = tuple(max(0, int(v * 0.86)) for v in tc)
-            dt.polygon([(x_w0, y_top0), (x_w1, y_top1), (x_w1, y_mid1), (x_w0, y_mid0)], fill=tc_hi)
-            dt.polygon([(x_w0, y_mid0), (x_w1, y_mid1), (x_w1, y_bot1), (x_w0, y_bot0)], fill=tc_lo)
-            # Concrete walkway ledge (wx=±414..±452) + vertical curb face (wx=±406..±414)
+            dt2.polygon(_s2([(x_w0, y_top0), (x_w1, y_top1), (x_w1, y_mid1), (x_w0, y_mid0)]), fill=tc_hi)
+            dt2.polygon(_s2([(x_w0, y_mid0), (x_w1, y_mid1), (x_w1, y_bot1), (x_w0, y_bot0)]), fill=tc_lo)
             x_ct0, x_ct1 = cx0 + t_side * 414.0 * p0, cx1 + t_side * 414.0 * p1
             x_fl0, x_fl1 = cx0 + t_side * 406.0 * p0, cx1 + t_side * 406.0 * p1
             y_ct0, y_ct1 = horizon_y + 324.0 * p0, horizon_y + 324.0 * p1
             y_fl0, y_fl1 = horizon_y + 344.0 * p0, horizon_y + 344.0 * p1
-            dt.polygon([(x_w0, y_bot0), (x_w1, y_bot1), (x_ct1, y_ct1), (x_ct0, y_ct0)], fill=ct)
-            dt.polygon([(x_ct0, y_ct0), (x_ct1, y_ct1), (x_fl1, y_fl1), (x_fl0, y_fl0)], fill=cf)
-          # Crisp architectural trim rail atop ceramic tile dado + bright concrete curb bevel lip
+            dt2.polygon(_s2([(x_w0, y_bot0), (x_w1, y_bot1), (x_ct1, y_ct1), (x_ct0, y_ct0)]), fill=ct)
+            dt2.polygon(_s2([(x_ct0, y_ct0), (x_ct1, y_ct1), (x_fl1, y_fl1), (x_fl0, y_fl0)]), fill=cf)
           dado_cap = [(_tun_cx(cx_base, pv, float(vx_q)) + t_side * 452.0 * pv, horizon_y + 178.0 * pv) for pv in p_slices]
           dado_mid = [(_tun_cx(cx_base, pv, float(vx_q)) + t_side * 452.0 * pv, horizon_y + 250.0 * pv) for pv in p_slices]
           curb_lip = [(_tun_cx(cx_base, pv, float(vx_q)) + t_side * 414.0 * pv, horizon_y + 324.0 * pv) for pv in p_slices]
-          dt.line(dado_cap, fill=(14, 20, 30, 170), width=3)
-          dt.line(dado_mid, fill=(*curb_hi, 75), width=1)
-          dt.line(curb_lip, fill=(*curb_hi, 225), width=2)
+          dt2.line(_s2(dado_cap), fill=(14, 20, 30, 170), width=6)
+          dt2.line(_s2(dado_mid), fill=(*curb_hi, 75), width=2)
+          dt2.line(_s2(curb_lip), fill=(*curb_hi, 225), width=4)
 
         # 3) Distant Sunlit Arched Horseshoe Exit Portal + Multi-Ring Daylight Atmospheric Bloom!
         cx_end = _tun_cx(cx_base, p_far_s, float(vx_q))
-        portal_outer = _tun_full_arch(cx_end, p_far_s * 1.18, n_arch=20)
-        portal_main = _tun_full_arch(cx_end, p_far_s, n_arch=20)
-        portal_inner = _tun_full_arch(cx_end, p_far_s * 0.72, n_arch=16)
-        dt.polygon(portal_outer, fill=(*c_portal_edge, 78))
-        dt.polygon(portal_main, fill=(*c_portal_mid, 240))
-        dt.polygon(portal_inner, fill=(*c_portal_core, 248))
-        # Subtle warm-cool horizon glare spilling softly out of the tunnel exit
+        portal_outer = _tun_full_arch(cx_end, p_far_s * 1.18, n_arch=24)
+        portal_main = _tun_full_arch(cx_end, p_far_s, n_arch=24)
+        portal_inner = _tun_full_arch(cx_end, p_far_s * 0.72, n_arch=20)
+        dt2.polygon(_s2(portal_outer), fill=(*c_portal_edge, 78))
+        dt2.polygon(_s2(portal_main), fill=(*c_portal_mid, 240))
+        dt2.polygon(_s2(portal_inner), fill=(*c_portal_core, 248))
         ex_r = 78.0
-        dt.ellipse((cx_end - ex_r, horizon_y - 24, cx_end + ex_r, horizon_y + 44), fill=(*c_portal_mid, 42))
+        dt2.ellipse(_s2((cx_end - ex_r, horizon_y - 24, cx_end + ex_r, horizon_y + 44)), fill=(*c_portal_mid, 42))
 
-        # 4) Continuous Perspective Ceiling Light Channels & Warm LED Rail Glows (130 deg & 50 deg, clear of top banner!)
+        # 4) Continuous Perspective Ceiling Light Channels & Warm LED Rail Glows (2x SSAA!)
         for th_l in (math.radians(130.0), math.radians(50.0)):
-          r_pts = [_tun_vault_pt(_tun_cx(cx_base, pv, float(vx_q)), pv, th_l) for pv in p_slices]
-          dt.line(r_pts, fill=(*lamp_tint, 44), width=14)
-          dt.line(r_pts, fill=(18, 24, 34, 155), width=5)
-          dt.line(r_pts, fill=(*lamp_tint, 138), width=3)
-          dt.line(r_pts, fill=(255, 248, 232, 165), width=1)
+          r_pts = _s2([_tun_vault_pt(_tun_cx(cx_base, pv, float(vx_q)), pv, th_l) for pv in p_slices])
+          dt2.line(r_pts, fill=(*lamp_tint, 44), width=28)
+          dt2.line(r_pts, fill=(18, 24, 34, 155), width=10)
+          dt2.line(r_pts, fill=(*lamp_tint, 138), width=6)
+          dt2.line(r_pts, fill=(255, 248, 232, 165), width=2)
 
-        # 5) Convert to RGBA and apply ultra-silky 88px horizontal S-curve edge feather into Dark & Light wings!
-        tube = tube_rgb.convert("RGBA")
+        # 5) Fast C 2x SSAA downsample -> RGBA with ultra-silky 88px horizontal S-curve edge feather!
+        tube = tube_rgb2.reduce(2).convert("RGBA")
         feather_w = 88
         f_mask = Image.new("L", (tw, 1), 255)
         fpx = [255] * tw
@@ -4924,7 +5104,8 @@ class TurzxHudRenderer:
         tube.putalpha(f_mask.resize((tw, th_img), Image.Resampling.NEAREST))
         return tube
 
-      tun_tube_spr = self._sprite(("tun_tube_v4", theme, vx_q), _build_tunnel_tube_sprite)
+      tun_tube_spr = self._sprite(("tun_tube_v5", theme, vx_q), _build_tunnel_tube_sprite)
+      da.flush()
       im.paste(tun_tube_spr, (tun_x0, 0), tun_tube_spr)
 
       # Re-paste crisp dark tunnel asphalt locked 100% to the exact tunnel curb toes (zero gap even on curved tunnels!)
@@ -5017,6 +5198,7 @@ class TurzxHudRenderer:
           da.ellipse((ex_s - ew_s * 0.95, ey_s - eh_s * 1.2, ex_s + ew_s * 0.95, ey_s + eh_s * 1.2), fill=(16, 224, 148, int(al_t * 0.30)))
           da.rounded_rectangle((ex_s - ew_s * 0.5, ey_s - eh_s * 0.5, ex_s + ew_s * 0.5, ey_s + eh_s * 0.5), radius=3, fill=(5, 148, 94, int(al_t * 0.98)), outline=(167, 243, 208, min(255, al_t)), width=1)
           if pt >= 0.42:
+            da.flush()
             self._text(d, (ex_s, ey_s), "비상", fill="#ECFDF5", size=max(10, int(14 * pt)), bold=True, anchor="mm")
     elif not is_stop_hold and not toll_arch_active and not is_urban_special and st.v_kph >= 25.0:
       # Ultra-lightweight Tesla-Style 3D Minimalist Roadside Highway Light Poles + Delineator Reflector Posts!
@@ -5403,6 +5585,7 @@ class TurzxHudRenderer:
 
       # Floating distance badge beside bump
       if eff_cam_dist >= 12:
+        da.flush()
         b_tag = f"방지턱 {int(eff_cam_dist)}m"
         fo_bt, _ = self._smart_font(b_tag, 19, bold=True)
         btw = d.textbbox((0, 0), b_tag, font=fo_bt)[2] + 20
@@ -5475,9 +5658,13 @@ class TurzxHudRenderer:
         p_bg = (3, 105, 161, 255) if is_hp else (180, 83, 9, 255)
         p_bd = (186, 230, 253, 255) if is_hp else (253, 224, 71, 255)
         da.rounded_rectangle((scx - sw_p * 0.5, y_beam_top + 5, scx + sw_p * 0.5, y_beam_bot - 5), radius=6, fill=p_bg, outline=p_bd, width=2)
-        self._text(d, (scx, cy_sign - 1), slbl, fill="#FFFFFF", size=16 if is_hp else 15, bold=True, anchor="mm")
         if is_hp and abs(scx - _road_center_x(y_base)) < 40:
           da.polygon([(scx - 7, y_beam_bot + 1), (scx + 7, y_beam_bot + 1), (scx, y_beam_bot + 9)], fill=(56, 239, 175, 255))
+      da.flush()
+      for scx, slbl, is_hp in portals:
+        if not (bx0 + 46 <= scx <= bx1 - 46):
+          continue
+        self._text(d, (scx, cy_sign - 1), slbl, fill="#FFFFFF", size=16 if is_hp else 15, bold=True, anchor="mm")
 
     # --- LAYER 5.6 HELPER: 3D Tesla/ccNC C-ITS Traffic Light Mast + Ground Stop Line & Zebra Crosswalk ---
     def _draw_road_3d_cits_signal() -> None:
@@ -5533,6 +5720,7 @@ class TurzxHudRenderer:
         # Subtle painted STOP marking on asphalt just before stop bar
         y_sm = y_stop + max(12.0, 22.0 * p_s)
         if y_sm < 312.0 and p_s >= 0.34:
+          da.flush()
           self._text(d, (_road_center_x(y_sm), y_sm), "STOP", fill="#FCA5A5" if theme == "dark" else "#DC2626", size=max(12, int(20 * p_s)), bold=True, anchor="mm")
       elif st.ts_green or st.ts_left:
         da.ellipse((xl_s - 4, y_stop - 4 * p_s, xr_s + 4, y_stop + 7 * p_s), fill=(16, 224, 150, 42))
@@ -5548,6 +5736,7 @@ class TurzxHudRenderer:
 
       # Floating stop-line distance chip cleanly on LEFT edge of stop line (zero overlap with right-curb signal mast!)
       if d_sig >= 2.0 and y_stop > 145.0:
+        da.flush()
         sl_txt = f"정지선 {int(round(d_sig))}m" if (is_red_wall or is_pre_wall) else f"신호 {int(round(d_sig))}m"
         sl_fg = "#FDA4AF" if is_red_wall else ("#FDE047" if is_pre_wall else "#6EE7B7")
         sl_bg = "#3B0D18" if is_red_wall else ("#3B2606" if is_pre_wall else "#062E22")
@@ -5607,6 +5796,7 @@ class TurzxHudRenderer:
         if cd_x1 - cd_x0 >= 20.0:
           cd_col = "#FB7185" if st.ts_red else ("#34D399" if st.ts_green else "#38BDF8")
           da.rounded_rectangle((cd_x0, by0_h, cd_x1, by1_h), radius=max(3, int(5 * p_s)), fill=(10, 16, 28, 250), outline=(100, 116, 139, 225), width=1)
+          da.flush()
           self._text(d, ((cd_x0 + cd_x1) * 0.5, y_arm), f"{rem_live}", fill=cd_col, size=max(12, int(bh_h * 0.64)), bold=True, anchor="mm", prefer_mono=True)
 
     # --- LAYER 5.7 HELPER: 3D Korean Expressway Cantilevered Exit Sign (편지식 초록/파랑 이정표) ---
@@ -5674,6 +5864,7 @@ class TurzxHudRenderer:
       # Subtle top white overhead floodlight highlight strip on sign board
       da.line((sx0 + 10, sy0 + 3, sx1 - 10, sy0 + 3), fill=(255, 255, 255, 125), width=2)
       scx_sg = (sx0 + sx1) // 2
+      da.flush()
       self._text(d, (scx_sg, sy0 + int(sh_sg * 0.36)), sign_txt, fill="#FFFFFF", size=f_sz, bold=True, anchor="mm")
       self._text(d, (scx_sg, sy0 + int(sh_sg * 0.76)), dist_sub, fill="#A7F3D0" if is_hwy_sign else "#BAE6FD", size=max(11, f_sz - 5), bold=True, anchor="mm", prefer_mono=True)
 
@@ -5722,6 +5913,7 @@ class TurzxHudRenderer:
       gt_w = d.textbbox((0, 0), g_lbl, font=fo_gt)[2] + 20
       gt_h = max(22, int(30 * max(0.7, p_gb)))
       da.rounded_rectangle((gx_c - gt_w * 0.5, y_truss - gt_h * 0.55, gx_c + gt_w * 0.5, y_truss + gt_h * 0.45), radius=6, fill=(12, 18, 30, 248), outline=(*gate_accent, 235), width=2)
+      da.flush()
       self._text(d, (gx_c, y_truss - gt_h * 0.05), g_lbl, fill="#FFFFFF", size=max(13, int(18 * max(0.7, p_gb))), bold=True, anchor="mm")
 
     # Option 1 (BSD/BCW): Smooth 1px-gradient adjacent-lane warning glow when blindspot is occupied
@@ -5841,6 +6033,7 @@ class TurzxHudRenderer:
     adj_lane_full_w = adj_w
 
     def _draw_side_vehicles_and_bsd() -> None:
+      da.flush()
       has_close_radar: dict[int, bool] = {-1: False, 1: False}
       # Render multi-radar adjacent vehicles back-to-front (farther first)
       sv_list = sorted(st.side_vehicles or [], key=lambda item: -_finite(item.get("d_rel", 0.0), 0.0))
@@ -6276,16 +6469,20 @@ class TurzxHudRenderer:
         arm_top, arm_bot = rb_g["arm_top"], rb_g["arm_bot"]
         is_rb_exit = (st.atc_blinker_req == "right")
         rb_rib: list[tuple[float, float, float]] = []
-        # Leg 1: Smooth entry from EV4 front up across yield line into 5-o'clock roundabout entry
+        # Leg 1: C1 tangent-matched entry curve from EV4 front gliding seamlessly into the 5-o'clock roundabout ring!
         y_ent0 = ego_tire_y - 36.0
         x_ent0 = _road_center_x(y_ent0)
-        y_ent1 = yc_rb + ry_mid * 0.97
-        x_ent1 = xc_rb + rx_mid * 0.24
-        for ei in range(10):
-          eu = ei / 10.0
-          su = eu * eu * (3.0 - 2.0 * eu)
-          xr = x_ent0 + (x_ent1 - x_ent0) * su
-          yr = y_ent0 + (y_ent1 - y_ent0) * eu
+        th_ent = math.radians(76.0)
+        x_ent1 = xc_rb + rx_mid * math.cos(th_ent)
+        y_ent1 = yc_rb + ry_mid * math.sin(th_ent)
+        # Quadratic Bezier control point aligned vertically with ego and horizontally along the ring tangent -> zero kink!
+        cx_ent = x_ent0 + (x_ent1 - x_ent0) * 0.28
+        cy_ent = y_ent1 + 10.0 * sc_rb
+        for ei in range(11):
+          eu = ei / 11.0
+          omu = 1.0 - eu
+          xr = omu * omu * x_ent0 + 2.0 * omu * eu * cx_ent + eu * eu * x_ent1
+          yr = omu * omu * y_ent0 + 2.0 * omu * eu * cy_ent + eu * eu * y_ent1
           pr = _road_persp(yr)
           rb_rib.append((xr, yr, max(14.0, 40.0 * pr * (1.0 - 0.18 * eu))))
         # Leg 2: Silky circular sweep along the real circular asphalt ring
@@ -6473,9 +6670,10 @@ class TurzxHudRenderer:
             (lx - scale_w * 0.38, lead_tire_y - 3, lx + scale_w * 0.38, lead_tire_y + max(9, scale_h * 0.20)),
             fill=(244, 63, 94, 58),
           )
+        da.flush()
         im.paste(lead_spr, (int(round(lx - scale_w / 2.0)), car_top), lead_spr)
 
-        # Luxury Smoked-Glass Floating Callout Pill above Lead Vehicle (Genesis / Tesla Highland finish!)
+        # Luxury Smoked-Glass Floating Callout Pill above Lead Vehicle (2x SSAA Genesis / Tesla Highland finish!)
         if st.standstill:
           b_txt = f"정차  {st.lead_d_rel:.1f}m"
           b_bg = "#0C211C" if theme == "dark" else "#FFFFFF"
@@ -6486,7 +6684,10 @@ class TurzxHudRenderer:
           bx = int(max(570, min(1350 - bw, lx - bw // 2)))
           min_by = 132 if toll_arch_active else (124 if (tbt_show and st.atc_hud_badge) else (88 if (ts_visible or tbt_show) else 24))
           by_box = max(min_by, car_top - 52)
-          d.rounded_rectangle((bx, by_box, bx + bw, by_box + 44), radius=15, fill=b_bg, outline=b_bd, width=2)
+          px_tip = int(max(bx + 18, min(bx + bw - 18, lx)))
+          da.rounded_rectangle((bx, by_box, bx + bw, by_box + 44), radius=15, fill=b_bg, outline=b_bd, width=2)
+          da.polygon([(px_tip - 7, by_box + 43), (px_tip + 7, by_box + 43), (px_tip, by_box + 51)], fill=b_bd)
+          da.flush()
           self._text(d, (bx + bw // 2, by_box + 22), b_txt, fill=b_fg, size=24, bold=True, anchor="mm")
         else:
           b_txt = f"{st.lead_d_rel:.0f}m · {st.lead_v_kph:.0f}"
@@ -6510,18 +6711,18 @@ class TurzxHudRenderer:
           bx = int(max(570, min(1350 - bw, lx - bw // 2)))
           min_by = 132 if toll_arch_active else (124 if (tbt_show and st.atc_hud_badge) else (88 if (ts_visible or tbt_show) else 24))
           by_box = max(min_by, car_top - 52)
-          d.rounded_rectangle((bx, by_box, bx + bw, by_box + 44), radius=14, fill=b_bg, outline=b_bd, width=2)
-          if theme == "dark":
-            d.line((bx + 12, by_box + 1, bx + bw - 12, by_box + 1), fill="#334966", width=1)
-          # Refined R (Radar) / V (Vision) jewel chip inside smoked-glass pill
+          px_tip = int(max(bx + 18, min(bx + bw - 18, lx)))
           rv_ch = "R" if st.lead_radar else "V"
           rv_bg = ("#0B3042" if theme == "dark" else "#E0F2FE") if st.lead_radar else ("#2E184A" if theme == "dark" else "#F3E8FF")
           rv_fg = ("#38E8FF" if theme == "dark" else "#0284C7") if st.lead_radar else ("#D8B4FE" if theme == "dark" else "#7C3AED")
-          d.rounded_rectangle((bx + 8, by_box + 7, bx + 8 + tag_w, by_box + 37), radius=8, fill=rv_bg)
+          da.rounded_rectangle((bx, by_box, bx + bw, by_box + 44), radius=14, fill=b_bg, outline=b_bd, width=2)
+          if theme == "dark":
+            da.line((bx + 12, by_box + 1, bx + bw - 12, by_box + 1), fill="#334966", width=1)
+          da.rounded_rectangle((bx + 8, by_box + 7, bx + 8 + tag_w, by_box + 37), radius=8, fill=rv_bg)
+          da.polygon([(px_tip - 7, by_box + 43), (px_tip + 7, by_box + 43), (px_tip, by_box + 51)], fill=b_bd)
+          da.flush()
           self._text(d, (bx + 8 + tag_w // 2, by_box + 22), rv_ch, fill=rv_fg, size=18, bold=True, anchor="mm")
           self._text(d, (bx + 8 + tag_w + 10, by_box + 22), b_txt, fill=b_fg, size=24, bold=True, anchor="lm")
-        px_tip = int(max(bx + 18, min(bx + bw - 18, lx)))
-        d.polygon([(px_tip - 7, by_box + 43), (px_tip + 7, by_box + 43), (px_tip, by_box + 51)], fill=b_bd)
 
       # Foreground Ego Vehicle: My Kia EV4 Fastback with Tesla-Style 3D Headlight Cones, Dynamic Tilt & Blinkers!
       ego_braking = bool(st.chassis_brake_light) if st.chassis_tcs_available else bool(st.brake_pressed or st.standstill or st.a_ego < -0.55)
@@ -6581,6 +6782,7 @@ class TurzxHudRenderer:
         da.ellipse((ex - 56, ego_tire_y - 9, ex + 56, ego_tire_y + 13), fill=(244, 63, 94, 58))
 
       ey0 = int(round(ego_tire_y - ego_spr.height * 0.881))
+      da.flush()
       im.paste(ego_spr, (int(round(ex - ego_spr.width / 2.0)), ey0), ego_spr)
 
       # 3) Active Amber LED Rear Turn Signal Blinkers on EV4 tail corners (manual OR ATC auto-blinker)!
@@ -6594,6 +6796,9 @@ class TurzxHudRenderer:
             bx_tail = ex + blk_side * 46.0
             da.ellipse((bx_tail - 20, by_tail - 13, bx_tail + 20, by_tail + 13), fill=(245, 158, 11, 108))
             da.rounded_rectangle((bx_tail - 10, by_tail - 3.5, bx_tail + 10, by_tail + 3.5), radius=2, fill=(254, 240, 138, 255))
+          da.flush()
+
+    da.flush()
 
     # Overhead ccNC AR Style TBT Banner (Dirty-cached RGBA sprite — 0.05ms paste across frames!)
     if tbt_show:
@@ -6618,14 +6823,23 @@ class TurzxHudRenderer:
           by0, by1 = 16, 82
         bw_t = bx1 - bx0 + 2
         bh_t = by1 - by0 + 2
-        tbt_spr = Image.new("RGBA", (bw_t, bh_t), (0, 0, 0, 0))
-        dt_b = ImageDraw.Draw(tbt_spr)
+        tbt_2x = Image.new("RGBA", (bw_t * 2, bh_t * 2), (0, 0, 0, 0))
+        dt_2 = ImageDraw.Draw(tbt_2x, "RGBA")
         tbt_bg = "#0A101C" if theme == "dark" else "#FFFFFF"
         tbt_bd = "#2B4662" if theme == "dark" else "#CBD5E1"
-        dt_b.rounded_rectangle((0, 0, bx1 - bx0, by1 - by0), radius=18, fill=tbt_bg, outline=tbt_bd, width=1)
+        dt_2.rounded_rectangle((0, 0, (bx1 - bx0) * 2, (by1 - by0) * 2), radius=36, fill=tbt_bg, outline=tbt_bd, width=2)
         if theme == "dark":
-          dt_b.line((18, 1, (bx1 - bx0) - 18, 1), fill="#42678C", width=1)
+          dt_2.line((36, 2, (bx1 - bx0 - 18) * 2, 2), fill="#42678C", width=2)
         bcy_l = (by1 - by0) // 2
+        if (not ts_visible) and tbt_branch_side != 0 and (bx1 - bx0) >= 340:
+          chips = [("↖", True), ("↑", False), ("↑", False)] if tbt_branch_side < 0 else [("↑", False), ("↑", False), ("↗", True)]
+          cx_chip = (bx1 - bx0) - 102
+          for ci, (_ch, hi_c) in enumerate(chips):
+            x_c = cx_chip + ci * 30
+            c_bg = "#BE123C" if hi_c else ("#162030" if theme == "dark" else "#F1F5F9")
+            dt_2.rounded_rectangle((x_c * 2, (bcy_l - 15) * 2, (x_c + 26) * 2, (bcy_l + 15) * 2), radius=12, fill=c_bg, outline="#FB7185" if hi_c else ("#2A3950" if theme == "dark" else "#CBD5E1"), width=2)
+        tbt_spr = tbt_2x.reduce(2)
+        dt_b = ImageDraw.Draw(tbt_spr)
         tbt_spr.paste(arr_spr, (10, bcy_l - arr_spr.height // 2), arr_spr)
         tx_cur = 72
         if dist_part:
@@ -6644,9 +6858,7 @@ class TurzxHudRenderer:
           cx_chip = (bx1 - bx0) - 102
           for ci, (ch, hi_c) in enumerate(chips):
             x_c = cx_chip + ci * 30
-            c_bg = "#BE123C" if hi_c else ("#162030" if theme == "dark" else "#F1F5F9")
             c_fg = "#FFFFFF" if hi_c else ("#64748B" if theme == "dark" else "#94A3B8")
-            dt_b.rounded_rectangle((x_c, bcy_l - 15, x_c + 26, bcy_l + 15), radius=6, fill=c_bg, outline="#FB7185" if hi_c else ("#2A3950" if theme == "dark" else "#CBD5E1"), width=1)
             self._text(dt_b, (x_c + 13, bcy_l), ch, fill=c_fg, size=17, bold=True, anchor="mm")
         self._p1_tbt_cache = (tbt_key, (bx0, by0), tbt_spr)
       im.paste(tbt_spr, (bx0, by0), tbt_spr)
@@ -6709,19 +6921,20 @@ class TurzxHudRenderer:
       dw_s = dock_x1 - dock_x0 + 2
       dh_s = dock_y1 - dock_y0 + 2
       dock_spr = Image.new("RGBA", (dw_s, dh_s), (0, 0, 0, 0))
+      dock_2x = Image.new("RGBA", (dw_s * 2, dh_s * 2), (0, 0, 0, 0))
+      dd_aa = _SSAA2Draw(dock_spr, dock_2x, 0, 0, dw_s, dh_s)
       dd = ImageDraw.Draw(dock_spr)
-      dd.rounded_rectangle((0, 0, dock_x1 - dock_x0, dock_y1 - dock_y0), radius=29, fill=pal["dock"], outline=pal["dock_border"], width=1)
+      dd_aa.rounded_rectangle((0, 0, dock_x1 - dock_x0, dock_y1 - dock_y0), radius=29, fill=pal["dock"], outline=pal["dock_border"], width=1)
       if theme == "dark":
-        dd.line((28, 1, (dock_x1 - dock_x0) - 28, 1), fill="#334560", width=1)
+        dd_aa.line((28, 1, (dock_x1 - dock_x0) - 28, 1), fill="#334560", width=1)
       dcy_l = (dock_y1 - dock_y0) // 2
       if has_lane_strip:
         # Left zone: compact GAP indicator
-        self._text(dd, (22, dcy_l), f"GAP {st.gap_bars}", fill=pal["sub"], size=21, bold=True, anchor="lm")
         for b_idx in range(4):
           bx = 104 + b_idx * 36
           bar_c = pal["accent"] if (b_idx < st.gap_bars) else pal["track"]
-          dd.rounded_rectangle((bx, dcy_l - 4, bx + 28, dcy_l + 5), radius=4, fill=bar_c)
-        dd.line((258, 14, 258, (dock_y1 - dock_y0) - 14), fill=pal["border"], width=1)
+          dd_aa.rounded_rectangle((bx, dcy_l - 4, bx + 28, dcy_l + 5), radius=4, fill=bar_c)
+        dd_aa.line((258, 14, 258, (dock_y1 - dock_y0) - 14), fill=pal["border"], width=1)
 
         # Center zone (x=270..594): Luxury Genesis/ccIC Multi-Lane Real Position Bay Strip!
         n_disp = min(ego_lane_tot, 8)
@@ -6745,11 +6958,12 @@ class TurzxHudRenderer:
         # Inset dark/cool road tray behind lane bays
         tray_bg = "#0C1422" if theme == "dark" else "#E2E8F0"
         tray_bd = "#26364D" if theme == "dark" else "#CBD5E1"
-        dd.rounded_rectangle((gx0 - 4, by0_l - 1, gx0 + bays_w + 4, by1_l + 1), radius=9, fill=tray_bg, outline=tray_bd, width=1)
+        dd_aa.rounded_rectangle((gx0 - 4, by0_l - 1, gx0 + bays_w + 4, by1_l + 1), radius=9, fill=tray_bg, outline=tray_bd, width=1)
         # Left amber-yellow median edge & right white/slate outer shoulder edge
-        dd.line((gx0 - 1, by0_l + 4, gx0 - 1, by1_l - 4), fill="#F59E0B", width=2)
-        dd.line((gx0 + bays_w + 1, by0_l + 4, gx0 + bays_w + 1, by1_l - 4), fill="#CBD5E1" if theme == "dark" else "#64748B", width=2)
+        dd_aa.line((gx0 - 1, by0_l + 4, gx0 - 1, by1_l - 4), fill="#F59E0B", width=2)
+        dd_aa.line((gx0 + bays_w + 1, by0_l + 4, gx0 + bays_w + 1, by1_l - 4), fill="#CBD5E1" if theme == "dark" else "#64748B", width=2)
         exit_edge_slot = (1 if atc_exit_edge_dir < 0 else (n_disp if atc_exit_edge_dir > 0 else 0))
+        exit_lbl_pos: list[tuple[int, str]] = []
         for li in range(1, n_disp + 1):
           sx0_l = gx0 + (li - 1) * slot_w
           sx1_l = sx0_l + slot_w
@@ -6757,49 +6971,49 @@ class TurzxHudRenderer:
           if li > 1:
             div_c = "#334763" if theme == "dark" else "#94A3B8"
             for dy_t in (by0_l + 5, by0_l + 15, by0_l + 25):
-              dd.line((sx0_l, dy_t, sx0_l, dy_t + 6), fill=div_c, width=1)
+              dd_aa.line((sx0_l, dy_t, sx0_l, dy_t + 6), fill=div_c, width=1)
           if li == cur_disp:
             hi_fill = "#0D3B56" if theme == "dark" else "#0284C7"
             hi_rim = "#10E69E" if (dock_lc_mode == 3 and theme == "dark") else ("#38E8FF" if theme == "dark" else "#0369A1")
-            dd.rounded_rectangle((sx0_l + 3, by0_l + 3, sx1_l - 3, by1_l - 3), radius=6, fill=hi_fill, outline=hi_rim, width=2)
-            dd.polygon([(scx_l, by0_l + 10), (scx_l - 7, by1_l - 10), (scx_l, by1_l - 14), (scx_l + 7, by1_l - 10)], fill="#FFFFFF" if theme == "light" else "#5CF2FF")
+            dd_aa.rounded_rectangle((sx0_l + 3, by0_l + 3, sx1_l - 3, by1_l - 3), radius=6, fill=hi_fill, outline=hi_rim, width=2)
+            dd_aa.polygon([(scx_l, by0_l + 10), (scx_l - 7, by1_l - 10), (scx_l, by1_l - 14), (scx_l + 7, by1_l - 10)], fill="#FFFFFF" if theme == "light" else "#5CF2FF")
           elif li == tgt_slot:
             if dock_lc_mode == 2:
-              # Active Auto Lane Change target bay: vivid emerald-cyan glowing destination!
-              dd.rounded_rectangle((sx0_l + 3, by0_l + 3, sx1_l - 3, by1_l - 3), radius=6, fill="#084738" if theme == "dark" else "#0EA5E9", outline="#34D399" if theme == "dark" else "#0284C7", width=2)
-              dd.polygon([(scx_l, by0_l + 11), (scx_l - 6, by1_l - 11), (scx_l, by1_l - 14), (scx_l + 6, by1_l - 11)], fill="#6EE7B7" if theme == "dark" else "#FFFFFF")
+              dd_aa.rounded_rectangle((sx0_l + 3, by0_l + 3, sx1_l - 3, by1_l - 3), radius=6, fill="#084738" if theme == "dark" else "#0EA5E9", outline="#34D399" if theme == "dark" else "#0284C7", width=2)
+              dd_aa.polygon([(scx_l, by0_l + 11), (scx_l - 6, by1_l - 11), (scx_l, by1_l - 14), (scx_l + 6, by1_l - 11)], fill="#6EE7B7" if theme == "dark" else "#FFFFFF")
             else:
-              # Blinker preview target bay: subtle warm amber highlight
-              dd.rounded_rectangle((sx0_l + 3, by0_l + 4, sx1_l - 3, by1_l - 4), radius=6, fill="#3D2607" if theme == "dark" else "#FEF3C7", outline="#F59E0B", width=1)
-              dd.polygon([(scx_l, by0_l + 13), (scx_l - 5, by1_l - 13), (scx_l + 5, by1_l - 13)], fill="#FBBF24" if theme == "dark" else "#D97706")
+              dd_aa.rounded_rectangle((sx0_l + 3, by0_l + 4, sx1_l - 3, by1_l - 4), radius=6, fill="#3D2607" if theme == "dark" else "#FEF3C7", outline="#F59E0B", width=1)
+              dd_aa.polygon([(scx_l, by0_l + 13), (scx_l - 5, by1_l - 13), (scx_l + 5, by1_l - 13)], fill="#FBBF24" if theme == "dark" else "#D97706")
           elif li == exit_edge_slot:
-            # Target IC/exit edge bay marker (↖ / ↗) so driver sees target lane from 1~2 km out!
-            dd.rounded_rectangle((sx0_l + 3, by0_l + 4, sx1_l - 3, by1_l - 4), radius=6, fill="#4C0D26" if theme == "dark" else "#FFE4E6", outline="#FB7185" if theme == "dark" else "#E11D48", width=1)
-            self._text(dd, (scx_l, dcy_l), "↖" if atc_exit_edge_dir < 0 else "↗", fill="#FDA4AF" if theme == "dark" else "#BE123C", size=15, bold=True, anchor="mm")
+            dd_aa.rounded_rectangle((sx0_l + 3, by0_l + 4, sx1_l - 3, by1_l - 4), radius=6, fill="#4C0D26" if theme == "dark" else "#FFE4E6", outline="#FB7185" if theme == "dark" else "#E11D48", width=1)
+            exit_lbl_pos.append((scx_l, "↖" if atc_exit_edge_dir < 0 else "↗"))
           else:
             dot_c = "#3B4F6B" if theme == "dark" else "#94A3B8"
-            dd.ellipse((scx_l - 2, dcy_l - 2, scx_l + 2, dcy_l + 2), fill=dot_c)
-        # Crisp glowing transfer arrow right across the divider between current & target bay during active ALC!
+            dd_aa.ellipse((scx_l - 2, dcy_l - 2, scx_l + 2, dcy_l + 2), fill=dot_c)
         if dock_lc_mode == 2 and tgt_slot > 0:
           div_x = gx0 + (max(cur_disp, tgt_slot) - 1) * slot_w
           ar_c = "#34D399" if theme == "dark" else "#0284C7"
           if dock_lc_dir > 0:
-            dd.polygon([(div_x - 3, dcy_l - 6), (div_x + 5, dcy_l), (div_x - 3, dcy_l + 6)], fill=ar_c)
+            dd_aa.polygon([(div_x - 3, dcy_l - 6), (div_x + 5, dcy_l), (div_x - 3, dcy_l + 6)], fill=ar_c)
           else:
-            dd.polygon([(div_x + 3, dcy_l - 6), (div_x - 5, dcy_l), (div_x + 3, dcy_l + 6)], fill=ar_c)
+            dd_aa.polygon([(div_x + 3, dcy_l - 6), (div_x - 5, dcy_l), (div_x + 3, dcy_l + 6)], fill=ar_c)
+        dd_aa.line((602, 14, 602, (dock_y1 - dock_y0) - 14), fill=pal["border"], width=1)
+        dd_aa.flush()
+        self._text(dd, (22, dcy_l), f"GAP {st.gap_bars}", fill=pal["sub"], size=21, bold=True, anchor="lm")
+        for scx_ex, ch_ex in exit_lbl_pos:
+          self._text(dd, (scx_ex, dcy_l), ch_ex, fill="#FDA4AF" if theme == "dark" else "#BE123C", size=15, bold=True, anchor="mm")
         tx_l = gx0 + bays_w + 14
         cur_col = "#34D399" if (dock_lc_mode >= 2 and theme == "dark") else ("#38E8FF" if theme == "dark" else "#0284C7")
         self._text(dd, (tx_l, dcy_l), lbl_main, fill=cur_col, size=22 if dock_lc_mode == 2 else 23, bold=True, anchor="lm")
         self._text(dd, (tx_l + w_lc + 1, dcy_l + 1), lbl_suf, fill=pal["sub"], size=18, bold=True, anchor="lm")
-
-        dd.line((602, 14, 602, (dock_y1 - dock_y0) - 14), fill=pal["border"], width=1)
       else:
-        self._text(dd, (26, dcy_l), f"GAP {st.gap_bars}", fill=pal["sub"], size=23, bold=True, anchor="lm")
         for b_idx in range(4):
           bx = 128 + b_idx * 42
           bar_c = pal["accent"] if (b_idx < st.gap_bars) else pal["track"]
-          dd.rounded_rectangle((bx, dcy_l - 5, bx + 34, dcy_l + 5), radius=4, fill=bar_c)
-        dd.line((972 - dock_x0, 14, 972 - dock_x0, (dock_y1 - dock_y0) - 14), fill=pal["border"], width=1)
+          dd_aa.rounded_rectangle((bx, dcy_l - 5, bx + 34, dcy_l + 5), radius=4, fill=bar_c)
+        dd_aa.line((972 - dock_x0, 14, 972 - dock_x0, (dock_y1 - dock_y0) - 14), fill=pal["border"], width=1)
+        dd_aa.flush()
+        self._text(dd, (26, dcy_l), f"GAP {st.gap_bars}", fill=pal["sub"], size=23, bold=True, anchor="lm")
       if len(self._p1_dock_cache) > 64:
         self._p1_dock_cache.clear()
       self._p1_dock_cache[dock_key] = dock_spr
@@ -6836,6 +7050,7 @@ class TurzxHudRenderer:
       bx0 = 556 if fc_is_l else 1138
       bx1 = bx0 + 226
       da.rounded_rectangle((bx0, 232, bx1, 314), radius=14, fill=(105, 20, 28, 236), outline=(248, 113, 113, 255), width=2)
+      da.flush()
       self._text(d, ((bx0 + bx1) // 2, 258), f"{'좌측' if fc_is_l else '우측'} 전측방 {fc_d}m", fill="#FEE2E2", size=21, bold=True, anchor="mm")
       self._text(d, ((bx0 + bx1) // 2, 290), "자동 변경 보류 (0x1EA)", fill="#FCA5A5", size=16, bold=True, anchor="mm")
 
@@ -6845,6 +7060,7 @@ class TurzxHudRenderer:
         fc_d = int(round(st.front_left_dist_m if blk_left_fc else st.front_right_dist_m))
         cx0, cy0, cx1, cy1 = 626, 18, 1294, 76
         da.rounded_rectangle((cx0, cy0, cx1, cy1), radius=29, fill=(28, 16, 26, 240), outline=(248, 113, 113, 255), width=3)
+        da.flush()
         self._pill(d, cx0 + 14, cy0 + 12, "전측방 감지", "#E11D48", "#FFFFFF", None, size=19, pad_x=12, pad_y=3, radius=14, min_h=34)
         self._text(d, (cx0 + 150, (cy0 + cy1) // 2), f"{fc_side_txt} {fc_d}m 차량 · 자동 차선변경 보류", fill="#FFE4E6", size=24, bold=True, anchor="lm")
       elif blk_left_solid or blk_right_solid:
@@ -6854,15 +7070,19 @@ class TurzxHudRenderer:
         cx0, cy0, cx1, cy1 = 636, 18, 1284, 76
         da.rounded_rectangle((cx0, cy0, cx1, cy1), radius=29, fill=(15, 23, 42, 240), outline=(245, 158, 11, 255), width=3)
         da.ellipse((cx0 + 14, cy0 + 11, cx0 + 50, cy0 + 47), fill=(245, 158, 11, 255))
+        da.rounded_rectangle((cx1 - 102, cy0 + 13, cx1 - 14, cy0 + 45), radius=15, fill=(120, 53, 15, 255), outline=(251, 191, 36, 255), width=1)
+        da.flush()
         self._text(d, (cx0 + 32, cy0 + 29), "!", fill="#0F172A", size=26, bold=True, anchor="mm")
         self._text(d, (cx0 + 64, (cy0 + cy1) // 2), sl_txt, fill="#FEF3C7", size=25, bold=True, anchor="lm")
-        da.rounded_rectangle((cx1 - 102, cy0 + 13, cx1 - 14, cy0 + 45), radius=15, fill=(120, 53, 15, 255), outline=(251, 191, 36, 255), width=1)
         self._text(d, (cx1 - 58, (cy0 + cy1) // 2), "0x161", fill="#FDE68A", size=17, bold=True, anchor="mm", prefer_mono=True)
       elif st.chassis_slip_active or st.tsr_icy_warn or st.tsr_overspeed_flash or st.tsr_sensor_blocked:
         cx0, cy0, cx1, cy1 = 588, 18, 1332, 76
         is_slip = st.chassis_slip_active or st.tsr_icy_warn
         bd_col = (244, 63, 94, 255) if is_slip else (245, 158, 11, 255)
         da.rounded_rectangle((cx0, cy0, cx1, cy1), radius=29, fill=(24, 16, 28, 242), outline=bd_col, width=2)
+        if is_slip and st.tsr_overspeed_flash:
+          da.rounded_rectangle((cx1 - 178, cy0 + 12, cx1 - 14, cy0 + 46), radius=15, fill=(69, 26, 3, 255), outline=(245, 158, 11, 255), width=2)
+        da.flush()
         tx_cur = cx0 + 14
         if is_slip:
           pw = self._pill(d, tx_cur, cy0 + 12, "노면 슬립 주의", "#E11D48", "#FFFFFF", None, size=19, pad_x=12, pad_y=3, radius=14, min_h=34)
@@ -6880,7 +7100,6 @@ class TurzxHudRenderer:
           lim_s = f"제한 {st.tsr_speed_limit_kph} km/h 초과 감지" if st.tsr_speed_limit_kph > 0 else "순정 제한속도 초과 경고"
           self._text(d, (tx_cur, (cy0 + cy1) // 2), lim_s, fill="#FEF3C7", size=22, bold=True, anchor="lm")
         if is_slip and st.tsr_overspeed_flash:
-          da.rounded_rectangle((cx1 - 178, cy0 + 12, cx1 - 14, cy0 + 46), radius=15, fill=(69, 26, 3, 255), outline=(245, 158, 11, 255), width=2)
           self._text(d, (cx1 - 96, (cy0 + cy1) // 2), "과속 점멸", fill="#FDE68A", size=18, bold=True, anchor="mm")
       elif st.adasis_tunnel_active:
         tx0, ty0, tx1, ty1 = 648, 18, 1272, 76
@@ -6891,13 +7110,15 @@ class TurzxHudRenderer:
         da.rectangle((ax - 16, ay - 12, ax + 16, ay), fill=(245, 158, 11, 255))
         da.pieslice((ax - 9, ay - 20, ax + 9, ay + 2), 180, 360, fill=(14, 23, 41, 255))
         da.rectangle((ax - 9, ay - 9, ax + 9, ay), fill=(14, 23, 41, 255))
+        da.rounded_rectangle((tx1 - 134, ty0 + 13, tx1 - 14, ty0 + 45), radius=14, fill=(13, 46, 38, 255), outline=(52, 211, 153, 255), width=1)
+        da.flush()
         t_lbl = "터널 진입 · 자동 다크모드" if auto_theme_mode else "터널 주행 구간"
         self._text(d, (tx0 + 64, (ty0 + ty1) // 2), t_lbl, fill="#F8FAFC", size=24, bold=True, anchor="lm")
-        da.rounded_rectangle((tx1 - 134, ty0 + 13, tx1 - 14, ty0 + 45), radius=14, fill=(13, 46, 38, 255), outline=(52, 211, 153, 255), width=1)
         self._text(d, (tx1 - 74, (ty0 + ty1) // 2), "AUTO DARK" if auto_theme_mode else "TUNNEL", fill="#34D399", size=16, bold=True, anchor="mm", prefer_mono=True)
       elif st.adasis_toll_active:
         tx0, ty0, tx1, ty1 = 684, 18, 1236, 74
         da.rounded_rectangle((tx0, ty0, tx1, ty1), radius=28, fill=(11, 24, 46, 242), outline=(56, 189, 248, 255), width=2)
+        da.flush()
         self._pill(d, tx0 + 14, ty0 + 11, "hi-pass 톨게이트", "#0284C7", "#FFFFFF", None, size=19, pad_x=12, pad_y=3, radius=14, min_h=34)
         self._text(d, (tx0 + 188, (ty0 + ty1) // 2), "요금소 진입 · 감속 주의", fill="#E0F2FE", size=22, bold=True, anchor="lm")
       elif has_section_cam:
@@ -6910,6 +7131,7 @@ class TurzxHudRenderer:
           da.line((sx0 + 26, sy0 + 1, sx1 - 26, sy0 + 1), fill=(*s_accent, 110), width=1)
         cy_sc = (sy0 + sy1) // 2
         da.ellipse((sx0 + 20, cy_sc - 5, sx0 + 30, cy_sc + 5), fill=(*s_accent, 255))
+        da.flush()
         s_tag = "구간단속 초과" if over_o > 5 else ("구간단속 주의" if over_o > 0 else "구간단속 측정 중")
         s_hex = pal["red"] if over_o > 5 else (pal["amber"] if over_o > 0 else pal["green"])
         self._text(d, (sx0 + 40, cy_sc), s_tag, fill=s_hex, size=21, bold=True, anchor="lm")
@@ -6923,30 +7145,35 @@ class TurzxHudRenderer:
         e_bd = (244, 63, 94, 255) if is_ex_pink else (56, 189, 248, 255)
         e_pill_bg = "#BE123C" if is_ex_pink else "#0284C7"
         da.rounded_rectangle((ex0, ey0, ex1, ey1), radius=28, fill=(14, 23, 41, 242), outline=e_bd, width=2)
+        chips_e = [("↖", True), ("↑", False), ("↑", False)] if adasis_exit_side < 0 else [("↑", False), ("↑", False), ("↗", True)]
+        cx_ce = ex1 - 106
+        ecy = (ey0 + ey1) // 2
+        for ci, (_ch_e, hi_e) in enumerate(chips_e):
+          xc_e = cx_ce + ci * 30
+          c_bg = ("#BE123C" if is_ex_pink else "#0284C7") if hi_e else "#1E293B"
+          c_bd = ("#FB7185" if is_ex_pink else "#38BDF8") if hi_e else "#334155"
+          da.rounded_rectangle((xc_e, ecy - 16, xc_e + 26, ecy + 16), radius=6, fill=c_bg, outline=c_bd, width=1)
+        da.flush()
         e_badge = "IC·JC 진출" if is_ex_pink else "IC·JC 분기"
         pw_e = self._pill(d, ex0 + 14, ey0 + 11, e_badge, e_pill_bg, "#FFFFFF", None, size=19, pad_x=12, pad_y=3, radius=14, min_h=34)
         dist_e_s = f"{st.adasis_stub_dist_m}m · " if st.adasis_stub_dist_m > 0 else ""
         dir_e_s = "좌측 진출 램프" if adasis_exit_side < 0 else "우측 진출 램프"
-        self._text(d, (ex0 + 26 + pw_e, (ey0 + ey1) // 2), f"{dist_e_s}{dir_e_s}", fill="#F8FAFC", size=23, bold=True, anchor="lm")
-        chips_e = [("↖", True), ("↑", False), ("↑", False)] if adasis_exit_side < 0 else [("↑", False), ("↑", False), ("↗", True)]
-        cx_ce = ex1 - 106
-        ecy = (ey0 + ey1) // 2
+        self._text(d, (ex0 + 26 + pw_e, ecy), f"{dist_e_s}{dir_e_s}", fill="#F8FAFC", size=23, bold=True, anchor="lm")
         for ci, (ch_e, hi_e) in enumerate(chips_e):
           xc_e = cx_ce + ci * 30
-          c_bg = ("#BE123C" if is_ex_pink else "#0284C7") if hi_e else "#1E293B"
           c_fg = "#FFFFFF" if hi_e else "#64748B"
-          c_bd = ("#FB7185" if is_ex_pink else "#38BDF8") if hi_e else "#334155"
-          d.rounded_rectangle((xc_e, ecy - 16, xc_e + 26, ecy + 16), radius=6, fill=c_bg, outline=c_bd, width=1)
           self._text(d, (xc_e + 13, ecy), ch_e, fill=c_fg, size=18, bold=True, anchor="mm")
       elif st.tsr_section_alert and (has_section_cam or st.tsr_section_limit_kph > 0):
         sx0, sy0, sx1, sy1 = 668, 18, 1252, 74
         da.rounded_rectangle((sx0, sy0, sx1, sy1), radius=28, fill=(15, 23, 42, 238), outline=(56, 189, 248, 255), width=2)
+        da.rounded_rectangle((sx1 - 98, sy0 + 12, sx1 - 14, sy0 + 44), radius=14, fill=(12, 45, 72, 255), outline=(56, 189, 248, 240), width=1)
+        da.flush()
         self._pill(d, sx0 + 14, sy0 + 11, "구간단속 확인", "#0284C7", "#FFFFFF", None, size=19, pad_x=12, pad_y=3, radius=14, min_h=34)
         s_txt = f"평균 {st.section_avg_kph} km/h · 잔여 {sec_dist_txt}" if (st.section_avg_kph > 0 and sec_dist_txt) else (f"제한 {eff_sec_kph or st.tsr_section_limit_kph} km/h · {sec_dist_txt}" if sec_dist_txt else f"제한 {eff_sec_kph or st.tsr_section_limit_kph} km/h 구간 주행")
         self._text(d, (sx0 + 160, (sy0 + sy1) // 2), s_txt, fill="#E0F2FE", size=22, bold=True, anchor="lm")
-        da.rounded_rectangle((sx1 - 98, sy0 + 12, sx1 - 14, sy0 + 44), radius=14, fill=(12, 45, 72, 255), outline=(56, 189, 248, 240), width=1)
         self._text(d, (sx1 - 56, (sy0 + sy1) // 2), "0x380", fill="#7DD3FC", size=17, bold=True, anchor="mm", prefer_mono=True)
 
+    da.flush()
     return im
 
   # ------------------------------------------------------------------
