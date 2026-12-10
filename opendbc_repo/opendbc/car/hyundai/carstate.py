@@ -21,11 +21,13 @@ try:
   from openpilot.selfdrive.controls.neokii.ev4_adas_navi import (
     EV4_EXTRA_BUS0_ADDRS,
     EV4_NAVI_BUS0_ADDRS,
+    EV4_NAVI_BUS1_ADDRS,
     Ev4AdasNaviManager,
   )
 except Exception:
   EV4_EXTRA_BUS0_ADDRS = ()
   EV4_NAVI_BUS0_ADDRS = ()
+  EV4_NAVI_BUS1_ADDRS = ()
   Ev4AdasNaviManager = None
 
 try:
@@ -85,6 +87,20 @@ CANFD_OPTIONAL_PT_MESSAGES = (
   ("TPMS", 0x3A0, True, True),
   ("ESP_STATUS", 0x60, False, False),
 )
+
+
+class _RawBurstMessageState(MessageState):
+  """MessageState subclass preserving every raw frame in multi-frame CAN bursts (e.g. 0x099/0x09A)."""
+
+  def parse(self, nanos: int, dat: bytes) -> bool:
+    ok = super().parse(nanos, dat)
+    if ok:
+      burst = getattr(self, "raw_burst", None)
+      if burst is None:
+        burst = deque(maxlen=64)
+        self.raw_burst = burst
+      burst.append((nanos, bytes(dat)))
+    return ok
 
 
 class CarState(CarStateBase):
@@ -151,6 +167,7 @@ class CarState(CarStateBase):
       Ev4AdasNaviManager is not None and (CP.flags & HyundaiFlags.EV) and (CP.flags & HyundaiFlags.CANFD)
     ) else None
     self._ev4_adas_navi_registered = False
+    self._ev4_adas_navi_alt_registered = False
     self._ev4_adas_navi_ts: dict[tuple[int, int], int] = {}
 
     # CAN-FD Camera-SCC (SCC2) live RX templates
@@ -624,7 +641,7 @@ class CarState(CarStateBase):
       ret.cruiseState.available = True
 
     self._update_ev4_battery(cp)
-    self._update_ev4_adas_navi(cp, cp_cam, ret)
+    self._update_ev4_adas_navi(cp, cp_cam, ret, cp_alt=can_parsers.get(Bus.alt))
     return ret
 
   def _update_ev4_battery(self, cp: CANParser) -> None:
@@ -666,13 +683,14 @@ class CarState(CarStateBase):
       self._ev4_batt.feed_frame(0, addr, raw)
     self._ev4_batt.maybe_write_shm(min_interval=0.5)
 
-  def _register_raw_tap(self, parser: CANParser, addrs: tuple[int, ...], prefix: str) -> None:
+  def _register_raw_tap(self, parser: CANParser, addrs: tuple[int, ...], prefix: str, *, burst: bool = False) -> None:
     msg_states = getattr(parser, "message_states", None)
     if not (isinstance(msg_states, dict) and hasattr(parser, "vl") and hasattr(parser, "vl_all") and hasattr(parser, "ts_nanos")):
       return
+    state_cls = _RawBurstMessageState if burst else MessageState
     for addr in addrs:
       if addr not in msg_states:
-        msg_states[addr] = MessageState(
+        msg_states[addr] = state_cls(
           address=addr,
           name=f"{prefix}_{addr:03X}",
           size=64,
@@ -687,18 +705,23 @@ class CarState(CarStateBase):
         parser.vl_all[addr] = {}
         parser.ts_nanos[addr] = {}
 
-  def _update_ev4_adas_navi(self, cp: CANParser, cp_cam: CANParser, ret: structs.CarState) -> None:
+  def _update_ev4_adas_navi(self, cp: CANParser, cp_cam: CANParser, ret: structs.CarState,
+                            cp_alt: CANParser | None = None) -> None:
     mgr = self._ev4_adas_navi
     if mgr is None:
       return
-    bus0_addrs = EV4_NAVI_BUS0_ADDRS + EV4_EXTRA_BUS0_ADDRS
     if not self._ev4_adas_navi_registered:
-      if bus0_addrs:
-        self._register_raw_tap(cp, bus0_addrs, "EV4_NAVI")
-      self._register_raw_tap(cp_cam, (0x1E5,), "EV4_FBSD")
+      if EV4_NAVI_BUS0_ADDRS:
+        self._register_raw_tap(cp, EV4_NAVI_BUS0_ADDRS, "EV4_NAVI", burst=True)
+      if EV4_EXTRA_BUS0_ADDRS:
+        self._register_raw_tap(cp, EV4_EXTRA_BUS0_ADDRS, "EV4_EXTRA", burst=False)
+      self._register_raw_tap(cp_cam, (0x1E5,), "EV4_FBSD", burst=False)
       self._ev4_adas_navi_registered = True
+    if cp_alt is not None and not self._ev4_adas_navi_alt_registered and EV4_NAVI_BUS1_ADDRS:
+      self._register_raw_tap(cp_alt, EV4_NAVI_BUS1_ADDRS, "EV4_NAVI_ALT", burst=False)
+      self._ev4_adas_navi_alt_registered = True
 
-    # 1) Front-corner BSD (0x1E5) + 4-corner radar (0x1EA + 0x162) + CCNC lane/TSR (0x161 + 0x162)
+    # 1) Front-corner BSD (0x1E5) + 4-corner radar & byte-15 lane pos (0x1EA) + CCNC lane/TSR (0x161 + 0x162)
     cam_dat = getattr(cp_cam, "dat", None)
     cam_states = getattr(cp_cam, "message_states", None)
     if isinstance(cam_dat, dict):
@@ -710,6 +733,16 @@ class CarState(CarStateBase):
           if ts is not None:
             self._ev4_adas_navi_ts[(2, 0x1E5)] = ts
           mgr.feed_frame(2, 0x1E5, raw_1e5)
+
+      raw_1ea = cam_dat.get(0x1EA)
+      if raw_1ea is not None and len(raw_1ea) == 32:
+        st_1ea = cam_states.get(0x1EA) if isinstance(cam_states, dict) else None
+        ts_1ea = st_1ea.timestamps[-1] if (st_1ea is not None and getattr(st_1ea, "timestamps", None)) else None
+        if ts_1ea is None or ts_1ea != self._ev4_adas_navi_ts.get((2, 0x1EA)):
+          if ts_1ea is not None:
+            self._ev4_adas_navi_ts[(2, 0x1EA)] = ts_1ea
+          mgr.lane_cam.update_1ea_lane_pos(raw_1ea[15])
+          mgr._dirty = True
 
     fl_bsd, fr_bsd = mgr.rear_radar.front_bsd_active
     if fl_bsd:
@@ -778,11 +811,47 @@ class CarState(CarStateBase):
       if mgr.rear_radar.right.is_far_approach_active(now_m):
         ret.rightBlindspot = True
 
-    # 2) Bus 0 ADASIS + 0x2A3 TBT + 0x1FA TSR + 0x1B5 LaneQual + 0x04A/0x060/0x0A0 Chassis
+    # 2) Bus 0 ADASIS (burst-ordered so 0x364/0x363/0x099 precede 0x09A at equal ts) + 0x2A3 TBT + 0x206 GPS
     pt_dat = getattr(cp, "dat", None)
     pt_states = getattr(cp, "message_states", None)
     if isinstance(pt_dat, dict):
-      for addr in bus0_addrs:
+      import time as _time_navi
+      navi_frames: list[tuple[int, int, int, bytes]] = []
+      for addr in EV4_NAVI_BUS0_ADDRS:
+        prio = 0 if addr in (0x364, 0x363, 0x099) else 1
+        st = pt_states.get(addr) if isinstance(pt_states, dict) else None
+        burst = getattr(st, "raw_burst", None) if st is not None else None
+        if burst:
+          last_ts = None
+          while burst:
+            ts_b, raw_b = burst.popleft()
+            navi_frames.append((ts_b, prio, addr, raw_b))
+            last_ts = ts_b
+          if last_ts is not None:
+            self._ev4_adas_navi_ts[(0, addr)] = last_ts
+          continue
+        raw = pt_dat.get(addr)
+        if raw is None:
+          continue
+        ts = st.timestamps[-1] if (st is not None and getattr(st, "timestamps", None)) else None
+        if ts is not None and ts == self._ev4_adas_navi_ts.get((0, addr)):
+          continue
+        if ts is not None:
+          self._ev4_adas_navi_ts[(0, addr)] = ts
+        navi_frames.append((ts if ts is not None else 0, prio, addr, raw))
+      if len(navi_frames) > 1:
+        navi_frames.sort(key=lambda item: (item[0], item[1]))
+      now_navi = _time_navi.monotonic()
+      max_ts_navi = max((item[0] for item in navi_frames if item[0] > 0), default=0)
+      for ts_f, _prio_f, addr_f, raw_f in navi_frames:
+        if ts_f > 0 and max_ts_navi > 0:
+          frame_now = now_navi - min(2.0, max(0.0, (max_ts_navi - ts_f) * 1e-9))
+        else:
+          frame_now = now_navi
+        mgr.feed_frame(0, addr_f, raw_f, now=frame_now)
+
+      # 3) Bus 0 Extra: 0x1FA TSR + 0x1B5 LaneQual + 0x04A/0x060/0x0A0/0x175/0x2BA Chassis
+      for addr in EV4_EXTRA_BUS0_ADDRS:
         raw = pt_dat.get(addr)
         if raw is None:
           continue
@@ -793,6 +862,23 @@ class CarState(CarStateBase):
         if ts is not None:
           self._ev4_adas_navi_ts[(0, addr)] = ts
         mgr.feed_frame(0, addr, raw)
+
+    # 4) Bus 1 (ACAN): EV4 0x380 24B Navi Status (exact 0x10 section alert & 30 km/h school zone)
+    if cp_alt is not None and EV4_NAVI_BUS1_ADDRS:
+      alt_dat = getattr(cp_alt, "dat", None)
+      alt_states = getattr(cp_alt, "message_states", None)
+      if isinstance(alt_dat, dict):
+        for addr in EV4_NAVI_BUS1_ADDRS:
+          raw = alt_dat.get(addr)
+          if raw is None:
+            continue
+          st = alt_states.get(addr) if isinstance(alt_states, dict) else None
+          ts = st.timestamps[-1] if (st is not None and getattr(st, "timestamps", None)) else None
+          if ts is not None and ts == self._ev4_adas_navi_ts.get((1, addr)):
+            continue
+          if ts is not None:
+            self._ev4_adas_navi_ts[(1, addr)] = ts
+          mgr.feed_frame(1, addr, raw)
 
     mgr.maybe_write_shm(min_interval=0.15)
 
@@ -806,10 +892,13 @@ class CarState(CarStateBase):
     if CP.flags & HyundaiFlags.EV:
       # Kia EV4 transmits 0x35 (ACCELERATOR) at 50 Hz with a +2 counter stride; keep CRC-16 + 50 Hz timeout checks
       pt_parser._add_message("ACCELERATOR", 50, ignore_counter=True)
-    return {
+    parsers = {
       Bus.pt: pt_parser,
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus(CP).CAM),
     }
+    if CP.carFingerprint == CAR.KIA_EV4:
+      parsers[Bus.alt] = CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus(CP).ACAN)
+    return parsers
 
   def get_can_parsers(self, CP):
     if CP.flags & HyundaiFlags.CANFD:

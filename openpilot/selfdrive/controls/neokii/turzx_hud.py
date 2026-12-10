@@ -729,6 +729,12 @@ class HudTelemetryState:
     self.adasis_bump_dist_m: int = 0
     self.adasis_section_kph: int = 0
     self.adasis_section_dist_m: int = 0
+    self.adasis_section_active: bool = False
+    self.adasis_section_avg_kph: int = 0
+    self.adasis_section_bank_s: float = 0.0
+    self.adasis_section_allowance_kph: float = 0.0
+    self.adasis_map_lane_count: int = 0
+    self.adasis_segment_lane_count: int = 0
     self.adasis_curve_kph: float = 0.0
     self.adasis_curve_is_ramp: bool = False
     self.adasis_frw_info: int = 0
@@ -738,13 +744,16 @@ class HudTelemetryState:
     self.adasis_toll_active: bool = False
     self.adasis_road_type: str = ""
 
-    # EV4 CAN Upgrades (#1 Lane Cam, #2 TSR + 0x380, #3 Ambient/Tunnel Dark, #4 Front-Corner Radar, #5 Chassis)
+    # EV4 CAN Upgrades (#1 Lane Cam + 0x1EA Lane Pos, #2 TSR + 0x380, #3 Ambient/Tunnel Dark, #4 Front-Corner Radar, #5 Chassis)
     self.lane_left_style: str = "none"
     self.lane_right_style: str = "none"
     self.lane_left_solid: bool = False
     self.lane_right_solid: bool = False
     self.lane_left_yellow: bool = False
     self.lane_right_yellow: bool = False
+    self.lane_current: int = 0
+    self.lane_count: int = 0
+    self.lane_pos_label: str = ""
     self.hba_icon: int = 0
 
     self.tsr_available: bool = False
@@ -790,7 +799,12 @@ class HudTelemetryState:
     self.tbt_dist_m: int = 0
     self.tbt_next_dir: str = "none"
     self.tbt_next_dist_m: int = 0
+    self.tbt_turn_source: int = 0
     self.tbt_source: str = ""
+    self.gps_valid: bool = False
+    self.gps_lat: float = 0.0
+    self.gps_lon: float = 0.0
+    self.gps_heading_deg: float = 0.0
 
     # 10s rolling buffers (sampled ~10 Hz -> 100 pts)
     self.trace_des_angle: deque[float] = deque(maxlen=100)
@@ -833,6 +847,12 @@ class HudTelemetryState:
       self.adasis_bump_dist_m = 0
       self.adasis_section_kph = 0
       self.adasis_section_dist_m = 0
+      self.adasis_section_active = False
+      self.adasis_section_avg_kph = 0
+      self.adasis_section_bank_s = 0.0
+      self.adasis_section_allowance_kph = 0.0
+      self.adasis_map_lane_count = 0
+      self.adasis_segment_lane_count = 0
       self.adasis_curve_kph = 0.0
       self.adasis_curve_is_ramp = False
       self.adasis_frw_info = 0
@@ -847,6 +867,9 @@ class HudTelemetryState:
       self.lane_right_solid = False
       self.lane_left_yellow = False
       self.lane_right_yellow = False
+      self.lane_current = 0
+      self.lane_count = 0
+      self.lane_pos_label = ""
       self.hba_icon = 0
       self.tsr_available = False
       self.tsr_speed_limit_kph = 0
@@ -879,6 +902,15 @@ class HudTelemetryState:
       self.tbt_label = ""
       self.tbt_dir = "none"
       self.tbt_mode = ""
+      self.tbt_dist_m = 0
+      self.tbt_next_dir = "none"
+      self.tbt_next_dist_m = 0
+      self.tbt_turn_source = 0
+      self.tbt_source = ""
+      self.gps_valid = False
+      self.gps_lat = 0.0
+      self.gps_lon = 0.0
+      self.gps_heading_deg = 0.0
       return
 
     rr = data.get("rear_radar") if isinstance(data.get("rear_radar"), dict) else {}
@@ -905,6 +937,12 @@ class HudTelemetryState:
     self.adasis_bump_dist_m = max(0, int(round(_finite(ad.get("bump_dist_m", 0.0), 0.0))))
     self.adasis_section_kph = max(0, int(_finite(ad.get("section_speed_kph", 0), 0)))
     self.adasis_section_dist_m = max(0, int(round(_finite(ad.get("section_dist_m", 0.0), 0.0))))
+    self.adasis_section_active = bool(ad.get("section_active", False))
+    self.adasis_section_avg_kph = max(0, int(round(_finite(ad.get("section_avg_kph", 0.0), 0.0))))
+    self.adasis_section_bank_s = _finite(ad.get("section_bank_s", 0.0), 0.0)
+    self.adasis_section_allowance_kph = max(0.0, _finite(ad.get("section_allowance_kph", 0.0), 0.0))
+    self.adasis_map_lane_count = max(0, int(_finite(ad.get("map_lane_count", 0), 0)))
+    self.adasis_segment_lane_count = max(0, int(_finite(ad.get("segment_lane_count", 0), 0)))
     self.adasis_curve_kph = max(0.0, _finite(ad.get("curve_preview_kph", 0.0), 0.0))
     self.adasis_curve_is_ramp = bool(ad.get("curve_is_ramp", False))
     self.adasis_frw_info = max(0, int(_finite(ad.get("frw_info", 0), 0)))
@@ -922,6 +960,9 @@ class HudTelemetryState:
       self.lane_right_solid = bool(lc.get("right_solid", False))
       self.lane_left_yellow = bool(lc.get("left_yellow", False))
       self.lane_right_yellow = bool(lc.get("right_yellow", False))
+      self.lane_current = max(0, int(_finite(lc.get("current_lane", 0), 0)))
+      self.lane_count = max(0, int(_finite(lc.get("lane_count", 0), 0)))
+      self.lane_pos_label = str(lc.get("lane_pos_label") or "")
       self.hba_icon = max(0, int(_finite(lc.get("hba_icon", 0), 0)))
     else:
       self.lane_left_style = "none"
@@ -930,6 +971,9 @@ class HudTelemetryState:
       self.lane_right_solid = False
       self.lane_left_yellow = False
       self.lane_right_yellow = False
+      self.lane_current = 0
+      self.lane_count = 0
+      self.lane_pos_label = ""
       self.hba_icon = 0
 
     tsr = data.get("tsr") if isinstance(data.get("tsr"), dict) else {}
@@ -967,10 +1011,17 @@ class HudTelemetryState:
     self.tbt_label = str(tbt.get("label") or "")
     self.tbt_dir = str(tbt.get("direction") or "none")
     self.tbt_mode = str(tbt.get("mode") or "")
-    self.tbt_dist_m = 0
+    self.tbt_dist_m = max(0, int(round(_finite(tbt.get("dist_m", 0.0), 0.0))))
     self.tbt_next_dir = "none"
-    self.tbt_next_dist_m = 0
+    self.tbt_next_dist_m = max(0, int(round(_finite(tbt.get("next_dist_m", 0.0), 0.0))))
+    self.tbt_turn_source = max(0, int(_finite(tbt.get("turn_source", 0), 0)))
     self.tbt_source = self.tbt_mode if self.tbt_active else ""
+
+    gps = data.get("gps") if isinstance(data.get("gps"), dict) else {}
+    self.gps_valid = bool(gps.get("valid", False))
+    self.gps_lat = _finite(gps.get("lat", 0.0), 0.0)
+    self.gps_lon = _finite(gps.get("lon", 0.0), 0.0)
+    self.gps_heading_deg = _finite(gps.get("heading_deg", 0.0), 0.0)
 
   def apply_navi_tbt(self, nda_status: dict[str, Any] | None) -> None:
     """Apply 1st-priority CarrotLink TBT (distance + direction + exit name) over stock 0x2A3 TBT when live."""
@@ -2412,7 +2463,7 @@ class TurzxHudRenderer:
         dd.line((cx + 10 * S, 23 * S, cx + 10 * S, H - 8 * S), fill=col, width=8 * S)
         dd.line((cx - 10 * S, 23 * S, cx - 10 * S, H - 18 * S), fill=col, width=8 * S)
         dd.polygon([(cx - 10 * S, H - 6 * S), (cx - 20 * S, H - 20 * S), (cx, H - 20 * S)], fill=col)
-      elif tbt_dir == "rotary":
+      elif tbt_dir in ("rotary", "roundabout"):
         dd.ellipse((cx - 14 * S, cy - 12 * S, cx + 14 * S, cy + 16 * S), outline=col, width=7 * S)
         dd.polygon([(cx + 18 * S, cy - 16 * S), (cx + 4 * S, cy - 14 * S), (cx + 14 * S, cy - 2 * S)], fill=col)
       elif tbt_dir == "toll":
@@ -3010,7 +3061,7 @@ class TurzxHudRenderer:
         eff_cam_dist = 0
         eff_cam_type = 0
 
-      if st.adasis_section_kph > 0 and st.adasis_section_dist_m > 0:
+      if st.adasis_section_kph > 0 and (st.adasis_section_dist_m > 0 or st.adasis_section_active):
         eff_sec_kph = st.adasis_section_kph
         eff_sec_dist = st.adasis_section_dist_m
       else:
@@ -3041,7 +3092,9 @@ class TurzxHudRenderer:
         use_tsr_backup = True
     tsr_aux_tag = st.tsr_aux_label or st.tsr_weather_label if (camera_tsr_enabled and st.tsr_available) else ""
     has_point_cam = (eff_cam_dist > 0) and (eff_cam_kph > 0 or eff_cam_type == 22)
-    has_section_cam = eff_sec_kph > 0 and eff_sec_dist > 0
+    has_section_cam = eff_sec_kph > 0 and (eff_sec_dist > 0 or (use_adasis_backup and st.adasis_section_active))
+    eff_sec_avg = st.section_avg_kph if st.section_avg_kph > 0 else st.adasis_section_avg_kph
+    lane_badge = st.lane_pos_label or (f"{st.adasis_map_lane_count}차로" if st.adasis_map_lane_count > 0 else "")
 
     d = ImageDraw.Draw(im)
     base_ro = self._bg_cache[("p1", theme)]
@@ -3058,18 +3111,18 @@ class TurzxHudRenderer:
     disp_crv_kph = crv_kph_s if crv_kph_s > 0 else (ad_crv_s if ad_crv_s > 0 else 0.0)
     crv_lbl = "RAMP" if (crv_kph_s <= 0 and ad_crv_s > 0 and st.adasis_curve_is_ramp) else "CURVE"
     cam_dist_txt = _fmt_cam_dist(int(_finite(eff_cam_dist, 0.0))) if has_point_cam else ""
-    sec_dist_txt = _fmt_cam_dist(int(_finite(eff_sec_dist, 0.0))) if has_section_cam else ""
+    sec_dist_txt = (_fmt_cam_dist(int(_finite(eff_sec_dist, 0.0))) if eff_sec_dist > 0 else "단속중") if has_section_cam else ""
     sec_t_txt = _fmt_sec_time(int(_finite(st.section_left_s, 0.0))) if has_section_cam else ""
     road_name_s = str(st.road_name or "")
     left_key = (
       theme, st.navi_active, st.is_nda2, use_adasis_backup, use_tsr_backup, tsr_aux_tag, st.tsr_school_zone,
-      st.adasis_road_type, st.adasis_toll_active,
+      st.adasis_road_type, st.adasis_toll_active, lane_badge,
       st.is_e2e, int(st.scc_bus),
       st.gear or "-", is_3digit, is_stop_hold, st.enabled,
       int(round(set_kph_safe)) if set_kph_safe > 0 else 0,
       int(round(disp_crv_kph)) if disp_crv_kph > 0 else 0, crv_lbl,
       has_point_cam, has_section_cam, int(eff_cam_type), int(eff_cam_kph), cam_dist_txt,
-      bool(st.cam_rear_passed), int(eff_sec_kph), sec_dist_txt, int(st.section_avg_kph),
+      bool(st.cam_rear_passed), int(eff_sec_kph), sec_dist_txt, int(eff_sec_avg),
       sec_t_txt, int(eff_road_lim), road_name_s[:14],
     )
     if self._p1_left_cache is not None and self._p1_left_cache[0] == left_key:
@@ -3172,18 +3225,18 @@ class TurzxHudRenderer:
         else:
           self._text(dl, (lbl_x, 350), cam_lbl, fill=pal["sub"], size=21, bold=True, anchor="lm")
           lbl_x += 164
-        if has_section_cam and st.section_avg_kph > 0:
-          avg_c = pal["red"] if st.section_avg_kph > eff_sec_kph + 5 else (pal["amber"] if st.section_avg_kph > eff_sec_kph else pal["green"])
-          self._text(dl, (lbl_x, 350), f"구간 평균 {st.section_avg_kph}", fill=avg_c, size=21, bold=True, anchor="lm")
+        if has_section_cam and eff_sec_avg > 0:
+          avg_c = pal["red"] if eff_sec_avg > eff_sec_kph + 5 else (pal["amber"] if eff_sec_avg > eff_sec_kph else pal["green"])
+          self._text(dl, (lbl_x, 350), f"구간 평균 {eff_sec_avg}", fill=avg_c, size=21, bold=True, anchor="lm")
       elif has_section_cam:
         sign = self._sprite(("cam_sign", int(eff_sec_kph), 84), lambda: self._make_speed_cam_sign(int(eff_sec_kph), 84))
         left_tile.paste(sign, (36, 336), sign)
         sx = 150
         pw = self._pill(dl, sx, 332, "구간단속", pal["red_soft"] if theme == "dark" else "#FEE2E2", pal["red"], pal["red"], size=20, pad_x=12, pad_y=3, radius=8, min_h=34)
-        if st.section_avg_kph > 0:
-          over = st.section_avg_kph - eff_sec_kph
+        if eff_sec_avg > 0:
+          over = eff_sec_avg - eff_sec_kph
           avg_c = pal["red"] if over > 5 else (pal["amber"] if over > 0 else pal["green"])
-          self._text(dl, (sx + pw + 12, 349), f"평균 {st.section_avg_kph} km/h", fill=avg_c, size=24, bold=True, anchor="lm")
+          self._text(dl, (sx + pw + 12, 349), f"평균 {eff_sec_avg} km/h", fill=avg_c, size=24, bold=True, anchor="lm")
         self._text(dl, (sx, 404), sec_dist_txt, fill=pal["amber"], size=50, bold=True, anchor="lm")
         if sec_t_txt:
           fo_d, _ = self._smart_font(sec_dist_txt, 50, bold=True)
@@ -3213,7 +3266,8 @@ class TurzxHudRenderer:
               self._text(dl, (tx, 418), f"보조표지: {tsr_aux_tag}", fill=pal["sub"], size=18, bold=True, anchor="lm")
           else:
             rd_type_s = f" · {st.adasis_road_type}" if st.adasis_road_type else ""
-            rd_title = "현재 도로" if road_name_s else ("톨게이트 구간" if st.adasis_toll_active else (f"순정 내비{rd_type_s}" if use_adasis_backup else "카메라 표지판"))
+            lane_s = f" · {lane_badge}" if lane_badge else ""
+            rd_title = (f"현재 도로{lane_s}" if road_name_s else ("톨게이트 구간" if st.adasis_toll_active else (f"순정 내비{rd_type_s}{lane_s}" if use_adasis_backup else f"카메라 표지판{lane_s}")))
             rd_txt = road_name_s[:13] if road_name_s else ("오토홀드 정차 중" if is_stop_hold else ("오토파일럿 활성" if st.enabled else "주행 보조 대기"))
             self._text(dl, (tx, 354), rd_title, fill=pal["amber"] if st.adasis_toll_active else pal["muted"], size=20, bold=True, anchor="lm")
             self._text(dl, (tx, 396), rd_txt, fill=pal["green"] if (is_stop_hold or st.enabled) else pal["sub"], size=28, bold=True, anchor="lm")
@@ -3225,7 +3279,8 @@ class TurzxHudRenderer:
           else:
             tx = 40
           rd_type_s = f" · {st.adasis_road_type}" if st.adasis_road_type else ""
-          rd_title = "현재 도로" if road_name_s else ("톨게이트 구간" if st.adasis_toll_active else (f"순정 내비{rd_type_s}" if (use_adasis_backup and (eff_road_lim > 0 or st.adasis_road_type)) else (st.adasis_road_type or "주행 상태")))
+          lane_s = f" · {lane_badge}" if lane_badge else ""
+          rd_title = (f"현재 도로{lane_s}" if road_name_s else ("톨게이트 구간" if st.adasis_toll_active else (f"순정 내비{rd_type_s}{lane_s}" if (use_adasis_backup and (eff_road_lim > 0 or st.adasis_road_type)) else ((f"{st.adasis_road_type}{lane_s}" if st.adasis_road_type else (f"주행 상태{lane_s}"))))))
           rd_txt = road_name_s[:14] if road_name_s else ("오토홀드 정차 중" if is_stop_hold else ("오토파일럿 활성" if st.enabled else "주행 보조 대기"))
           self._text(dl, (tx, 354), rd_title, fill=pal["amber"] if st.adasis_toll_active else pal["muted"], size=20, bold=True, anchor="lm")
           self._text(dl, (tx, 396), rd_txt, fill=pal["green"] if (is_stop_hold or st.enabled) else pal["sub"], size=30, bold=True, anchor="lm")
@@ -6354,9 +6409,9 @@ class TurzxHudController:
                     self._batt_monitor.feed_frame(0, msg.address, bytes(msg.dat), now)
                   elif decode_side_radar and msg.src == 1 and ((0x235 <= msg.address <= 0x248) or (0x3A5 <= msg.address <= 0x3C4)):
                     self._side_tracker.feed_frame(1, msg.address, bytes(msg.dat), now)
-                  elif msg.src == 1 and msg.address == 0x380 and len(msg.dat) >= 13:
+                  elif msg.src == 1 and msg.address == 0x380 and len(msg.dat) == 24:
                     d380 = bytes(msg.dat)
-                    self.telemetry._bus1_380_section = bool((d380[10] >> 4) & 0x1)
+                    self.telemetry._bus1_380_section = (int(d380[10]) == 0x10)
                     l380 = int(d380[12])
                     self.telemetry._bus1_380_limit = l380 if (10 <= l380 <= 160) else 0
                     self.telemetry._bus1_380_until = now + 2.5

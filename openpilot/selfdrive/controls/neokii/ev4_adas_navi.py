@@ -3,11 +3,13 @@ from __future__ import annotations
 import json
 import math
 import os
+import struct
 import time
 from typing import Any
 
-EV4_NAVI_BUS0_ADDRS = (0x093, 0x094, 0x098, 0x099, 0x09A, 0x2A3, 0x364)
-EV4_EXTRA_BUS0_ADDRS = (0x04A, 0x060, 0x0A0, 0x175, 0x1B5, 0x1FA, 0x2BA, 0x380)
+EV4_NAVI_BUS0_ADDRS = (0x093, 0x094, 0x098, 0x099, 0x09A, 0x206, 0x2A3, 0x363, 0x364)
+EV4_NAVI_BUS1_ADDRS = (0x380,)
+EV4_EXTRA_BUS0_ADDRS = (0x04A, 0x060, 0x0A0, 0x175, 0x1B5, 0x1FA, 0x2BA)
 EV4_RADAR_BUS2_ADDRS = (0x1EA, 0x161, 0x162, 0x1BA, 0x1E5)
 EV4_ADAS_NAVI_SHM_PATH = "/dev/shm/ev4_adas_navi.json"
 
@@ -91,30 +93,78 @@ ADASIS_ROUTE_TIMEOUT_S = 2.5
 ADASIS_BUMP_RECONFIRM_DELTA_M = 15.0
 ADASIS_BUMP_MAX_ROAD_LIMIT_KPH = 60   # >= 60 km/h arterial roads must not accept phantom 30 km/h bumps
 ADASIS_SECTION_DIST_SCALE = 20.0
+ADASIS_RANGE_AVG_MAX_SPEED = 255       # Rejects 510 (0x1FE boot invalid) and 511 (0x1FF)
+ADASIS_CONTROLLED_ACCESS_LINK_CLASSES = (1, 2, 3)
 
-# Verified EV4 0x2A3 TBT display codes (Stock Navi + CarPlay)
+# EV4 A-CAN 0x380 (Bus 1, 24 bytes): byte 10 == 0x10 exact section-enforcement alert (~5s pulse),
+# byte 12 == cluster speed limit (30 km/h school zone holds through up to 4s dropouts).
+EV4_NAVI_STATUS_SECTION_ALERT = 0x10
+EV4_NAVI_SCHOOL_ZONE_HOLD_S = 4.5
+EV4_SECTION_EARLY_EXIT_MARGIN_M = 150.0
+EV4_SECTION_END_DEBOUNCE_S = 3.0
+EV4_SECTION_SPEND_HORIZON_M = 1000.0
+EV4_SECTION_MIN_HORIZON_M = 250.0
+EV4_SECTION_MIN_BANK_S = 0.2
+EV4_SECTION_MAX_ALLOWANCE_KPH = 250.0
+
+# Empirical Kia EV4 0x2A3 TBT rounding & transition constants (ported from carrot PR #610)
+TBT_TIMEOUT_S = 2.0
+TBT_STOCK_KM_BIAS_M = 25.0
+TBT_STOCK_100M_BIAS_M = 50.0
+TBT_STOCK_100M_LAG_S = 0.6
+TBT_STOCK_100M_MIN_BIAS_M = 30.0
+TBT_STOCK_10M_BIAS_M = 4.5
+TBT_CARPLAY_STALE_MIN_M = 60.0
+TBT_CARPLAY_TRANSITION_DIST_M = 100.0
+TBT_CARPLAY_TRANSITION_CONFIRM_S = 0.15
+TBT_INACTIVE_TYPES = (0x00, 0x02, 0x03, 0x08, 0x09)
+TBT_STOCK_ROUNDABOUT_TYPES = (0x60, 0x69)
+TBT_CARPLAY_ROUNDABOUT_TYPES = (0x44, 0x45, 0x66)
+TBT_ROUNDABOUT_LINK_CLASS = 6
+TBT_ROUNDABOUT_ENTRY_MAX_M = 35.0
+TBT_ROUNDABOUT_EXIT_MAX_M = 60.0
+TBT_ROUNDABOUT_NEW_TURN_JUMP_M = 20.0
+TBT_ROUTE_EXIT_TURN_INFOS = (1, 2, 3, 4)
+
+# CAN-FD Vehicle GPS (0x206, 32 bytes, Bus 0)
+CANFD_GPS_COORD_SCALE = 180.0 / (1 << 31)
+CANFD_GPS_HEADING_SCALE = 360.0 / 65536.0
+CANFD_GPS_INVALID_INT32 = (-1, 0x7FFFFFFF, -0x80000000)
+CANFD_GPS_TIMEOUT_S = 2.5
+
+# Verified EV4 0x2A3 TBT display codes (Stock Navi + CarPlay fallback map)
 TBT_CODE_MAP: dict[int, tuple[str, str, int]] = {
   0x46: ("좌회전", "left", 1),
   0x47: ("좌측 방향", "fork_left", 3),
   0x43: ("우회전", "right", 2),
-  0x48: ("유턴", "uturn", 1),
+  0x63: ("우회전(연속)", "right", 2),
+  0x48: ("유턴", "uturn", 7),
   0x41: ("좌측 분기", "fork_left", 3),
   0x42: ("우측 분기", "fork_right", 4),
+  0x51: ("고가 옆길 분기", "fork_right", 4),
   0xA1: ("우측 진입", "fork_right", 4),
   0xA4: ("우측 출구", "fork_right", 4),
   0x11: ("우측 출구", "fork_right", 4),
   0x93: ("우측 진출", "fork_right", 4),      # CarPlay exit / IC loop
   0x95: ("곡선 램프", "fork_right", 4),      # CarPlay entry / curve ramp
-  0xB2: ("톨게이트", "toll", 5),
-  0x30: ("톨게이트", "toll", 5),
-  0x54: ("직진(고가)", "straight", 5),
-  0x58: ("직진(지하)", "straight", 5),
-  0x5B: ("직진(옆길)", "straight", 5),
-  0x2E: ("직진(고가)", "straight", 5),
-  0x2C: ("직진(옆길)", "straight", 5),
-  0x73: ("경유지 접근", "straight", 5),
-  0x77: ("경유지 접근", "straight", 5),
-  0x72: ("목적지 접근", "dest", 7),
+  0x60: ("회전교차로", "roundabout", 10),
+  0x69: ("회전교차로", "roundabout", 10),
+  0x44: ("회전교차로(우)", "roundabout", 10),
+  0x45: ("회전교차로(좌)", "roundabout", 10),
+  0x66: ("회전교차로(직)", "roundabout", 10),
+  0xB2: ("톨게이트", "toll", 6),
+  0x30: ("톨게이트", "toll", 6),
+  0x54: ("직진(고가)", "straight", 9),
+  0x58: ("직진(지하)", "straight", 9),
+  0x5B: ("직진(옆길)", "straight", 9),
+  0x4C: ("직진(터널)", "straight", 9),
+  0xB7: ("직진(본선)", "straight", 9),
+  0x2E: ("직진(고가)", "straight", 9),
+  0x2C: ("직진(옆길)", "straight", 9),
+  0x73: ("경유지 접근", "straight", 9),
+  0x77: ("경유지 접근", "straight", 9),
+  0x70: ("목적지 접근", "dest", 8),
+  0x72: ("목적지 접근", "dest", 8),
   0x03: ("목적지 도착", "dest", 8),
   0x08: ("안내 종료", "none", 0),
   0x02: ("경로 이탈", "reroute", 0),
@@ -420,10 +470,20 @@ class Ev4AdasisDecoder:
     self.cam_status_target: float | None = None
     self.cam_status_event: dict[str, Any] | None = None
 
+    # 0x363 POSITION (Bus 0, 16B)
+    self.last_363_mono: float = 0.0
+    self.pos_offset_m: int = 8191
+    self.pos_cyclic: int = 0
+    self.pos_range_avg_raw: int = 511
+    self.pos_range_avg_speed_kph: int = 0
+    self.map_lane_count: int = 0
+
     # 0x099 SEGMENT
     self.route_state: int = 0
     self.path_index: int | None = None
     self.road_class: int = 0
+    self.segment_fow: int = 0
+    self.segment_lane_count: int = 0
 
     # Active queues (distance anchored to self.total_dist_m)
     self.events: list[dict[str, Any]] = []        # camera / bump / school_zone from 0x093
@@ -436,7 +496,7 @@ class Ev4AdasisDecoder:
     self.last_093_debug: dict[str, Any] | None = None
 
     self.rx_counts: dict[str, int] = {
-      "0x093": 0, "0x094": 0, "0x098": 0, "0x099": 0, "0x09a": 0, "0x364": 0,
+      "0x093": 0, "0x094": 0, "0x098": 0, "0x099": 0, "0x09a": 0, "0x363": 0, "0x364": 0,
     }
 
   def update_odometry(self, v_ego_ms: float, dt: float) -> None:
@@ -576,7 +636,23 @@ class Ev4AdasisDecoder:
     t = time.monotonic() if now is None else float(now)
     n = len(dat)
 
-    if addr == 0x364 and n >= 16:
+    if addr == 0x363 and n == 16:
+      # CANFD_NAVI_POSITION_363 (Bus 0, 16B; exclude Bus 1 32B message):
+      # POS_OFFSET: 64|13@1+, POS_CYCLIC_COUNTER: 83|2@1+, POS_RANGE_AVG_SPEED: 85|9@1+, MAP_LANE_COUNT: 114|4@1+
+      val = int.from_bytes(dat[8:16], "little")
+      self.pos_offset_m = val & 0x1FFF
+      self.pos_cyclic = (val >> 19) & 0x3
+      raw_avg = (val >> 21) & 0x1FF
+      self.pos_range_avg_raw = raw_avg
+      self.pos_range_avg_speed_kph = raw_avg if (1 <= raw_avg <= ADASIS_RANGE_AVG_MAX_SPEED) else 0
+      raw_lanes = (val >> 50) & 0xF
+      self.map_lane_count = raw_lanes if (1 <= raw_lanes <= 14) else 0
+      self.last_363_mono = t
+      self.last_rx_mono = t
+      self.rx_counts["0x363"] += 1
+      return True
+
+    if addr == 0x364 and n == 16:
       val = int.from_bytes(dat[8:16], "little")
       self.link_class = val & 0x7
       self.frw_info = (val >> 3) & 0x7
@@ -597,15 +673,25 @@ class Ev4AdasisDecoder:
       if _is_ff_padding(chunk) and n >= 24 and not _is_ff_padding(dat[16:24]):
         chunk = dat[16:24]
       if _is_ff_padding(chunk):
+        # All-FF padding neither cancels nor renews the selected route (carrot b428e03fb).
         return False
       raw = int.from_bytes(chunk, "little")
       pidx = (raw >> 13) & 0x3F
       rstate = (raw >> 22) & 0x3
       rclass = (raw >> 24) & 0x7
+      seg_fow = (raw >> 32) & 0xF
+      seg_lanes = (raw >> 36) & 0xF
+      if (raw & 0x1FFF) == 0x1FFF:
+        rstate = 3
       if pidx in (0, 63) and rstate in (0, 1):
         rstate = 3
       if rclass != 7:
         self.road_class = rclass
+      if rstate in (0, 1) and pidx not in (0, 63):
+        if seg_fow != 0xF:
+          self.segment_fow = seg_fow
+        if 1 <= seg_lanes <= 14:
+          self.segment_lane_count = seg_lanes
       if rstate in (2, 3):
         self.curves.clear()
         self.ramp_curves.clear()
@@ -876,6 +962,8 @@ class Ev4AdasisDecoder:
       rem_stub = self.stub_target_dist_m - d
       if 0.0 < rem_stub <= 1200.0:
         stub_dist = round(rem_stub, 1)
+    fresh_363 = self.last_363_mono > 0.0 and (now - self.last_363_mono) <= 1.5
+    pos_live = bool(fresh_364 and fresh_363 and self.pos_offset_m != 8191 and self.pos_range_avg_raw < 510)
     highway_exit_active = bool(fresh_364 and self.link_class in ADASIS_ALLOWED_LINK_CLASSES and self.frw_info in ADASIS_RAMP_FRWINFO_VALUES)
     return {
       "available": fresh_364 or (self.last_rx_mono > 0.0 and (now - self.last_rx_mono) <= 5.0),
@@ -894,6 +982,11 @@ class Ev4AdasisDecoder:
       "route_state": self.route_state,
       "road_class": self.road_class,
       "path_index": self.path_index,
+      "pos_live": pos_live,
+      "pos_range_avg_speed_kph": self.pos_range_avg_speed_kph if fresh_363 else 0,
+      "map_lane_count": self.map_lane_count if fresh_363 else 0,
+      "segment_fow": self.segment_fow,
+      "segment_lane_count": self.segment_lane_count,
       "cam_speed_kph": cam_speed,
       "cam_dist_m": cam_dist,
       "cam_kind": cam_kind,
@@ -910,8 +1003,323 @@ class Ev4AdasisDecoder:
     }
 
 
+class Ev4SectionAverage:
+  """Flexible banked-time section-camera average-speed controller (ported from carrot section_average.py)."""
+
+  def __init__(self) -> None:
+    self.reset()
+
+  def reset(self) -> None:
+    self.active: bool = False
+    self.unlocked: bool = False
+    self.section_key: Any = None
+    self.limit_kph: float = 0.0
+    self.start_time: float = 0.0
+    self.start_distance: float = 0.0
+    self.last_time: float = 0.0
+    self.last_distance: float = 0.0
+    self.allowed_distance: float = 0.0
+    self.actual_distance: float = 0.0
+    self.inactive_since: float | None = None
+
+  def _limit_ms(self) -> float:
+    return max(1.0, self.limit_kph / 3.6)
+
+  def update(
+    self,
+    section_active: bool,
+    limit_kph: float,
+    now: float,
+    total_distance: float,
+    *,
+    section_key: Any = None,
+    auto_unlock: bool = True,
+  ) -> None:
+    if section_active and limit_kph > 0.0:
+      self.inactive_since = None
+      key = section_key if section_key is not None else int(round(limit_kph))
+      if not self.active or key != self.section_key:
+        self.reset()
+        self.active = True
+        self.section_key = key
+        self.limit_kph = float(limit_kph)
+        self.start_time = now
+        self.start_distance = total_distance
+        self.last_time = now
+        self.last_distance = total_distance
+        self.allowed_distance = 0.0
+        self.actual_distance = 0.0
+      else:
+        dt = max(0.0, now - self.last_time)
+        dd = max(0.0, total_distance - self.last_distance)
+        self.limit_kph = float(limit_kph)
+        self.allowed_distance += self._limit_ms() * dt
+        self.actual_distance += dd
+        self.last_time = now
+        self.last_distance = total_distance
+      if auto_unlock:
+        self.unlocked = True
+    elif self.active:
+      if self.inactive_since is None:
+        self.inactive_since = now
+      elif (now - self.inactive_since) >= EV4_SECTION_END_DEBOUNCE_S:
+        self.reset()
+
+  def bank_seconds(self, now: float, total_distance: float) -> float:
+    if not self.active:
+      return 0.0
+    v_ms = self._limit_ms()
+    dt = max(0.0, now - self.last_time)
+    dd = max(0.0, total_distance - self.last_distance)
+    allowed = self.allowed_distance + v_ms * dt
+    actual = self.actual_distance + dd
+    return (allowed - actual) / v_ms
+
+  def avg_speed_kph(self, now: float, total_distance: float) -> float:
+    if not self.active:
+      return 0.0
+    elapsed = max(0.0, now - self.start_time)
+    if elapsed < 1.0:
+      return 0.0
+    traveled = max(0.0, total_distance - self.start_distance)
+    return round((traveled / elapsed) * 3.6, 1)
+
+  def allowance_kph(self, now: float, total_distance: float, *, remaining_distance: float | None = None) -> float:
+    if not self.active or not self.unlocked:
+      return 0.0
+    bank = self.bank_seconds(now, total_distance)
+    if bank <= EV4_SECTION_MIN_BANK_S:
+      return 0.0
+    horizon_m = EV4_SECTION_SPEND_HORIZON_M
+    if remaining_distance is not None and remaining_distance > 0.0:
+      horizon_m = min(EV4_SECTION_SPEND_HORIZON_M, max(EV4_SECTION_MIN_HORIZON_M, float(remaining_distance)))
+    remaining_time = horizon_m / self._limit_ms() - bank
+    if remaining_time <= horizon_m / (EV4_SECTION_MAX_ALLOWANCE_KPH / 3.6):
+      return EV4_SECTION_MAX_ALLOWANCE_KPH
+    return round(min(EV4_SECTION_MAX_ALLOWANCE_KPH, (horizon_m / remaining_time) * 3.6), 1)
+
+
+class Ev4NaviTurnDecoder:
+  """Selected-route ADASIS city-turn hints from 0x099/0x09A/0x363 (ported from carrot navi_turn.py).
+
+  Never uses unguided MPP (requires route==1 & STUB_ROAD_ATTR bit 3) and yields unconditionally to explicit 0x2A3 TBT.
+  """
+
+  def __init__(self) -> None:
+    self.path: int | None = None
+    self.route_time: float = 0.0
+    self.reset_time: float = 0.0
+    self.points: list[dict[str, Any]] = []
+    self.last_time: float | None = None
+    self.last_distance: float | None = None
+    self.explicit_tbt_seen: bool = False
+
+  def reset(self) -> None:
+    self.path = None
+    self.points = []
+    self.route_time = 0.0
+    self.reset_time = 0.0
+
+  def _sync_distance(self, distance: float, now: float) -> float | None:
+    if not math.isfinite(distance):
+      self.path, self.points = None, []
+      return None
+    if ((self.last_time is not None and now < self.last_time) or
+        (self.last_distance is not None and distance < self.last_distance - 0.5)):
+      self.path, self.points = None, []
+      self.reset_time = now
+      self.last_distance = distance
+    self.last_time = now
+    self.last_distance = max(distance, self.last_distance if self.last_distance is not None else distance)
+    return self.last_distance
+
+  def feed_segment_099(self, dat: bytes, now: float) -> None:
+    if len(dat) < 16:
+      return
+    chunk = dat[8:16]
+    if _is_ff_padding(chunk) and len(dat) >= 24 and not _is_ff_padding(dat[16:24]):
+      chunk = dat[16:24]
+    if _is_ff_padding(chunk):
+      return
+    raw = int.from_bytes(chunk, "little")
+    route = (raw >> 22) & 0x3
+    path = (raw >> 13) & 0x3F
+    if (raw & 0x1FFF) == 0x1FFF:
+      route = 3
+    if route != 1 or path in (0, 63) or path != self.path:
+      self.points = []
+      self.reset_time = now
+      if route != 1 or path in (0, 63):
+        self.explicit_tbt_seen = False
+    self.path = path if (route == 1 and path not in (0, 63)) else None
+    self.route_time = now
+
+  def feed_stub_09a(
+    self,
+    dat: bytes,
+    now: float,
+    distance: float,
+    *,
+    live: bool,
+    tbt_present: bool,
+  ) -> None:
+    if len(dat) < 16 or _is_ff_padding(dat[8:16]):
+      return
+    dist = self._sync_distance(distance, now)
+    if dist is None:
+      return
+    self.explicit_tbt_seen |= bool(tbt_present)
+    if not live or self.explicit_tbt_seen or now <= self.reset_time or self.path is None:
+      return
+    val = int.from_bytes(dat[8:16], "little")
+    offset = float(val & 0x1FFF)
+    path_idx = (val >> 13) & 0x3F
+    sub_path_flags = (val >> 21) & 0x7
+    branch_type = (val >> 24) & 0xFF
+    road_attr = (val >> 32) & 0xFF
+    angle = float(struct.unpack("<b", dat[13:14])[0]) * 1.40625
+
+    if branch_type != 0xA9 or sub_path_flags != 0 or path_idx != self.path:
+      return
+    if not (road_attr & 8):
+      self.points, self.path = [], None
+      self.reset_time = now
+      return
+    if not (0.0 < offset <= 2000.0 and 45.0 <= abs(angle) <= 135.0):
+      return
+
+    target = dist + offset
+    side = 1 if angle < 0.0 else 2
+    near = next((p for p in self.points if abs(p["target"] - target) < 15.0), None)
+    if near is not None:
+      if near["side"] != side:
+        near["side"] = 0
+      return
+    point: dict[str, Any] = {"target": target, "side": side, "angle": angle, "created": now, "passed": None}
+    for other in self.points:
+      if abs(other["target"] - target) < 60.0 and abs(other["angle"] + angle) > 135.0:
+        other["side"] = point["side"] = 0
+    self.points.append(point)
+    self.points.sort(key=lambda p: p["target"])
+    del self.points[32:]
+
+  def evaluate(
+    self,
+    now: float,
+    distance: float,
+    *,
+    live: bool,
+    link_class: int,
+    tbt_present: bool,
+  ) -> tuple[int, float] | None:
+    dist = self._sync_distance(distance, now)
+    if dist is None:
+      return None
+    self.explicit_tbt_seen |= bool(tbt_present)
+    if not live or self.explicit_tbt_seen:
+      self.points = []
+    if self.path is None or not (0.0 <= now - self.route_time <= 600.0):
+      self.path, self.points = None, []
+    if not live or self.explicit_tbt_seen:
+      return None
+
+    remaining: list[dict[str, Any]] = []
+    for point in self.points:
+      offset = point["target"] - dist
+      if offset <= 0.0 and point["passed"] is None:
+        point["passed"] = now
+      if offset > -35.0 and (point["passed"] is None or (now - point["passed"]) < 8.0):
+        remaining.append(point)
+    self.points = remaining
+
+    if link_class not in (0, 5) or not self.points or self.points[0]["side"] == 0:
+      return None
+    point = self.points[0]
+    if (now - point["created"]) < 1.0:
+      return None
+    return int(point["side"]), float(point["target"] - dist)
+
+
+class Ev4VehicleGpsDecoder:
+  """Receive-only Kia EV4 CAN-FD vehicle GPS decoder (0x206, Bus 0, 32 bytes; ported from carrot vehicle_gps.py)."""
+
+  def __init__(self) -> None:
+    self.lat: float = 0.0
+    self.lon: float = 0.0
+    self.heading_deg: float | None = None
+    self.speed_ms: float = 0.0
+    self.rx_count: int = 0
+    self.last_rx_mono: float = 0.0
+    self._last_point: tuple[float, float] | None = None
+    self._frozen_travel_m: float = 0.0
+    self._last_odo_mono: float = 0.0
+    self.frozen: bool = False
+    self.valid: bool = False
+
+  @staticmethod
+  def _displacement_m(a: tuple[float, float], b: tuple[float, float]) -> float:
+    dy = math.radians(b[0] - a[0]) * 6_371_000.0
+    dx = math.radians(b[1] - a[1]) * 6_371_000.0 * math.cos(math.radians((a[0] + b[0]) * 0.5))
+    return math.hypot(dx, dy)
+
+  def update_odometry(self, v_ego_ms: float, now: float) -> None:
+    if self._last_odo_mono > 0.0:
+      dt = now - self._last_odo_mono
+      if 0.0 < dt <= CANFD_GPS_TIMEOUT_S and math.isfinite(v_ego_ms) and 0.0 <= v_ego_ms <= 90.0:
+        self._frozen_travel_m += v_ego_ms * dt
+        if self._frozen_travel_m > 35.0 and self.last_rx_mono > 0.0:
+          self.frozen = True
+    self._last_odo_mono = now
+
+  def feed_frame(self, src: int, addr: int, dat: bytes, now: float | None = None) -> bool:
+    if src != 0 or addr != 0x206 or len(dat) != 32:
+      return False
+    t = time.monotonic() if now is None else float(now)
+    raw_lat, raw_lon = struct.unpack("<ii", dat[16:24])
+    if raw_lat in CANFD_GPS_INVALID_INT32 or raw_lon in CANFD_GPS_INVALID_INT32:
+      self.valid = False
+      return True
+    lat = raw_lat * CANFD_GPS_COORD_SCALE
+    lon = raw_lon * CANFD_GPS_COORD_SCALE
+    if not (math.isfinite(lat) and math.isfinite(lon) and abs(lat) <= 85.05112878 and abs(lon) <= 180.0):
+      self.valid = False
+      return True
+    if abs(lat) < 1e-4 and abs(lon) < 1e-4:
+      self.valid = False
+      return True
+    raw_hdg, raw_spd = struct.unpack("<HH", dat[24:28])
+    hdg = None if raw_hdg == 0xFFFF else round((raw_hdg * CANFD_GPS_HEADING_SCALE) % 360.0, 1)
+    pt = (lat, lon)
+    if self._last_point is None or self._displacement_m(self._last_point, pt) >= 0.5:
+      self._last_point = pt
+      self._frozen_travel_m = 0.0
+      self.frozen = False
+    self.lat = round(lat, 6)
+    self.lon = round(lon, 6)
+    self.heading_deg = hdg
+    self.speed_ms = round(raw_spd * 0.01, 2) if raw_spd != 0xFFFF else 0.0
+    self.rx_count += 1
+    self.last_rx_mono = t
+    self.valid = True
+    return True
+
+  def to_dict(self, now: float) -> dict[str, Any]:
+    fresh = self.last_rx_mono > 0.0 and (now - self.last_rx_mono) <= CANFD_GPS_TIMEOUT_S
+    ok = bool(fresh and self.valid and not self.frozen)
+    return {
+      "available": fresh,
+      "valid": ok,
+      "frozen": bool(fresh and self.frozen),
+      "lat": self.lat if fresh and self.valid else 0.0,
+      "lon": self.lon if fresh and self.valid else 0.0,
+      "heading_deg": self.heading_deg if (fresh and self.valid) else None,
+      "speed_ms": self.speed_ms if (fresh and self.valid) else 0.0,
+      "rx_count": self.rx_count,
+    }
+
+
 class Ev4TbtDecoder:
-  """Pure-Python decoder for Kia EV4 0x2A3 Stock Navi & CarPlay Turn-by-Turn frames."""
+  """Pure-Python decoder for Kia EV4 24B 0x2A3 Stock Navi & CarPlay TMap TBT with empirical distance calibration."""
 
   def __init__(self) -> None:
     self.rx_count: int = 0
@@ -921,58 +1329,248 @@ class Ev4TbtDecoder:
     self.direction: str = "none"
     self.turn_info: int = 0
     self.mode: str = ""  # "stock" or "carplay"
+    self.is_carplay: bool = False
+    self.dist_m: float = 0.0
+    self.next_dist_m: float = 0.0
     self.last_hex: str = ""
+    # Distance anchor & CarPlay transition state
+    self._anchor_key: tuple[int, int, int, bool] | None = None
+    self._anchor_dist_m: float = 0.0
+    self._anchor_odo_m: float = 0.0
+    self._last_step_m: float = 10.0
+    self._last_raw_dist_m: float = 0.0
+    self._carplay_key: tuple[int, int] | None = None
+    self._carplay_ts: float = 0.0
+    self._carplay_confirm_after: float = 0.0
+    self._pending: bool = False
+    self._total_dist_m: float = 0.0
+    self._v_ego_ms: float = 0.0
 
-  def feed_frame(self, src: int, addr: int, dat: bytes, now: float | None = None) -> bool:
+  @staticmethod
+  def _stock_tbt_bias(raw_dist: float, v_ego_ms: float) -> float:
+    if raw_dist >= 1000.0:
+      return TBT_STOCK_KM_BIAS_M
+    if raw_dist >= 300.0:
+      return max(TBT_STOCK_100M_MIN_BIAS_M, TBT_STOCK_100M_BIAS_M - TBT_STOCK_100M_LAG_S * max(0.0, v_ego_ms))
+    if raw_dist >= 10.0:
+      return TBT_STOCK_10M_BIAS_M
+    return 0.0
+
+  def _carplay_transition_pending(self, display_type: int, side_street: int, scale: int, raw_dist: int, now: float) -> bool:
+    key = (display_type, raw_dist) if (
+      side_street == 0xFFFF and scale == 0
+      and display_type not in TBT_INACTIVE_TYPES and 0 <= raw_dist <= TBT_CARPLAY_TRANSITION_DIST_M
+    ) else None
+    prev = self._carplay_key
+    if key != prev:
+      reused = (key is not None and prev is not None and key[1] == prev[1]
+                and 0.0 < (now - self._carplay_ts) <= TBT_TIMEOUT_S)
+      self._carplay_confirm_after = (now + TBT_CARPLAY_TRANSITION_CONFIRM_S) if reused else 0.0
+      self._carplay_key = key
+    self._carplay_ts = now
+    return key is not None and now < self._carplay_confirm_after
+
+  def update_odometry(self, total_dist_m: float, v_ego_ms: float) -> None:
+    self._total_dist_m = float(total_dist_m)
+    self._v_ego_ms = max(0.0, float(v_ego_ms))
+    if self._anchor_key is not None:
+      traveled = max(0.0, self._total_dist_m - self._anchor_odo_m)
+      floor_dist = max(0.0, self._last_raw_dist_m - self._last_step_m)
+      if self.is_carplay and traveled > max(TBT_CARPLAY_STALE_MIN_M, 2.0 * self._last_step_m):
+        floor_dist = 0.0
+      self.dist_m = max(floor_dist, self._anchor_dist_m - traveled)
+
+  @staticmethod
+  def _decode_display_type(
+    display_type: int,
+    direction_raw: int,
+    *,
+    is_carplay: bool,
+    link_class: int,
+  ) -> tuple[str, str, int] | None:
+    controlled = link_class in ADASIS_CONTROLLED_ACCESS_LINK_CLASSES
+    if display_type == 0x46:
+      return ("좌회전", "left", 1)
+    if display_type == 0x47:
+      return ("좌측 분기", "fork_left", 3) if controlled else ("좌측 방향", "left", 1)
+    if not is_carplay and display_type in TBT_STOCK_ROUNDABOUT_TYPES:
+      return ("회전교차로", "roundabout", 10)
+    if is_carplay and display_type in TBT_CARPLAY_ROUNDABOUT_TYPES:
+      lbl = TBT_CODE_MAP.get(display_type, ("회전교차로", "roundabout", 10))[0]
+      return (lbl, "roundabout", 10)
+    if display_type in (0x43, 0x63):
+      return ("우회전(연속)" if display_type == 0x63 else "우회전", "right", 2)
+    if display_type == 0x51 or (display_type == 0x2C and direction_raw == 0x0C):
+      return ("고가 옆길 분기", "fork_right", 4) if controlled else ("우측 옆길", "right", 2)
+    if display_type == 0x41:
+      return ("직진", "straight", 9) if is_carplay else ("좌측 분기", "fork_left", 3)
+    if display_type == 0x42:
+      return ("우측 방향", "right", 2) if (is_carplay and not controlled) else ("우측 분기", "fork_right", 4)
+    if display_type in (0x93, 0x95, 0xA1, 0xA4, 0x11):
+      lbl = TBT_CODE_MAP.get(display_type, ("우측 분기", "fork_right", 4))[0]
+      return (lbl, "fork_right", 4)
+    if display_type == 0x0D:
+      if direction_raw == 0x00:
+        return ("좌측 분기", "fork_left", 3)
+      if 0x20 <= direction_raw <= 0x2F:
+        return ("좌측 분기", "fork_left", 3) if controlled else ("좌측 방향", "left", 1)
+      if direction_raw == 0x03:
+        return ("우측 분기", "fork_right", 4)
+      return ("직진", "straight", 9)
+    if display_type in (0xB2, 0x30):
+      return ("톨게이트", "toll", 6)
+    if display_type == 0x48:
+      # On freeway/IC/JC links, 0x48 is a ~180 deg loop connector, never a stop-and-turn U-turn.
+      return ("루프 램프", "straight", 9) if controlled else ("유턴", "uturn", 7)
+    if display_type in (0x70, 0x72):
+      return ("목적지 접근", "dest", 8)
+    if display_type in (0x2C, 0x2E, 0x4C, 0x54, 0x58, 0x5B, 0x73, 0x77, 0xB7):
+      lbl = TBT_CODE_MAP.get(display_type, ("직진", "straight", 9))[0]
+      return (lbl, "straight", 9)
+    return None
+
+  def feed_frame(
+    self,
+    src: int,
+    addr: int,
+    dat: bytes,
+    now: float | None = None,
+    *,
+    link_class: int = 0,
+    total_dist_m: float | None = None,
+    v_ego_ms: float | None = None,
+  ) -> bool:
     if addr != 0x2A3 or src not in (0, 2) or len(dat) < 16:
       return False
+    # Reject 32-byte CAM_0x2a3 or non-TBT payloads when full 24-byte layout checks apply
+    if len(dat) == 24:
+      if dat[3:8] != b"\x00\x00\x00\x00\x00" or dat[22:24] != b"\x00\x00":
+        return False
+    elif len(dat) > 24:
+      return False
+
     t = time.monotonic() if now is None else float(now)
+    if total_dist_m is not None:
+      self._total_dist_m = float(total_dist_m)
+    if v_ego_ms is not None:
+      self._v_ego_ms = max(0.0, float(v_ego_ms))
+
     b8 = dat[8]
-    b9 = dat[9]
+    side_street = int.from_bytes(dat[9:11], "little")
     b11 = dat[11]
-    b15_lo = dat[15] & 0x0F
+    raw_dist_u16 = int.from_bytes(dat[12:14], "little")
+    scale = dat[14] & 0x0F
+    dist_dec = (dat[15] >> 4) & 0x0F
 
-    if b8 in (0x93, 0x95):
-      self.mode = "carplay"
-    elif not self.mode and b8 in (0x0D, 0x11, 0x30, 0xA1, 0xA4, 0xB2):
-      self.mode = "stock"
-
-    if b8 == 0x0D:
-      if b9 == 0x03 and b11 == 0x00 and b15_lo == 0:
-        lbl, direction, ti = ("좌측 분기", "fork_left", 3)
-      elif b9 == 0x03 and b11 == 0x03 and b15_lo == 1:
-        lbl, direction, ti = ("우측 진입", "fork_right", 4)
-      elif b9 == 0x03 and b11 == 0x03 and b15_lo == 3:
-        lbl, direction, ti = ("JC 우측 분기", "fork_right", 4)
-      else:
-        lbl, direction, ti = ("우측 분기/루프", "fork_right", 4)
-    elif b8 in TBT_CODE_MAP:
-      lbl, direction, ti = TBT_CODE_MAP[b8]
-    else:
-      lbl, direction, ti = (f"안내(0x{b8:02X})", "none", 0)
+    is_carplay = (side_street == 0xFFFF) or (b8 in (0x93, 0x95))
+    self.is_carplay = is_carplay
+    self.mode = "carplay" if is_carplay else "stock"
 
     self.rx_count += 1
     self.last_rx_mono = t
     self.last_code = b8
+    self.last_hex = dat[:min(24, len(dat))].hex()
+
+    pending = self._carplay_transition_pending(b8, side_street, scale, raw_dist_u16, t)
+    self._pending = pending
+
+    if b8 in TBT_INACTIVE_TYPES:
+      self._anchor_key = None
+      self.dist_m = 0.0
+      self.next_dist_m = 0.0
+      lbl, direction, ti = TBT_CODE_MAP.get(b8, ("", "none", 0))
+      self.label, self.direction, self.turn_info = lbl, direction, ti
+      return True
+
+    decoded = self._decode_display_type(b8, b11, is_carplay=is_carplay, link_class=link_class)
+    if pending or decoded is None:
+      self._anchor_key = None
+      if decoded is None:
+        self.label, self.direction, self.turn_info = (f"안내(0x{b8:02X})", "none", 0)
+      return True
+
+    lbl, direction, ti = decoded
+
+    # Decode distance (meters) from 24-byte layout
+    dist_valid = raw_dist_u16 != 0xFFFF and scale in (0, 1) and not (scale == 1 and dist_dec > 9)
+    if dist_valid:
+      if scale == 1:
+        raw_dist_m = raw_dist_u16 * 1000.0 + dist_dec * 100.0
+        step_m = 100.0
+      else:
+        raw_dist_m = float(raw_dist_u16)
+        if is_carplay:
+          step_m = 5.0
+        else:
+          step_m = 100.0 if raw_dist_u16 >= 300 else (10.0 if raw_dist_u16 >= 10 else 5.0)
+    else:
+      raw_dist_m = 0.0
+      step_m = 10.0
+
+    next_dist_m = 0.0
+    if len(dat) >= 22:
+      next_dec = dat[17] & 0x0F
+      next_scale = (dat[17] >> 4) & 0x0F
+      next_raw = int.from_bytes(dat[20:22], "little")
+      if next_raw != 0xFFFF and next_scale in (0, 1) and not (next_scale == 1 and next_dec > 9):
+        next_dist_m = (next_raw * 1000.0 + next_dec * 100.0) if next_scale == 1 else float(next_raw)
+
+    prev = self._anchor_key
+    if prev is not None and prev[3] != is_carplay:
+      prev = None
+
+    # EV4 stock roundabout continuity: 0x60/0x69 -> short 0x43 inside roundabout keeps roundabout (10)
+    if not is_carplay and b8 == 0x43 and prev is not None and prev[0] == 10 and dist_valid:
+      entering = (prev[1] in TBT_STOCK_ROUNDABOUT_TYPES
+                  and prev[2] <= TBT_ROUNDABOUT_ENTRY_MAX_M
+                  and link_class == TBT_ROUNDABOUT_LINK_CLASS)
+      exiting = prev[1] == 0x43 and raw_dist_m < prev[2] + TBT_ROUNDABOUT_NEW_TURN_JUMP_M
+      if raw_dist_m <= TBT_ROUNDABOUT_EXIT_MAX_M and (entering or exiting):
+        lbl, direction, ti = ("회전교차로", "roundabout", 10)
+
     self.label = lbl
     self.direction = direction
     self.turn_info = ti
-    self.last_hex = dat[:16].hex()
+    self.next_dist_m = round(next_dist_m, 1)
+
+    if dist_valid:
+      key = (ti, b8, int(round(raw_dist_m)), is_carplay)
+      if key != prev:
+        stepped_down = prev is not None and prev[:2] == key[:2] and prev[2] > key[2]
+        bias = self._stock_tbt_bias(raw_dist_m, self._v_ego_ms) if (stepped_down and not is_carplay) else 0.0
+        self._anchor_key = key
+        self._anchor_dist_m = raw_dist_m + bias
+        self._anchor_odo_m = self._total_dist_m
+      self._last_raw_dist_m = raw_dist_m
+      self._last_step_m = step_m
+      self.update_odometry(self._total_dist_m, self._v_ego_ms)
+    else:
+      self._anchor_key = None
+      self.dist_m = 0.0
     return True
+
+  def is_explicit_fresh(self, now: float) -> bool:
+    return self.last_rx_mono > 0.0 and (now - self.last_rx_mono) <= TBT_TIMEOUT_S
 
   def to_dict(self, now: float) -> dict[str, Any]:
     fresh = self.last_rx_mono > 0.0 and (now - self.last_rx_mono) <= 4.0
-    active = fresh and self.turn_info > 0 and self.direction not in ("none", "reroute")
+    explicit_live = self.is_explicit_fresh(now)
+    active = fresh and not self._pending and self.turn_info > 0 and self.direction not in ("none", "reroute")
     return {
       "received": self.rx_count > 0,
       "fresh": fresh,
       "active": active,
       "rx_count": self.rx_count,
       "code": f"0x{self.last_code:02X}" if self.rx_count > 0 else "",
+      "display_type": self.last_code if fresh else 0,
       "label": self.label if fresh else "",
       "direction": self.direction if fresh else "none",
-      "turn_info": self.turn_info if fresh else 0,
+      "turn_info": self.turn_info if (fresh and not self._pending) else 0,
+      "dist_m": round(max(0.0, self.dist_m), 1) if (fresh and not self._pending) else 0.0,
+      "next_dist_m": round(max(0.0, self.next_dist_m), 1) if (fresh and not self._pending) else 0.0,
       "mode": self.mode or ("stock" if self.rx_count > 0 else ""),
+      "is_carplay": bool(self.is_carplay) if fresh else False,
+      "turn_source": 1 if explicit_live else 0,
       "last_hex": self.last_hex,
     }
 
@@ -991,8 +1589,25 @@ class Ev4LaneCamDecoder:
     self.right_qual: int = 0
     self.left_depart: int = 0
     self.right_depart: int = 0
+    # EV4 ADRV_0x1ea byte 15: current ego lane & total road lanes (1 <= lane <= count < 15)
+    self.current_lane: int = 0
+    self.lane_count: int = 0
     self._ts_161: float = 0.0
     self._ts_1b5: float = 0.0
+    self._ts_1ea_lane: float = 0.0
+
+  def update_1ea_lane_pos(self, packed_b15: int, now: float | None = None) -> None:
+    t = time.monotonic() if now is None else float(now)
+    lane = (int(packed_b15) >> 4) & 0xF
+    count = int(packed_b15) & 0xF
+    if 1 <= lane <= count < 15:
+      self.current_lane = lane
+      self.lane_count = count
+      self._ts_1ea_lane = t
+    else:
+      self.current_lane = 0
+      self.lane_count = 0
+      self._ts_1ea_lane = 0.0
 
   def update_161_decoded(
     self,
@@ -1030,15 +1645,21 @@ class Ev4LaneCamDecoder:
       self.right_depart = (dat[12] >> 3) & 0x3
       self._ts_1b5 = t
       return True
+    if addr == 0x1EA and src in (0, 2) and n == 32:
+      self.update_1ea_lane_pos(dat[15], now=t)
+      return True
     return False
 
   def to_dict(self, now: float) -> dict[str, Any]:
     fresh_161 = self._ts_161 > 0.0 and (now - self._ts_161) <= 1.2
     fresh_1b5 = self._ts_1b5 > 0.0 and (now - self._ts_1b5) <= 1.2
+    fresh_1ea_lane = self._ts_1ea_lane > 0.0 and (now - self._ts_1ea_lane) <= 0.5 and (1 <= self.current_lane <= self.lane_count < 15)
     ls = self.left_style if fresh_161 else "none"
     rs = self.right_style if fresh_161 else "none"
+    cur_lane = self.current_lane if fresh_1ea_lane else 0
+    tot_lanes = self.lane_count if fresh_1ea_lane else 0
     return {
-      "available": bool(fresh_161 or fresh_1b5),
+      "available": bool(fresh_161 or fresh_1b5 or fresh_1ea_lane),
       "left_style": ls,
       "right_style": rs,
       "left_solid": ls in ("solid_white", "solid_yellow"),
@@ -1053,6 +1674,10 @@ class Ev4LaneCamDecoder:
       "right_qual": self.right_qual if fresh_1b5 else 0,
       "left_depart": self.left_depart if fresh_1b5 else 0,
       "right_depart": self.right_depart if fresh_1b5 else 0,
+      "current_lane": cur_lane,
+      "lane_count": tot_lanes,
+      "lane_pos_valid": fresh_1ea_lane,
+      "lane_pos_label": f"{cur_lane}/{tot_lanes}차로" if fresh_1ea_lane else "",
     }
 
 
@@ -1073,7 +1698,9 @@ class Ev4TsrDecoder:
     self.weather_162: int = 0        # 1=RAIN, 2=SNOW, 3=RAIN+SNOW
     self.fault_das_162: int = 0
     self.section_alert_380: bool = False
+    self.warn_code_380: int = 0
     self.speed_limit_380: int = 0
+    self._school_380_until: float = 0.0
     self._ts_1fa: float = 0.0
     self._ts_162: float = 0.0
     self._ts_380: float = 0.0
@@ -1125,14 +1752,23 @@ class Ev4TsrDecoder:
         now=t,
       )
       return True
-    if addr == 0x380 and src in (0, 1) and n >= 13:
-      self.section_alert_380 = bool((dat[10] >> 4) & 0x1)
-      self.speed_limit_380 = self._clean_limit(dat[12])
+    if addr == 0x380 and src == 1 and n == 24:
+      # EV4 A-CAN 0x380 (24B on Bus 1): byte 10 == 0x10 exact section-enforcement alert, byte 12 == cluster limit.
+      # Exclude Bus 0 8-byte 0x380 and non-0x10 warning codes (e.g. 0x1b).
+      warn_code = int(dat[10])
+      lim_380 = self._clean_limit(dat[12])
+      self.warn_code_380 = warn_code
+      self.section_alert_380 = (warn_code == EV4_NAVI_STATUS_SECTION_ALERT)
+      self.speed_limit_380 = lim_380
+      if lim_380 == 30:
+        self._school_380_until = t + EV4_NAVI_SCHOOL_ZONE_HOLD_S
+      elif lim_380 > 30:
+        self._school_380_until = 0.0
       self._ts_380 = t
       return True
     return False
 
-  def to_dict(self, now: float) -> dict[str, Any]:
+  def to_dict(self, now: float, *, on_controlled_access: bool = False) -> dict[str, Any]:
     fresh_1fa = self._ts_1fa > 0.0 and (now - self._ts_1fa) <= 2.5
     fresh_162 = self._ts_162 > 0.0 and (now - self._ts_162) <= 2.5
     fresh_380 = self._ts_380 > 0.0 and (now - self._ts_380) <= 2.5
@@ -1140,17 +1776,19 @@ class Ev4TsrDecoder:
     lim_162 = self.speed_limit_162 if fresh_162 else 0
     eff_limit = lim_1fa if lim_1fa > 0 else lim_162
     aux_code = (self.aux_sign_1fa if (fresh_1fa and self.aux_sign_1fa > 0) else (self.aux_sign_162 if fresh_162 else 0))
-    school_zone = bool((fresh_1fa and self.school_zone_1fa) or aux_code == 2)
+    school_380 = bool(fresh_380 and not on_controlled_access and now <= self._school_380_until)
+    school_zone = bool((fresh_1fa and self.school_zone_1fa) or aux_code == 2 or school_380)
     aux_label = "어린이보호" if school_zone else TSR_AUX_SIGN_MAP.get(aux_code, "")
     weather_code = (self.weather_162 if (fresh_162 and self.weather_162 > 0) else (self.sub_cond_1fa if (fresh_1fa and self.sub_cond_1fa in (1, 2, 3)) else 0))
     weather_label = TSR_WEATHER_MAP.get(weather_code, "")
     overspeed_flash = bool((fresh_162 and self.flash_162 == 4) or (fresh_1fa and (self.spd_warn_1fa or self.sym_flash_1fa == 1)))
     return {
-      "available": bool(fresh_1fa or fresh_162),
+      "available": bool(fresh_1fa or fresh_162 or fresh_380),
       "speed_limit_kph": eff_limit,
       "aux_sign_code": int(aux_code),
       "aux_sign_label": aux_label,
       "school_zone": school_zone,
+      "school_zone_380": school_380,
       "weather_code": int(weather_code),
       "weather_label": weather_label,
       "overspeed_flash": overspeed_flash,
@@ -1159,6 +1797,7 @@ class Ev4TsrDecoder:
       "sensor_blocked": bool(fresh_162 and self.fault_das_162 in (2, 3, 4)),
       "section_alert": bool(fresh_380 and self.section_alert_380),
       "section_limit_380": self.speed_limit_380 if fresh_380 else 0,
+      "warn_code_380": self.warn_code_380 if fresh_380 else 0,
     }
 
 
@@ -1300,11 +1939,14 @@ class Ev4ChassisMonitor:
 
 
 class Ev4AdasNaviManager:
-  """Unified manager owning EV4 radar, ADASIS, TBT, lane-cam, TSR, and chassis decoders + atomic /dev/shm IPC."""
+  """Unified manager owning EV4 radar, ADASIS, SectionAverage, NaviTurn, TBT, lane-cam, TSR, GPS, and chassis decoders."""
 
   def __init__(self) -> None:
     self.rear_radar = Ev4RearRadarTracker()
     self.adasis = Ev4AdasisDecoder()
+    self.section_avg = Ev4SectionAverage()
+    self.navi_turn = Ev4NaviTurnDecoder()
+    self.gps = Ev4VehicleGpsDecoder()
     self.tbt = Ev4TbtDecoder()
     self.lane_cam = Ev4LaneCamDecoder()
     self.tsr = Ev4TsrDecoder()
@@ -1314,6 +1956,57 @@ class Ev4AdasNaviManager:
     self._dirty: bool = False
     self._left_blinker: bool = False
     self._right_blinker: bool = False
+    self._v_ego_ms: float = 0.0
+
+  def _is_horizon_live(self, now: float) -> bool:
+    fresh_364 = self.adasis.last_364_mono > 0.0 and (now - self.adasis.last_364_mono) <= 3.0
+    fresh_363 = self.adasis.last_363_mono > 0.0 and (now - self.adasis.last_363_mono) <= 1.5
+    return bool(fresh_364 and fresh_363 and self.adasis.pos_offset_m != 8191 and self.adasis.pos_range_avg_raw < 510)
+
+  def _section_exits_early(self, now: float) -> bool:
+    sec = self.adasis.section
+    if sec is None or "end" not in sec:
+      return False
+    # Only explicit 0x2A3 TBT (never ADASIS horizon hints) can cancel an active section (carrot c3e50706f).
+    if not self.tbt.is_explicit_fresh(now) or self.tbt._pending:
+      return False
+    if self.tbt.turn_info not in TBT_ROUTE_EXIT_TURN_INFOS or self.tbt.dist_m <= 0.0:
+      return False
+    turn_point = self.adasis.total_dist_m + self.tbt.dist_m
+    return turn_point <= (float(sec["end"]) - EV4_SECTION_EARLY_EXIT_MARGIN_M)
+
+  def _compute_section_state(self, now: float) -> dict[str, Any]:
+    d = self.adasis.total_dist_m
+    early_exit = self._section_exits_early(now)
+    sec_speed = 0
+    sec_dist = 0.0
+    sec_key: Any = None
+    if not early_exit:
+      sec = self.adasis.section
+      if sec is not None and (sec["start"] - 20.0) <= d <= sec["end"]:
+        sec_speed = int(sec["speed"])
+        sec_dist = round(max(0.0, sec["end"] - d), 1)
+        sec_key = (int(round(sec["start"] / 50.0)), sec_speed)
+      elif (self.tsr._ts_380 > 0.0 and (now - self.tsr._ts_380) <= 2.5
+            and self.tsr.section_alert_380 and self.tsr.speed_limit_380 > 0):
+        sec_speed = int(self.tsr.speed_limit_380)
+        sec_key = ("380", sec_speed)
+      elif (self.adasis.last_363_mono > 0.0 and (now - self.adasis.last_363_mono) <= 1.5
+            and self.adasis.pos_range_avg_speed_kph > 0):
+        sec_speed = int(self.adasis.pos_range_avg_speed_kph)
+        sec_key = ("363", sec_speed)
+
+    self.section_avg.update(sec_speed > 0, float(sec_speed), now, d, section_key=sec_key)
+    rem = sec_dist if sec_dist > 0.0 else None
+    return {
+      "section_active": bool(self.section_avg.active and not early_exit),
+      "section_speed_kph": sec_speed if not early_exit else 0,
+      "section_dist_m": sec_dist if not early_exit else 0.0,
+      "section_bank_s": round(self.section_avg.bank_seconds(now, d), 2) if self.section_avg.active else 0.0,
+      "section_allowance_kph": self.section_avg.allowance_kph(now, d, remaining_distance=rem) if (self.section_avg.active and not early_exit) else 0.0,
+      "section_avg_kph": self.section_avg.avg_speed_kph(now, d) if self.section_avg.active else 0.0,
+      "section_early_exit": early_exit,
+    }
 
   def update_vehicle_state(
     self,
@@ -1329,10 +2022,14 @@ class Ev4AdasNaviManager:
     t = time.monotonic() if now is None else float(now)
     dt = (t - self._last_odo_mono) if self._last_odo_mono > 0.0 else 0.0
     self._last_odo_mono = t
+    self._v_ego_ms = max(0.0, float(v_ego_ms))
     self._left_blinker = bool(left_blinker)
     self._right_blinker = bool(right_blinker)
     self.adasis.update_odometry(v_ego_ms, dt)
-    if v_ego_ms > 0.1 and (self.adasis.events or self.adasis.cam_status_speed > 0 or self.adasis.section is not None):
+    self.tbt.update_odometry(self.adasis.total_dist_m, self._v_ego_ms)
+    self.gps.update_odometry(self._v_ego_ms, t)
+    self._compute_section_state(t)
+    if v_ego_ms > 0.1 and (self.adasis.events or self.adasis.cam_status_speed > 0 or self.adasis.section is not None or self.tbt.is_explicit_fresh(t)):
       self._dirty = True
     self.rear_radar.update_oem_bsd(left_bsd_oem, right_bsd_oem)
     self.chassis.update_context(steer_deg=steer_deg, icy_warn=self.tsr.icy_warn_1fa)
@@ -1346,7 +2043,11 @@ class Ev4AdasNaviManager:
       h1 = self.rear_radar.feed_frame(src, addr, dat, t)
       h2 = self.tsr.feed_frame(src, addr, dat, t)
       hit = h1 or h2
-    elif addr in (0x1EA, 0x1BA, 0x1E5):
+    elif addr == 0x1EA:
+      h1 = self.rear_radar.feed_frame(src, addr, dat, t)
+      h2 = self.lane_cam.feed_frame(src, addr, dat, t)
+      hit = h1 or h2
+    elif addr in (0x1BA, 0x1E5):
       hit = self.rear_radar.feed_frame(src, addr, dat, t)
     elif addr == 0x1B5:
       hit = self.lane_cam.feed_frame(src, addr, dat, t)
@@ -1354,23 +2055,79 @@ class Ev4AdasNaviManager:
       hit = self.tsr.feed_frame(src, addr, dat, t)
     elif addr in (0x04A, 0x060, 0x0A0, 0x175, 0x2BA):
       hit = self.chassis.feed_frame(src, addr, dat, t)
+    elif addr == 0x206:
+      hit = self.gps.feed_frame(src, addr, dat, t)
     elif addr == 0x2A3:
-      hit = self.tbt.feed_frame(src, addr, dat, t)
+      hit = self.tbt.feed_frame(
+        src, addr, dat, t,
+        link_class=self.adasis.link_class,
+        total_dist_m=self.adasis.total_dist_m,
+        v_ego_ms=self._v_ego_ms,
+      )
     elif addr in EV4_NAVI_BUS0_ADDRS:
       hit = self.adasis.feed_frame(src, addr, dat, t)
+      if src == 0 and addr == 0x099:
+        self.navi_turn.feed_segment_099(dat, t)
+      elif src == 0 and addr == 0x09A:
+        self.navi_turn.feed_stub_09a(
+          dat, t, self.adasis.total_dist_m,
+          live=self._is_horizon_live(t),
+          tbt_present=self.tbt.is_explicit_fresh(t),
+        )
     if hit:
       self._dirty = True
     return hit
 
   def to_dict(self, now: float | None = None) -> dict[str, Any]:
     t = time.monotonic() if now is None else float(now)
+    adasis_d = self.adasis.to_dict(t, left_blinker=self._left_blinker, right_blinker=self._right_blinker)
+    sec_state = self._compute_section_state(t)
+    adasis_d.update(sec_state)
+
+    tbt_d = self.tbt.to_dict(t)
+    # Evaluate ADASIS selected-route city turns AFTER section/bump/camera policy (carrot c3e50706f)
+    horizon_turn = self.navi_turn.evaluate(
+      t, self.adasis.total_dist_m,
+      live=self._is_horizon_live(t),
+      link_class=int(adasis_d.get("link_class", 0)),
+      tbt_present=(tbt_d["turn_source"] == 1),
+    )
+    if horizon_turn is not None:
+      ht_side, ht_dist = horizon_turn
+      ht_dir = "left" if ht_side == 1 else "right"
+      ht_lbl = "좌회전(경로)" if ht_side == 1 else "우회전(경로)"
+      adasis_d["horizon_turn"] = {
+        "active": True,
+        "side": ht_side,
+        "turn_info": ht_side,
+        "direction": ht_dir,
+        "label": ht_lbl,
+        "dist_m": round(ht_dist, 1),
+      }
+      if tbt_d["turn_source"] == 0:
+        tbt_d["active"] = True
+        tbt_d["fresh"] = True
+        tbt_d["turn_source"] = 2
+        tbt_d["turn_info"] = ht_side
+        tbt_d["direction"] = ht_dir
+        tbt_d["label"] = ht_lbl
+        tbt_d["dist_m"] = round(max(0.0, ht_dist), 1)
+        tbt_d["mode"] = "adasis"
+    else:
+      adasis_d["horizon_turn"] = {"active": False, "side": 0, "turn_info": 0, "direction": "none", "label": "", "dist_m": 0.0}
+
+    on_ctrl = self.adasis._on_controlled_access()
+    tsr_d = self.tsr.to_dict(t, on_controlled_access=on_ctrl)
+    adasis_d["school_zone_380"] = bool(tsr_d.get("school_zone_380", False))
+
     return {
       "updated_wall": time.time(),
       "rear_radar": self.rear_radar.to_dict(t),
-      "adasis": self.adasis.to_dict(t, left_blinker=self._left_blinker, right_blinker=self._right_blinker),
-      "tbt": self.tbt.to_dict(t),
+      "adasis": adasis_d,
+      "tbt": tbt_d,
       "lane_cam": self.lane_cam.to_dict(t),
-      "tsr": self.tsr.to_dict(t),
+      "tsr": tsr_d,
+      "gps": self.gps.to_dict(t),
       "chassis": self.chassis.to_dict(t),
     }
 

@@ -2853,6 +2853,8 @@ function renderHudTab(root){
   const eaL = eaRr.left || {};
   const eaR = eaRr.right || {};
   const eaAd = ea.adasis || {};
+  const eaLc = ea.lane_cam || {};
+  const eaGps = ea.gps || {};
   const eaTbt = ea.tbt || {};
   const ns = st.navi_source || {};
   const naviLine = "내비 우선순위: " + (ns.label || "미수신")
@@ -2875,9 +2877,24 @@ function renderHudTab(root){
   const adasCamTxt = eaAd.cam_speed_kph
     ? (" · 카메라 " + eaAd.cam_speed_kph + "km/h " + Math.round(eaAd.cam_dist_m || 0) + "m" + (eaAd.cam_is_rear ? "(후방)" : "") + (eaAd.cam_confirmed ? "(순정확인)" : ""))
     : (eaAd.bump_dist_m ? (" · 방지턱 " + Math.round(eaAd.bump_dist_m) + "m") : "");
+  const adasSecTxt = eaAd.section_active && eaAd.section_speed_kph
+    ? (" · 구간 " + eaAd.section_speed_kph + "km/h"
+      + (eaAd.section_avg_kph ? (" 평균" + Math.round(eaAd.section_avg_kph)) : "")
+      + (eaAd.section_bank_s > 0.2 ? (" 여유+" + eaAd.section_bank_s + "s") : ""))
+    : "";
+  const laneTxt = eaLc.lane_pos_label
+    ? (" · 차로 " + eaLc.lane_pos_label)
+    : (eaAd.map_lane_count ? (" · 지도 " + eaAd.map_lane_count + "차로") : "");
+  const tbtModeTag = eaTbt.mode === "carplay" ? "카플레이" : (eaTbt.mode === "adasis" ? "경로" : "순정");
+  const tbtDistTxt = eaTbt.dist_m > 0 ? (" " + Math.round(eaTbt.dist_m) + "m") : "";
+  const tbtTxt = eaTbt.active
+    ? (tbtModeTag + " " + (eaTbt.label || eaTbt.code || "") + tbtDistTxt)
+    : (eaTbt.received ? ((eaTbt.code || "") + " " + (eaTbt.label || "") + " (" + (eaTbt.rx_count || 0) + "건)") : "미수신(목적지 안내 대기)");
+  const gpsTxt = eaGps.valid ? (" · GPS 수신(" + Number(eaGps.heading_deg || 0).toFixed(0) + "°)") : "";
   const adasLine = "후측방 L:" + fmtSide(eaL) + " / R:" + fmtSide(eaR)
-    + " · ADASIS " + (eaAd.available ? ("제한 " + (eaAd.speed_limit_kph || "-") + "km/h(MS" + (eaAd.map_source || 0) + ")" + adasCamTxt + (eaAd.curve_preview_kph ? " · 커브 " + eaAd.curve_preview_kph + "km/h" : "")) : "대기")
-    + " · 0x2A3 TBT: " + (eaTbt.received ? ((eaTbt.code || "") + " " + (eaTbt.label || "") + " (" + (eaTbt.rx_count || 0) + "건)") : "미수신(목적지 안내 대기)");
+    + laneTxt
+    + " · ADASIS " + (eaAd.available ? ("제한 " + (eaAd.speed_limit_kph || "-") + "km/h(MS" + (eaAd.map_source || 0) + ")" + adasCamTxt + adasSecTxt + (eaAd.curve_preview_kph ? " · 커브 " + eaAd.curve_preview_kph + "km/h" : "")) : "대기")
+    + " · TBT: " + tbtTxt + gpsTxt;
 
   const headCard = document.createElement("div");
   headCard.className = "card span-2";

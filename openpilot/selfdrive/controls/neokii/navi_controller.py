@@ -1498,8 +1498,14 @@ def publish_thread(server):
       bump_dist = max(0, min(32767, _safe_int(adasis_d.get("bump_dist_m", 0))))
       sec_speed = max(0, _safe_int(adasis_d.get("section_speed_kph", 0)))
       sec_dist = max(0, min(32767, _safe_int(adasis_d.get("section_dist_m", 0))))
+      sec_active = bool(adasis_d.get("section_active", False))
+      sec_avg = max(0, _safe_int(round(float(adasis_d.get("section_avg_kph", 0.0) or 0.0))))
+      sec_allow = float(adasis_d.get("section_allowance_kph", 0.0) or 0.0)
+      school_380 = bool(adasis_d.get("school_zone_380", False))
 
       road_lim_eff = adasis_lim if adasis_lim > 0 else max(0, car_nav_limit)
+      if not is_highway and school_380:
+        road_lim_eff = 30
       if camera_tsr_enabled and tsr_lim > 0:
         if road_lim_eff <= 0:
           road_lim_eff = tsr_lim
@@ -1522,11 +1528,12 @@ def publish_thread(server):
 
       if sec_speed <= 0 and tsr_sec_alert and tsr_sec_lim > 0:
         sec_speed = tsr_sec_lim
-      navi.sectionLimitSpeed = sec_speed if (sec_speed > 0 and (sec_dist > 0 or tsr_sec_alert)) else 0
-      navi.sectionLeftDist = sec_dist if (sec_speed > 0 and sec_dist > 0) else 0
-      navi.sectionAvgSpeed = 0
+      sec_on = bool(sec_speed > 0 and (sec_dist > 0 or sec_active or tsr_sec_alert))
+      navi.sectionLimitSpeed = sec_speed if sec_on else 0
+      navi.sectionLeftDist = sec_dist if (sec_on and sec_dist > 0) else 0
+      navi.sectionAvgSpeed = sec_avg if (sec_on and sec_avg > 0) else 0
       navi.sectionLeftTime = 0
-      navi.sectionAdjustSpeed = False
+      navi.sectionAdjustSpeed = bool(sec_on and sec_allow > (sec_speed * CAMERA_SPEED_FACTOR + 0.5))
       navi.camSpeedFactor = CAMERA_SPEED_FACTOR
       navi.currentRoadName = ""
       navi.isNda2 = False
@@ -1901,6 +1908,9 @@ class SpeedLimiter:
       return int(self.naviData.roadLimitSpeed)
     adasis = self._get_stock_adasis()
     if adasis is not None:
+      is_hw = int(adasis.get("link_class") or 0) in (1, 2, 3)
+      if not is_hw and bool(adasis.get("school_zone_380", False)):
+        return 30
       lim = _safe_int(adasis.get("speed_limit_kph", 0))
       if lim > 0:
         return lim
@@ -1917,6 +1927,8 @@ class SpeedLimiter:
     bump_dist = float(adasis.get("bump_dist_m") or 0.0)
     sec_speed = int(adasis.get("section_speed_kph") or 0)
     sec_dist = float(adasis.get("section_dist_m") or 0.0)
+    sec_active = bool(adasis.get("section_active", False))
+    sec_allow = float(adasis.get("section_allowance_kph") or 0.0)
 
     cam_type = 0
     if cam_speed > 0 and cam_dist > 0:
@@ -1929,15 +1941,18 @@ class SpeedLimiter:
       limit_kph = 30
       left_dist = bump_dist
       factor = 1.0
-    elif sec_speed > 0 and sec_dist > 0:
+    elif sec_speed > 0 and (sec_dist > 0 or sec_active):
       cam_type = 4
       if not self.slowing_down:
         self.slowing_down = True
         first_started = True
       else:
         first_started = False
+      base_kph = sec_speed * CAMERA_SPEED_FACTOR
+      target_kph = max(base_kph, sec_allow) if sec_allow > 0.0 else base_kph
       lim_clu = sec_speed if is_metric else sec_speed * CV.KPH_TO_MPH
-      return lim_clu * CAMERA_SPEED_FACTOR, lim_clu, sec_dist, first_started, cam_type, "ADASIS_SEC"
+      target_clu = target_kph if is_metric else target_kph * CV.KPH_TO_MPH
+      return target_clu, lim_clu, sec_dist, first_started, cam_type, "ADASIS_SEC"
     else:
       self.slowing_down = False
       return 0, 0, 0, False, 0, ""
