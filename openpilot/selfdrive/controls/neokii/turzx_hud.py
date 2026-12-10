@@ -1707,9 +1707,124 @@ class _SSAA2Draw:
     if bx1 - bx0 <= 0 or by1 - by0 <= 0:
       return
     box2 = (bx0 * 2, by0 * 2, bx1 * 2, by1 * 2)
-    aa = self._buf.crop(box2).reduce(2)
+    aa = self._buf.reduce(2, box=box2)
     self._target.paste(aa, (self._x0 + bx0, self._y0 + by0), aa)
     self._buf.paste((0, 0, 0, 0), box2)
+
+
+class _Stage2xDraw:
+  """Unified 2x RGB 3D stage canvas — draws vectors, 2x gradients, and 2x sprites with
+  ZERO intermediate flushes and ONE fast 3-channel RGB .reduce(2, box=...) commit."""
+
+  __slots__ = ("_stage2", "_draw", "_x0", "_w", "_h", "_min_y", "_max_y")
+
+  def __init__(self, stage_rgb_2x: Image.Image, x0: int, w: int, h: int) -> None:
+    self._stage2 = stage_rgb_2x
+    self._draw = ImageDraw.Draw(stage_rgb_2x, "RGBA")
+    self._x0 = int(x0)
+    self._w = int(w)
+    self._h = int(h)
+    self._min_y = float(h)
+    self._max_y = 0.0
+
+  def replace_canvas(self, new_rgb_2x: Image.Image) -> None:
+    self._stage2 = new_rgb_2x
+    self._draw = ImageDraw.Draw(new_rgb_2x, "RGBA")
+    self._min_y = 0.0
+    self._max_y = float(self._h)
+
+  def _touch_y(self, y0: float, y1: float) -> None:
+    if y0 < self._min_y:
+      self._min_y = y0
+    if y1 > self._max_y:
+      self._max_y = y1
+
+  def _scale_xy(self, xy: Any, pad: float = 3.0) -> Any:
+    x0 = self._x0
+    if not xy:
+      return xy
+    first = xy[0]
+    if isinstance(first, (int, float)):
+      out: list[float] = []
+      n = len(xy)
+      for i in range(0, n - 1, 2):
+        lx = float(xy[i]) - x0
+        ly = float(xy[i + 1])
+        if ly - pad < self._min_y:
+          self._min_y = ly - pad
+        if ly + pad > self._max_y:
+          self._max_y = ly + pad
+        out.append(lx * 2.0)
+        out.append(ly * 2.0)
+      return out
+    out_pts: list[tuple[float, float]] = []
+    for pt in xy:
+      lx = float(pt[0]) - x0
+      ly = float(pt[1])
+      if ly - pad < self._min_y:
+        self._min_y = ly - pad
+      if ly + pad > self._max_y:
+        self._max_y = ly + pad
+      out_pts.append((lx * 2.0, ly * 2.0))
+    return out_pts
+
+  def line(self, xy: Any, fill: Any = None, width: int = 1, joint: str | None = None) -> None:
+    w = max(1, int(width))
+    sxy = self._scale_xy(xy, pad=w * 0.75 + 2.5)
+    if joint is not None:
+      self._draw.line(sxy, fill=fill, width=w * 2, joint=joint)
+    else:
+      self._draw.line(sxy, fill=fill, width=w * 2)
+
+  def polygon(self, xy: Any, fill: Any = None, outline: Any = None, width: int = 1) -> None:
+    w = max(1, int(width))
+    sxy = self._scale_xy(xy, pad=w + 2.5)
+    self._draw.polygon(sxy, fill=fill, outline=outline, width=w * 2)
+
+  def ellipse(self, xy: Any, fill: Any = None, outline: Any = None, width: int = 1) -> None:
+    w = max(1, int(width))
+    sxy = self._scale_xy(xy, pad=w + 2.5)
+    self._draw.ellipse(sxy, fill=fill, outline=outline, width=w * 2)
+
+  def rectangle(self, xy: Any, fill: Any = None, outline: Any = None, width: int = 1) -> None:
+    w = max(1, int(width))
+    sxy = self._scale_xy(xy, pad=w + 2.5)
+    self._draw.rectangle(sxy, fill=fill, outline=outline, width=w * 2)
+
+  def rounded_rectangle(self, xy: Any, radius: float = 0, fill: Any = None, outline: Any = None, width: int = 1, corners: Any = None) -> None:
+    w = max(1, int(width))
+    sxy = self._scale_xy(xy, pad=w + 2.5)
+    if corners is not None:
+      self._draw.rounded_rectangle(sxy, radius=float(radius) * 2.0, fill=fill, outline=outline, width=w * 2, corners=corners)
+    else:
+      self._draw.rounded_rectangle(sxy, radius=float(radius) * 2.0, fill=fill, outline=outline, width=w * 2)
+
+  def arc(self, xy: Any, start: float, end: float, fill: Any = None, width: int = 1) -> None:
+    w = max(1, int(width))
+    sxy = self._scale_xy(xy, pad=w + 2.5)
+    self._draw.arc(sxy, start=start, end=end, fill=fill, width=w * 2)
+
+  def pieslice(self, xy: Any, start: float, end: float, fill: Any = None, outline: Any = None, width: int = 1) -> None:
+    w = max(1, int(width))
+    sxy = self._scale_xy(xy, pad=w + 2.5)
+    self._draw.pieslice(sxy, start=start, end=end, fill=fill, outline=outline, width=w * 2)
+
+  def paste_rgba_2x(self, spr_2x: Image.Image, x_1x: float, y_1x: float) -> None:
+    px = int(round((x_1x - self._x0) * 2.0))
+    py = int(round(y_1x * 2.0))
+    self._touch_y(y_1x - 1.0, y_1x + spr_2x.height * 0.5 + 1.0)
+    self._stage2.paste(spr_2x, (px, py), spr_2x)
+
+  def flush(self) -> None:
+    pass
+
+  def commit(self, target_im: Image.Image) -> None:
+    by0 = max(0, int(math.floor(self._min_y)))
+    by1 = min(self._h, int(math.ceil(self._max_y)))
+    if by1 - by0 <= 0:
+      return
+    aa = self._stage2.reduce(2, box=(0, by0 * 2, self._w * 2, by1 * 2))
+    target_im.paste(aa, (self._x0, by0))
 
 
 class TurzxHudRenderer:
@@ -2064,6 +2179,90 @@ class TurzxHudRenderer:
         a_full = ImageChops.multiply(a_full, row_f.resize((stage_w, stage_h), Image.Resampling.NEAREST))
       return (rgb_full, a_full)
     return self._sprite(("vgrad", key, stage_w, stage_h, h_feather), _build)
+
+  def _get_stage_vgrad_2x(
+    self,
+    key: tuple[Any, ...],
+    stage_w: int,
+    stage_h: int,
+    stage_y0: float,
+    horizon_y: float,
+    bot_y: float,
+    c_bot: tuple[int, int, int],
+    c_mid: tuple[int, int, int],
+    c_top: tuple[int, int, int],
+    a_bot: int,
+    mid_t: float = 0.52,
+    fade_start: float = 0.70,
+    fade_pow: float = 1.45,
+    bake_bg_col: list[tuple[int, int, int]] | None = None,
+  ) -> tuple[Image.Image, Image.Image | None]:
+    """Cached 2x-resolution smooth vertical RGB gradient + optional L alpha mask for unified 2x RGB stage."""
+    baked = bake_bg_col is not None
+    def _build() -> tuple[Image.Image, Image.Image | None]:
+      w2, h2 = stage_w * 2, stage_h * 2
+      col_rgb = Image.new("RGB", (1, h2))
+      col_a = None if baked else Image.new("L", (1, h2))
+      px_rgb: list[tuple[int, int, int]] = []
+      px_a: list[int] = []
+      span = max(1.0, bot_y - horizon_y)
+      for ry2 in range(h2):
+        y = stage_y0 + ry2 * 0.5
+        if y < horizon_y - 2.0:
+          if baked and bake_bg_col is not None:
+            px_rgb.append(bake_bg_col[ry2])
+          else:
+            px_rgb.append(c_top)
+            px_a.append(0)
+          continue
+        t = max(0.0, min(1.0, (bot_y - y) / span))
+        if t < mid_t:
+          c = _lerp_rgb(c_bot, c_mid, t / max(1e-6, mid_t))
+        else:
+          c = _lerp_rgb(c_mid, c_top, (t - mid_t) / max(1e-6, 1.0 - mid_t))
+        if t <= fade_start:
+          fade = 1.0
+        else:
+          u_f = min(1.0, (t - fade_start) / max(1e-6, 1.0 - fade_start))
+          fade = max(0.0, 1.0 - (u_f ** fade_pow))
+        if y < horizon_y + 4.0:
+          fade *= max(0.0, (y - (horizon_y - 2.0)) / 6.0)
+        if baked and bake_bg_col is not None:
+          bg_c = bake_bg_col[ry2]
+          px_rgb.append(_lerp_rgb(bg_c, c, fade))
+        else:
+          px_rgb.append(c)
+          px_a.append(max(0, min(255, int(round(a_bot * fade)))))
+      col_rgb.putdata(px_rgb)
+      rgb_full = col_rgb.resize((w2, h2), Image.Resampling.NEAREST)
+      if col_a is not None:
+        col_a.putdata(px_a)
+        a_full: Image.Image | None = col_a.resize((w2, h2), Image.Resampling.NEAREST)
+      else:
+        a_full = None
+      return (rgb_full, a_full)
+    return self._sprite(("vgrad2x", key, stage_w, stage_h, baked), _build)
+
+  def _get_stage_wing_feathers(self, theme: str, base_ro: Image.Image, stage_x0: int, stage_w: int, fw: int = 56) -> tuple[Image.Image, Image.Image]:
+    """Cached 56px S-curve RGBA wing-fade overlays blending 3D stage edges seamlessly into left/right wings (0.6ms!)."""
+    def _build() -> tuple[Image.Image, Image.Image]:
+      a_l = Image.new("L", (fw, 1), 0)
+      a_r = Image.new("L", (fw, 1), 0)
+      px_l: list[int] = []
+      px_r: list[int] = []
+      for i in range(fw):
+        u = i / float(fw)
+        s = u * u * (3.0 - 2.0 * u)
+        px_l.append(int(round(255.0 * (1.0 - s))))
+        px_r.append(int(round(255.0 * s)))
+      a_l.putdata(px_l)
+      a_r.putdata(px_r)
+      left_f = base_ro.crop((stage_x0, 0, stage_x0 + fw, HUD_H)).convert("RGBA")
+      left_f.putalpha(a_l.resize((fw, HUD_H), Image.Resampling.NEAREST))
+      right_f = base_ro.crop((stage_x0 + stage_w - fw, 0, stage_x0 + stage_w, HUD_H)).convert("RGBA")
+      right_f.putalpha(a_r.resize((fw, HUD_H), Image.Resampling.NEAREST))
+      return (left_f, right_f)
+    return self._sprite(("stage_wing_feathers", theme, stage_x0, stage_w, fw), _build)
 
   def _make_panel_backdrop(self, theme: str) -> Image.Image:
     gh = 64
@@ -3929,10 +4128,6 @@ class TurzxHudRenderer:
 
     im.paste(right_tile, (right_x0, 0))
 
-    if has_point_cam or has_section_cam:
-      glow = self._sprite(("top_amber_glow",), self._make_top_amber_glow)
-      im.paste(glow, (0, 0), glow)
-
     # --- CENTER ZONE (x: 540 ~ 1380): Overhead TBT / Traffic Signal, 2.5D Road, Curves, Bifurcation, Bump, Vehicles ---
     cx_mid = 960.0
     horizon_y = 114.0
@@ -4198,9 +4393,15 @@ class TurzxHudRenderer:
     lane_pitch_w = ego_lane_hw + 0.5 * adj_w
     road_lat_shift_w = total_slide_lanes * lane_pitch_w
 
-    # --- 2x SUPERSAMPLED ANTI-ALIASED 3D STAGE COMPOSITOR (tight-bbox .reduce(2) masks + 2x SSAA vectors!) ---
+    # --- UNIFIED SINGLE-PASS 2x RGB 3D STAGE COMPOSITOR (ZERO intermediate flushes, ONE fast RGB .reduce(2)!) ---
     stage_x0, stage_y0, stage_w, stage_h = 528, 106, 864, 356
-    da = _SSAA2Draw(im, self._ssaa_stage_buf, stage_x0, 0, stage_w, HUD_H)
+    stage_base_2x = self._sprite(
+      ("stage_base_2x", theme),
+      lambda: base_ro.crop((stage_x0, 0, stage_x0 + stage_w, HUD_H)).resize((stage_w * 2, HUD_H * 2), Image.Resampling.BILINEAR),
+    )
+    in_tunnel_3d = bool(st.adasis_tunnel_active and not is_stop_hold)
+    da: Any = _Stage2xDraw(stage_base_2x.copy(), stage_x0, stage_w, HUD_H)
+    stage_post_ui: list[Any] = []
 
     def _paste_vgrad_layers(
       layers: list[tuple[list[tuple[float, float]], int]],
@@ -4214,12 +4415,11 @@ class TurzxHudRenderer:
       fade_pow: float = 1.45,
       h_feather: int = 0,
     ) -> None:
-      """Composite one or more (polygon, weight_0_255) layers in ONE tight-cropped 2x-SSAA pass."""
+      """Composite one or more (polygon, weight_0_255) layers directly onto the 2x RGB stage (ZERO intermediate reduce!)."""
       if not layers:
         return
-      da.flush()
-      min_x, min_y = stage_w, stage_h
-      max_x, max_y = 0, 0
+      min_x, min_y = float(stage_w), float(stage_h)
+      max_x, max_y = 0.0, 0.0
       use_mult = False
       local_layers: list[tuple[list[tuple[float, float]], int]] = []
       for pts, wt in layers:
@@ -4251,20 +4451,35 @@ class TurzxHudRenderer:
       bh = by1 - by0
       if bw <= 1 or bh <= 1:
         return
-      m2 = Image.new("L", (bw * 2, bh * 2), 0)
-      dm = ImageDraw.Draw(m2)
-      for lpts, wt in local_layers:
-        dm.polygon([((lx - bx0) * 2.0, (ly - by0) * 2.0) for (lx, ly) in lpts], fill=wt)
-      m = m2.reduce(2)
-      grad_rgb, grad_a = self._get_stage_vgrad(
+      da._touch_y(stage_y0 + by0, stage_y0 + by1)
+      bake_sky = bool(h_feather > 0)
+      bg_col: list[tuple[int, int, int]] | None = None
+      if bake_sky:
+        bg_col = self._sprite(
+          ("stage_sky_col_2x", theme),
+          lambda: list(stage_base_2x.crop((stage_w, stage_y0 * 2, stage_w + 1, (stage_y0 + stage_h) * 2)).getdata()),
+        )
+      grad_rgb2, grad_a2 = self._get_stage_vgrad_2x(
         vgrad_key, stage_w, stage_h, stage_y0, horizon_y, bot_y,
         c_bot, c_mid, c_top, a_bot, mid_t=mid_t, fade_start=fade_start, fade_pow=fade_pow,
-        h_feather=h_feather,
+        bake_bg_col=bg_col,
       )
-      box = (bx0, by0, bx1, by1)
-      ga_crop = grad_a.crop(box)
-      cm = ImageChops.multiply(m, ga_crop) if use_mult else ImageChops.darker(m, ga_crop)
-      im.paste(grad_rgb.crop(box), (stage_x0 + bx0, stage_y0 + by0), cm)
+      m2 = Image.new("L", (bw * 2, bh * 2), 0)
+      dm = ImageDraw.Draw(m2)
+      if bake_sky:
+        # Horizon fade is already baked into grad_rgb2 -> scale polygon weight by a_bot and SKIP ImageChops.multiply!
+        for lpts, wt in local_layers:
+          w_eff = max(1, min(255, int(round(wt * a_bot / 255.0))))
+          dm.polygon([((lx - bx0) * 2.0, (ly - by0) * 2.0) for (lx, ly) in lpts], fill=w_eff)
+        cm2 = m2
+      else:
+        for lpts, wt in local_layers:
+          dm.polygon([((lx - bx0) * 2.0, (ly - by0) * 2.0) for (lx, ly) in lpts], fill=wt)
+        box2_g = (bx0 * 2, by0 * 2, bx1 * 2, by1 * 2)
+        ga_crop2 = grad_a2.crop(box2_g) if grad_a2 is not None else m2
+        cm2 = ImageChops.multiply(m2, ga_crop2) if use_mult else ImageChops.darker(m2, ga_crop2)
+      box2 = (bx0 * 2, by0 * 2, bx1 * 2, by1 * 2)
+      da._stage2.paste(grad_rgb2.crop(box2), (bx0 * 2, (stage_y0 + by0) * 2), cm2)
 
     def _paste_vgrad_polys(
       polys: list[list[tuple[float, float]]],
@@ -4502,15 +4717,16 @@ class TurzxHudRenderer:
       deck_layers.append((main_l_pts + list(reversed(main_r_pts)), 255))
       if tbt_branch_active:
         deck_layers.append((tbt_ramp_state["inner"] + list(reversed(tbt_ramp_state["outer"])), 255))
-    _paste_vgrad_layers(
-      deck_layers, ("deck", theme),
-      deck_near, deck_mid, deck_far,
-      244 if theme == "dark" else 238, mid_t=0.52, fade_start=0.72, fade_pow=1.45,
-      h_feather=56,
-    )
+    if not in_tunnel_3d:
+      _paste_vgrad_layers(
+        deck_layers, ("deck", theme),
+        deck_near, deck_mid, deck_far,
+        244 if theme == "dark" else 238, mid_t=0.52, fade_start=0.72, fade_pow=1.45,
+        h_feather=56,
+      )
 
     # --- LAYER 1: Crisp ccNC V-Nose Gore Safety Triangle & Solid Ramp Borders ---
-    if tbt_branch_active:
+    if tbt_branch_active and not in_tunnel_3d:
       r_in = tbt_ramp_state["inner"]
       r_out = tbt_ramp_state["outer"]
       r_main = tbt_ramp_state["main"]
@@ -4691,16 +4907,17 @@ class TurzxHudRenderer:
     outer_col = "#647DA6" if theme == "dark" else "#FFFFFF"
     mid_dash_col = "#CBD5E1" if theme == "dark" else "#FFFFFF"
     hwy_median_col = "#EAB308" if theme == "dark" else "#F59E0B"
-    # Draw extra intermediate multi-lane dashed dividers beyond ego lane (for 4/5/6-lane expressways!)
-    for lk in range(1, vis_l):
-      _draw_tapered_lane(-(ego_lane_hw + lk * adj_w), mid_dash_col, 5.4, 1.5, dashed=True, scrolling=True)
-    for rk in range(1, vis_r):
-      _draw_tapered_lane(+(ego_lane_hw + rk * adj_w), mid_dash_col, 5.4, 1.5, dashed=True, scrolling=True)
-    # True outer left & right highway shoulder/median boundary lines (only where actual road ends!)
-    if vis_l >= 1 and true_left_edge and not uturn_3d_active:
-      _draw_tapered_lane(road_l_off, hwy_median_col if use_dyn_lanes else outer_col, 5.6, 1.6)
-    if vis_r >= 1 and true_right_edge:
-      _draw_tapered_lane(road_r_off, outer_col, 5.6, 1.6)
+    if not in_tunnel_3d:
+      # Draw extra intermediate multi-lane dashed dividers beyond ego lane (for 4/5/6-lane expressways!)
+      for lk in range(1, vis_l):
+        _draw_tapered_lane(-(ego_lane_hw + lk * adj_w), mid_dash_col, 5.4, 1.5, dashed=True, scrolling=True)
+      for rk in range(1, vis_r):
+        _draw_tapered_lane(+(ego_lane_hw + rk * adj_w), mid_dash_col, 5.4, 1.5, dashed=True, scrolling=True)
+      # True outer left & right highway shoulder/median boundary lines (only where actual road ends!)
+      if vis_l >= 1 and true_left_edge and not uturn_3d_active:
+        _draw_tapered_lane(road_l_off, hwy_median_col if use_dyn_lanes else outer_col, 5.6, 1.6)
+      if vis_r >= 1 and true_right_edge:
+        _draw_tapered_lane(road_r_off, outer_col, 5.6, 1.6)
 
     # --- REAL 3D URBAN ROAD MARKINGS (Roundabout Curbs/Yield / 2-Way U-Turn Open Median / 4-Way Crossroad!) ---
     if roundabout_3d_active:
@@ -4848,7 +5065,7 @@ class TurzxHudRenderer:
           da.polygon([(sx0, y_fc0), (sx1, y_fc0), (sx1, y_fc1), (sx0, y_fc1)], fill=(*zc_fill[:3], int(zc_fill[3] * 0.78)))
 
     # 3D Concrete Expressway Median Barrier (중앙분리대) & Metallic W-Beam Guardrail (가드레일) — highway only!
-    if use_dyn_lanes and not is_urban_special:
+    if use_dyn_lanes and not is_urban_special and not in_tunnel_3d:
       # 1) Left True Road Edge -> 3D Raised Concrete Jersey Median Barrier + Glowing Amber Top Delineators
       if true_left_edge:
         mb_steps = 20
@@ -4980,12 +5197,12 @@ class TurzxHudRenderer:
 
       vx_t = _road_center_x(horizon_y + 10.0)
       vx_q = int(round((vx_t - cx_mid) / 16.0) * 16)
-      tun_x0, tun_tw = 518, 884  # covers x=518..1402 with wide silky 88px horizontal edge feather!
+      tun_x0, tun_tw = stage_x0, stage_w  # locked 1:1 to unified 2x RGB stage (x=528..1392)!
 
-      def _build_tunnel_tube_sprite() -> Image.Image:
+      def _build_tunnel_tube_2x_rgb() -> Image.Image:
         tw, th_img = tun_tw, HUD_H
         cx_base = cx_mid - float(tun_x0)
-        # Build on solid RGB first so ImageDraw("RGBA") performs TRUE alpha blending (never punches transparent holes!)
+        # Build directly at 2x RGB -> composite onto stage_base_2x with 88px feather ONCE -> cached 1.8ms copy per frame!
         if theme == "dark":
           c_near, c_mid, c_far = (11, 15, 23), (24, 31, 44), (72, 86, 108)
           c_portal_edge, c_portal_mid, c_portal_core = (146, 174, 206), (206, 224, 242), (242, 248, 255)
@@ -5090,23 +5307,23 @@ class TurzxHudRenderer:
           dt2.line(r_pts, fill=(*lamp_tint, 138), width=6)
           dt2.line(r_pts, fill=(255, 248, 232, 165), width=2)
 
-        # 5) Fast C 2x SSAA downsample -> RGBA with ultra-silky 88px horizontal S-curve edge feather!
-        tube = tube_rgb2.reduce(2).convert("RGBA")
-        feather_w = 88
-        f_mask = Image.new("L", (tw, 1), 255)
-        fpx = [255] * tw
-        for fx_i in range(feather_w):
-          u_f = fx_i / float(feather_w)
+        # 5) Bake 88px horizontal S-curve feather straight onto stage_base_2x -> cached RGB (1.8ms copy per frame!)
+        feather_w2 = 88 * 2
+        tw2 = tw * 2
+        f_mask = Image.new("L", (tw2, 1), 255)
+        fpx = [255] * tw2
+        for fx_i in range(feather_w2):
+          u_f = fx_i / float(feather_w2)
           v_a = int(round(255.0 * (u_f * u_f * (3.0 - 2.0 * u_f))))
           fpx[fx_i] = v_a
-          fpx[tw - 1 - fx_i] = v_a
+          fpx[tw2 - 1 - fx_i] = v_a
         f_mask.putdata(fpx)
-        tube.putalpha(f_mask.resize((tw, th_img), Image.Resampling.NEAREST))
-        return tube
+        out_2x = stage_base_2x.copy()
+        out_2x.paste(tube_rgb2, (0, 0), f_mask.resize((tw2, th_img * 2), Image.Resampling.NEAREST))
+        return out_2x
 
-      tun_tube_spr = self._sprite(("tun_tube_v5", theme, vx_q), _build_tunnel_tube_sprite)
-      da.flush()
-      im.paste(tun_tube_spr, (tun_x0, 0), tun_tube_spr)
+      tun_tube_2x = self._sprite(("tun_tube_2x_v6", theme, vx_q), _build_tunnel_tube_2x_rgb)
+      da.replace_canvas(tun_tube_2x.copy())
 
       # Re-paste crisp dark tunnel asphalt locked 100% to the exact tunnel curb toes (zero gap even on curved tunnels!)
       tun_fl_p = [1.05 * ((0.145 / 1.05) ** (i / 18.0)) for i in range(19)]
@@ -5198,8 +5415,7 @@ class TurzxHudRenderer:
           da.ellipse((ex_s - ew_s * 0.95, ey_s - eh_s * 1.2, ex_s + ew_s * 0.95, ey_s + eh_s * 1.2), fill=(16, 224, 148, int(al_t * 0.30)))
           da.rounded_rectangle((ex_s - ew_s * 0.5, ey_s - eh_s * 0.5, ex_s + ew_s * 0.5, ey_s + eh_s * 0.5), radius=3, fill=(5, 148, 94, int(al_t * 0.98)), outline=(167, 243, 208, min(255, al_t)), width=1)
           if pt >= 0.42:
-            da.flush()
-            self._text(d, (ex_s, ey_s), "비상", fill="#ECFDF5", size=max(10, int(14 * pt)), bold=True, anchor="mm")
+            stage_post_ui.append(lambda _x=ex_s, _y=ey_s, _sz=max(10, int(14 * pt)): self._text(d, (_x, _y), "비상", fill="#ECFDF5", size=_sz, bold=True, anchor="mm"))
     elif not is_stop_hold and not toll_arch_active and not is_urban_special and st.v_kph >= 25.0:
       # Ultra-lightweight Tesla-Style 3D Minimalist Roadside Highway Light Poles + Delineator Reflector Posts!
       pole_stride = 34.0
@@ -5585,13 +5801,12 @@ class TurzxHudRenderer:
 
       # Floating distance badge beside bump
       if eff_cam_dist >= 12:
-        da.flush()
         b_tag = f"방지턱 {int(eff_cam_dist)}m"
         fo_bt, _ = self._smart_font(b_tag, 19, bold=True)
         btw = d.textbbox((0, 0), b_tag, font=fo_bt)[2] + 20
         tx_b = int(min(1360 - btw, cx_b + hw_b + 14))
         ty_b = int(max(92, min(318, by - 16)))
-        self._pill(d, tx_b, ty_b, b_tag, pal["amber_soft"], pal["amber"], pal["amber"], size=19, pad_x=10, pad_y=3, radius=9, border_w=2, min_h=32)
+        stage_post_ui.append(lambda _x=tx_b, _y=ty_b, _t=b_tag: self._pill(d, _x, _y, _t, pal["amber_soft"], pal["amber"], pal["amber"], size=19, pad_x=10, pad_y=3, radius=9, border_w=2, min_h=32))
 
     def _draw_road_tollgate_arch() -> None:
       """3D Perspective Korean Expressway Hi-Pass Tollgate Gantry Arch across 2.5D highway."""
@@ -5660,11 +5875,10 @@ class TurzxHudRenderer:
         da.rounded_rectangle((scx - sw_p * 0.5, y_beam_top + 5, scx + sw_p * 0.5, y_beam_bot - 5), radius=6, fill=p_bg, outline=p_bd, width=2)
         if is_hp and abs(scx - _road_center_x(y_base)) < 40:
           da.polygon([(scx - 7, y_beam_bot + 1), (scx + 7, y_beam_bot + 1), (scx, y_beam_bot + 9)], fill=(56, 239, 175, 255))
-      da.flush()
       for scx, slbl, is_hp in portals:
         if not (bx0 + 46 <= scx <= bx1 - 46):
           continue
-        self._text(d, (scx, cy_sign - 1), slbl, fill="#FFFFFF", size=16 if is_hp else 15, bold=True, anchor="mm")
+        stage_post_ui.append(lambda _x=scx, _y=cy_sign - 1, _s=slbl, _sz=(16 if is_hp else 15): self._text(d, (_x, _y), _s, fill="#FFFFFF", size=_sz, bold=True, anchor="mm"))
 
     # --- LAYER 5.6 HELPER: 3D Tesla/ccNC C-ITS Traffic Light Mast + Ground Stop Line & Zebra Crosswalk ---
     def _draw_road_3d_cits_signal() -> None:
@@ -5717,11 +5931,10 @@ class TurzxHudRenderer:
         )
         da.line((xl_s, y_stop, xr_s, y_stop), fill=(*w_rgb, 252), width=max(3, int(bar_h * 0.90)))
         da.line((xl_s + 4 * p_s, y_stop - wall_h, xr_s - 4 * p_s, y_stop - wall_h), fill=(255, 165, 180, 175) if is_red_wall else (254, 240, 138, 175), width=max(1, int(2.2 * p_s)))
-        # Subtle painted STOP marking on asphalt just before stop bar
+        # Subtle painted STOP marking on asphalt just before stop bar (drawn directly at 2x under vehicles!)
         y_sm = y_stop + max(12.0, 22.0 * p_s)
         if y_sm < 312.0 and p_s >= 0.34:
-          da.flush()
-          self._text(d, (_road_center_x(y_sm), y_sm), "STOP", fill="#FCA5A5" if theme == "dark" else "#DC2626", size=max(12, int(20 * p_s)), bold=True, anchor="mm")
+          self._text(da._draw, ((_road_center_x(y_sm) - stage_x0) * 2.0, y_sm * 2.0), "STOP", fill="#FCA5A5" if theme == "dark" else "#DC2626", size=max(24, int(40 * p_s)), bold=True, anchor="mm")
       elif st.ts_green or st.ts_left:
         da.ellipse((xl_s - 4, y_stop - 4 * p_s, xr_s + 4, y_stop + 7 * p_s), fill=(16, 224, 150, 42))
         da.line((xl_s, y_stop, xr_s, y_stop), fill=(16, 224, 150, 235), width=max(3, int(bar_h * 0.80)))
@@ -5736,7 +5949,6 @@ class TurzxHudRenderer:
 
       # Floating stop-line distance chip cleanly on LEFT edge of stop line (zero overlap with right-curb signal mast!)
       if d_sig >= 2.0 and y_stop > 145.0:
-        da.flush()
         sl_txt = f"정지선 {int(round(d_sig))}m" if (is_red_wall or is_pre_wall) else f"신호 {int(round(d_sig))}m"
         sl_fg = "#FDA4AF" if is_red_wall else ("#FDE047" if is_pre_wall else "#6EE7B7")
         sl_bg = "#3B0D18" if is_red_wall else ("#3B2606" if is_pre_wall else "#062E22")
@@ -5744,7 +5956,7 @@ class TurzxHudRenderer:
         fo_sl, _ = self._smart_font(sl_txt, 17, bold=True)
         sl_w = d.textbbox((0, 0), sl_txt, font=fo_sl)[2] + 18
         sl_x = int(max(548, xl_s - sl_w - 12))
-        self._pill(d, sl_x, int(y_stop - 16), sl_txt, sl_bg, sl_fg, sl_bd, size=17, pad_x=9, pad_y=2, radius=8, border_w=1, min_h=26)
+        stage_post_ui.append(lambda _x=sl_x, _y=int(y_stop - 16), _t=sl_txt, _bg=sl_bg, _fg=sl_fg, _bd=sl_bd: self._pill(d, _x, _y, _t, _bg, _fg, _bd, size=17, pad_x=9, pad_y=2, radius=8, border_w=1, min_h=26))
 
       # 3) 3D Overhead Korean 4-Bulb Traffic Signal Mast (standing on right curb, clear of center lead bubble!)
       x_mast = min(1362.0, _lane_x(412.0, y_stop))
@@ -5796,8 +6008,7 @@ class TurzxHudRenderer:
         if cd_x1 - cd_x0 >= 20.0:
           cd_col = "#FB7185" if st.ts_red else ("#34D399" if st.ts_green else "#38BDF8")
           da.rounded_rectangle((cd_x0, by0_h, cd_x1, by1_h), radius=max(3, int(5 * p_s)), fill=(10, 16, 28, 250), outline=(100, 116, 139, 225), width=1)
-          da.flush()
-          self._text(d, ((cd_x0 + cd_x1) * 0.5, y_arm), f"{rem_live}", fill=cd_col, size=max(12, int(bh_h * 0.64)), bold=True, anchor="mm", prefer_mono=True)
+          stage_post_ui.append(lambda _x=(cd_x0 + cd_x1) * 0.5, _y=y_arm, _t=f"{rem_live}", _c=cd_col, _sz=max(12, int(bh_h * 0.64)): self._text(d, (_x, _y), _t, fill=_c, size=_sz, bold=True, anchor="mm", prefer_mono=True))
 
     # --- LAYER 5.7 HELPER: 3D Korean Expressway Cantilevered Exit Sign (편지식 초록/파랑 이정표) ---
     def _draw_road_3d_overhead_sign() -> None:
@@ -5864,9 +6075,10 @@ class TurzxHudRenderer:
       # Subtle top white overhead floodlight highlight strip on sign board
       da.line((sx0 + 10, sy0 + 3, sx1 - 10, sy0 + 3), fill=(255, 255, 255, 125), width=2)
       scx_sg = (sx0 + sx1) // 2
-      da.flush()
-      self._text(d, (scx_sg, sy0 + int(sh_sg * 0.36)), sign_txt, fill="#FFFFFF", size=f_sz, bold=True, anchor="mm")
-      self._text(d, (scx_sg, sy0 + int(sh_sg * 0.76)), dist_sub, fill="#A7F3D0" if is_hwy_sign else "#BAE6FD", size=max(11, f_sz - 5), bold=True, anchor="mm", prefer_mono=True)
+      stage_post_ui.append(lambda _x=scx_sg, _y1=sy0 + int(sh_sg * 0.36), _y2=sy0 + int(sh_sg * 0.76), _t1=sign_txt, _t2=dist_sub, _fsz=f_sz, _c2=("#A7F3D0" if is_hwy_sign else "#BAE6FD"): (
+        self._text(d, (_x, _y1), _t1, fill="#FFFFFF", size=_fsz, bold=True, anchor="mm"),
+        self._text(d, (_x, _y2), _t2, fill=_c2, size=max(11, _fsz - 5), bold=True, anchor="mm", prefer_mono=True),
+      ))
 
     # --- LAYER 5.8 HELPER: 3D Expressway 구간단속 Camera Gate Arch (approaching Section START or END <= 350m!) ---
     def _draw_road_3d_section_gate() -> None:
@@ -5913,8 +6125,7 @@ class TurzxHudRenderer:
       gt_w = d.textbbox((0, 0), g_lbl, font=fo_gt)[2] + 20
       gt_h = max(22, int(30 * max(0.7, p_gb)))
       da.rounded_rectangle((gx_c - gt_w * 0.5, y_truss - gt_h * 0.55, gx_c + gt_w * 0.5, y_truss + gt_h * 0.45), radius=6, fill=(12, 18, 30, 248), outline=(*gate_accent, 235), width=2)
-      da.flush()
-      self._text(d, (gx_c, y_truss - gt_h * 0.05), g_lbl, fill="#FFFFFF", size=max(13, int(18 * max(0.7, p_gb))), bold=True, anchor="mm")
+      stage_post_ui.append(lambda _x=gx_c, _y=y_truss - gt_h * 0.05, _t=g_lbl, _sz=max(13, int(18 * max(0.7, p_gb))): self._text(d, (_x, _y), _t, fill="#FFFFFF", size=_sz, bold=True, anchor="mm"))
 
     # Option 1 (BSD/BCW): Smooth 1px-gradient adjacent-lane warning glow when blindspot is occupied
     if st.left_blindspot or st.right_blindspot:
@@ -6060,17 +6271,17 @@ class TurzxHudRenderer:
         sw_c = int(round((adj_w_px * 0.72) / 4.0) * 4)
         sw_c = max(56, min(132, sw_c))
         sh_c = max(38, int(sv_base.height * sw_c / sv_base.width))
-        sv_spr = self._sprite(
-          ("side_car_sc", theme, alert_lvl, sw_c),
-          lambda b=sv_base, w=sw_c, h=sh_c: b.resize((w, h), Image.Resampling.LANCZOS),
+        sv_spr2 = self._sprite(
+          ("side_car_sc2x", theme, alert_lvl, sw_c),
+          lambda b=sv_base, w=sw_c * 2, h=sh_c * 2: b.resize((w, h), Image.Resampling.LANCZOS),
         )
         sx_c = _lane_x(side * adj_lane_mid_offset, sv_tire_y - sh_c * 0.28)
         if 545.0 <= sx_c <= 1375.0:
           car_y0 = int(round(sv_tire_y - sh_c * 0.86))
-          im.paste(sv_spr, (int(round(sx_c - sw_c / 2.0)), car_y0), sv_spr)
+          da.paste_rgba_2x(sv_spr2, sx_c - sw_c / 2.0, car_y0)
           if d_sv >= 3.0 and car_y0 > 100:
             lbl_c = (pal["red"] if alert_lvl == "red" else pal["amber"]) if alert_lvl != "normal" else ("#CBD5E1" if (theme == "dark" or st.adasis_tunnel_active) else "#475569")
-            self._text(d, (sx_c, car_y0 - 4), f"{d_sv:.0f}m", fill=lbl_c, size=20, bold=True, anchor="mb", prefer_mono=True)
+            stage_post_ui.append(lambda _x=sx_c, _y=car_y0 - 4, _t=f"{d_sv:.0f}m", _c=lbl_c: self._text(d, (_x, _y), _t, fill=_c, size=20, bold=True, anchor="mb", prefer_mono=True))
 
       # Option 1 (BSD/BCW): Glowing corner radar arcs + blindspot car if corner radar has no close track (x <= 0)
       ex_ref = _road_center_x(ego_tire_y)
@@ -6082,17 +6293,17 @@ class TurzxHudRenderer:
           sv_base = self._sprite(("side_car", theme, b_lvl), lambda al=b_lvl: self._make_side_car_sprite(theme, alert=al))
           sw_b = 120
           sh_b = int(sv_base.height * sw_b / sv_base.width)
-          sv_spr = self._sprite(("side_car_sc", theme, b_lvl, sw_b), lambda b=sv_base, w=sw_b, h=sh_b: b.resize((w, h), Image.Resampling.LANCZOS))
+          sv_spr2 = self._sprite(("side_car_sc2x", theme, b_lvl, sw_b), lambda b=sv_base, w=sw_b * 2, h=sh_b * 2: b.resize((w, h), Image.Resampling.LANCZOS))
           bsd_tire_y = 372.0
           sx_b = _lane_x(side * adj_lane_mid_offset, bsd_tire_y - sh_b * 0.28)
           car_y0 = int(round(bsd_tire_y - sh_b * 0.86))
-          im.paste(sv_spr, (int(round(sx_b - sw_b / 2.0)), car_y0), sv_spr)
-          self._text(d, (sx_b, car_y0 - 4), "사각지대", fill=pal["red"] if b_blk else pal["amber"], size=20, bold=True, anchor="mb")
+          da.paste_rgba_2x(sv_spr2, sx_b - sw_b / 2.0, car_y0)
+          stage_post_ui.append(lambda _x=sx_b, _y=car_y0 - 4, _c=(pal["red"] if b_blk else pal["amber"]): self._text(d, (_x, _y), "사각지대", fill=_c, size=20, bold=True, anchor="mb"))
 
-        wave_spr = self._sprite(("bsd_wave", side, b_lvl, theme), lambda s=side, lv=b_lvl: self._make_bsd_wave_sprite(s, lv, theme))
-        wx_b = int(round(ex_ref + side * 100 - wave_spr.width / 2.0))
-        wy_b = int(round(344 - wave_spr.height / 2.0))
-        im.paste(wave_spr, (wx_b, wy_b), wave_spr)
+        wave_spr2 = self._sprite(("bsd_wave2x", side, b_lvl, theme), lambda s=side, lv=b_lvl: (lambda sp: sp.resize((sp.width * 2, sp.height * 2), Image.Resampling.LANCZOS))(self._make_bsd_wave_sprite(s, lv, theme)))
+        wx_b = ex_ref + side * 100 - wave_spr2.width * 0.25
+        wy_b = 344.0 - wave_spr2.height * 0.25
+        da.paste_rgba_2x(wave_spr2, wx_b, wy_b)
 
       # Far-Rear Approaching Vehicle Early Warning (25~88m saturation on 0x1EA/0x162, excluding receding cars)
       for side, far_on, b_on, b_blk in (
@@ -6107,7 +6318,7 @@ class TurzxHudRenderer:
         fo_f, _ = self._smart_font(f_txt, 18, bold=True)
         fw = d.textbbox((0, 0), f_txt, font=fo_f)[2] + 24
         fx0 = 562 if side < 0 else (1358 - fw)
-        self._pill(d, fx0, 326, f_txt, f_bg, f_col, f_col, size=18, pad_x=12, pad_y=4, radius=10, border_w=2, min_h=36)
+        stage_post_ui.append(lambda _x=fx0, _t=f_txt, _bg=f_bg, _c=f_col: self._pill(d, _x, 326, _t, _bg, _c, _c, size=18, pad_x=12, pad_y=4, radius=10, border_w=2, min_h=36))
 
     if is_stop_hold and st.lead_present:
       # Auto-Hold Stop View: 3D C-ITS Signal (if active) + Ego EV4 + Lead car dead-center + radar arcs
@@ -6119,27 +6330,27 @@ class TurzxHudRenderer:
       lw = int(round((lane_w_lead * 0.68) / 4.0) * 4)
       lw = max(84, min(124, lw))
       lh = int(lead_spr.height * lw / lead_spr.width)
-      lead_scaled = self._sprite(("lead_scaled", theme, True, lw), lambda: lead_spr.resize((lw, lh), Image.Resampling.LANCZOS))
+      lead_scaled2 = self._sprite(("lead_scaled2x", theme, True, lw), lambda: lead_spr.resize((lw * 2, lh * 2), Image.Resampling.LANCZOS))
       lx = _road_center_x(lead_tire_y)
-      im.paste(lead_scaled, (int(round(lx - lw / 2.0)), int(round(lead_tire_y - lh * 0.857))), lead_scaled)
+      da.paste_rgba_2x(lead_scaled2, lx - lw / 2.0, lead_tire_y - lh * 0.857)
 
       # Glowing concentric cyan/emerald stop-distance arcs centered between ego EV4 and lead
-      waves = self._sprite(("radar_waves", theme), lambda: self._make_radar_waves_sprite(theme))
-      wx_mid = int(round(_road_center_x(254.0)))
-      im.paste(waves, (wx_mid - waves.width // 2, 220), waves)
+      waves2 = self._sprite(("radar_waves2x", theme), lambda: (lambda sp: sp.resize((sp.width * 2, sp.height * 2), Image.Resampling.LANCZOS))(self._make_radar_waves_sprite(theme)))
+      wx_mid = _road_center_x(254.0)
+      da.paste_rgba_2x(waves2, wx_mid - waves2.width * 0.25, 220.0)
 
       # Ego Kia EV4 Fastback rear sprite dead-center in foreground (braking lights ON)
       ego_spr = self._sprite(("ev4_rear", theme, True), lambda: self._make_ev4_rear_sprite(theme, braking=True))
       ew = 148
       eh = int(ego_spr.height * ew / ego_spr.width)
-      ego_scaled = self._sprite(("ev4_rear_sc", theme, True, ew), lambda: ego_spr.resize((ew, eh), Image.Resampling.LANCZOS))
+      ego_scaled2 = self._sprite(("ev4_rear_sc2x", theme, True, ew), lambda: ego_spr.resize((ew * 2, eh * 2), Image.Resampling.LANCZOS))
       ex = _road_center_x(ego_tire_y)
-      im.paste(ego_scaled, (int(round(ex - ew / 2.0)), int(round(ego_tire_y - eh * 0.881))), ego_scaled)
+      da.paste_rgba_2x(ego_scaled2, ex - ew / 2.0, ego_tire_y - eh * 0.881)
 
       # Vibrant STOP 5.0m callout pill beside ego/lead gap
       sx, sy = int(round(wx_mid + 114)), 248
-      self._pill(d, sx, sy, f"STOP  {st.lead_d_rel:.1f}m", pal["green"], "#041F15" if theme == "dark" else "#FFFFFF", None, size=25, pad_x=18, pad_y=8, radius=14, min_h=50)
-      d.polygon([(sx - 10, sy + 25), (sx + 2, sy + 17), (sx + 2, sy + 33)], fill=pal["green"])
+      da.polygon([(sx - 10, sy + 25), (sx + 2, sy + 17), (sx + 2, sy + 33)], fill=pal["green"])
+      stage_post_ui.append(lambda _x=sx, _y=sy, _t=f"STOP  {st.lead_d_rel:.1f}m": self._pill(d, _x, _y, _t, pal["green"], "#041F15" if theme == "dark" else "#FFFFFF", None, size=25, pad_x=18, pad_y=8, radius=14, min_h=50))
     else:
       # Dynamic Driving View: 1px-Smooth Single-Mask Gradient Curved Path Ribbon (ZERO horizontal stripes!)
       if st.steer_pressed:
@@ -6632,9 +6843,9 @@ class TurzxHudRenderer:
         scale_w = int(round((lane_w_lead * 0.66) / 4.0) * 4)
         scale_w = max(64, min(136, scale_w))
         scale_h = max(44, int(lead_base.height * scale_w / lead_base.width))
-        lead_spr = self._sprite(
-          ("lead_scaled", theme, braking, scale_w),
-          lambda: lead_base.resize((scale_w, scale_h), Image.Resampling.LANCZOS),
+        lead_spr2 = self._sprite(
+          ("lead_scaled2x", theme, braking, scale_w),
+          lambda: lead_base.resize((scale_w * 2, scale_h * 2), Image.Resampling.LANCZOS),
         )
         # Anchor horizontal center to the lane centerline (tracks smooth road slide so lead car never straddles a lane line!)
         lx = _lane_x(0.0, lead_tire_y - scale_h * 0.28)
@@ -6670,8 +6881,7 @@ class TurzxHudRenderer:
             (lx - scale_w * 0.38, lead_tire_y - 3, lx + scale_w * 0.38, lead_tire_y + max(9, scale_h * 0.20)),
             fill=(244, 63, 94, 58),
           )
-        da.flush()
-        im.paste(lead_spr, (int(round(lx - scale_w / 2.0)), car_top), lead_spr)
+        da.paste_rgba_2x(lead_spr2, lx - scale_w / 2.0, car_top)
 
         # Luxury Smoked-Glass Floating Callout Pill above Lead Vehicle (2x SSAA Genesis / Tesla Highland finish!)
         if st.standstill:
@@ -6687,8 +6897,7 @@ class TurzxHudRenderer:
           px_tip = int(max(bx + 18, min(bx + bw - 18, lx)))
           da.rounded_rectangle((bx, by_box, bx + bw, by_box + 44), radius=15, fill=b_bg, outline=b_bd, width=2)
           da.polygon([(px_tip - 7, by_box + 43), (px_tip + 7, by_box + 43), (px_tip, by_box + 51)], fill=b_bd)
-          da.flush()
-          self._text(d, (bx + bw // 2, by_box + 22), b_txt, fill=b_fg, size=24, bold=True, anchor="mm")
+          stage_post_ui.append(lambda _x=bx + bw // 2, _y=by_box + 22, _t=b_txt, _c=b_fg: self._text(d, (_x, _y), _t, fill=_c, size=24, bold=True, anchor="mm"))
         else:
           b_txt = f"{st.lead_d_rel:.0f}m · {st.lead_v_kph:.0f}"
           is_close_warn = dist < 10.0 and st.v_kph > 25.0
@@ -6720,9 +6929,10 @@ class TurzxHudRenderer:
             da.line((bx + 12, by_box + 1, bx + bw - 12, by_box + 1), fill="#334966", width=1)
           da.rounded_rectangle((bx + 8, by_box + 7, bx + 8 + tag_w, by_box + 37), radius=8, fill=rv_bg)
           da.polygon([(px_tip - 7, by_box + 43), (px_tip + 7, by_box + 43), (px_tip, by_box + 51)], fill=b_bd)
-          da.flush()
-          self._text(d, (bx + 8 + tag_w // 2, by_box + 22), rv_ch, fill=rv_fg, size=18, bold=True, anchor="mm")
-          self._text(d, (bx + 8 + tag_w + 10, by_box + 22), b_txt, fill=b_fg, size=24, bold=True, anchor="lm")
+          stage_post_ui.append(lambda _bx=bx, _by=by_box, _tw=tag_w, _rc=rv_ch, _rfg=rv_fg, _bt=b_txt, _bfg=b_fg: (
+            self._text(d, (_bx + 8 + _tw // 2, _by + 22), _rc, fill=_rfg, size=18, bold=True, anchor="mm"),
+            self._text(d, (_bx + 8 + _tw + 10, _by + 22), _bt, fill=_bfg, size=24, bold=True, anchor="lm"),
+          ))
 
       # Foreground Ego Vehicle: My Kia EV4 Fastback with Tesla-Style 3D Headlight Cones, Dynamic Tilt & Blinkers!
       ego_braking = bool(st.chassis_brake_light) if st.chassis_tcs_available else bool(st.brake_pressed or st.standstill or st.a_ego < -0.55)
@@ -6737,12 +6947,12 @@ class TurzxHudRenderer:
         steer_shift += 4.0
       tilt_deg = round(max(-3.5, min(3.5, -_finite(st.act_angle_deg, 0.0) * 0.065)) * 2.0) / 2.0
       if abs(tilt_deg) >= 0.5:
-        ego_spr = self._sprite(
-          ("ev4_rear_rot", theme, ego_braking, ew, tilt_deg),
-          lambda: ego_base.resize((ew, eh), Image.Resampling.LANCZOS).rotate(-tilt_deg, resample=Image.Resampling.BICUBIC, expand=True),
+        ego_spr2 = self._sprite(
+          ("ev4_rear_rot2x", theme, ego_braking, ew, tilt_deg),
+          lambda: ego_base.resize((ew * 2, eh * 2), Image.Resampling.LANCZOS).rotate(-tilt_deg, resample=Image.Resampling.BICUBIC, expand=True),
         )
       else:
-        ego_spr = self._sprite(("ev4_rear_sc", theme, ego_braking, ew), lambda: ego_base.resize((ew, eh), Image.Resampling.LANCZOS))
+        ego_spr2 = self._sprite(("ev4_rear_sc2x", theme, ego_braking, ew), lambda: ego_base.resize((ew * 2, eh * 2), Image.Resampling.LANCZOS))
       ex = _road_center_x(ego_tire_y) + steer_shift
 
       # 1) Dual-Layered Feathered EV4 LED Headlight Beams projecting smoothly along road curve in Dark/Tunnel mode!
@@ -6781,9 +6991,8 @@ class TurzxHudRenderer:
       if ego_braking and theme == "dark":
         da.ellipse((ex - 56, ego_tire_y - 9, ex + 56, ego_tire_y + 13), fill=(244, 63, 94, 58))
 
-      ey0 = int(round(ego_tire_y - ego_spr.height * 0.881))
-      da.flush()
-      im.paste(ego_spr, (int(round(ex - ego_spr.width / 2.0)), ey0), ego_spr)
+      ey0 = ego_tire_y - (ego_spr2.height * 0.5) * 0.881
+      da.paste_rgba_2x(ego_spr2, ex - ego_spr2.width * 0.25, ey0)
 
       # 3) Active Amber LED Rear Turn Signal Blinkers on EV4 tail corners (manual OR ATC auto-blinker)!
       if eff_left_blinker or eff_right_blinker:
@@ -6796,9 +7005,19 @@ class TurzxHudRenderer:
             bx_tail = ex + blk_side * 46.0
             da.ellipse((bx_tail - 20, by_tail - 13, bx_tail + 20, by_tail + 13), fill=(245, 158, 11, 108))
             da.rounded_rectangle((bx_tail - 10, by_tail - 3.5, bx_tail + 10, by_tail + 3.5), radius=2, fill=(254, 240, 138, 255))
-          da.flush()
 
-    da.flush()
+    # --- SINGLE FAST 3-CHANNEL RGB 2x SSAA COMMIT + WING FEATHER + CRISP 1x VECTOR TEXT OVERLAYS ---
+    da.commit(im)
+    wing_l, wing_r = self._get_stage_wing_feathers(theme, base_ro, stage_x0, stage_w, 56)
+    im.paste(wing_l, (stage_x0, 0), wing_l)
+    im.paste(wing_r, (stage_x0 + stage_w - 56, 0), wing_r)
+    if has_point_cam or has_section_cam:
+      glow = self._sprite(("top_amber_glow",), self._make_top_amber_glow)
+      im.paste(glow, (0, 0), glow)
+    for _ui_fn in stage_post_ui:
+      _ui_fn()
+    # Switch to lightweight RGBA SSAA overlay only for any top warning/tunnel/tollgate banners drawn after TBT/Dock
+    da = _SSAA2Draw(im, self._ssaa_stage_buf, stage_x0, 0, stage_w, HUD_H)
 
     # Overhead ccNC AR Style TBT Banner (Dirty-cached RGBA sprite — 0.05ms paste across frames!)
     if tbt_show:
