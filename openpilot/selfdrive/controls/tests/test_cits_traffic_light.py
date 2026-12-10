@@ -1,5 +1,7 @@
+import json
 from types import SimpleNamespace
 import numpy as np
+import pytest
 
 from openpilot.selfdrive.controls.neokii.cits_traffic_light import (
   CITS_BASE_STOP_LINE_MARGIN_M,
@@ -232,3 +234,166 @@ class TestCitsTrafficLight:
     renderer = TurzxHudRenderer()
     img = renderer.render(st, {"page": 1, "theme": "dark", "auto_park_summary": False}, {}, None)
     assert img.size == (1920, 462)
+
+  def test_cits_diag_jsonl_logging_throttle_and_transitions(self, tmp_path, monkeypatch):
+    monkeypatch.setenv("NPILOT_ERROR_LOG_DIR", str(tmp_path))
+    ctrl = CitsTrafficLightController()
+
+    # Idle frames must write zero diagnostic records
+    assert ctrl.maybe_log_diag(
+      v_ego=12.0, a_ego=0.0, a_mpc=0.0, a_target=0.0, mpc_source="cruise",
+      should_stop=False, cits_should_stop=False, x_virtual=None,
+      long_active=True, gas_pressed=False, brake_pressed=False, now=1.0,
+    ) is False
+    assert list(tmp_path.glob("cits_diag_*.jsonl")) == []
+
+    # Active red stop -> immediate write on transition, throttled at 0.5 s while braking
+    navi_r = _make_navi(dist=55, red=True, red_s=20)
+    ctrl.update(
+      enabled=True, stop_offset_m=0.0, stop_distance=5.6, v_ego=12.0, standstill=False,
+      gas_pressed=False, left_blinker=False, right_blinker=False, long_active=True,
+      navi_data=navi_r, navi_updated=True, dt=0.05, now=1.0,
+    )
+    obs, fstop = ctrl.update(
+      enabled=True, stop_offset_m=0.0, stop_distance=5.6, v_ego=12.0, standstill=False,
+      gas_pressed=False, left_blinker=False, right_blinker=False, long_active=True,
+      navi_data=navi_r, navi_updated=False, dt=0.05, now=1.05,
+    )
+    assert obs is not None and ctrl.state == "stop"
+    assert ctrl.maybe_log_diag(
+      v_ego=12.0, a_ego=-0.5, a_mpc=-1.6, a_target=-1.6, mpc_source="lead0",
+      should_stop=False, cits_should_stop=fstop, x_virtual=float(obs[0]),
+      long_active=True, gas_pressed=False, brake_pressed=False, lead_d=None, now=1.05,
+    ) is True
+    # 0.2 s later (same state) -> throttled
+    assert ctrl.maybe_log_diag(
+      v_ego=11.5, a_ego=-1.2, a_mpc=-1.7, a_target=-1.7, mpc_source="lead0",
+      should_stop=False, cits_should_stop=fstop, x_virtual=float(obs[0]),
+      long_active=True, gas_pressed=False, brake_pressed=False, lead_d=None, now=1.25,
+    ) is False
+    # 0.6 s later -> logged
+    assert ctrl.maybe_log_diag(
+      v_ego=10.5, a_ego=-1.5, a_mpc=-1.8, a_target=-1.8, mpc_source="lead0",
+      should_stop=False, cits_should_stop=fstop, x_virtual=float(obs[0]),
+      long_active=True, gas_pressed=False, brake_pressed=False, lead_d=None, now=1.65,
+    ) is True
+
+    # Immediate log on green transition
+    ctrl.update(
+      enabled=True, stop_offset_m=0.0, stop_distance=5.6, v_ego=0.0, standstill=True,
+      gas_pressed=False, left_blinker=False, right_blinker=False, long_active=True,
+      navi_data=_make_navi(dist=2, red=False, green=True, green_s=25),
+      navi_updated=True, dt=0.05, now=1.70,
+    )
+    assert ctrl.state == "green"
+    assert ctrl.maybe_log_diag(
+      v_ego=0.0, a_ego=0.0, a_mpc=1.2, a_target=1.0, mpc_source="cruise",
+      should_stop=False, cits_should_stop=False, x_virtual=None,
+      long_active=True, gas_pressed=False, brake_pressed=False, now=1.70,
+    ) is True
+
+    files = list(tmp_path.glob("cits_diag_*.jsonl"))
+    assert len(files) == 1
+    rows = [json.loads(line) for line in files[0].read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 3
+    assert rows[0]["src"] == "ctrl" and rows[0]["state"] == "stop" and rows[0]["lamps"] == "R"
+    assert rows[2]["state"] == "green" and rows[2]["lamps"] == "G" and rows[2]["active"] is False
+
+  def test_cits_rx_diag_logging_no_false_clear_on_road_limit_packet(self, tmp_path, monkeypatch):
+    monkeypatch.setenv("NPILOT_ERROR_LOG_DIR", str(tmp_path))
+    from openpilot.selfdrive.controls.neokii.navi_controller import NaviServer
+
+    srv = NaviServer.__new__(NaviServer)
+    srv.lock = __import__("threading").Lock()
+    srv.json_road_limit = None
+    srv.json_traffic_signal = None
+    srv.active = 0
+    srv.last_updated = 0.0
+    srv.last_ts_updated = 0.0
+    srv.last_updated_active = 0.0
+    srv.last_valid_data_mono = 0.0
+    srv.remote_addr = None
+    srv.rx_packets = 0
+    srv.last_rx_mono = 0.0
+    srv.last_remote_ip = ""
+    srv.last_error_msg = ""
+    srv.last_raw_keys = []
+    srv.last_raw_preview = ""
+    srv.last_raw_active = 0
+    srv.nda_empty_packets = 0
+    srv._cits_rx_log_state = {}
+
+    # 1. Red light packet -> logged
+    srv._ingest_nda_json(
+      {"active": 1, "traffic_signal": {"isRedLightOn": True, "redLightRemainTime": 18, "distance": 62}},
+      ("192.168.43.1", 3843),
+    )
+    # 2. Road-limit-only packet without traffic_signal key -> must NOT log false clear
+    srv._ingest_nda_json(
+      {"active": 1, "road_limit_speed": 50, "is_highway": False},
+      ("192.168.43.1", 3843),
+    )
+    # 3. Lamp switches to green -> logged immediately
+    srv._ingest_nda_json(
+      {"active": 1, "traffic_signal": {"isGreenLightOn": True, "greenLightRemainTime": 25, "distance": 4}},
+      ("192.168.43.1", 3843),
+    )
+    # 4. Explicit all-off clear -> logged once as clear
+    srv._ingest_nda_json(
+      {"active": 1, "traffic_signal": {"isRedLightOn": False, "isGreenLightOn": False, "isLeftLightOn": False, "distance": 0}},
+      ("192.168.43.1", 3843),
+    )
+
+    files = list(tmp_path.glob("cits_diag_*.jsonl"))
+    assert len(files) == 1
+    rows = [json.loads(line) for line in files[0].read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 3
+    assert rows[0]["src"] == "rx_nda" and rows[0]["r"] is True and rows[0]["dist"] == 62
+    assert rows[1]["g"] is True and rows[1]["dist"] == 4
+    assert rows[2]["ev"] == "clear"
+
+  def test_drive_summary_cits_tracking(self):
+    from openpilot.selfdrive.controls.neokii.drive_summary import DriveSessionAccumulator
+
+    acc = DriveSessionAccumulator(started_ts=1700000000.0, car="Kia EV4 2025", git_commit="test")
+    cs_move = SimpleNamespace(vEgo=12.0, aEgo=-1.2, standstill=False, brakePressed=False, gasPressed=False,
+                              steeringPressed=False, steeringTorque=0.0, steeringAngleDeg=0.0, steeringRateDeg=0.0,
+                              cruiseState=SimpleNamespace(enabled=True, speed=15.0, leadDistanceBars=2),
+                              exState=SimpleNamespace(autoHold=0, navSpeedLimit=50, slowingDownAlert=False, cruiseMaxSpeed=50.0, applyMaxSpeed=50.0))
+    cs_stop = SimpleNamespace(vEgo=0.0, aEgo=0.0, standstill=True, brakePressed=False, gasPressed=False,
+                              steeringPressed=False, steeringTorque=0.0, steeringAngleDeg=0.0, steeringRateDeg=0.0,
+                              cruiseState=SimpleNamespace(enabled=True, speed=15.0, leadDistanceBars=2),
+                              exState=SimpleNamespace(autoHold=0, navSpeedLimit=50, slowingDownAlert=False, cruiseMaxSpeed=50.0, applyMaxSpeed=50.0))
+    navi_red = _make_navi(dist=40, red=True, red_s=15)
+    navi_red.active = 1
+    navi_red.camLimitSpeed = 0
+    navi_red.camLimitSpeedLeftDist = 0
+    navi_red.camType = 0
+    navi_red.sectionLimitSpeed = 0
+    navi_red.sectionLeftDist = 0
+
+    # Pre-red -> stop -> green release -> dilemma
+    acc.feed(0.2, car_state=cs_move, navi_data=navi_red,
+             cits_status={"active": True, "state": "pre_red", "dist_m": 45.0, "remain_s": 2})
+    acc.feed(0.2, car_state=cs_move, navi_data=navi_red,
+             cits_status={"active": True, "state": "stop", "dist_m": 20.0, "remain_s": 15})
+    acc.feed(0.2, car_state=cs_stop, navi_data=navi_red,
+             cits_status={"active": True, "state": "stop", "dist_m": 1.4, "remain_s": 14})
+    acc.feed(0.2, car_state=cs_stop, navi_data=navi_red,
+             cits_status={"active": False, "state": "green", "dist_m": 1.4, "remain_s": 25})
+    acc.feed(0.2, car_state=cs_move, navi_data=navi_red,
+             cits_status={"active": False, "state": "dilemma", "dist_m": 8.0, "remain_s": 12})
+
+    d = acc.to_dict()
+    cits = d["cits"]
+    assert cits["rx_s"] == pytest.approx(1.0, abs=0.05)
+    assert cits["stop_s"] == pytest.approx(0.6, abs=0.05)
+    assert cits["pre_red_count"] == 1
+    assert cits["stop_count"] == 1
+    assert cits["dilemma_count"] == 1
+    assert len(cits["events"]) == 2
+    assert cits["events"][0]["state"] == "pre_red->stop"
+    assert cits["events"][0]["min_dist_m"] == 1.4
+    assert cits["events"][0]["min_v_kph"] == 0.0
+    assert cits["events"][0]["end_reason"] == "green"
+    assert cits["events"][1]["state"] == "dilemma"

@@ -37,6 +37,12 @@ except Exception:
   def ntune_scc_get(_key):
     return 1.0
 
+try:
+  from openpilot.common.npilot_error_log import append_cits_diag_record
+except Exception:
+  def append_cits_diag_record(_record, max_bytes=0):
+    return None
+
 CAMERA_SPEED_FACTOR = 1.05
 ROAD_LIMIT_SERVICE = b'EON:ROAD_LIMIT_SERVICE:v2'
 REAR_CAMERA_TYPES = {75, 76, 86, 87, 88, 89}
@@ -833,6 +839,7 @@ class NaviServer:
     self.is_onroad = False
     self.pub_cam_dist_m = 0
     self.car_nav_speed_limit = 0
+    self._cits_rx_log_state = {}
     self.location = None
     try:
       ver = Params().get("Version")
@@ -1197,7 +1204,55 @@ class NaviServer:
           self.last_valid_data_mono = now_mono
       elif is_nda_pkt and not explicit_inactive:
         self.nda_empty_packets += 1
+      nda_hwy = bool(self.json_road_limit.get("is_highway", False)) if isinstance(self.json_road_limit, dict) else False
+    if explicit_inactive or traffic_signal_in is not None:
+      self._maybe_log_cits_rx(
+        "rx_nda",
+        str(sender_addr[0]),
+        None if explicit_inactive else traffic_signal_in,
+        nda_hwy,
+        now_mono,
+      )
     return ret
+
+  def _maybe_log_cits_rx(self, src: str, ip: str, ts_dict, is_highway: bool, now_mono: float) -> None:
+    prev = self._cits_rx_log_state.get(src)
+    has_sig = isinstance(ts_dict, dict) and (
+      bool(ts_dict.get("isRedLightOn"))
+      or bool(ts_dict.get("isGreenLightOn"))
+      or bool(ts_dict.get("isLeftLightOn"))
+      or _safe_int(ts_dict.get("distance", 0)) > 0
+    )
+    if not has_sig:
+      if prev is not None and prev[1] != (False, False, False):
+        self._cits_rx_log_state[src] = (now_mono, (False, False, False), 0)
+        append_cits_diag_record({"src": src, "ev": "clear", "ip": ip})
+      return
+
+    lamps = (
+      bool(ts_dict.get("isRedLightOn")),
+      bool(ts_dict.get("isGreenLightOn")),
+      bool(ts_dict.get("isLeftLightOn")),
+    )
+    dist = max(0, _safe_int(ts_dict.get("distance", 0)))
+    if prev is not None:
+      prev_t, prev_lamps, prev_dist = prev
+      dist_jump = dist > (prev_dist + 20)
+      if lamps == prev_lamps and not dist_jump and (now_mono - prev_t) < 1.0:
+        return
+    self._cits_rx_log_state[src] = (now_mono, lamps, dist)
+    append_cits_diag_record({
+      "src": src,
+      "ip": ip,
+      "r": lamps[0],
+      "g": lamps[1],
+      "l": lamps[2],
+      "rs": max(0, _safe_int(ts_dict.get("redLightRemainTime", 0))),
+      "gs": max(0, _safe_int(ts_dict.get("greenLightRemainTime", 0))),
+      "ls": max(0, _safe_int(ts_dict.get("leftLightRemainTime", 0))),
+      "dist": dist,
+      "hwy": bool(is_highway),
+    })
 
   def _ingest_carrot_json(self, json_obj: dict, sender_addr) -> bool:
     road_limit_in, traffic_signal_in, is_carrot_pkt = convert_carrotlink_to_nda(json_obj)
@@ -1234,6 +1289,15 @@ class NaviServer:
 
       if has_external_navi_data(self.carrot_json_road_limit, self.carrot_json_traffic_signal):
         self.carrot_last_valid_data_mono = now_mono
+      carrot_hwy = bool(self.carrot_json_road_limit.get("is_highway", False)) if isinstance(self.carrot_json_road_limit, dict) else False
+    if traffic_signal_in is not None:
+      self._maybe_log_cits_rx(
+        "rx_carrot",
+        str(sender_addr[0]),
+        traffic_signal_in,
+        carrot_hwy,
+        now_mono,
+      )
     return True
 
   def udp_recv(self, sock):

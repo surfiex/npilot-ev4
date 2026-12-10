@@ -444,6 +444,22 @@ class LongitudinalPlanner:
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
     self.output_a_target = float(np.clip(output_a_target, a_min_car, a_max_car))
 
+    lead_one = sm['radarState'].leadOne
+    self.cits_tl_ctrl.maybe_log_diag(
+      v_ego=v_ego,
+      a_ego=float(sm['carState'].aEgo),
+      a_mpc=float(output_a_target_mpc),
+      a_target=self.output_a_target,
+      mpc_source=str(self.mpc.source),
+      should_stop=self.output_should_stop,
+      cits_should_stop=bool(cits_should_stop),
+      x_virtual=(float(cits_obs[0]) if cits_obs is not None else None),
+      long_active=(not long_control_off and v_cruise_initialized),
+      gas_pressed=bool(sm['carState'].gasPressed),
+      brake_pressed=bool(sm['carState'].brakePressed),
+      lead_d=(float(lead_one.dRel) if getattr(lead_one, 'present', False) else None),
+    )
+
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
 
   def publish(self, sm, pm):

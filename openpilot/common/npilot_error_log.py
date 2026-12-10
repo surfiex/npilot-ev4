@@ -10,6 +10,7 @@ except Exception:
 
 ERROR_LOG_MAX_BYTES = 5 * 1024 * 1024
 DIAG_LOG_MAX_BYTES = 2 * 1024 * 1024
+CITS_LOG_MAX_BYTES = 2 * 1024 * 1024
 DEFAULT_KEEP_FILES = 14
 
 
@@ -49,13 +50,15 @@ def _prune_old_files(err_dir: Path, pattern: str, keep: int) -> None:
 
 def _append_bounded(path: Path, text: str, max_bytes: int, pattern: str, keep: int) -> None:
   path.parent.mkdir(parents=True, exist_ok=True)
-  if path.exists() and path.stat().st_size >= max_bytes:
+  is_new = not path.exists()
+  if not is_new and path.stat().st_size >= max_bytes:
     return
   with open(path, "a", encoding="utf-8", errors="replace") as f:
     f.write(text)
     if not text.endswith("\n"):
       f.write("\n")
-  _prune_old_files(path.parent, pattern, keep)
+  if is_new:
+    _prune_old_files(path.parent, pattern, keep)
 
 
 def append_error_record(raw_record: str, max_bytes: int = ERROR_LOG_MAX_BYTES) -> None:
@@ -110,6 +113,20 @@ def append_diag_line(tag: str, text: str, max_bytes: int = DIAG_LOG_MAX_BYTES) -
     line = f"[{ts}] [{tag}] {text}"
     err_dir = get_error_log_dir()
     _append_bounded(err_dir / f"car_diag_{date_tag}.log", line, max_bytes, "car_diag_*.log", DEFAULT_KEEP_FILES)
+  except Exception:
+    pass
+
+
+def append_cits_diag_record(record: dict, max_bytes: int = CITS_LOG_MAX_BYTES) -> None:
+  """Persist C-ITS real-time traffic-light reception and stop-line control diagnostics as daily JSONL."""
+  try:
+    now = datetime.datetime.now()
+    date_tag = now.strftime("%Y%m%d")
+    payload = dict(record)
+    payload.setdefault("ts", now.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3])
+    line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    err_dir = get_error_log_dir()
+    _append_bounded(err_dir / f"cits_diag_{date_tag}.jsonl", line, max_bytes, "cits_diag_*.jsonl", DEFAULT_KEEP_FILES)
   except Exception:
     pass
 

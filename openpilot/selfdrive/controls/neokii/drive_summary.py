@@ -33,6 +33,12 @@ except Exception:
   def read_navi_nda_status_shm(*_args: Any, **_kwargs: Any) -> dict[str, Any] | None:  # type: ignore[misc]
     return None
 
+try:
+  from openpilot.selfdrive.controls.neokii.cits_traffic_light import read_cits_stop_status_shm
+except Exception:
+  def read_cits_stop_status_shm(*_args: Any, **_kwargs: Any) -> dict[str, Any] | None:  # type: ignore[misc]
+    return None
+
 SCHEMA_VERSION = 1
 MAX_SAVED_SUMMARIES = 20
 MIN_SAVE_DURATION_S = 15.0
@@ -463,6 +469,20 @@ class DriveSessionAccumulator:
     self.navi_protocol = "none"
     self.navi_remote_ip = ""
 
+    # C-ITS real-time traffic light stop-line tracking
+    self.cits_rx_s = 0.0
+    self.cits_stop_s = 0.0
+    self.cits_stop_count = 0
+    self.cits_pre_red_count = 0
+    self.cits_override_count = 0
+    self.cits_dilemma_count = 0
+    self.cits_events: list[dict[str, Any]] = []
+    self._cits_poll_accum_s = 0.25
+    self._cits_prev_state = "idle"
+    self._cits_last_active = False
+    self._cits_active_event: dict[str, Any] | None = None
+    self._cits_active_start_t = 0.0
+
     # Lead / radar
     self.lead_present_s = 0.0
     self.lead_radar_s = 0.0
@@ -559,6 +579,7 @@ class DriveSessionAccumulator:
     batt_data: dict[str, Any] | None = None,
     navi_data: Any = None,
     nda_status: dict[str, Any] | None = None,
+    cits_status: dict[str, Any] | None = None,
   ) -> None:
     if not math.isfinite(dt) or dt <= 0.0 or dt > 1.0:
       dt = 0.1
@@ -666,6 +687,16 @@ class DriveSessionAccumulator:
       sec_spd = int(_finite(getattr(navi_data, "sectionLimitSpeed", 0), 0))
       sec_dist = int(_finite(getattr(navi_data, "sectionLeftDist", 0), 0))
       navi_cam_active = bool((cam_spd > 0 and cam_dist > 0) or (cam_type == 22 and cam_dist > 0) or (sec_spd > 0 and sec_dist > 0))
+      ts = getattr(navi_data, "ts", None)
+      if ts is not None:
+        ts_has_lamp = bool(
+          getattr(ts, "isRedLightOn", False)
+          or getattr(ts, "isGreenLightOn", False)
+          or getattr(ts, "isLeftLightOn", False)
+        )
+        ts_dist = int(_finite(getattr(ts, "distance", 0), 0))
+        if ts_has_lamp or ts_dist > 0:
+          self.cits_rx_s += dt
     if isinstance(nda_status, dict):
       rx_p = int(_finite(nda_status.get("rx_packets", 0), 0))
       if rx_p > self.navi_nda_rx_packets:
@@ -682,6 +713,90 @@ class DriveSessionAccumulator:
       rip = str(nda_status.get("remote_ip") or "").strip()
       if rip:
         self.navi_remote_ip = rip
+
+    self._cits_poll_accum_s += dt
+    polled_cits = False
+    cits_now = cits_status
+    if cits_now is not None:
+      self._cits_poll_accum_s = 0.0
+      polled_cits = True
+    elif self._cits_poll_accum_s >= 0.25:
+      self._cits_poll_accum_s = 0.0
+      cits_now = read_cits_stop_status_shm()
+      polled_cits = True
+
+    if polled_cits:
+      if isinstance(cits_now, dict):
+        c_state = str(cits_now.get("state") or "idle")
+        self._cits_last_active = bool(cits_now.get("active", False))
+        c_dist = _finite(cits_now.get("dist_m", 0.0), 0.0)
+        c_rem = int(_finite(cits_now.get("remain_s", 0), 0))
+
+        prev_c = self._cits_prev_state
+        if c_state in ("stop", "pre_red"):
+          if prev_c not in ("stop", "pre_red"):
+            if c_state == "stop":
+              self.cits_stop_count += 1
+            else:
+              self.cits_pre_red_count += 1
+            ev = {
+              "t_s": _r(self.duration_s, 1),
+              "state": c_state,
+              "start_dist_m": _r(c_dist, 1),
+              "min_dist_m": _r(c_dist, 1),
+              "start_v_kph": _r(v_kph, 1),
+              "min_v_kph": _r(v_kph, 1),
+              "remain_s": c_rem,
+              "duration_s": 0.0,
+              "end_reason": "active",
+            }
+            self._cits_active_event = ev
+            self._cits_active_start_t = self.duration_s
+            if len(self.cits_events) < MAX_EVENTS:
+              self.cits_events.append(ev)
+          else:
+            if prev_c == "pre_red" and c_state == "stop":
+              self.cits_stop_count += 1
+              if self._cits_active_event is not None:
+                self._cits_active_event["state"] = "pre_red->stop"
+            if self._cits_active_event is not None:
+              if c_dist < self._cits_active_event["min_dist_m"]:
+                self._cits_active_event["min_dist_m"] = _r(c_dist, 1)
+              if v_kph < self._cits_active_event["min_v_kph"]:
+                self._cits_active_event["min_v_kph"] = _r(v_kph, 1)
+              self._cits_active_event["duration_s"] = _r(max(0.0, self.duration_s - self._cits_active_start_t), 1)
+        else:
+          if prev_c in ("stop", "pre_red") and self._cits_active_event is not None:
+            self._cits_active_event["duration_s"] = _r(max(0.0, self.duration_s - self._cits_active_start_t), 1)
+            self._cits_active_event["end_reason"] = c_state
+            self._cits_active_event = None
+          if c_state == "override" and prev_c != "override":
+            self.cits_override_count += 1
+          elif c_state == "dilemma" and prev_c != "dilemma":
+            self.cits_dilemma_count += 1
+            if len(self.cits_events) < MAX_EVENTS:
+              self.cits_events.append({
+                "t_s": _r(self.duration_s, 1),
+                "state": "dilemma",
+                "start_dist_m": _r(c_dist, 1),
+                "min_dist_m": _r(c_dist, 1),
+                "start_v_kph": _r(v_kph, 1),
+                "min_v_kph": _r(v_kph, 1),
+                "remain_s": c_rem,
+                "duration_s": 0.0,
+                "end_reason": "pass",
+              })
+        self._cits_prev_state = c_state
+      else:
+        self._cits_last_active = False
+        if self._cits_prev_state in ("stop", "pre_red") and self._cits_active_event is not None:
+          self._cits_active_event["duration_s"] = _r(max(0.0, self.duration_s - self._cits_active_start_t), 1)
+          self._cits_active_event["end_reason"] = "timeout"
+          self._cits_active_event = None
+        self._cits_prev_state = "idle"
+
+    if self._cits_last_active:
+      self.cits_stop_s += dt
 
     # --- Lateral ---
     lat_kind, angle_err_deg, saturated = _extract_lat_state(controls_state)
@@ -1195,6 +1310,15 @@ class DriveSessionAccumulator:
         "peak_brake_bar": _r(self.chassis_peak_brake_bar, 1),
         "max_slip_pct": _r(self.chassis_max_slip_pct, 2),
         "slip_events": int(self.chassis_slip_events),
+      },
+      "cits": {
+        "rx_s": _r(self.cits_rx_s, 1),
+        "stop_s": _r(self.cits_stop_s, 1),
+        "stop_count": int(self.cits_stop_count),
+        "pre_red_count": int(self.cits_pre_red_count),
+        "override_count": int(self.cits_override_count),
+        "dilemma_count": int(self.cits_dilemma_count),
+        "events": list(self.cits_events),
       },
       "diagnostics": self.build_diagnostics(),
     }

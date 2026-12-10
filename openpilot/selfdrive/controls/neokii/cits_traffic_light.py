@@ -9,6 +9,12 @@ from typing import Any
 import numpy as np
 from opendbc.car.interfaces import ACCEL_MIN
 
+try:
+  from openpilot.common.npilot_error_log import append_cits_diag_record
+except Exception:
+  def append_cits_diag_record(_record: dict[str, Any], max_bytes: int = 0) -> None:  # type: ignore[misc]
+    return None
+
 CITS_STOP_SHM_PATH = "/dev/shm/cits_stop_status.json"
 CITS_MAX_ENGAGE_DIST_M = 180.0
 CITS_BASE_STOP_LINE_MARGIN_M = 3.0   # Calibrated on real compiled ACADOS MPC (40/50/65 km/h -> stops at +1.25..+1.49 m before stop line)
@@ -68,6 +74,10 @@ class CitsTrafficLightController:
     self.reset()
     self._last_shm_write_mono: float = 0.0
     self._last_shm_sig: tuple[Any, ...] | None = None
+    self._last_diag_mono: float = 0.0
+    self._last_diag_state: str | None = None
+    self._last_diag_active: bool = False
+    self._last_diag_lamps: str | None = None
 
   def reset(self) -> None:
     self.active: bool = False
@@ -322,3 +332,85 @@ class CitsTrafficLightController:
       except Exception:
         pass
       return False
+
+  def _lamps_tag(self) -> str:
+    tag = ""
+    if self.last_red:
+      tag += "R"
+    if self.last_green:
+      tag += "G"
+    if self.last_left:
+      tag += "L"
+    return tag or "-"
+
+  def maybe_log_diag(
+    self,
+    *,
+    v_ego: float,
+    a_ego: float,
+    a_mpc: float,
+    a_target: float,
+    mpc_source: str,
+    should_stop: bool,
+    cits_should_stop: bool,
+    x_virtual: float | None,
+    long_active: bool,
+    gas_pressed: bool,
+    brake_pressed: bool,
+    lead_d: float | None = None,
+    now: float | None = None,
+  ) -> bool:
+    t = time.monotonic() if now is None else float(now)
+    lamps = self._lamps_tag()
+    idle_quiet = (
+      self.state == "idle"
+      and not self.active
+      and lamps == "-"
+      and self._last_diag_state in (None, "idle")
+      and not self._last_diag_active
+      and self._last_diag_lamps in (None, "-")
+    )
+    if idle_quiet:
+      return False
+
+    changed = (
+      self.state != self._last_diag_state
+      or bool(self.active) != bool(self._last_diag_active)
+      or lamps != self._last_diag_lamps
+    )
+    min_interval = 0.5 if (self.active or self.state in ("stop", "pre_red")) else 2.0
+    if not changed and (t - self._last_diag_mono) < min_interval:
+      return False
+
+    remain_s = int(round(max(
+      self.red_s if self.last_red else 0.0,
+      self.green_s if self.last_green else 0.0,
+      self.left_s if self.last_left else 0.0,
+    )))
+    rec: dict[str, Any] = {
+      "src": "ctrl",
+      "state": self.state,
+      "active": bool(self.active),
+      "lamps": lamps,
+      "rem_s": remain_s,
+      "dist": round(self.est_dist_m, 1) if self.est_dist_m is not None else 0.0,
+      "eff_d": round(self.effective_dist_m, 1),
+      "x_virt": round(float(x_virtual), 1) if x_virtual is not None else None,
+      "v_kph": round(max(0.0, float(v_ego)) * 3.6, 1) if math.isfinite(v_ego) else 0.0,
+      "a_ego": round(float(a_ego), 2) if math.isfinite(a_ego) else 0.0,
+      "a_mpc": round(float(a_mpc), 2) if math.isfinite(a_mpc) else 0.0,
+      "a_tgt": round(float(a_target), 2) if math.isfinite(a_target) else 0.0,
+      "mpc_src": str(mpc_source),
+      "stop": bool(should_stop),
+      "cits_stop": bool(cits_should_stop),
+      "long_on": bool(long_active),
+      "gas": bool(gas_pressed),
+      "brk": bool(brake_pressed),
+      "lead_d": round(float(lead_d), 1) if (lead_d is not None and math.isfinite(lead_d)) else None,
+    }
+    append_cits_diag_record(rec)
+    self._last_diag_mono = t
+    self._last_diag_state = self.state
+    self._last_diag_active = bool(self.active)
+    self._last_diag_lamps = lamps
+    return True
