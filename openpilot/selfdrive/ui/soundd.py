@@ -14,6 +14,14 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.system import micd
 from openpilot.common.hardware import HARDWARE
 
+try:
+  from openpilot.selfdrive.controls.ntune import ntune_common_enabled, ntune_common_get
+except Exception:
+  def ntune_common_get(_key: str) -> float:
+    return 100.0
+  def ntune_common_enabled(_key: str) -> bool:
+    return False
+
 SAMPLE_RATE = 48000
 SAMPLE_BUFFER = 4096 # (approx 100ms)
 MAX_VOLUME = 1.0
@@ -92,7 +100,34 @@ class Soundd:
     self.selfdrive_timeout_alert = False
     self.pending_stop = False
 
+    self.user_volume_scale = 1.0
+    self.mute_non_critical_only = False
+    self._last_pref_check = 0.0
+
     self.spl_filter_weighted = FirstOrderFilter(0, 2.5, FILTER_DT, initialized=False)
+    self.refresh_user_volume_prefs(force=True)
+
+  def refresh_user_volume_prefs(self, *, force: bool = False) -> None:
+    now = time.monotonic()
+    if not force and (now - self._last_pref_check) < 0.25:
+      return
+    self._last_pref_check = now
+    try:
+      vol_pct = float(ntune_common_get("soundVolume"))
+      if not math.isfinite(vol_pct):
+        vol_pct = 100.0
+      self.user_volume_scale = max(0.0, min(1.0, vol_pct / 100.0))
+      self.mute_non_critical_only = bool(ntune_common_enabled("soundMuteNonCriticalOnly"))
+    except Exception:
+      self.user_volume_scale = 1.0
+      self.mute_non_critical_only = False
+
+  def effective_volume(self) -> float:
+    if self.user_volume_scale <= 0.0:
+      return 0.0
+    if self.mute_non_critical_only and self.current_alert not in critical_max_sounds:
+      return 0.0
+    return float(min(MAX_VOLUME, max(0.0, self.current_volume * self.user_volume_scale)))
 
   def load_sounds(self):
     self.loaded_sounds: dict[int, np.ndarray] = {}
@@ -134,7 +169,7 @@ class Soundd:
           self.pending_stop = False
           break
 
-    return ret * self.current_volume
+    return ret * self.effective_volume()
 
   def callback(self, data_out: np.ndarray, frames: int, time, status) -> None:
     if status:
@@ -195,6 +230,7 @@ class Soundd:
       cloudlog.info(f"soundd stream started: {stream.samplerate=} {stream.channels=} {stream.dtype=} {stream.device=}, {stream.blocksize=}")
       while True:
         sm.update(0)
+        self.refresh_user_volume_prefs()
 
         # freeze volume during alerts to avoid mic feedback increasing volume
         if sm.updated['soundPressure']:

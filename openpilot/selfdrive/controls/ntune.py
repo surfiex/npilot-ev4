@@ -34,7 +34,7 @@ NTUNE_GROUPS: list[dict[str, str]] = [
   {
     "id": GroupType.COMMON,
     "title": "공통·조향",
-    "subtitle": "EV4 적용 · 실시간 조향비, 각도제어 반응·권한 및 좌우 치우침 보정",
+    "subtitle": "EV4 적용 · 콤마4 사운드·화면 밝기, 실시간 조향비, 각도제어 및 차선변경",
   },
   {
     "id": GroupType.TORQUE,
@@ -117,6 +117,14 @@ NTUNE_SCHEMA: dict[str, list[dict]] = {
      "desc": "방향지시등을 켠 뒤 자동 차선변경을 시작하기까지의 대기 시간 (0.0s = 즉시, 0.3~0.5s 설정 시 깜빡이 1~2회 점멸 후 진입, 실시간 반영)"},
     {"key": "ev4SolidLineBlock", "label": "자동 차선변경 실선·전측방 차단 (0x161·0x1EA)", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
      "desc": "ON: 깜빡이 자동 차선변경 시 순정 카메라 실선/황색선(0x161) 또는 옆 차로 근접 전측방 차량(0x1EA, 9m 이내)이 감지되면 자동 진입을 보류합니다 (수동 핸들 토크로는 진입 가능, 실시간 반영)"},
+    {"key": "soundVolume", "label": "콤마4 사운드 볼륨", "min": 0.0, "max": 100.0, "default": 100.0, "step": 10.0, "unit": "%", "kind": "float",
+     "desc": "0% = 완전 무음(모든 알림·경보음 끔) / 10~90% = 볼륨 조절 / 100% = 순정 기본(주변 소음 자동 조절, 실시간 반영)"},
+    {"key": "soundMuteNonCriticalOnly", "label": "일반 안내음만 무음 (위험 경보 유지)", "min": 0.0, "max": 1.0, "default": 0.0, "step": 1.0, "unit": "", "kind": "bool",
+     "desc": "ON: 크루즈 진입/해제·감속 알림 등 일반 안내음은 끄고 핸들 잡기·즉시 제동 등 위험 경보만 울립니다 (볼륨 0%일 때는 위험 경보도 완전 무음, 실시간 반영)"},
+    {"key": "screenBrightness", "label": "콤마4 화면 밝기", "min": 0.0, "max": 100.0, "default": 0.0, "step": 5.0, "unit": "%", "kind": "float",
+     "desc": "0% = 자동 밝기(순정 조도 센서) / 5~100% = 수동 밝기 즉시 고정 (5~25% 야간 구간은 백라이트 최저 + 소프트웨어 딤으로 깜빡임 없이 어둡게 유지, 실시간 반영)"},
+    {"key": "screenOffOnroad", "label": "주행 중 콤마4 화면 자동 끄기", "min": 0.0, "max": 1.0, "default": 0.0, "step": 1.0, "unit": "", "kind": "bool",
+     "desc": "ON: 주행 중 화면 터치가 없으면 5초 뒤 콤마4 화면 백라이트를 끕니다. 화면 터치 또는 위험 경보 시 즉시 켜집니다 (외장 HUD 사용 시 눈부심 방지, 실시간 반영)"},
   ],
   GroupType.TORQUE: [
     {"key": "latAccelFactor", "label": "횡가속 계수 (latAccelFactor)", "min": 0.5, "max": 4.5, "default": 2.7, "step": 0.05, "unit": "", "kind": "float",

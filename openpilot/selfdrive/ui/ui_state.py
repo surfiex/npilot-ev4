@@ -17,6 +17,14 @@ from openpilot.common.hardware.usb import cable_connected, get_usb_state, is_che
 from openpilot.selfdrive.modeld.helpers import chestnut_compiled, external_hud_usb_enabled, non_chestnut_usb_present
 from openpilot.selfdrive.selfdrived.alertmanager import OFFROAD_ALERTS
 
+try:
+  from openpilot.selfdrive.controls.ntune import ntune_common_enabled, ntune_common_get
+except Exception:
+  def ntune_common_get(_key: str) -> float:
+    return 0.0
+  def ntune_common_enabled(_key: str) -> bool:
+    return False
+
 BACKLIGHT_OFFROAD = 65 if HARDWARE.get_device_type() == "mici" else 50
 BACKLIGHT_MIN = 30  # the lowest backlight the display shows properly
 # auto brightness goes below the backlight's floor by dimming the UI, down to 40% black
@@ -334,6 +342,11 @@ class Device:
     self._brightness_thread: threading.Thread | None = None
     self._brightness_event = threading.Event()
     self._brightness_target: int = 0
+    self._manual_brightness: float = 0.0
+    self._prev_manual_brightness: float = 0.0
+    self._screen_off_onroad: bool = False
+    self._prev_screen_off_onroad: bool = False
+    self._last_display_pref_ts: float = 0.0
 
   @property
   def awake(self) -> bool:
@@ -365,8 +378,22 @@ class Device:
     if self._interaction_time <= 0:
       self._reset_interactive_timeout()
 
+    self._refresh_display_prefs()
     self._update_brightness()
     self._update_wakefulness()
+
+  def _refresh_display_prefs(self, *, force: bool = False):
+    now = time.monotonic()
+    if not force and (now - self._last_display_pref_ts) < 0.2:
+      return
+    self._last_display_pref_ts = now
+    try:
+      mb = float(ntune_common_get("screenBrightness"))
+      self._manual_brightness = max(0.0, min(100.0, mb)) if np.isfinite(mb) else 0.0
+      self._screen_off_onroad = bool(ntune_common_enabled("screenOffOnroad"))
+    except Exception:
+      self._manual_brightness = 0.0
+      self._screen_off_onroad = False
 
   def _start_brightness_thread(self):
     if self._brightness_thread is None or not self._brightness_thread.is_alive():
@@ -386,18 +413,28 @@ class Device:
     self._offroad_brightness = min(max(brightness, 0), 100)
 
   def _update_brightness(self):
-    clipped_brightness = self._offroad_brightness
+    if self._manual_brightness > 0.0:
+      clipped_brightness = max(5.0, min(100.0, self._manual_brightness))
+      if abs(self._manual_brightness - self._prev_manual_brightness) > 1e-3:
+        self._brightness_filter.x = clipped_brightness
+        self._brightness_filter.initialized = True
+    else:
+      clipped_brightness = self._offroad_brightness
 
-    if ui_state.started and ui_state.light_sensor >= 0:
-      clipped_brightness = ui_state.light_sensor
+      if ui_state.started and ui_state.light_sensor >= 0:
+        clipped_brightness = ui_state.light_sensor
 
-      # CIE 1931 - https://www.photonstophotos.net/GeneralTopics/Exposure/Psychometric_Lightness_and_Gamma.htm
-      if clipped_brightness <= 8:
-        clipped_brightness = clipped_brightness / 903.3
-      else:
-        clipped_brightness = ((clipped_brightness + 16.0) / 116.0) ** 3.0
+        # CIE 1931 - https://www.photonstophotos.net/GeneralTopics/Exposure/Psychometric_Lightness_and_Gamma.htm
+        if clipped_brightness <= 8:
+          clipped_brightness = clipped_brightness / 903.3
+        else:
+          clipped_brightness = ((clipped_brightness + 16.0) / 116.0) ** 3.0
 
-      clipped_brightness = float(np.interp(clipped_brightness, [0, 1], [BRIGHTNESS_MIN, 100]))
+        clipped_brightness = float(np.interp(clipped_brightness, [0, 1], [BRIGHTNESS_MIN, 100]))
+      if self._prev_manual_brightness > 0.0:
+        self._brightness_filter.x = clipped_brightness
+        self._brightness_filter.initialized = True
+    self._prev_manual_brightness = self._manual_brightness
 
     brightness = self._brightness_filter.update(clipped_brightness)
     gui_app.set_dim(1 - brightness / BACKLIGHT_MIN)
@@ -415,7 +452,17 @@ class Device:
     ignition_just_turned_off = not ui_state.ignition and self._ignition
     self._ignition = ui_state.ignition
 
-    if ignition_just_turned_off or any(ev.left_down for ev in gui_app.mouse_events):
+    screen_off_just_enabled = self._screen_off_onroad and not self._prev_screen_off_onroad
+    self._prev_screen_off_onroad = self._screen_off_onroad
+
+    critical_alert = False
+    if self._screen_off_onroad and ui_state.started and ui_state.sm.alive.get("selfdriveState", False):
+      try:
+        critical_alert = ui_state.sm["selfdriveState"].alertStatus == log.SelfdriveState.AlertStatus.critical
+      except Exception:
+        critical_alert = False
+
+    if ignition_just_turned_off or screen_off_just_enabled or critical_alert or any(ev.left_down for ev in gui_app.mouse_events):
       self._reset_interactive_timeout()
 
     interaction_timeout = time.monotonic() > self._interaction_time
@@ -424,7 +471,11 @@ class Device:
         callback()
     self._prev_timed_out = interaction_timeout
 
-    self._set_awake(ui_state.ignition or not interaction_timeout or PC)
+    if self._screen_off_onroad and ui_state.started:
+      awake = (not interaction_timeout) or PC
+    else:
+      awake = ui_state.ignition or (not interaction_timeout) or PC
+    self._set_awake(awake)
 
   def _set_awake(self, on: bool):
     if on != self._awake:

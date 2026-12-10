@@ -2,13 +2,26 @@ import json
 from collections.abc import Callable
 from openpilot.common.params import Params
 from openpilot.selfdrive.controls.neokii.ntune_web import get_web_url
+from openpilot.selfdrive.controls.ntune import GroupType, ntune_common_enabled, ntune_common_get, ntune_write_group
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.widgets.scroller import NavScroller
 from openpilot.selfdrive.ui.layouts.settings.common import restart_needed_callback
-from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigMultiToggle, BigParamControl
-from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigMultiToggle, BigParamControl, BigToggle
+from openpilot.selfdrive.ui.ui_state import device, ui_state
 
 LANE_MODE_OPTIONS = ["신형 E2E (인공지능)", "구형 차선인식"]
+SOUND_VOLUME_OPTIONS: list[tuple[str, int]] = [
+  ("무음 (0%)", 0),
+  ("작게 (30%)", 30),
+  ("보통 (60%)", 60),
+  ("기본 (100%)", 100),
+]
+SCREEN_BRIGHTNESS_OPTIONS: list[tuple[str, int]] = [
+  ("자동", 0),
+  ("야간 (15%)", 15),
+  ("중간 (50%)", 50),
+  ("최대 (100%)", 100),
+]
 OFFROAD_POWER_OPTIONS: list[tuple[str, int]] = [
   ("30분", 30),
   ("1시간", 60),
@@ -83,6 +96,89 @@ class LaneModeToggleMici(BigMultiToggle):
     use_ll = self._params.get_bool("UseLanelines")
     ui_state.use_lanelines = use_ll
     self.set_value(LANE_MODE_OPTIONS[1 if use_ll else 0])
+
+
+class SoundVolumeToggleMici(BigMultiToggle):
+  """Multi-state toggle bound to ntune common.soundVolume (0=Mute, 30/60/100%)."""
+
+  def __init__(self):
+    super().__init__(
+      "콤마4 사운드 볼륨",
+      [label for label, _ in SOUND_VOLUME_OPTIONS],
+      select_callback=self._on_select,
+      description="콤마4 스피커 알림음 볼륨을 실시간으로 조절하거나 완전 무음(0%)으로 끕니다. 튜닝 웹에서 10% 단위 미세 조절도 가능합니다.",
+    )
+    self._label_to_val = dict(SOUND_VOLUME_OPTIONS)
+    self.refresh()
+
+  def _on_select(self, value: str):
+    val = self._label_to_val.get(value, 100)
+    try:
+      ntune_write_group(GroupType.COMMON, {"soundVolume": float(val)})
+    except Exception:
+      pass
+
+  def refresh(self):
+    try:
+      cur = float(ntune_common_get("soundVolume"))
+    except Exception:
+      cur = 100.0
+    nearest_label = min(SOUND_VOLUME_OPTIONS, key=lambda item: abs(item[1] - cur))[0]
+    self.set_value(nearest_label)
+
+
+class ScreenBrightnessToggleMici(BigMultiToggle):
+  """Multi-state toggle bound to ntune common.screenBrightness (0=Auto, 15/50/100%)."""
+
+  def __init__(self):
+    super().__init__(
+      "콤마4 화면 밝기",
+      [label for label, _ in SCREEN_BRIGHTNESS_OPTIONS],
+      select_callback=self._on_select,
+      description="콤마4 화면 밝기를 자동(조도 센서) 또는 야간·중간·최대로 즉시 조절합니다. 튜닝 웹에서 5% 단위 미세 조절도 가능합니다.",
+    )
+    self._label_to_val = dict(SCREEN_BRIGHTNESS_OPTIONS)
+    self.refresh()
+
+  def _on_select(self, value: str):
+    val = self._label_to_val.get(value, 0)
+    try:
+      ntune_write_group(GroupType.COMMON, {"screenBrightness": float(val)})
+      device._refresh_display_prefs(force=True)
+    except Exception:
+      pass
+
+  def refresh(self):
+    try:
+      cur = float(ntune_common_get("screenBrightness"))
+    except Exception:
+      cur = 0.0
+    nearest_label = min(SCREEN_BRIGHTNESS_OPTIONS, key=lambda item: abs(item[1] - cur))[0]
+    self.set_value(nearest_label)
+
+
+class NtCommonBoolToggleMici(BigToggle):
+  """Boolean toggle bound to an ntune common key (live synced with ntune_web)."""
+
+  def __init__(self, text: str, ntune_key: str, *, description: str = "", on_changed: Callable[[bool], None] | None = None):
+    super().__init__(text, "", toggle_callback=self._on_toggle, description=description)
+    self._ntune_key = ntune_key
+    self._on_changed = on_changed
+    self.refresh()
+
+  def _on_toggle(self, checked: bool):
+    try:
+      ntune_write_group(GroupType.COMMON, {self._ntune_key: 1.0 if checked else 0.0})
+    except Exception:
+      pass
+    if self._on_changed is not None:
+      self._on_changed(checked)
+
+  def refresh(self):
+    try:
+      self.set_checked(bool(ntune_common_enabled(self._ntune_key)))
+    except Exception:
+      self.set_checked(False)
 
 
 class OffroadPowerOffToggleMici(BigMultiToggle):
@@ -205,6 +301,20 @@ class NPilotLayoutMici(NavScroller):
 
     self._lane_mode_toggle = LaneModeToggleMici()
 
+    self._sound_volume_toggle = SoundVolumeToggleMici()
+    self._mute_non_crit_toggle = NtCommonBoolToggleMici(
+      "일반 안내음만 무음",
+      "soundMuteNonCriticalOnly",
+      description="크루즈 ON/OFF·감속 알림 등 일반 안내음은 끄고 핸들 잡기 등 위험 경보만 유지합니다 (볼륨 0%일 때는 위험 경보도 무음).",
+    )
+    self._screen_brightness_toggle = ScreenBrightnessToggleMici()
+    self._screen_off_onroad_toggle = NtCommonBoolToggleMici(
+      "주행 중 화면 끄기",
+      "screenOffOnroad",
+      description="주행 중 5초간 터치가 없으면 콤마4 화면을 끕니다. 화면 터치 또는 위험 경보 시 즉시 켜집니다 (외장 HUD 사용 시 유용).",
+      on_changed=lambda _checked: device._refresh_display_prefs(force=True),
+    )
+
     self._navi_toggle = BigParamControl(
       "단속카메라 자동감속",
       "UseExternalNaviRoutes",
@@ -268,6 +378,10 @@ class NPilotLayoutMici(NavScroller):
 
     self._scroller.add_widgets([
       self._car_select_btn,
+      self._sound_volume_toggle,
+      self._mute_non_crit_toggle,
+      self._screen_brightness_toggle,
+      self._screen_off_onroad_toggle,
       self._hud_toggle,
       self._lane_mode_toggle,
       self._navi_toggle,
@@ -309,6 +423,10 @@ class NPilotLayoutMici(NavScroller):
     if isinstance(cur_car, bytes):
       cur_car = cur_car.decode("utf-8", errors="ignore")
     self._car_select_btn.set_value(_short_car_label(cur_car.strip()))
+    self._sound_volume_toggle.refresh()
+    self._mute_non_crit_toggle.refresh()
+    self._screen_brightness_toggle.refresh()
+    self._screen_off_onroad_toggle.refresh()
     self._lane_mode_toggle.refresh()
     self._offroad_power_toggle.refresh()
     self._tuning_web_btn.set_value(get_web_url())

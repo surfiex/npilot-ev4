@@ -1889,6 +1889,11 @@ function makeFieldCard(group, spec){
 
   const stepOpts0 = getStepOptions(spec.min, spec.max, spec.step)[0];
   const dispStep = Math.min(Number(spec.step) || 1, stepOpts0);
+  const fmtBadge = (v, stepP) => {
+    if(group === "common" && spec.key === "soundVolume" && Number(v) <= 0.001) return "0 % (완전 무음)";
+    if(group === "common" && spec.key === "screenBrightness" && Number(v) <= 0.001) return "자동";
+    return fmtNum(v, stepP) + (spec.unit ? " " + spec.unit : "");
+  };
   const changed = Math.abs(cur - def) > 1e-6;
   card.innerHTML = `
     <div class="card-head">
@@ -1896,7 +1901,7 @@ function makeFieldCard(group, spec){
         <div class="card-title">${spec.label}${isManualSteerInactive ? ' <span style="font-size:11px;font-weight:700;color:var(--muted)">(자동 학습 ON · 미적용)</span>' : ""}</div>
         <div class="card-key">${spec.key}</div>
       </div>
-      <span class="val-badge ${changed ? "changed" : ""}">${fmtNum(cur, dispStep)}${spec.unit ? " " + spec.unit : ""}</span>
+      <span class="val-badge ${changed ? "changed" : ""}">${fmtBadge(cur, dispStep)}</span>
     </div>
     <div class="card-desc">${spec.desc}</div>`;
 
@@ -1912,7 +1917,7 @@ function makeFieldCard(group, spec){
     getValue: () => state.ntune[group][spec.key],
     onApply: (rounded, precStep) => {
       state.ntune[group][spec.key] = rounded;
-      badge.textContent = fmtNum(rounded, precStep) + (spec.unit ? " " + spec.unit : "");
+      badge.textContent = fmtBadge(rounded, precStep);
       badge.classList.toggle("changed", Math.abs(rounded - def) > 1e-6);
       scheduleSave(group, spec.key, rounded);
     },
@@ -1926,6 +1931,12 @@ const SCC_SUBGROUPS = [
   {title: "크루즈 버튼 단위 · 반응", keys: ["cruiseStepShort", "cruiseStepLong", "cruiseLongPressSec"]},
   {title: "MAD · 오토회생제동", keys: ["stockAutoRegenPass", "madDecelAssist", "madAutoEngage", "madAutoGasTok"]},
   {title: "EV4 순정 내비 · 카메라 TSR · 슬립 가드", keys: ["ev4StockAdasisLimit", "ev4AdasisCurveDecel", "ev4CameraTsrLimit", "ev4SlipCurveGuard"]},
+];
+
+const COMMON_SUBGROUPS = [
+  {title: "콤마4 사운드 · 화면 밝기", keys: ["soundVolume", "soundMuteNonCriticalOnly", "screenBrightness", "screenOffOnroad"]},
+  {title: "조향 · 각도제어 · 오프셋", keys: ["useLiveSteerRatio", "steerRatio", "pathFactor", "angleRateScale", "angleMinTorque", "angleMaxTorque", "cameraYawTrimDeg", "cameraOffset", "latSuspendAngleDeg"]},
+  {title: "차선변경 · EV4 계기판", keys: ["autoLaneChange", "autoLaneChangeDelay", "ev4SolidLineBlock", "ev4FarBsdBlock", "ev4ClusterVisual"]},
 ];
 
 function renderGroupGrid(root, groupId, title){
@@ -1946,11 +1957,12 @@ function renderGroupGrid(root, groupId, title){
   };
   grid.appendChild(bar);
   const specs = state.schema[groupId] || [];
-  if(groupId === "scc_v3"){
+  const subList = groupId === "scc_v3" ? SCC_SUBGROUPS : (groupId === "common" ? COMMON_SUBGROUPS : null);
+  if(subList){
     const byKey = {};
     specs.forEach(s => { byKey[s.key] = s; });
     const used = new Set();
-    SCC_SUBGROUPS.forEach((sg, idx) => {
+    subList.forEach((sg, idx) => {
       const items = sg.keys.map(k => byKey[k]).filter(Boolean);
       if(!items.length) return;
       const sh = document.createElement("div");
