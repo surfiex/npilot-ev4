@@ -245,7 +245,7 @@ def extract_traffic_signal_dict(json_obj):
     "greenLightRemainTime": max(0, _safe_int(raw.get("greenLightRemainTime", 0))),
     "leftLightRemainTime": max(0, _safe_int(raw.get("leftLightRemainTime", 0))),
     "redLightRemainTime": max(0, _safe_int(raw.get("redLightRemainTime", 0))),
-    "distance": max(0, _safe_int(raw.get("distance", 0))),
+    "distance": max(0, _safe_int(raw.get("distance", raw.get("tsDistance", raw.get("signalDistance", 0))))),
   }
 
 
@@ -799,6 +799,7 @@ class NaviServer:
     self.json_traffic_signal = None
     self.active = 0
     self.last_updated = 0.0
+    self.last_ts_updated = 0.0
     self.last_updated_active = 0.0
     self.last_valid_data_mono = 0.0
     self.last_exception = None
@@ -811,6 +812,7 @@ class NaviServer:
     self.carrot_tbt = None
     self.carrot_active = 0
     self.carrot_last_updated = 0.0
+    self.carrot_last_ts_updated = 0.0
     self.carrot_last_updated_active = 0.0
     self.carrot_last_valid_data_mono = 0.0
     self.carrot_remote_addr = None
@@ -1167,6 +1169,7 @@ class NaviServer:
             explicit_inactive = True
             self.json_road_limit = None
             self.json_traffic_signal = None
+            self.last_ts_updated = 0.0
             self.last_valid_data_mono = 0.0
           else:
             # Normalize any positive external active (>=1) into NDA(1) or HDA(2) so non-standard app codes (e.g. 3/4) are never dropped.
@@ -1183,6 +1186,7 @@ class NaviServer:
       if traffic_signal_in is not None and not explicit_inactive:
         self.json_traffic_signal = traffic_signal_in
         self.last_updated = now_mono
+        self.last_ts_updated = now_mono
         self.last_updated_active = now_mono
 
       if not explicit_inactive and has_external_navi_data(self.json_road_limit, self.json_traffic_signal):
@@ -1223,6 +1227,7 @@ class NaviServer:
       if traffic_signal_in is not None:
         self.carrot_json_traffic_signal = traffic_signal_in
         self.carrot_last_updated = now_mono
+        self.carrot_last_ts_updated = now_mono
       if tbt_in is not None:
         self.carrot_tbt = tbt_in if tbt_in.get("active") else None
         self.carrot_last_updated = now_mono
@@ -1288,6 +1293,9 @@ class NaviServer:
       if now - self.last_updated > NDA_TIMEOUT_S:
         self.json_road_limit = None
         self.json_traffic_signal = None
+        self.last_ts_updated = 0.0
+      elif self.json_traffic_signal is not None and (now - self.last_ts_updated) > 3.5:
+        self.json_traffic_signal = None
 
       if now - self.last_updated_active > NDA_TIMEOUT_S:
         self.active = 0
@@ -1297,7 +1305,10 @@ class NaviServer:
       if now - self.carrot_last_updated > NDA_TIMEOUT_S:
         self.carrot_json_road_limit = None
         self.carrot_json_traffic_signal = None
+        self.carrot_last_ts_updated = 0.0
         self.carrot_tbt = None
+      elif self.carrot_json_traffic_signal is not None and (now - self.carrot_last_ts_updated) > 3.5:
+        self.carrot_json_traffic_signal = None
 
       if now - self.carrot_last_updated_active > NDA_TIMEOUT_S:
         self.carrot_active = 0
@@ -1414,6 +1425,7 @@ def publish_thread(server):
       nda_traffic_signal = dict(server.json_traffic_signal) if isinstance(server.json_traffic_signal, dict) else None
       nda_ext_active = int(server.active)
       nda_last_updated = float(server.last_updated)
+      nda_last_ts_updated = float(server.last_ts_updated)
       nda_last_valid_mono = float(server.last_valid_data_mono)
       nda_rx_packets = int(server.rx_packets)
       nda_rx_errors = int(server.rx_errors)
@@ -1430,6 +1442,7 @@ def publish_thread(server):
       carrot_tbt = dict(server.carrot_tbt) if isinstance(server.carrot_tbt, dict) else None
       carrot_ext_active = int(server.carrot_active)
       carrot_last_updated = float(server.carrot_last_updated)
+      carrot_last_ts_updated = float(server.carrot_last_ts_updated)
       carrot_last_valid_mono = float(server.carrot_last_valid_data_mono)
       carrot_rx_packets = int(server.carrot_rx_packets)
       carrot_rx_errors = int(server.carrot_rx_errors)
@@ -1588,14 +1601,22 @@ def publish_thread(server):
       navi.currentRoadName = str(rl_d.get("current_road_name", "") or "")
       navi.isNda2 = bool(rl_d.get("is_nda2", False))
 
+      ts_last_upd = carrot_last_ts_updated if ext_protocol == "carrotlink" else nda_last_ts_updated
+      ts_age = min(3.5, max(0.0, now - ts_last_upd)) if ts_last_upd > 0.0 else 0.0
+      raw_ts_dist = _safe_int(ts_d.get("distance", 0))
+      adj_ts_dist = max(0, int(round(raw_ts_dist - ts_age * max(v_ego, 0.0)))) if raw_ts_dist > 0 else 0
+      ts_age_s = int(ts_age)
+      raw_g_s = _safe_int(ts_d.get("greenLightRemainTime", 0))
+      raw_l_s = _safe_int(ts_d.get("leftLightRemainTime", 0))
+      raw_r_s = _safe_int(ts_d.get("redLightRemainTime", 0))
       navi.ts = {
         'isGreenLightOn': bool(ts_d.get("isGreenLightOn", False)),
         'isLeftLightOn': bool(ts_d.get("isLeftLightOn", False)),
         'isRedLightOn': bool(ts_d.get("isRedLightOn", False)),
-        'greenLightRemainTime': _safe_int(ts_d.get("greenLightRemainTime", 0)),
-        'leftLightRemainTime': _safe_int(ts_d.get("leftLightRemainTime", 0)),
-        'redLightRemainTime': _safe_int(ts_d.get("redLightRemainTime", 0)),
-        'distance': _safe_int(ts_d.get("distance", 0)),
+        'greenLightRemainTime': max(0, raw_g_s - ts_age_s) if raw_g_s > 0 else 0,
+        'leftLightRemainTime': max(0, raw_l_s - ts_age_s) if raw_l_s > 0 else 0,
+        'redLightRemainTime': max(0, raw_r_s - ts_age_s) if raw_r_s > 0 else 0,
+        'distance': adj_ts_dist,
       }
 
       t = max(now - last_updated, 0.0)

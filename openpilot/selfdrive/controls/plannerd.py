@@ -21,11 +21,11 @@ def main():
   lateral_planner = LateralLanePlanner(CP)
   longitudinal_planner = LongitudinalPlanner(CP)
   pm = messaging.PubMaster(['longitudinalPlan', 'driverAssistance', 'lateralPlan'])
-  sm = messaging.SubMaster(['carControl', 'carState', 'controlsState', 'radarState', 'modelV2', 'selfdriveState', 'vehicleParameters', 'naviObstacles'],
+  sm = messaging.SubMaster(['carControl', 'carState', 'controlsState', 'radarState', 'modelV2', 'selfdriveState', 'vehicleParameters', 'naviObstacles', 'naviData'],
                            poll='modelV2',
-                           ignore_alive=['naviObstacles'],
-                           ignore_avg_freq=['naviObstacles'],
-                           ignore_valid=['naviObstacles'])
+                           ignore_alive=['naviObstacles', 'naviData'],
+                           ignore_avg_freq=['naviObstacles', 'naviData'],
+                           ignore_valid=['naviObstacles', 'naviData'])
 
   while True:
     sm.update()

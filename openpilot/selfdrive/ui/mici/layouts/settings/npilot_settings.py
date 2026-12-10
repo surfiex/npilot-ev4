@@ -2,7 +2,7 @@ import json
 from collections.abc import Callable
 from openpilot.common.params import Params
 from openpilot.selfdrive.controls.neokii.ntune_web import get_web_url
-from openpilot.selfdrive.controls.ntune import GroupType, ntune_common_enabled, ntune_common_get, ntune_write_group
+from openpilot.selfdrive.controls.ntune import GroupType, ntune_common_enabled, ntune_common_get, ntune_get, ntune_write_group
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.widgets.scroller import NavScroller
 from openpilot.selfdrive.ui.layouts.settings.common import restart_needed_callback
@@ -158,17 +158,18 @@ class ScreenBrightnessToggleMici(BigMultiToggle):
 
 
 class NtCommonBoolToggleMici(BigToggle):
-  """Boolean toggle bound to an ntune common key (live synced with ntune_web)."""
+  """Boolean toggle bound to an ntune key (live synced with ntune_web)."""
 
-  def __init__(self, text: str, ntune_key: str, *, description: str = "", on_changed: Callable[[bool], None] | None = None):
+  def __init__(self, text: str, ntune_key: str, *, group: str = GroupType.COMMON, description: str = "", on_changed: Callable[[bool], None] | None = None):
     super().__init__(text, "", toggle_callback=self._on_toggle, description=description)
+    self._group = group
     self._ntune_key = ntune_key
     self._on_changed = on_changed
     self.refresh()
 
   def _on_toggle(self, checked: bool):
     try:
-      ntune_write_group(GroupType.COMMON, {self._ntune_key: 1.0 if checked else 0.0})
+      ntune_write_group(self._group, {self._ntune_key: 1.0 if checked else 0.0})
     except Exception:
       pass
     if self._on_changed is not None:
@@ -176,7 +177,7 @@ class NtCommonBoolToggleMici(BigToggle):
 
   def refresh(self):
     try:
-      self.set_checked(bool(ntune_common_enabled(self._ntune_key)))
+      self.set_checked(float(ntune_get(self._group, self._ntune_key)) >= 0.5)
     except Exception:
       self.set_checked(False)
 
@@ -321,6 +322,13 @@ class NPilotLayoutMici(NavScroller):
       description="1순위 외부 내비(NDA·티맵·네이버지도), 미인식 시 2순위 EV4 순정 내비의 과속·구간단속 및 방지턱 정보로 자동 감속합니다.",
     )
 
+    self._cits_tl_toggle = NtCommonBoolToggleMici(
+      "C-ITS 신호등 정지",
+      "citsTrafficLightStop",
+      group=GroupType.SCC,
+      description="NDA/CarrotLink C-ITS 실시간 신호등(빨간불·좌회전·초록불 종료 임박)과 정지선 거리를 감지해 자동 감속·정지합니다. 엑셀 시 즉시 통과.",
+    )
+
     self._haptic_cam_toggle = BigParamControl(
       "카메라 감속 진동알림",
       "HapticFeedbackWhenSpeedCamera",
@@ -385,6 +393,7 @@ class NPilotLayoutMici(NavScroller):
       self._hud_toggle,
       self._lane_mode_toggle,
       self._navi_toggle,
+      self._cits_tl_toggle,
       self._haptic_cam_toggle,
       self._sync_gas_toggle,
       self._cruise_ctrl_toggle,
@@ -427,6 +436,7 @@ class NPilotLayoutMici(NavScroller):
     self._mute_non_crit_toggle.refresh()
     self._screen_brightness_toggle.refresh()
     self._screen_off_onroad_toggle.refresh()
+    self._cits_tl_toggle.refresh()
     self._lane_mode_toggle.refresh()
     self._offroad_power_toggle.refresh()
     self._tuning_web_btn.set_value(get_web_url())

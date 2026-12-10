@@ -16,6 +16,7 @@ from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDX
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_from_plan, should_stop, smooth_value
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.selfdrive.controls.ntune import ntune_scc_get
+from openpilot.selfdrive.controls.neokii.cits_traffic_light import CitsTrafficLightController
 from openpilot.common.swaglog import cloudlog
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
@@ -235,6 +236,7 @@ class LongitudinalPlanner:
     self.curve_speed = CurveSpeed(dt)
     self.lead_launch_guard = StandstillLeadLaunchGuard()
     self.open_road_guard = OpenRoadCruiseGuard()
+    self.cits_tl_ctrl = CitsTrafficLightController()
     self._get_pid_accel_limits = None
     try:
       brand = getattr(CP, 'brand', None)
@@ -309,13 +311,43 @@ class LongitudinalPlanner:
     prev_accel_constraint = not (reset_state or sm['carState'].standstill)
 
     navi_obstacles = sm['naviObstacles'] if 'naviObstacles' in sm.data else None
+    navi_data = sm['naviData'] if ('naviData' in sm.data and sm.alive.get('naviData', False)) else None
+    navi_updated = bool(sm.updated.get('naviData', False)) if 'naviData' in sm.data else False
+    try:
+      cits_enabled = float(ntune_scc_get('citsTrafficLightStop')) >= 0.5
+      cits_offset_m = float(ntune_scc_get('citsStopLineOffset'))
+      stop_dist_m = float(ntune_scc_get('stopDistance'))
+    except Exception:
+      cits_enabled = True
+      cits_offset_m = 0.0
+      stop_dist_m = 5.0
+
+    cits_obs, cits_should_stop = self.cits_tl_ctrl.update(
+      enabled=cits_enabled,
+      stop_offset_m=cits_offset_m,
+      stop_distance=stop_dist_m,
+      v_ego=v_ego,
+      standstill=bool(sm['carState'].standstill),
+      gas_pressed=bool(sm['carState'].gasPressed),
+      left_blinker=bool(sm['carState'].leftBlinker),
+      right_blinker=bool(sm['carState'].rightBlinker),
+      long_active=(not long_control_off and v_cruise_initialized),
+      navi_data=navi_data,
+      navi_updated=navi_updated,
+      dt=self.dt,
+    )
+    self.cits_tl_ctrl.maybe_write_shm()
+    extra_obstacles = [cits_obs] if cits_obs is not None else None
+
     self.mpc.set_weights(prev_accel_constraint, personality=personality)
     if self.CP.openpilotLongitudinalControl:
       self.mpc.set_cur_state(self.v_desired_filter.x, self.output_a_target)
-      self.mpc.update(sm['modelV2'], sm['radarState'], personality=personality, carstate=sm['carState'], navi_obstacles=navi_obstacles)
+      self.mpc.update(sm['modelV2'], sm['radarState'], personality=personality, carstate=sm['carState'],
+                      navi_obstacles=navi_obstacles, extra_obstacles=extra_obstacles)
     else:
       self.mpc.set_cur_state(v_ego, sm['carState'].aEgo)
-      self.mpc.update(None, sm['radarState'], personality=personality, carstate=sm['carState'], navi_obstacles=navi_obstacles)
+      self.mpc.update(None, sm['radarState'], personality=personality, carstate=sm['carState'],
+                      navi_obstacles=navi_obstacles, extra_obstacles=extra_obstacles)
 
     self.v_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.v_solution)
     self.a_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.a_solution)
@@ -332,7 +364,7 @@ class LongitudinalPlanner:
     action_t = ntune_scc_get('longActuatorDelay') + DT_MDL
     output_a_target_mpc = get_accel_from_plan(self.v_desired_trajectory, self.a_desired_trajectory, CONTROL_N_T_IDX,
                                               action_t=action_t)
-    output_should_stop_mpc = should_stop(v_ego, output_a_target_mpc)
+    output_should_stop_mpc = should_stop(v_ego, output_a_target_mpc) or cits_should_stop
     curve_offset = self.curve_speed.update(sm['modelV2'], sm['vehicleParameters'].roll)
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration + curve_offset
     output_should_stop_e2e = sm['modelV2'].action.shouldStop

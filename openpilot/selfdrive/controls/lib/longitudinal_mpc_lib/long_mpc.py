@@ -388,7 +388,7 @@ class LongitudinalMpc:
 
     return radar_xv
 
-  def update(self, modelV2, radarstate, personality=log.LongitudinalPersonality.standard, carstate=None, navi_obstacles=None):
+  def update(self, modelV2, radarstate, personality=log.LongitudinalPersonality.standard, carstate=None, navi_obstacles=None, extra_obstacles=None):
     if carstate is not None and carstate.cruiseState.leadDistanceBars > 0:
       cruise_gap = int(np.clip(carstate.cruiseState.leadDistanceBars, 1, 4))
       t_follow = float(np.interp(float(cruise_gap), CRUISE_GAP_BP, CRUISE_GAP_V))
@@ -413,6 +413,10 @@ class LongitudinalMpc:
       for obstacle in navi_obstacles.obstacles:
         if obstacle.valid and len(obstacle.obstacle) == N + 1:
           x_obstacles = np.column_stack([x_obstacles, obstacle.obstacle])
+    if extra_obstacles:
+      for obs in extra_obstacles:
+        if obs is not None and len(obs) == N + 1:
+          x_obstacles = np.column_stack([x_obstacles, obs])
 
     # Apply nTune stopDistance offset while preserving pre-generated ACADOS PARAM_DIM = 6
     x_obstacles = x_obstacles - (stop_distance - STOP_DISTANCE)

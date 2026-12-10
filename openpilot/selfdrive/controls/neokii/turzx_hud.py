@@ -73,6 +73,12 @@ except Exception:
     return None
 
 try:
+  from openpilot.selfdrive.controls.neokii.cits_traffic_light import read_cits_stop_status_shm
+except Exception:
+  def read_cits_stop_status_shm(*_args: Any, **_kwargs: Any) -> dict[str, Any] | None:  # type: ignore[misc]
+    return None
+
+try:
   from openpilot.selfdrive.controls.neokii.turzx_usb import TurzxUsbDevice, encode_portrait_jpeg
 except Exception:
   class TurzxUsbDevice:  # type: ignore[no-redef]
@@ -638,6 +644,9 @@ class HudTelemetryState:
     self.ts_red_s = 0
     self.ts_left_s = 0
     self.ts_green_s = 0
+    self.cits_stop_active = False
+    self.cits_stop_state = "idle"
+    self.cits_stop_dist_m = 0.0
 
     self.lead_present = False
     self.lead_radar = False
@@ -1039,6 +1048,16 @@ class HudTelemetryState:
         self.tbt_next_dist_m = max(0, int(_finite(tbt.get("next_dist_m", 0), 0)))
         self.tbt_mode = "carrotlink"
         self.tbt_source = "carrotlink"
+
+  def apply_cits_stop_status(self, cits: dict[str, Any] | None) -> None:
+    if not isinstance(cits, dict):
+      self.cits_stop_active = False
+      self.cits_stop_state = "idle"
+      self.cits_stop_dist_m = 0.0
+      return
+    self.cits_stop_active = bool(cits.get("active", False))
+    self.cits_stop_state = str(cits.get("state") or "idle")
+    self.cits_stop_dist_m = max(0.0, _finite(cits.get("dist_m", 0.0), 0.0))
 
   def notify_param_change(self, group: str, key: str, old_val: float, new_val: float) -> None:
     if abs(float(old_val) - float(new_val)) < 1e-6:
@@ -3429,8 +3448,15 @@ class TurzxHudRenderer:
       ts_x0, ts_y0, ts_x1, ts_y1 = (986, 18, 1346, 78) if tbt_show else (780, 18, 1140, 78)
       ts_off = ts_x0 - 780
       ts_bg = "#0E1729" if theme == "dark" else "#0F172A"
-      ts_bd = "#293C5E" if theme == "dark" else "#334155"
-      d.rounded_rectangle((ts_x0, ts_y0, ts_x1, ts_y1), radius=30, fill=ts_bg, outline=ts_bd, width=2)
+      if st.cits_stop_state == "stop":
+        ts_bd = "#EF4444"
+      elif st.cits_stop_state == "pre_red":
+        ts_bd = "#F59E0B"
+      elif st.cits_stop_state == "override":
+        ts_bd = "#22C55E"
+      else:
+        ts_bd = "#293C5E" if theme == "dark" else "#334155"
+      d.rounded_rectangle((ts_x0, ts_y0, ts_x1, ts_y1), radius=30, fill=ts_bg, outline=ts_bd, width=3 if st.cits_stop_active else 2)
       ts_cy = (ts_y0 + ts_y1) // 2
       for l_kind, l_on, l_cx in (("red", st.ts_red, 816 + ts_off), ("left", st.ts_left, 860 + ts_off), ("green", st.ts_green, 904 + ts_off)):
         lspr = self._sprite(("ts_lamp", l_kind, l_on), lambda k=l_kind, o=l_on: self._make_ts_lamp_sprite(k, o))
@@ -3450,6 +3476,26 @@ class TurzxHudRenderer:
       else:
         t_col = "#FF5A6E" if red_only else "#22E89B"
         self._text(d, (1038 + ts_off, ts_cy), f"{st.ts_distance}m", fill=t_col, size=30, bold=True, anchor="mm")
+
+      cits_tag = ""
+      cits_bg, cits_fg = "#DC2626", "#FFFFFF"
+      if st.cits_stop_state == "stop":
+        cits_tag = "신호 정지" if (st.v_kph < 3.0 or st.cits_stop_dist_m <= 3.0) else f"정지선 감속 {int(round(st.cits_stop_dist_m))}m"
+        cits_bg, cits_fg = "#DC2626", "#FFFFFF"
+      elif st.cits_stop_state == "pre_red":
+        cits_tag = f"곧 빨간불 감속 {int(round(st.cits_stop_dist_m))}m"
+        cits_bg, cits_fg = "#D97706", "#FFFFFF"
+      elif st.cits_stop_state == "override":
+        cits_tag = "엑셀 통과"
+        cits_bg, cits_fg = "#059669", "#FFFFFF"
+      elif st.cits_stop_state == "dilemma":
+        cits_tag = "교차로 통과"
+        cits_bg, cits_fg = "#475569", "#FFFFFF"
+      if cits_tag:
+        fo_ct, _ = self._smart_font(cits_tag, 17, bold=True)
+        cw_ct = d.textbbox((0, 0), cits_tag, font=fo_ct)[2] + 20
+        cx_ct = (ts_x0 + ts_x1 - cw_ct) // 2
+        self._pill(d, cx_ct, 82, cits_tag, cits_bg, cits_fg, None, size=17, pad_x=10, pad_y=2, radius=10, min_h=24)
 
     # Progressive + Sharp + S-Curve 2.5D Road Geometry:
     # Uses live drivingModelData.path.yCoefficients (0~4.2s lookahead trajectory) blended with
@@ -6421,6 +6467,7 @@ class TurzxHudController:
           self._batt_monitor.apply_to_telemetry(self.telemetry)
           self.telemetry.apply_ev4_adas_navi(read_ev4_adas_navi_shm())
           self.telemetry.apply_navi_tbt(read_navi_nda_status_shm())
+          self.telemetry.apply_cits_stop_status(read_cits_stop_status_shm())
           if decode_side_radar:
             curv_live = self.telemetry.curvature if abs(self.telemetry.curvature) > 1e-5 else self.telemetry.desired_curvature
             self.telemetry.side_vehicles = self._side_tracker.get_side_vehicles(

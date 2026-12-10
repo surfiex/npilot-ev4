@@ -1926,11 +1926,12 @@ function makeFieldCard(group, spec){
 }
 
 const SCC_SUBGROUPS = [
+  {title: "C-ITS 실시간 신호등 자동 정지", keys: ["citsTrafficLightStop", "citsStopLineOffset"]},
   {title: "가감속 · 차간거리 · 정차", keys: ["stopDistance", "stoppingDecelRate", "followDistanceFactor", "comportBrake", "accelTargetFactor", "decelTargetFactor", "longActuatorDelay"]},
   {title: "커브 자동 감속", keys: ["curveSpeedFactor", "curveMinSpeedKph"]},
   {title: "크루즈 버튼 단위 · 반응", keys: ["cruiseStepShort", "cruiseStepLong", "cruiseLongPressSec"]},
   {title: "MAD · 오토회생제동", keys: ["stockAutoRegenPass", "madDecelAssist", "madAutoEngage", "madAutoGasTok"]},
-  {title: "EV4 순정 내비 · 카메라 TSR · 슬립 가드", keys: ["ev4StockAdasisLimit", "ev4AdasisCurveDecel", "ev4CameraTsrLimit", "ev4SlipCurveGuard"]},
+  {title: "EV4 순정 내비 · 카메라 TSR · 슬립 가드", keys: ["ev4StockAdasisLimit", "ev4AdasisCurveDecel", "ev4CameraTsrLimit", "ev4SlipCurveGuard", "openRoadCruiseBoost"]},
 ];
 
 const COMMON_SUBGROUPS = [

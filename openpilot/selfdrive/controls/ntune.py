@@ -87,6 +87,10 @@ NTUNE_SCHEMA: dict[str, list[dict]] = {
      "desc": "ON: 4륜 전·후축 속도 편차(0x0A0) 또는 결빙/TCS 개입 감지 시 HUD 경고와 함께 커브 진입 목표 속도를 15% 보수적으로 낮춥니다 (실시간 반영)"},
     {"key": "openRoadCruiseBoost", "label": "고속·개방도로 E2E 속도제한 완화", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
      "desc": "ON: 시속 50 km/h 이상 직선·개방도로(앞차·커브·제동 의도 없음)에서 E2E 모델이 크루즈 설정속도 아래로 속도를 묶을 때 설정속도까지 부드럽게 가속합니다 (신호등·앞차·커브·카메라 감속은 그대로 유지, 실시간 반영)"},
+    {"key": "citsTrafficLightStop", "label": "C-ITS 실시간 신호등 자동 감속·정지", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
+     "desc": "ON: NDA/CarrotLink C-ITS 신호등(빨간불·좌회전·초록불 종료 임박)과 정지선 거리를 20Hz로 보간해 정지선 앞에서 부드럽게 자동 감속·정지합니다. 엑셀을 밟으면 즉시 통과하며 초록불 시 즉시 출발합니다 (고속도로 제외, 실시간 반영)"},
+    {"key": "citsStopLineOffset", "label": "C-ITS 정지선 위치 보정", "min": -5.0, "max": 5.0, "default": 0.0, "step": 0.5, "unit": "m", "kind": "float",
+     "desc": "C-ITS 정지선 정차 위치 미세 보정 (+값: 정지선보다 더 앞에서 여유 있게 정지 / -값: 정지선에 더 가깝게 정지, 기본 0.0m, 실시간 반영)"},
   ],
   GroupType.COMMON: [
     {"key": "useLiveSteerRatio", "label": "실시간 조향비 학습", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
