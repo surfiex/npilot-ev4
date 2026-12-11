@@ -42,6 +42,7 @@ from openpilot.selfdrive.controls.ntune import (
 
 DEFAULT_HOST = os.environ.get("NTUNE_WEB_HOST", "0.0.0.0")
 DEFAULT_PORT = int(os.environ.get("NTUNE_WEB_PORT", "8080"))
+DISCOVERY_UDP_PORT = int(os.environ.get("NTUNE_DISCOVERY_PORT", "42100"))
 MAX_BODY_BYTES = 16384
 MAX_ACTION_OUTPUT_CHARS = 4000
 _SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
@@ -470,6 +471,24 @@ def get_local_ip() -> str:
     pass
 
   return "127.0.0.1"
+
+
+def get_tailscale_ip() -> str:
+  """Detect Tailscale interface IP offline without spawning any subprocess."""
+  try:
+    import fcntl
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+      res = fcntl.ioctl(
+        sock.fileno(),
+        0x8915,  # SIOCGIFADDR
+        struct.pack("256s", b"tailscale0"),
+      )
+      ip = socket.inet_ntoa(res[20:24])
+      if ip and not ip.startswith("127."):
+        return ip
+  except Exception:
+    pass
+  return ""
 
 
 def get_web_url(port: int = DEFAULT_PORT) -> str:
@@ -3631,6 +3650,9 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
     if path == "/api/health":
       self._send_json(200, {"ok": True})
       return
+    if path == "/api/discover_info":
+      self._send_json(200, _build_discover_payload(self.server))
+      return
     if path == "/api/state":
       self._send_json(200, _build_state_payload(self.server))
       return
@@ -4052,6 +4074,95 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       ctrl.unregister_stream_client()
 
 
+def _build_discover_payload(server: NTuneWebServer) -> dict[str, Any]:
+  params = server.params
+  try:
+    is_offroad = bool(params.get_bool("IsOffroad"))
+  except Exception:
+    is_offroad = True
+  try:
+    use_ll = bool(params.get_bool("UseLanelines"))
+  except Exception:
+    use_ll = False
+  try:
+    car = params.get("SelectedCar_v2") or "KIA EV4"
+    if isinstance(car, bytes):
+      car = car.decode("utf-8", errors="ignore")
+    car = car.strip() or "KIA EV4"
+  except Exception:
+    car = "KIA EV4"
+  return {
+    "ok": True,
+    "app": "npilot-comma4",
+    "hostname": socket.gethostname(),
+    "ip": get_local_ip(),
+    "port": int(server.bind_port),
+    "tailscale_ip": get_tailscale_ip(),
+    "onroad": not is_offroad,
+    "e2e": not use_ll,
+    "car": car,
+  }
+
+
+class LanDiscoveryResponder:
+  """Lightweight UDP broadcast responder (:42100) for same-LAN/hotspot auto-discovery by S25 Ultra app."""
+
+  def __init__(self, server: NTuneWebServer, port: int = DISCOVERY_UDP_PORT):
+    self._server = server
+    self._port = int(port)
+    self._stop = threading.Event()
+    self._thread: threading.Thread | None = None
+
+  def start(self) -> None:
+    if self._thread is not None:
+      return
+    self._thread = threading.Thread(target=self._run, name="lan_discovery", daemon=True)
+    self._thread.start()
+
+  def stop(self) -> None:
+    self._stop.set()
+    if self._thread is not None:
+      self._thread.join(timeout=2.0)
+
+  def _run(self) -> None:
+    sock = None
+    try:
+      sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+      sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+      try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+      except OSError:
+        pass
+      sock.bind(("", self._port))
+      sock.settimeout(1.5)
+    except OSError as exc:
+      cloudlog.warning(f"lan_discovery bind :{self._port} failed: {exc}")
+      if sock is not None:
+        sock.close()
+      return
+
+    try:
+      while not self._stop.is_set():
+        try:
+          data, addr = sock.recvfrom(512)
+        except socket.timeout:
+          continue
+        except OSError:
+          break
+        if not data:
+          continue
+        text = data.decode("utf-8", errors="ignore").strip()
+        if not (text.startswith("NPILOT_DISCOVER") or '"discover"' in text):
+          continue
+        try:
+          reply = json.dumps(_build_discover_payload(self._server), ensure_ascii=False).encode("utf-8")
+          sock.sendto(reply, addr)
+        except OSError:
+          pass
+    finally:
+      sock.close()
+
+
 def create_server(
   host: str = DEFAULT_HOST,
   port: int = DEFAULT_PORT,
@@ -4079,6 +4190,8 @@ def main() -> None:
     pass
 
   server = create_server(DEFAULT_HOST, DEFAULT_PORT, start_collector=True)
+  discovery = LanDiscoveryResponder(server, DISCOVERY_UDP_PORT)
+  discovery.start()
   stop_once = threading.Event()
 
   def _handle_sig(_signum: int, _frame: Any) -> None:
@@ -4093,6 +4206,7 @@ def main() -> None:
   try:
     server.serve_forever(poll_interval=0.5)
   finally:
+    discovery.stop()
     server.git_updater.stop()
     server.hud_controller.stop()
     server.summary_collector.stop()
