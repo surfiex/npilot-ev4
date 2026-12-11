@@ -7,6 +7,7 @@
 [![Base: openpilot 0.11.3](https://img.shields.io/badge/openpilot-0.11.3%20(AGNOS%2020.8)-0EA5E9?style=flat-square)](https://github.com/commaai/openpilot)
 [![Target Car: Kia EV4](https://img.shields.io/badge/Target%20Car-Kia%20EV4%20(CAN--FD)-10B981?style=flat-square)](#1-적용-대상-및-지원-환경)
 [![Branch: hkg_mici](https://img.shields.io/badge/Branch-hkg__mici-6366F1?style=flat-square)](https://github.com/surfiex/npilot-ev4/tree/hkg_mici)
+[![EV4 CAN-FD Map](https://img.shields.io/badge/Docs-EV4%20CAN--FD%20데이터%20맵-8B5CF6?style=flat-square)](docs/EV4_CAN_MAP.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](LICENSE)
 
 <br>
@@ -37,7 +38,8 @@
 4. [설치 · 업데이트 · 접속 방법](#4-설치--업데이트--접속-방법)
 5. [로그 · 주행 요약 · 실시간 진단 파일 위치](#5-로그--주행-요약--실시간-진단-파일-위치)
 6. [커스텀 모듈 구조 및 테스트](#6-커스텀-모듈-구조-및-테스트)
-7. [안전 고지 및 라이선스](#7-안전-고지-및-라이선스)
+7. [EV4 CAN-FD 전체 데이터 맵 (`docs/EV4_CAN_MAP.md`)](docs/EV4_CAN_MAP.md)
+8. [안전 고지 및 라이선스](#7-안전-고지-및-라이선스)
 
 ---
 
@@ -51,6 +53,7 @@
 | **외장 HUD** | **TURZX 9.2" V2 USB 디스플레이** (`0x1CBE:0x0092`, `1920×462`) | 8.8" (`0x0088`) · 12.3" (`0x0123`) 해상도 호환 |
 | **연동 내비** | ① **nPilot NDA** (티맵·네이버지도) / **CarrotLink**<br>② **EV4 순정 내비 · CarPlay · Android Auto (CAN-FD)**<br>③ **전방카메라 표지판 인식(TSR)** | 1 → 2 → 3순위 자동 폴백 |
 | **실시간 튜닝** | 모바일/PC 웹 UI (`http://<콤마4 IP>:8080`) · 콤마4 터치 메뉴 | 재부팅·재빌드 없이 실시간 반영 (PWA 앱 설치 지원) |
+| **CAN-FD 레퍼런스** | [**Kia EV4 전체 CAN-FD 데이터 맵 보기 (`docs/EV4_CAN_MAP.md`)**](docs/EV4_CAN_MAP.md) | Bus 0/1/2 전체 TX·RX ID, ADASIS·TBT·레이더·93셀 BMS 일람 |
 
 ---
 
