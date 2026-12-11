@@ -1,4 +1,5 @@
 import math
+import os
 import numpy as np
 import time
 import wave
@@ -21,6 +22,18 @@ except Exception:
     return 100.0
   def ntune_common_enabled(_key: str) -> bool:
     return False
+
+try:
+  from opendbc.car.hyundai.spas import read_ev4_atc_status_shm
+except Exception:
+  def read_ev4_atc_status_shm(*_args, **_kwargs):
+    return None
+
+try:
+  from openpilot.selfdrive.controls.neokii.cits_traffic_light import read_cits_stop_status_shm
+except Exception:
+  def read_cits_stop_status_shm(*_args, **_kwargs):
+    return None
 
 SAMPLE_RATE = 48000
 SAMPLE_BUFFER = 4096 # (approx 100ms)
@@ -75,6 +88,23 @@ critical_max_sounds = {
   AudibleAlert.warningImmediateUser: DM_CRITICAL_MAX,
 }
 
+NAV_CUE_KEYS = (
+  "atc_left",
+  "atc_right",
+  "overtake_start",
+  "overtake_return",
+  "cits_red",
+  "speed_bump",
+)
+NAV_CUE_COOLDOWN_S: dict[str, float] = {
+  "atc_left": 8.0,
+  "atc_right": 8.0,
+  "overtake_start": 10.0,
+  "overtake_return": 10.0,
+  "cits_red": 15.0,
+  "speed_bump": 15.0,
+}
+
 def check_selfdrive_timeout_alert(sm):
   ss_missing = time.monotonic() - sm.recv_time['selfdriveState']
 
@@ -102,7 +132,17 @@ class Soundd:
 
     self.user_volume_scale = 1.0
     self.mute_non_critical_only = False
+    self.nav_sound_mode = 1  # 0=off, 1=chime, 2=korean voice
     self._last_pref_check = 0.0
+
+    # Non-critical one-shot ATC/overtake/C-ITS/bump audio cue playback state
+    self._cue_sound_key: str | None = None
+    self._cue_frame: int = 0
+    self._last_cue_poll: float = 0.0
+    self._cue_last_played: dict[str, float] = {}
+    self._prev_atc_sig: tuple[str, str] = ("", "")
+    self._prev_cits_active_state: str = ""
+    self._prev_bump_near: bool = False
 
     self.spl_filter_weighted = FirstOrderFilter(0, 2.5, FILTER_DT, initialized=False)
     self.refresh_user_volume_prefs(force=True)
@@ -118,9 +158,12 @@ class Soundd:
         vol_pct = 100.0
       self.user_volume_scale = max(0.0, min(1.0, vol_pct / 100.0))
       self.mute_non_critical_only = bool(ntune_common_enabled("soundMuteNonCriticalOnly"))
+      mode_raw = float(ntune_common_get("navSoundMode"))
+      self.nav_sound_mode = int(round(mode_raw)) if math.isfinite(mode_raw) else 1
     except Exception:
       self.user_volume_scale = 1.0
       self.mute_non_critical_only = False
+      self.nav_sound_mode = 1
 
   def effective_volume(self) -> float:
     if self.user_volume_scale <= 0.0:
@@ -144,11 +187,108 @@ class Soundd:
         length = wavefile.getnframes()
         self.loaded_sounds[sound] = np.frombuffer(wavefile.readframes(length), dtype=np.int16).astype(np.float32) / (2**16/2)
 
+    # Load optional ATC / Auto Overtake / C-ITS / Speed Bump chimes & Korean voice WAVs
+    self.loaded_nav_cues: dict[str, np.ndarray] = {}
+    npilot_dir = os.path.join(BASEDIR, "openpilot/selfdrive/assets/sounds/npilot")
+    for prefix in ("chime", "voice"):
+      for cue in NAV_CUE_KEYS:
+        key = f"{prefix}_{cue}"
+        fpath = os.path.join(npilot_dir, f"{key}.wav")
+        if not os.path.isfile(fpath):
+          continue
+        try:
+          with wave.open(fpath, 'r') as wf:
+            if wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getframerate() == SAMPLE_RATE:
+              n = wf.getnframes()
+              self.loaded_nav_cues[key] = np.frombuffer(wf.readframes(n), dtype=np.int16).astype(np.float32) / (2**16/2)
+        except Exception:
+          pass
+
+  def trigger_nav_cue(self, cue_name: str, now: float | None = None) -> bool:
+    if self.nav_sound_mode <= 0 or self.user_volume_scale <= 0.0 or self.mute_non_critical_only:
+      return False
+    if self.current_alert != AudibleAlert.none:
+      return False
+    prefix = "voice" if self.nav_sound_mode >= 2 else "chime"
+    asset_key = f"{prefix}_{cue_name}"
+    if asset_key not in self.loaded_nav_cues:
+      return False
+    t_now = time.monotonic() if now is None else float(now)
+    cd = NAV_CUE_COOLDOWN_S.get(cue_name, 8.0)
+    if (t_now - self._cue_last_played.get(cue_name, -1e9)) < cd:
+      return False
+    self._cue_last_played[cue_name] = t_now
+    self._cue_sound_key = asset_key
+    self._cue_frame = 0
+    return True
+
+  def poll_nav_cues(self, sm, now: float | None = None) -> None:
+    t_now = time.monotonic() if now is None else float(now)
+    if (t_now - self._last_cue_poll) < 0.2:
+      return
+    self._last_cue_poll = t_now
+
+    ss = sm['selfdriveState'] if sm.alive.get('selfdriveState', False) else None
+    engaged = bool(ss.enabled) if ss is not None else False
+    active = bool(ss.active) if ss is not None else False
+
+    # 1) ATC & Auto Overtake phase transitions (only when engaged)
+    atc = None
+    try:
+      atc = read_ev4_atc_status_shm()
+    except Exception:
+      atc = None
+    if engaged and isinstance(atc, dict) and bool(atc.get("active")):
+      act = str(atc.get("action") or "")
+      phase = str(atc.get("phase") or "")
+      cur_sig = (act, phase)
+      if cur_sig != self._prev_atc_sig and phase in ("pre_blinker", "lane_change"):
+        # Avoid re-firing when transitioning pre_blinker -> lane_change for the same maneuver
+        if not (self._prev_atc_sig[0] == act and self._prev_atc_sig[1] in ("pre_blinker", "lane_change")):
+          if act == "overtake_left":
+            self.trigger_nav_cue("overtake_start", t_now)
+          elif act == "overtake_return_right":
+            self.trigger_nav_cue("overtake_return", t_now)
+          elif act in ("pre_lane_left", "fork_left", "turn_left"):
+            self.trigger_nav_cue("atc_left", t_now)
+          elif act in ("pre_lane_right", "fork_right", "turn_right"):
+            self.trigger_nav_cue("atc_right", t_now)
+      self._prev_atc_sig = cur_sig
+    else:
+      self._prev_atc_sig = ("", "")
+
+    # 2) C-ITS red / pre-red stop transition
+    cits = None
+    try:
+      cits = read_cits_stop_status_shm()
+    except Exception:
+      cits = None
+    if (engaged or active) and isinstance(cits, dict) and bool(cits.get("active")):
+      c_st = str(cits.get("state") or "")
+      if c_st in ("stop", "pre_red") and self._prev_cits_active_state not in ("stop", "pre_red"):
+        self.trigger_nav_cue("cits_red", t_now)
+      self._prev_cits_active_state = c_st
+    else:
+      self._prev_cits_active_state = ""
+
+    # 3) Speed bump approach (camType == 22 within 120m)
+    bump_near = False
+    if (engaged or active) and sm.alive.get('naviData', False):
+      try:
+        nd = sm['naviData']
+        bump_near = (int(nd.camType) == 22) and (0 < int(nd.camLimitSpeedLeftDist) <= 120)
+      except Exception:
+        bump_near = False
+    if bump_near and not self._prev_bump_near:
+      self.trigger_nav_cue("speed_bump", t_now)
+    self._prev_bump_near = bump_near
+
   def get_sound_data(self, frames): # get "frames" worth of data from the current alert sound, looping when required
 
     ret = np.zeros(frames, dtype=np.float32)
 
     if self.current_alert != AudibleAlert.none:
+      self._cue_sound_key = None
       num_loops = sound_list[self.current_alert][1]
       sound_data = self.loaded_sounds[self.current_sound]
       written_frames = 0
@@ -168,8 +308,23 @@ class Soundd:
           self.current_alert = AudibleAlert.none
           self.pending_stop = False
           break
+      return ret * self.effective_volume()
 
-    return ret * self.effective_volume()
+    # Play non-critical ATC / overtake / C-ITS / speed-bump cue only while no alert is active
+    cue_key = self._cue_sound_key
+    if cue_key is not None and not self.mute_non_critical_only and self.user_volume_scale > 0.0:
+      cue_data = self.loaded_nav_cues.get(cue_key)
+      if cue_data is not None and self._cue_frame < len(cue_data):
+        n_write = min(frames, len(cue_data) - self._cue_frame)
+        ret[:n_write] = cue_data[self._cue_frame:self._cue_frame + n_write]
+        self._cue_frame += n_write
+        if self._cue_frame >= len(cue_data):
+          self._cue_sound_key = None
+      else:
+        self._cue_sound_key = None
+      return ret * float(min(MAX_VOLUME, max(0.0, self.current_volume * self.user_volume_scale)))
+
+    return ret
 
   def callback(self, data_out: np.ndarray, frames: int, time, status) -> None:
     if status:
@@ -222,7 +377,7 @@ class Soundd:
     import sounddevice as sd
     micd.patch_sounddevice(sd)
 
-    sm = messaging.SubMaster(['selfdriveState', 'soundPressure'])
+    sm = messaging.SubMaster(['selfdriveState', 'soundPressure', 'naviData'])
 
     with self.get_stream(sd) as stream:
       rk = Ratekeeper(20)
@@ -241,6 +396,7 @@ class Soundd:
           self.current_volume = DEFAULT_VOLUME
 
         self.get_audible_alert(sm)
+        self.poll_nav_cues(sm)
 
         if self.current_alert in critical_max_sounds:
           elapsed = time.monotonic() - self.ramp_start_time
