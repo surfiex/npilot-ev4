@@ -941,6 +941,7 @@ class CarState(CarStateBase):
       left_bsd_oem=bool(ret.leftBlindspot),
       right_bsd_oem=bool(ret.rightBlindspot),
       steer_deg=float(getattr(ret, "steeringAngleDeg", 0.0)),
+      gear_str=str(getattr(ret, "gearShifter", "")),
     )
 
     if ntune_common_enabled("ev4FarBsdBlock"):
@@ -1002,6 +1003,11 @@ class CarState(CarStateBase):
         if ts is not None:
           self._ev4_adas_navi_ts[(0, addr)] = ts
         mgr.feed_frame(0, addr, raw)
+
+      # Refine standstill using verified EV4 0x0A0 rear-wheel rotation direction (0=stop, 1=fwd, 2=rev):
+      # clears false standstill during hill rollback while preserving zero-rotation confirmation.
+      if mgr.chassis.wheel_rollback and float(getattr(ret, "vEgoRaw", 0.0)) > 0.15:
+        ret.standstill = False
 
     # 4) Bus 1 (ACAN): EV4 0x380 24B Navi Status (exact 0x10 section alert & 30 km/h school zone)
     if cp_alt is not None and EV4_NAVI_BUS1_ADDRS:

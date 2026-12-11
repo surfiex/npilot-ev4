@@ -1,0 +1,203 @@
+import json
+import os
+import tempfile
+import unittest
+from types import SimpleNamespace
+
+from openpilot.common import npilot_error_log as errlog
+from openpilot.selfdrive.controls.neokii.atc_controller import (
+  ATC_MODE_OFF,
+  AutoOvertakeConfig,
+  Ev4AtcController,
+)
+from openpilot.selfdrive.controls.neokii.ev4_adas_navi import Ev4AdasNaviManager
+from openpilot.selfdrive.controls.neokii.turzx_hud import HudTelemetryState, TurzxHudController, TurzxHudRenderer
+from openpilot.selfdrive.controls.ntune import GroupType, NTUNE_SCHEMA
+
+
+def _pack_0a0(fl_kph: float, fr_kph: float, rl_kph: float, rr_kph: float, wd3: int, wd4: int) -> bytes:
+  b = bytearray(24)
+  b[7] = ((wd4 & 0x3) << 6) | ((wd3 & 0x3) << 4)
+  for idx, spd in enumerate((fl_kph, fr_kph, rl_kph, rr_kph)):
+    raw = int(round(spd / 0.03125)) & 0x3FFF
+    b[8 + idx * 2:10 + idx * 2] = raw.to_bytes(2, "little")
+  return bytes(b)
+
+
+def _pack_3a5(d_m: float, y_m: float, v_rel_ms: float, vcnt: int = 30) -> bytes:
+  ld = int(round(d_m / 0.05)) & 0x1FFF
+  lr = int(round(y_m / 0.05))
+  if lr < 0:
+    lr = (lr + 0x1000) & 0xFFF
+  vr = int(round(v_rel_ms / 0.01))
+  if vr < 0:
+    vr = (vr + 0x4000) & 0x3FFF
+  val = (ld << 63) | (lr << 76) | (vr << 88)
+  b = bytearray(val.to_bytes(16, "little"))
+  b[5] = vcnt & 0xFF
+  return bytes(b)
+
+
+class TestEv4Stage123Upgrades(unittest.TestCase):
+  def test_ntune_schema_contains_new_keys(self):
+    common_keys = {item["key"] for item in NTUNE_SCHEMA[GroupType.COMMON]}
+    scc_keys = {item["key"] for item in NTUNE_SCHEMA[GroupType.SCC]}
+    self.assertIn("navSoundMode", common_keys)
+    self.assertIn("autoOvertakeMultiRadar", common_keys)
+    self.assertIn("ev4MultiRadarCutin", scc_keys)
+
+  def test_error_log_noise_and_duplicate_suppression(self):
+    with tempfile.TemporaryDirectory() as td:
+      old_env = os.environ.get("NPILOT_ERROR_LOG_DIR")
+      os.environ["NPILOT_ERROR_LOG_DIR"] = td
+      errlog._err_dedup_state.clear()
+      try:
+        rec_noise = json.dumps({
+          "ctx": {"daemon": "pigeond"},
+          "level": "ERROR",
+          "filename": "pigeond.py",
+          "lineno": 157,
+          "msg": "Received NACK from ublox",
+        })
+        for _ in range(10):
+          errlog.append_error_record(rec_noise)
+        logs = [p for p in os.listdir(td) if p.startswith("error_")]
+        self.assertEqual(len(logs), 1)
+        with open(os.path.join(td, logs[0]), encoding="utf-8") as f:
+          lines = f.read().strip().splitlines()
+        self.assertEqual(len(lines), 1)
+      finally:
+        if old_env is None:
+          os.environ.pop("NPILOT_ERROR_LOG_DIR", None)
+        else:
+          os.environ["NPILOT_ERROR_LOG_DIR"] = old_env
+
+  def test_0a0_wheel_direction_and_rollback(self):
+    mgr = Ev4AdasNaviManager()
+    t = 100.0
+    mgr.update_vehicle_state(v_ego_ms=10.0, left_blinker=False, right_blinker=False, left_bsd_oem=False, right_bsd_oem=False, gear_str="drive", now=t)
+    mgr.feed_frame(0, 0x0A0, _pack_0a0(36, 36, 36, 36, 1, 1), now=t)
+    ch = mgr.to_dict(t)["chassis"]
+    self.assertEqual(ch["wheel_dir"], "forward")
+    self.assertFalse(ch["wheel_rollback"])
+
+    # Rolling backward while gear is drive -> rollback detected!
+    mgr.feed_frame(0, 0x0A0, _pack_0a0(1.2, 1.2, 1.2, 1.2, 2, 2), now=t + 0.1)
+    ch2 = mgr.to_dict(t + 0.1)["chassis"]
+    self.assertEqual(ch2["wheel_dir"], "reverse")
+    self.assertTrue(ch2["wheel_rollback"])
+
+    # Moving in reverse gear -> reverse but NOT unintended rollback
+    mgr.update_vehicle_state(v_ego_ms=1.5, left_blinker=False, right_blinker=False, left_bsd_oem=False, right_bsd_oem=False, gear_str="reverse", now=t + 0.2)
+    mgr.feed_frame(0, 0x0A0, _pack_0a0(5.0, 5.0, 5.0, 5.0, 2, 2), now=t + 0.2)
+    ch3 = mgr.to_dict(t + 0.2)["chassis"]
+    self.assertEqual(ch3["wheel_dir"], "reverse")
+    self.assertFalse(ch3["wheel_rollback"])
+
+    # Standstill (0, 0)
+    mgr.feed_frame(0, 0x0A0, _pack_0a0(0, 0, 0, 0, 0, 0), now=t + 0.3)
+    ch4 = mgr.to_dict(t + 0.3)["chassis"]
+    self.assertEqual(ch4["wheel_dir"], "standstill")
+
+  def test_multi_radar_cutin_detection_and_false_positive_rejection(self):
+    mgr = Ev4AdasNaviManager()
+    t = 200.0
+    mgr.update_vehicle_state(v_ego_ms=25.0, left_blinker=False, right_blinker=False, left_bsd_oem=False, right_bsd_oem=False, steer_deg=1.0, gear_str="drive", now=t)
+
+    # 1. Stationary guardrail (v_rel = -25.0 => v_abs = 0.0) moving slightly in y -> NEVER cut-in!
+    for i in range(8):
+      ti = t + i * 0.05
+      mgr.feed_frame(1, 0x3A6, _pack_3a5(20.0 - i * 0.8, 2.2 - i * 0.1, -25.0, vcnt=40), now=ti)
+    self.assertFalse(mgr.to_dict(t + 0.35)["multi_radar"]["cutin"]["active"])
+
+    # 2. Parallel adjacent car in left lane (y=3.2m, v_lat=0) -> NEVER cut-in, DOES populate left_lane slow!
+    t2 = 205.0
+    mgr.update_vehicle_state(v_ego_ms=25.0, left_blinker=False, right_blinker=False, left_bsd_oem=False, right_bsd_oem=False, steer_deg=0.0, gear_str="drive", now=t2)
+    for i in range(7):
+      ti = t2 + i * 0.05
+      mgr.feed_frame(1, 0x3A7, _pack_3a5(38.0, 3.2, -5.0, vcnt=35), now=ti)
+    mr2 = mgr.to_dict(t2 + 0.30)["multi_radar"]
+    self.assertFalse(mr2["cutin"]["active"])
+    self.assertAlmostEqual(mr2["left_lane"]["front_slow_dist_m"], 38.0, delta=0.5)
+    self.assertAlmostEqual(mr2["left_lane"]["front_slow_v_kph"], 72.0, delta=1.0)
+
+    # 3. Real cutting-in vehicle from left lane (y: 2.5m -> 1.4m over 0.45s, v_inward ~2.4 m/s, d=22m, v_rel=-5 m/s)
+    t3 = 210.0
+    mgr.update_vehicle_state(v_ego_ms=25.0, left_blinker=False, right_blinker=False, left_bsd_oem=False, right_bsd_oem=False, steer_deg=0.5, gear_str="drive", now=t3)
+    for i in range(10):
+      ti = t3 + i * 0.05
+      y_cur = 2.5 - i * 0.12
+      mgr.feed_frame(1, 0x3A8, _pack_3a5(22.0 - i * 0.25, y_cur, -5.0, vcnt=35), now=ti)
+    ci = mgr.to_dict(t3 + 0.45)["multi_radar"]["cutin"]
+    self.assertTrue(ci["active"])
+    self.assertEqual(ci["side"], "left")
+    self.assertGreater(ci["v_inward_ms"], 0.45)
+
+    # 4. Ego blinker active -> suppresses cut-in immediately
+    mgr.update_vehicle_state(v_ego_ms=25.0, left_blinker=True, right_blinker=False, left_bsd_oem=False, right_bsd_oem=False, steer_deg=0.5, gear_str="drive", now=t3 + 0.50)
+    self.assertFalse(mgr.to_dict(t3 + 0.50)["multi_radar"]["cutin"]["active"])
+
+  def test_auto_overtake_multi_radar_anti_futile_and_close_block(self):
+    atc = Ev4AtcController()
+    ot_cfg = AutoOvertakeConfig(enabled=True, min_speed_kph=60.0, fast_speed_diff_kph=15.0, slow_time_s=10.0, multi_radar_guard=True)
+    cs = SimpleNamespace(
+      vEgo=96.0 / 3.6, canValid=True, gearShifter="drive",
+      steeringPressed=False, brakePressed=False, gasPressed=False,
+      steerFaultTemporary=False, steerFaultPermanent=False, steeringAngleDeg=0.0,
+      leftBlindspot=False, rightBlindspot=False, leftBlinker=False, rightBlinker=False,
+      vCruiseCluster=100.0, cruiseState=SimpleNamespace(enabled=True, speedCluster=100.0 / 3.6, speed=100.0 / 3.6),
+    )
+    lead = SimpleNamespace(leadOne=SimpleNamespace(present=True, radar=True, dRel=55.0, vLead=74.0 / 3.6))
+
+    # Left lane has a slow vehicle (75 km/h at 45m) -> should block futile overtake!
+    ev4_futile = {
+      "tbt": {"active": False, "direction": "none", "dist_m": 0.0, "label": "", "mode": "stock"},
+      "adasis": {"available": True, "link_class": 1, "road_class": 1, "tunnel_active": False, "stub_dist_m": 0.0},
+      "lane_cam": {"available": True, "left_style": "dashed", "right_style": "dashed", "left_solid": False, "right_solid": False, "lane_pos_valid": True, "current_lane": 2, "lane_count": 3},
+      "rear_radar": {"left": {"far_approach": False}, "right": {"far_approach": False}, "front_left": {"blocking": False}, "front_right": {"blocking": False}},
+      "multi_radar": {"available": True, "left_lane": {"close_blocking": False, "front_slow_dist_m": 45.0, "front_slow_v_kph": 75.0}, "right_lane": {"close_blocking": False, "front_slow_dist_m": 0.0, "front_slow_v_kph": 0.0}},
+    }
+    t = 100.0
+    dec = None
+    for _ in range(12):
+      t += 0.2
+      dec = atc.update(cs, True, now=t, ev4_shm=ev4_futile, nda_shm={}, cits_shm={}, radar_state=lead, v_cruise_kph=100.0, cruise_enabled=True, atc_mode=ATC_MODE_OFF, overtake_cfg=ot_cfg, publish_shm=False)
+    self.assertIsNotNone(dec)
+    self.assertFalse(dec.gates_clear)
+    self.assertIn("헛추월", dec.blocked_reason)
+
+    # Clear left lane -> overtake allowed!
+    ev4_futile["multi_radar"]["left_lane"]["front_slow_dist_m"] = 0.0
+    ev4_futile["multi_radar"]["left_lane"]["front_slow_v_kph"] = 0.0
+    t += 0.2
+    dec2 = atc.update(cs, True, now=t, ev4_shm=ev4_futile, nda_shm={}, cits_shm={}, radar_state=lead, v_cruise_kph=100.0, cruise_enabled=True, atc_mode=ATC_MODE_OFF, overtake_cfg=ot_cfg, publish_shm=False)
+    self.assertTrue(dec2.active)
+    self.assertTrue(dec2.gates_clear)
+    self.assertEqual(dec2.action, "overtake_left")
+
+  def test_hud_wireless_stream_slots_and_cutin_render(self):
+    ctrl = TurzxHudController(params=SimpleNamespace(get=lambda *_a: None, get_bool=lambda *_a: False))
+    self.assertTrue(ctrl.register_stream_client(fps=10, quality=80, max_clients=2))
+    self.assertTrue(ctrl.register_stream_client(fps=10, quality=80, max_clients=2))
+    self.assertFalse(ctrl.register_stream_client(fps=10, quality=80, max_clients=2))
+    ctrl.unregister_stream_client()
+    ctrl.unregister_stream_client()
+    self.assertEqual(ctrl.get_status()["stream_clients"], 0)
+
+    r = TurzxHudRenderer()
+    st = HudTelemetryState("KIA EV4")
+    st.onroad = True
+    st.enabled = True
+    st.lat_active = True
+    st.long_active = True
+    st.v_kph = 88.0
+    st.set_kph = 100.0
+    st.gear = "D"
+    st.apply_ev4_adas_navi({"multi_radar": {"cutin": {"active": True, "side": "left", "dist_m": 21.0}}})
+    for theme in ("dark", "light"):
+      im = r.render(st, {"page": 1, "theme": theme})
+      self.assertEqual(im.size, (1920, 462))
+
+
+if __name__ == "__main__":
+  unittest.main()

@@ -125,6 +125,7 @@ class AutoOvertakeConfig:
   cooldown_s: float = 30.0
   return_right: bool = True
   far_bsd_guard: bool = True
+  multi_radar_guard: bool = True
 
 _RB_CLOCK_RE = re.compile(r"(?:^|[^0-9])(1[0-2]|[1-9])\s*시")
 
@@ -439,6 +440,7 @@ class Ev4AtcController:
       cooldown_s=_num("autoOvertakeCooldown", 30.0, 10.0, 120.0),
       return_right=_flag("autoOvertakeReturnRight", True),
       far_bsd_guard=_flag("autoOvertakeFarBsdGuard", True),
+      multi_radar_guard=_flag("autoOvertakeMultiRadar", True),
     )
 
   @staticmethod
@@ -676,6 +678,7 @@ class Ev4AtcController:
     rear_radar: dict[str, Any],
     adasis_dict: dict[str, Any],
     chassis_dict: dict[str, Any],
+    multi_radar: dict[str, Any] | None = None,
     ctrl_access: bool,
     tunnel_active: bool,
     adasis_toll_active: bool,
@@ -786,6 +789,10 @@ class Ev4AtcController:
             now=t,
             strict_rear_dist=True,
           )
+          if r_clear and ot_cfg.multi_radar_guard:
+            mr_r = multi_radar.get("right_lane") if isinstance(multi_radar, dict) else None
+            if isinstance(mr_r, dict) and bool(mr_r.get("close_blocking", False)):
+              r_clear, r_reason = False, "우측멀티근접"
           if elapsed_after >= min_hold_s and r_clear:
             self._ot_clear_right_timer = min(10.0, self._ot_clear_right_timer + dt)
           else:
@@ -892,6 +899,16 @@ class Ev4AtcController:
       now=t,
       strict_rear_dist=True,
     )
+    if l_clear and ot_cfg.multi_radar_guard:
+      mr_l = multi_radar.get("left_lane") if isinstance(multi_radar, dict) else None
+      if isinstance(mr_l, dict):
+        if bool(mr_l.get("close_blocking", False)):
+          l_clear, l_reason = False, "좌측멀티근접"
+        else:
+          lf_d = float(mr_l.get("front_slow_dist_m", 0.0) or 0.0)
+          lf_v = float(mr_l.get("front_slow_v_kph", 0.0) or 0.0)
+          if 5.0 <= lf_d <= 85.0 and lf_v > 0.0 and lf_v < min(set_kph - 8.0, lead_v_kph + 6.0):
+            l_clear, l_reason = False, "좌차로저속(헛추월방지)"
 
     if l_clear:
       self._ot_blocked_timer = 0.0
@@ -991,6 +1008,7 @@ class Ev4AtcController:
 
     # Detect new TBT maneuver (direction changed or distance jumped forward by >150 m)
     adasis_dict = ev4_data.get("adasis") if isinstance(ev4_data, dict) and isinstance(ev4_data.get("adasis"), dict) else {}
+    multi_radar_dict = ev4_data.get("multi_radar") if isinstance(ev4_data, dict) and isinstance(ev4_data.get("multi_radar"), dict) else {}
     adasis_toll_active = bool(adasis_dict.get("toll_active", False))
     stock_tbt_dict = ev4_data.get("tbt") if isinstance(ev4_data, dict) and isinstance(ev4_data.get("tbt"), dict) else {}
     roundabout_exiting = bool(stock_tbt_dict.get("roundabout_exiting", False))
@@ -1018,6 +1036,7 @@ class Ev4AtcController:
         rear_radar=rear_radar,
         adasis_dict=adasis_dict,
         chassis_dict=chassis_dict,
+        multi_radar=multi_radar_dict,
         ctrl_access=ctrl_access,
         tunnel_active=tunnel_active,
         adasis_toll_active=adasis_toll_active,
@@ -1076,6 +1095,7 @@ class Ev4AtcController:
           rear_radar=rear_radar,
           adasis_dict=adasis_dict,
           chassis_dict=chassis_dict,
+          multi_radar=multi_radar_dict,
           ctrl_access=ctrl_access,
           tunnel_active=tunnel_active,
           adasis_toll_active=adasis_toll_active,
@@ -1298,6 +1318,7 @@ class Ev4AtcController:
           rear_radar=rear_radar,
           adasis_dict=adasis_dict,
           chassis_dict=chassis_dict,
+          multi_radar=multi_radar_dict,
           ctrl_access=ctrl_access,
           tunnel_active=tunnel_active,
           adasis_toll_active=adasis_toll_active,
@@ -1509,6 +1530,7 @@ class Ev4AtcController:
         rear_radar=rear_radar,
         adasis_dict=adasis_dict,
         chassis_dict=chassis_dict,
+        multi_radar=multi_radar_dict,
         ctrl_access=ctrl_access,
         tunnel_active=tunnel_active,
         adasis_toll_active=adasis_toll_active,

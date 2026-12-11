@@ -11,12 +11,17 @@ from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
-from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource
+from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource, get_stopped_equivalence_factor
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_from_plan, should_stop, smooth_value
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.selfdrive.controls.ntune import ntune_scc_get
 from openpilot.selfdrive.controls.neokii.cits_traffic_light import CitsTrafficLightController
+try:
+  from openpilot.selfdrive.controls.neokii.ev4_adas_navi import read_ev4_adas_navi_shm
+except Exception:
+  def read_ev4_adas_navi_shm(*_args, **_kwargs):
+    return None
 from openpilot.common.swaglog import cloudlog
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
@@ -237,6 +242,8 @@ class LongitudinalPlanner:
     self.lead_launch_guard = StandstillLeadLaunchGuard()
     self.open_road_guard = OpenRoadCruiseGuard()
     self.cits_tl_ctrl = CitsTrafficLightController()
+    self._ev4_shm_cache: dict | None = None
+    self._ev4_shm_poll_mono: float = 0.0
     self._get_pid_accel_limits = None
     try:
       brand = getattr(CP, 'brand', None)
@@ -337,17 +344,52 @@ class LongitudinalPlanner:
       dt=self.dt,
     )
     self.cits_tl_ctrl.maybe_write_shm()
-    extra_obstacles = [cits_obs] if cits_obs is not None else None
+    extra_obstacles = [cits_obs] if cits_obs is not None else []
+
+    # EV4 Bus 1 multi-radar anticipatory Cut-in obstacle (0.5-1.0s smooth pre-decel before SCC locks on)
+    cutin_obs = None
+    try:
+      cutin_enabled = float(ntune_scc_get('ev4MultiRadarCutin')) >= 0.5
+      comfort_brake = float(ntune_scc_get('comportBrake'))
+    except Exception:
+      cutin_enabled = True
+      comfort_brake = 2.6
+    if cutin_enabled and (not long_control_off) and v_cruise_initialized and v_ego >= 8.3:
+      cs_now = sm['carState']
+      if not (cs_now.gasPressed or cs_now.leftBlinker or cs_now.rightBlinker):
+        import time as _time
+        now_m = _time.monotonic()
+        if (now_m - self._ev4_shm_poll_mono) >= 0.10:
+          self._ev4_shm_poll_mono = now_m
+          try:
+            self._ev4_shm_cache = read_ev4_adas_navi_shm()
+          except Exception:
+            self._ev4_shm_cache = None
+        mr = self._ev4_shm_cache.get("multi_radar") if isinstance(self._ev4_shm_cache, dict) else None
+        ci = mr.get("cutin") if isinstance(mr, dict) else None
+        if isinstance(ci, dict) and bool(ci.get("active")):
+          d_ci = float(ci.get("dist_m", 0.0) or 0.0)
+          v_ci = max(0.0, float(ci.get("v_abs_ms", 0.0) or 0.0))
+          lo = sm['radarState'].leadOne
+          lead_closer = bool(getattr(lo, "present", False) and float(lo.dRel) <= d_ci + 1.5)
+          if 4.0 <= d_ci <= 52.0 and not lead_closer:
+            # Add gentle +2.5m anticipatory buffer so ACADOS smoothly pre-decelerates without shock
+            x_t = np.maximum(0.0, (d_ci + 2.5) + v_ci * T_IDXS_MPC)
+            v_t = np.full_like(T_IDXS_MPC, v_ci, dtype=np.float64)
+            cutin_obs = x_t + get_stopped_equivalence_factor(v_t, brake=comfort_brake)
+            extra_obstacles.append(cutin_obs)
+
+    extra_obstacles_arg = extra_obstacles if extra_obstacles else None
 
     self.mpc.set_weights(prev_accel_constraint, personality=personality)
     if self.CP.openpilotLongitudinalControl:
       self.mpc.set_cur_state(self.v_desired_filter.x, self.output_a_target)
       self.mpc.update(sm['modelV2'], sm['radarState'], personality=personality, carstate=sm['carState'],
-                      navi_obstacles=navi_obstacles, extra_obstacles=extra_obstacles)
+                      navi_obstacles=navi_obstacles, extra_obstacles=extra_obstacles_arg)
     else:
       self.mpc.set_cur_state(v_ego, sm['carState'].aEgo)
       self.mpc.update(None, sm['radarState'], personality=personality, carstate=sm['carState'],
-                      navi_obstacles=navi_obstacles, extra_obstacles=extra_obstacles)
+                      navi_obstacles=navi_obstacles, extra_obstacles=extra_obstacles_arg)
 
     self.v_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.v_solution)
     self.a_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.a_solution)
@@ -407,7 +449,7 @@ class LongitudinalPlanner:
       open_road_enabled = True
 
     open_road_alpha = self.open_road_guard.update(
-      enabled=open_road_enabled,
+      enabled=(open_road_enabled and cutin_obs is None),
       reset=reset_state,
       v_cruise_initialized=v_cruise_initialized,
       force_decel=bool(sm['controlsState'].forceDecel),
