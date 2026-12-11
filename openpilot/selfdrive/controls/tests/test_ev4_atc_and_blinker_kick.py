@@ -944,7 +944,7 @@ class TestEv4AtcControllerAndDesireHelper(unittest.TestCase):
     self.assertIn("근접", d_near.blocked_reason)
 
     # 4. Left solid line -> blocked!
-    ev4_sol = _make_ev4_shm(tbt_dir="none", tbt_dist_m=0.0, current_lane=2, lane_count=3, left_style="solid", left_solid=True, link_class=1)
+    ev4_sol = _make_ev4_shm(tbt_dir="none", tbt_dist_m=0.0, current_lane=2, lane_count=3, left_style="solid_white", link_class=1)
     d_sol = _run_10(ev4_sol)
     self.assertFalse(d_sol.gates_clear)
     self.assertIn("실선", d_sol.blocked_reason)
@@ -955,7 +955,7 @@ class TestEv4AtcControllerAndDesireHelper(unittest.TestCase):
     self.assertFalse(_run_10(ev4_base, cruise_on=False).active)
     self.assertFalse(_run_10(ev4_base, cits={"active": True}).active)
 
-    ev4_tun = _make_ev4_shm(tbt_dir="none", tbt_dist_m=0.0, current_lane=2, lane_count=3, left_style="dashed", link_class=1, tunnel=True)
+    ev4_tun = _make_ev4_shm(tbt_dir="none", tbt_dist_m=0.0, current_lane=2, lane_count=3, left_style="dashed", link_class=1, tunnel_active=True)
     self.assertFalse(_run_10(ev4_tun).active)
 
     ev4_slip = _make_ev4_shm(tbt_dir="none", tbt_dist_m=0.0, current_lane=2, lane_count=3, left_style="dashed", link_class=1)
