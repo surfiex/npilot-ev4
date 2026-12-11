@@ -8005,7 +8005,7 @@ class TurzxHudRenderer:
       bar_off=bar_off, bar_h=bar_h, val_size=val_sz - 2,
     )
 
-    for idx, val_s in enumerate((f"{rate_scale:.2f}x", f"{path_factor:.2f}x", f"{live_sr:.1f}", f"{yaw_trim:+.1f}°")):
+    for idx, val_s in enumerate((f"{rate_scale:.2f}x", f"{path_factor:.2f}x", f"{live_sr:.1f}", f"{yaw_trim:+.2f}°")):
       cx = 32 + idx * 201
       self._text(d, (cx + 96, y_chip + chip_h - (26 if compact else 30)), val_s, fill=pal["text"], size=26 if compact else 30, bold=True, anchor="mm", prefer_mono=True)
 

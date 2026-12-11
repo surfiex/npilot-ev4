@@ -155,19 +155,24 @@ class LanePlanner:
 
 
 class CornerLaneCenterGuard:
-  """Near-field (x=0 + short 0.45s preview) lane-center and road-edge curvature guard for E2E curves.
+  """Near-field (x=0 + short 0.45s preview) E2E lane-centering and road-edge curvature guard.
 
-  On IC loops and tight city curves where UseLanelines falls back to E2E (LL=0), the small
-  on-device E2E model cuts toward the inside lane/curb by 0.6~1.5 m even while near-field
-  laneLines[1,2] report the exact lateral offset with high confidence. Combining x=0 with
-  a short 3~8 m lookahead (lane_center - path_y) anticipates inside-curb cutting early
-  without far-field X_IDXS curve flattening, and soft-ramps after lane changes to avoid bounce.
+  Runs in E2E mode (UseLanelines=OFF) to:
+    1) Gently nudge the car back toward the desired lane position (`cameraOffset`) on straight
+       roads whenever lateral drift exceeds `e2eStraightDeadzone` (default 0.15 m), using
+       critically-damped straight gains and a soft straight curvature cap so pure E2E feel stays
+       smooth without steering chatter.
+    2) Strongly prevent inside-curb / wall cutting on IC loops and tight city curves using
+       x=0 + 0.45 s proactive lookahead and physical lane-line / road-edge repulsion.
+  User `cameraOffset` shifts only the desired centering target; physical lane-line and road-edge
+  safety margins always reference unshifted true measurements.
   """
 
   MIN_SPEED_MS = 2.2                     # ~8 km/h (covers slow city right/left turns next to curbs)
   CURVE_ACTIVATE_CURV = 0.0030           # 1/m (R <= 333 m)
+  CURVE_BLEND_BP = (0.0018, 0.0035)      # smooth continuous blend from straight to curve (no step jump)
   CURVE_DEADZONE_M = 0.10                # m soft deadzone on curves
-  STRAIGHT_DEADZONE_M = 0.35             # m deadzone on straight E2E (no straight interference)
+  STRAIGHT_DEADZONE_M = 0.15             # m default deadzone on straight E2E (user-tunable 0.05..0.35 m)
   LINE_PROB_BP = (0.35, 0.70)
   LINE_STD_BP = (0.25, 0.65)
   WIDTH_VALID_BP = (2.2, 2.5, 4.5, 5.2)
@@ -180,10 +185,14 @@ class CornerLaneCenterGuard:
   LOOKAHEAD_MAX_X_M = 8.0                # m (short enough to avoid curve flattening)
   LOOKAHEAD_WEIGHT = 0.35                # blend weight of proactive lookahead error
   POST_LC_RAMP_S = 1.5                   # s smooth ramp after lane change to prevent overshoot ping-pong
-  K_P = 1.45                             # (m/s^2)/m lateral centering stiffness
-  K_D = 0.65                             # (m/s^2)/(m/s) gentle damping (never reverses sign of P)
+  K_P = 1.45                             # (m/s^2)/m curve & barrier lateral centering stiffness
+  K_D = 0.65                             # (m/s^2)/(m/s) curve damping (never reverses sign of P)
+  STRAIGHT_K_P = 0.95                    # (m/s^2)/m gentle straight-road centering stiffness
+  STRAIGHT_K_D = 0.70                    # (m/s^2)/(m/s) critically-damped straight return (zero ping-pong)
   MAX_CURV_SPEED_BP = (3.5, 10.0, 15.0, 25.0)
   MAX_CURV_VALS = (0.0080, 0.0058, 0.0048, 0.0025)
+  STRAIGHT_MAX_CURV_BP = (3.5, 10.0, 18.0, 28.0)
+  STRAIGHT_MAX_CURV_VALS = (0.0032, 0.0022, 0.0014, 0.0009)
 
   def __init__(self, dt: float = DT_CTRL):
     self.dt = dt
@@ -208,7 +217,8 @@ class CornerLaneCenterGuard:
     return float(self.out_filter.update(0.0))
 
   def update(self, active: bool, v_ego: float, e2e_curv: float, model_v2,
-             lane_changing: bool = False, camera_offset: float | None = None) -> float:
+             lane_changing: bool = False, camera_offset: float | None = None,
+             center_gain: float | None = None, straight_deadzone: float | None = None) -> float:
     if lane_changing:
       self._lc_ramp = 0.0
       return self._decay()
@@ -217,6 +227,31 @@ class CornerLaneCenterGuard:
         self.reset()
         return 0.0
       return self._decay()
+
+    if center_gain is None:
+      try:
+        gain = float(ntune_common_get('e2eLaneCenterGain'))
+      except Exception:
+        gain = 1.0
+    else:
+      gain = float(center_gain)
+    if not math.isfinite(gain):
+      gain = 1.0
+    gain = float(clip(gain, 0.0, 1.5))
+    if gain <= 0.01:
+      return self._decay()
+
+    if straight_deadzone is None:
+      try:
+        dz_straight = float(ntune_common_get('e2eStraightDeadzone'))
+      except Exception:
+        dz_straight = self.STRAIGHT_DEADZONE_M
+    else:
+      dz_straight = float(straight_deadzone)
+    if not math.isfinite(dz_straight):
+      dz_straight = self.STRAIGHT_DEADZONE_M
+    dz_straight = float(clip(dz_straight, 0.05, 0.35))
+
     if self._lc_ramp < 1.0:
       self._lc_ramp = min(1.0, self._lc_ramp + self.dt / self.POST_LC_RAMP_S)
 
@@ -229,20 +264,25 @@ class CornerLaneCenterGuard:
       return self._decay()
 
     cam_off = float(ntune_common_get('cameraOffset')) if camera_offset is None else float(camera_offset)
-    l_y0 = float(lane_lines[1].y[0]) + cam_off
-    r_y0 = float(lane_lines[2].y[0]) + cam_off
+    if not math.isfinite(cam_off):
+      cam_off = 0.0
+    cam_off = float(clip(cam_off, -0.25, 0.25))
+    raw_l_y0 = float(lane_lines[1].y[0])
+    raw_r_y0 = float(lane_lines[2].y[0])
+    l_y0 = raw_l_y0 + cam_off
+    r_y0 = raw_r_y0 + cam_off
     l_p = float(lane_probs[1])
     r_p = float(lane_probs[2])
     l_std = float(lane_stds[1])
     r_std = float(lane_stds[2])
 
-    if not all(math.isfinite(val) for val in (l_y0, r_y0, l_p, r_p, l_std, r_std)):
+    if not all(math.isfinite(val) for val in (raw_l_y0, raw_r_y0, l_p, r_p, l_std, r_std)):
       return self._decay()
 
     w_l = float(interp(l_p, self.LINE_PROB_BP, [0.0, 1.0]) * interp(l_std, self.LINE_STD_BP, [1.0, 0.0]))
     w_r = float(interp(r_p, self.LINE_PROB_BP, [0.0, 1.0]) * interp(r_std, self.LINE_STD_BP, [1.0, 0.0]))
 
-    w0 = r_y0 - l_y0
+    w0 = raw_r_y0 - raw_l_y0
     if w_l > 0.7 and w_r > 0.7 and 2.7 <= w0 <= 4.0:
       self.est_lane_width.update(w0)
     est_w = float(clip(self.est_lane_width.x, 2.8, 3.8))
@@ -264,6 +304,7 @@ class CornerLaneCenterGuard:
         lane_conf = 0.85 * w_l
 
     in_curve = abs(e2e_curv) >= self.CURVE_ACTIVATE_CURV
+    curve_blend = float(interp(abs(e2e_curv), self.CURVE_BLEND_BP, [0.0, 1.0]))
     if in_curve and lane_conf > 0.2:
       pos = getattr(model_v2, 'position', None)
       pos_x = getattr(pos, 'x', None) if pos is not None else None
@@ -275,16 +316,19 @@ class CornerLaneCenterGuard:
           len(pos_x) >= 12 and len(pos_y) == len(pos_x) and
           len(ll_x) >= 12 and len(l_ys) == len(ll_x) and len(r_ys) == len(ll_x)):
         x_look = float(clip(float(v_ego) * self.LOOKAHEAD_TIME_S, self.LOOKAHEAD_MIN_X_M, self.LOOKAHEAD_MAX_X_M))
-        px_arr = np.asarray(pos_x[:12], dtype=float)
-        py_arr = np.asarray(pos_y[:12], dtype=float)
-        lx_arr = np.asarray(ll_x[:12], dtype=float)
+        # Cap'n Proto _DynamicListReader does not support slice indexing ([:12]); index elements explicitly.
+        px_arr = np.fromiter((pos_x[i] for i in range(12)), dtype=float, count=12)
+        py_arr = np.fromiter((pos_y[i] for i in range(12)), dtype=float, count=12)
+        lx_arr = np.fromiter((ll_x[i] for i in range(12)), dtype=float, count=12)
         if np.all(np.isfinite(px_arr)) and np.all(np.isfinite(py_arr)) and np.all(np.isfinite(lx_arr)):
           px_mono = np.maximum.accumulate(np.maximum(px_arr, 0.0))
           lx_mono = np.maximum.accumulate(np.maximum(lx_arr, 0.0))
           if float(px_mono[-1]) >= x_look and float(lx_mono[-1]) >= x_look:
             path_y_a = float(np.interp(x_look, px_mono, py_arr))
-            l_ya = float(np.interp(x_look, lx_mono, np.asarray(l_ys[:12], dtype=float))) + cam_off
-            r_ya = float(np.interp(x_look, lx_mono, np.asarray(r_ys[:12], dtype=float))) + cam_off
+            l_ya_arr = np.fromiter((l_ys[i] for i in range(12)), dtype=float, count=12)
+            r_ya_arr = np.fromiter((r_ys[i] for i in range(12)), dtype=float, count=12)
+            l_ya = float(np.interp(x_look, lx_mono, l_ya_arr)) + cam_off
+            r_ya = float(np.interp(x_look, lx_mono, r_ya_arr)) + cam_off
             if all(math.isfinite(val) for val in (path_y_a, l_ya, r_ya)):
               wa = r_ya - l_ya
               ahead_err = None
@@ -296,30 +340,30 @@ class CornerLaneCenterGuard:
               if ahead_err is not None and math.isfinite(ahead_err):
                 lane_err = (1.0 - self.LOOKAHEAD_WEIGHT) * lane_err + self.LOOKAHEAD_WEIGHT * ahead_err
 
-    # Extra lane-boundary barrier when car approaches within LINE_BARRIER_M of a confident lane line
+    # Physical lane-boundary barrier using unshifted raw measurements (never weakened by cameraOffset)
     barrier_err = 0.0
-    if w_r > 0.35 and r_y0 < self.LINE_BARRIER_M and r_y0 > -0.8:
-      barrier_err -= (self.LINE_BARRIER_M - r_y0) * w_r
-    if w_l > 0.35 and l_y0 > -self.LINE_BARRIER_M and l_y0 < 0.8:
-      barrier_err += (self.LINE_BARRIER_M + l_y0) * w_l
+    if w_r > 0.35 and raw_r_y0 < self.LINE_BARRIER_M and raw_r_y0 > -0.8:
+      barrier_err -= (self.LINE_BARRIER_M - raw_r_y0) * w_r
+    if w_l > 0.35 and raw_l_y0 > -self.LINE_BARRIER_M and raw_l_y0 < 0.8:
+      barrier_err += (self.LINE_BARRIER_M + raw_l_y0) * w_l
 
-    # Road-edge / wall repulsion (works even when lane paint fades on sharp IC loops)
+    # Physical road-edge / wall repulsion using unshifted raw measurements
     edge_err = 0.0
     road_edges = getattr(model_v2, 'roadEdges', None)
     edge_stds = getattr(model_v2, 'roadEdgeStds', None)
     if road_edges and len(road_edges) >= 2 and edge_stds and len(edge_stds) >= 2:
       if len(road_edges[0].y) >= 1 and len(road_edges[1].y) >= 1:
-        re_l0 = float(road_edges[0].y[0]) + cam_off
-        re_r0 = float(road_edges[1].y[0]) + cam_off
+        raw_re_l0 = float(road_edges[0].y[0])
+        raw_re_r0 = float(road_edges[1].y[0])
         re_l_std = float(edge_stds[0])
         re_r_std = float(edge_stds[1])
-        if all(math.isfinite(val) for val in (re_l0, re_r0, re_l_std, re_r_std)) and (re_r0 - re_l0) >= self.EDGE_MIN_SPAN_M:
-          if re_l_std < self.EDGE_STD_MAX and re_l0 > -self.EDGE_MARGIN_M:
-            edge_err += (re_l0 + self.EDGE_MARGIN_M) * 0.85
-          if re_r_std < self.EDGE_STD_MAX and re_r0 < self.EDGE_MARGIN_M:
-            edge_err += (re_r0 - self.EDGE_MARGIN_M) * 0.85
+        if all(math.isfinite(val) for val in (raw_re_l0, raw_re_r0, re_l_std, re_r_std)) and (raw_re_r0 - raw_re_l0) >= self.EDGE_MIN_SPAN_M:
+          if re_l_std < self.EDGE_STD_MAX and raw_re_l0 > -self.EDGE_MARGIN_M:
+            edge_err += (raw_re_l0 + self.EDGE_MARGIN_M) * 0.85
+          if re_r_std < self.EDGE_STD_MAX and raw_re_r0 < self.EDGE_MARGIN_M:
+            edge_err += (raw_re_r0 - self.EDGE_MARGIN_M) * 0.85
 
-    deadzone = self.CURVE_DEADZONE_M if in_curve else self.STRAIGHT_DEADZONE_M
+    deadzone = dz_straight + curve_blend * (self.CURVE_DEADZONE_M - dz_straight)
     raw_center = lane_err * lane_conf
     if abs(raw_center) <= deadzone:
       center_eff = 0.0
@@ -333,12 +377,19 @@ class CornerLaneCenterGuard:
     self._prev_err = err_filt
     derr_filt = float(clip(self.derr_filter.update(raw_derr), -0.6, 0.6))
 
+    # Full curve/barrier authority on curves or physical wall/line intrusion; soft critically-damped
+    # authority on clean straight roads to prevent steering chatter (smooth continuous blend).
+    safety_blend = float(interp(max(abs(barrier_err), abs(edge_err)), [0.02, 0.25], [0.0, 1.0]))
+    auth_blend = max(curve_blend, safety_blend)
+    k_p = (self.STRAIGHT_K_P + auth_blend * (self.K_P - self.STRAIGHT_K_P)) * gain
+    k_d = (self.STRAIGHT_K_D + auth_blend * (self.K_D - self.STRAIGHT_K_D)) * min(1.25, math.sqrt(gain))
+
     # Damping gently brakes return toward center without ever reversing P's sign on a lane-line jump.
     if abs(err_filt) < 1e-3 or abs(total_err) < 1e-3:
       raw_delta_curv = 0.0
     else:
-      a_p = self.K_P * err_filt
-      a_d = self.K_D * derr_filt
+      a_p = k_p * err_filt
+      a_d = k_d * derr_filt
       if err_filt < 0.0:
         a_lat_corr = min(0.0, a_p + a_d)
       else:
@@ -346,7 +397,10 @@ class CornerLaneCenterGuard:
       v_eff = max(float(v_ego), 4.5)
       raw_delta_curv = a_lat_corr / (v_eff * v_eff)
 
-    max_curv = float(interp(v_ego, self.MAX_CURV_SPEED_BP, self.MAX_CURV_VALS))
+    curve_max_curv = float(interp(v_ego, self.MAX_CURV_SPEED_BP, self.MAX_CURV_VALS))
+    straight_max_curv = float(interp(v_ego, self.STRAIGHT_MAX_CURV_BP, self.STRAIGHT_MAX_CURV_VALS))
+    base_max_curv = straight_max_curv + auth_blend * (curve_max_curv - straight_max_curv)
+    max_curv = base_max_curv * float(clip(gain, 0.5, 1.35))
     raw_delta_curv = float(clip(raw_delta_curv, -max_curv, max_curv))
 
     # Never flip the steering direction of a tight curve unless severe wall intrusion (>0.9 m)

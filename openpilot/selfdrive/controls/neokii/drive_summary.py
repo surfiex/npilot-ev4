@@ -1147,7 +1147,7 @@ class DriveSessionAccumulator:
     straight_bias = (self.straight_angle_sum / self.straight_samples) if self.straight_samples >= 20 else 0.0
     high_err_mean = (high.err_sum / high.err_samples) if high.err_samples >= 20 else 0.0
     if abs(straight_bias) >= 1.2 or abs(high_err_mean) >= 0.8:
-      hints.append("직진 조향 편향 감지 -> common.cameraYawTrimDeg(E2E) 또는 cameraOffset(차선인식) 미세 보정 검토")
+      hints.append("직진 조향 편향 감지 -> common.cameraYawTrimDeg(카메라 앵글) 또는 cameraOffset(E2E 차선 오프셋) 미세 보정 검토")
 
     if any(b.time_s >= 10.0 and (b.saturated_s / b.time_s) * 100.0 >= 15.0 for b in self.bands.values()):
       hints.append("조향 포화율 높음 -> common.angleMaxTorque 및 커브 감속(scc_v3.curveSpeedFactor) 점검")

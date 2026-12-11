@@ -186,21 +186,32 @@ class TestCornerLaneCenterGuard(unittest.TestCase):
     self.assertLess(delta, -0.0030)
 
   def test_proactive_lookahead_detects_inside_cutting_before_x0_hits_curb(self):
+    class _CapnpLikeList:
+      """Mimics capnp._DynamicListReader: integer indexing only, rejects slices."""
+      def __init__(self, vals):
+        self._vals = list(vals)
+      def __len__(self):
+        return len(self._vals)
+      def __getitem__(self, idx):
+        if not isinstance(idx, int):
+          raise TypeError("an integer is required")
+        return self._vals[idx]
+
     g = CornerLaneCenterGuard(DT_CTRL)
-    xs = [float(i) for i in range(15)]
+    xs = _CapnpLikeList([float(i) for i in range(15)])
     # Car currently centered at x=0 (lY=-1.7, rY=+1.7), straight lane ahead, but E2E path cuts +0.8 m right at x=5m
     md = SimpleNamespace(
       laneLines=[
-        SimpleNamespace(x=xs, y=[-5.0] * 15),
-        SimpleNamespace(x=xs, y=[-1.7] * 15),
-        SimpleNamespace(x=xs, y=[1.7] * 15),
-        SimpleNamespace(x=xs, y=[5.0] * 15),
+        SimpleNamespace(x=xs, y=_CapnpLikeList([-5.0] * 15)),
+        SimpleNamespace(x=xs, y=_CapnpLikeList([-1.7] * 15)),
+        SimpleNamespace(x=xs, y=_CapnpLikeList([1.7] * 15)),
+        SimpleNamespace(x=xs, y=_CapnpLikeList([5.0] * 15)),
       ],
-      laneLineProbs=[0.0, 0.9, 0.9, 0.0],
-      laneLineStds=[1.0, 0.15, 0.15, 1.0],
-      roadEdges=[SimpleNamespace(y=[-5.0]), SimpleNamespace(y=[5.0])],
-      roadEdgeStds=[0.3, 0.3],
-      position=SimpleNamespace(x=xs, y=[0.16 * x for x in xs], yStd=[0.1] * 15),
+      laneLineProbs=_CapnpLikeList([0.0, 0.9, 0.9, 0.0]),
+      laneLineStds=_CapnpLikeList([1.0, 0.15, 0.15, 1.0]),
+      roadEdges=[SimpleNamespace(y=_CapnpLikeList([-5.0])), SimpleNamespace(y=_CapnpLikeList([5.0]))],
+      roadEdgeStds=_CapnpLikeList([0.3, 0.3]),
+      position=SimpleNamespace(x=xs, y=_CapnpLikeList([0.16 * i for i in range(15)]), yStd=_CapnpLikeList([0.1] * 15)),
     )
     delta = 0.0
     for _ in range(30):
@@ -219,6 +230,53 @@ class TestCornerLaneCenterGuard(unittest.TestCase):
     for _ in range(180):
       late_delta = g.update(True, 15.0, 0.008, md_off, lane_changing=False, camera_offset=0.0)
     self.assertLess(late_delta, -0.0020)
+
+  def test_straight_drift_beyond_deadzone_gently_centers(self):
+    g = CornerLaneCenterGuard(DT_CTRL)
+    # Car drifted 28 cm left on straight highway (v=25 m/s): L=-1.42, R=+1.98 -> err=+0.28 m
+    md_drift = _make_model_v2(l_y0=-1.42, r_y0=1.98, l_p=0.9, r_p=0.9)
+    delta = 0.0
+    for _ in range(60):
+      delta = g.update(True, 25.0, 0.0005, md_drift, lane_changing=False,
+                       camera_offset=0.0, center_gain=1.0, straight_deadzone=0.15)
+    # Must gently steer RIGHT (> 0) and remain softly bounded (<= straight cap ~0.0011 1/m)
+    self.assertGreater(delta, 0.00008)
+    self.assertLessEqual(delta, 0.0012)
+
+    # Raising straight_deadzone to 0.30 m leaves +0.28 m drift untouched (pure E2E)
+    g2 = CornerLaneCenterGuard(DT_CTRL)
+    for _ in range(60):
+      delta2 = g2.update(True, 25.0, 0.0005, md_drift, lane_changing=False,
+                         camera_offset=0.0, center_gain=1.0, straight_deadzone=0.30)
+    self.assertAlmostEqual(delta2, 0.0, places=5)
+
+  def test_center_gain_zero_disables_guard_for_pure_e2e(self):
+    g = CornerLaneCenterGuard(DT_CTRL)
+    md = _make_model_v2(l_y0=-3.16, r_y0=0.44, l_p=0.9, r_p=0.95)
+    delta = 0.0
+    for _ in range(50):
+      delta = g.update(True, 14.0, 0.015, md, lane_changing=False,
+                       camera_offset=0.0, center_gain=0.0, straight_deadzone=0.15)
+    self.assertAlmostEqual(delta, 0.0, places=6)
+
+  def test_camera_offset_shifts_target_without_weakening_physical_barrier(self):
+    # Centered car with camera_offset=+0.22 m (exceeds 0.10 m deadzone) steers smoothly right
+    g = CornerLaneCenterGuard(DT_CTRL)
+    md_center = _make_model_v2(l_y0=-1.70, r_y0=1.70, l_p=0.9, r_p=0.9)
+    delta_off = 0.0
+    for _ in range(60):
+      delta_off = g.update(True, 20.0, 0.0002, md_center, lane_changing=False,
+                           camera_offset=0.22, center_gain=1.0, straight_deadzone=0.10)
+    self.assertGreater(delta_off, 0.00015)
+
+    # Physical right-line proximity (raw r_y0=0.75 m < 1.32 m barrier) still steers LEFT even if user offset is +0.25 m
+    g_safe = CornerLaneCenterGuard(DT_CTRL)
+    md_close_right = _make_model_v2(l_y0=-2.65, r_y0=0.75, l_p=0.9, r_p=0.95)
+    delta_safe = 0.0
+    for _ in range(60):
+      delta_safe = g_safe.update(True, 15.0, 0.005, md_close_right, lane_changing=False,
+                                 camera_offset=0.25, center_gain=1.0, straight_deadzone=0.15)
+    self.assertLess(delta_safe, -0.0020)
 
 
 class TestHyundaiAngleAuthorityCornerFixes(unittest.TestCase):

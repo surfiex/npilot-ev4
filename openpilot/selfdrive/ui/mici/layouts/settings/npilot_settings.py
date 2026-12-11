@@ -9,7 +9,13 @@ from openpilot.selfdrive.ui.layouts.settings.common import restart_needed_callba
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigMultiToggle, BigParamControl, BigToggle
 from openpilot.selfdrive.ui.ui_state import device, ui_state
 
-LANE_MODE_OPTIONS = ["신형 E2E (인공지능)", "구형 차선인식"]
+LANE_MODE_OPTIONS = ["신형 E2E (기본)", "구형 차선인식 (레거시)"]
+E2E_CENTER_GAIN_OPTIONS: list[tuple[str, float]] = [
+  ("끄기 (순정 E2E)", 0.0),
+  ("약함 (0.6x)", 0.6),
+  ("표준 (1.0x)", 1.0),
+  ("강함 (1.3x)", 1.3),
+]
 SOUND_VOLUME_OPTIONS: list[tuple[str, int]] = [
   ("무음 (0%)", 0),
   ("작게 (30%)", 30),
@@ -107,6 +113,35 @@ class LaneModeToggleMici(BigMultiToggle):
     use_ll = self._params.get_bool("UseLanelines")
     ui_state.use_lanelines = use_ll
     self.set_value(LANE_MODE_OPTIONS[1 if use_ll else 0])
+
+
+class E2eCenterGainToggleMici(BigMultiToggle):
+  """Multi-state toggle bound to ntune common.e2eLaneCenterGain (0.0=Off, 0.6/1.0/1.3)."""
+
+  def __init__(self):
+    super().__init__(
+      "E2E 차선 중앙 보정",
+      [label for label, _ in E2E_CENTER_GAIN_OPTIONS],
+      select_callback=self._on_select,
+      description="E2E 주행 중 직진·커브에서 좌우로 치우칠 때 차선 중앙으로 부드럽게 복귀시키는 보정 강도를 조절합니다 (웹에서 허용폭·카메라 앵글·오프셋 미세 조절 가능).",
+    )
+    self._label_to_val = dict(E2E_CENTER_GAIN_OPTIONS)
+    self.refresh()
+
+  def _on_select(self, value: str):
+    val = self._label_to_val.get(value, 1.0)
+    try:
+      ntune_write_group(GroupType.COMMON, {"e2eLaneCenterGain": float(val)})
+    except Exception:
+      pass
+
+  def refresh(self):
+    try:
+      cur = float(ntune_common_get("e2eLaneCenterGain"))
+    except Exception:
+      cur = 1.0
+    nearest_label = min(E2E_CENTER_GAIN_OPTIONS, key=lambda item: abs(item[1] - cur))[0]
+    self.set_value(nearest_label)
 
 
 class SoundVolumeToggleMici(BigMultiToggle):
@@ -370,6 +405,7 @@ class NPilotLayoutMici(NavScroller):
     )
 
     self._lane_mode_toggle = LaneModeToggleMici()
+    self._e2e_center_gain_toggle = E2eCenterGainToggleMici()
 
     self._sound_volume_toggle = SoundVolumeToggleMici()
     self._nav_sound_mode_toggle = NavSoundModeToggleMici()
@@ -471,6 +507,7 @@ class NPilotLayoutMici(NavScroller):
       self._screen_off_onroad_toggle,
       self._hud_toggle,
       self._lane_mode_toggle,
+      self._e2e_center_gain_toggle,
       self._navi_toggle,
       self._cits_tl_toggle,
       self._atc_mode_toggle,
@@ -522,6 +559,7 @@ class NPilotLayoutMici(NavScroller):
     self._atc_mode_toggle.refresh()
     self._auto_overtake_toggle.refresh()
     self._lane_mode_toggle.refresh()
+    self._e2e_center_gain_toggle.refresh()
     self._offroad_power_toggle.refresh()
     self._tuning_web_btn.set_value(get_web_url())
     for key, toggle in self._bool_toggles:

@@ -29,7 +29,7 @@ DESCRIPTIONS = {
   'RecordFront': tr_noop("Upload data from the cabin camera and help improve the driver monitoring algorithm."),
   "IsMetric": tr_noop("Display speed in km/h instead of mph."),
   "RecordAudio": tr_noop("Record and store microphone audio while driving. The audio will be included in the dashcam video in comma connect."),
-  "UseLanelines": tr_noop("구형 차선인식(LaneLines + Lateral MPC) 모드를 사용합니다. 해제 시 신형 E2E 경로 제어를 사용합니다."),
+  "UseLanelines": tr_noop("구형 차선인식(LaneLines + Lateral MPC, 레거시) 모드를 사용합니다. 기본값(해제)인 신형 E2E 경로 제어를 권장합니다."),
   "CruiseStateControl": tr_noop("오픈파일럿이 크루즈 활성/속도/차간거리 상태를 직접 제어합니다."),
   "SccOnBus2": tr_noop("SCC 레이더/카메라가 CAN 버스 2에 연결된 차량(레이더트랙 개조 등)에서 사용합니다."),
   "CanFdHda2": tr_noop("현대·기아·제네시스 CAN-FD HDA2 적용 차량에서 활성화합니다."),

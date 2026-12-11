@@ -251,12 +251,12 @@ WEB_PARAMS_SCHEMA: list[dict[str, Any]] = [
   },
   {
     "key": "UseLanelines",
-    "label": "구형 차선인식 모드",
+    "label": "구형 차선인식 모드 (레거시)",
     "kind": "bool",
     "section": "driving",
     "default": False,
     "requires_reboot": False,
-    "desc": "OFF: 신형 E2E 인공지능 / ON: 구형 차선인식(LaneLines + MPC)",
+    "desc": "OFF(기본 권장): 신형 E2E 인공지능 경로 제어 + E2E 차선 중앙 보정 / ON: 구형 차선인식(LaneLines + MPC, 레거시 백업)",
   },
   {
     "key": "ShowCustomHud",
@@ -2224,14 +2224,15 @@ const SCC_SUBGROUPS = [
   {title: "커브 자동 감속", keys: ["curveSpeedFactor", "curveMinSpeedKph"]},
   {title: "크루즈 버튼 단위 · 반응", keys: ["cruiseStepShort", "cruiseStepLong", "cruiseLongPressSec"]},
   {title: "MAD · 오토회생제동", keys: ["stockAutoRegenPass", "madDecelAssist", "madAutoEngage", "madAutoGasTok"]},
-  {title: "EV4 순정 내비 · 카메라 TSR · 슬립 가드", keys: ["ev4StockAdasisLimit", "ev4AdasisCurveDecel", "ev4CameraTsrLimit", "ev4SlipCurveGuard", "openRoadCruiseBoost"]},
+  {title: "EV4 순정 내비 · 멀티레이더 · 카메라 TSR · 슬립 가드", keys: ["ev4MultiRadarCutin", "ev4StockAdasisLimit", "ev4AdasisCurveDecel", "ev4CameraTsrLimit", "ev4SlipCurveGuard", "openRoadCruiseBoost"]},
 ];
 
 const COMMON_SUBGROUPS = [
-  {title: "콤마4 사운드 · 화면 밝기", keys: ["soundVolume", "soundMuteNonCriticalOnly", "screenBrightness", "screenOffOnroad"]},
-  {title: "자동 추월 · 선제 추월 (Auto Overtake)", keys: ["autoOvertakeEnabled", "autoOvertakeMinSpeed", "autoOvertakeSpeedDropPct", "autoOvertakeMaxDropPct", "autoOvertakeFastSpeedDiff", "autoOvertakeSlowTime", "autoOvertakeCooldown", "autoOvertakeReturnRight", "autoOvertakeFarBsdGuard"]},
+  {title: "E2E 차선 중앙 · 카메라 보정", keys: ["e2eLaneCenterGain", "e2eStraightDeadzone", "cameraYawTrimDeg", "cameraOffset"]},
+  {title: "콤마4 사운드 · 화면 밝기", keys: ["soundVolume", "navSoundMode", "soundMuteNonCriticalOnly", "screenBrightness", "screenOffOnroad"]},
+  {title: "자동 추월 · 선제 추월 (Auto Overtake)", keys: ["autoOvertakeEnabled", "autoOvertakeMinSpeed", "autoOvertakeSpeedDropPct", "autoOvertakeMaxDropPct", "autoOvertakeFastSpeedDiff", "autoOvertakeSlowTime", "autoOvertakeCooldown", "autoOvertakeReturnRight", "autoOvertakeFarBsdGuard", "autoOvertakeMultiRadar"]},
   {title: "내비 연동 자동 차선변경 · IC 진출 (ATC)", keys: ["atcMode", "atcPreLaneChange", "ev4AutoBlinkerKick"]},
-  {title: "조향 · 각도제어 · 오프셋", keys: ["useLiveSteerRatio", "steerRatio", "pathFactor", "angleRateScale", "angleMinTorque", "angleMaxTorque", "cameraYawTrimDeg", "cameraOffset", "latSuspendAngleDeg"]},
+  {title: "조향 · 각도제어", keys: ["useLiveSteerRatio", "steerRatio", "pathFactor", "angleRateScale", "angleMinTorque", "angleMaxTorque", "latSuspendAngleDeg"]},
   {title: "차선변경 · EV4 계기판", keys: ["autoLaneChange", "autoLaneChangeDelay", "ev4SolidLineBlock", "ev4FarBsdBlock", "ev4ClusterVisual"]},
 ];
 
