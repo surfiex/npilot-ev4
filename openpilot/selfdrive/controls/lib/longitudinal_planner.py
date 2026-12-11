@@ -372,7 +372,7 @@ class LongitudinalPlanner:
           v_ci = max(0.0, float(ci.get("v_abs_ms", 0.0) or 0.0))
           lo = sm['radarState'].leadOne
           lead_closer = bool(getattr(lo, "present", False) and float(lo.dRel) <= d_ci + 1.5)
-          if 4.0 <= d_ci <= 52.0 and not lead_closer:
+          if 4.0 <= d_ci <= 38.0 and not lead_closer:
             # Add gentle +2.5m anticipatory buffer so ACADOS smoothly pre-decelerates without shock
             x_t = np.maximum(0.0, (d_ci + 2.5) + v_ci * T_IDXS_MPC)
             v_t = np.full_like(T_IDXS_MPC, v_ci, dtype=np.float64)

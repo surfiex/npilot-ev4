@@ -1997,7 +1997,7 @@ class Ev4MultiRadarTracker:
   """
 
   def __init__(self) -> None:
-    # addr -> [d_rel, y_rel, v_rel, qual, v_lat, streak, ts_mono, src_tag]
+    # addr -> [d_rel, y_rel, v_rel, qual, v_lat, streak, ts_mono, src_tag, peak_abs_y]
     self._tracks: dict[int, list[Any]] = {}
     self._last_rx_mono: float = 0.0
     self._cutin_latch_until: float = 0.0
@@ -2056,14 +2056,19 @@ class Ev4MultiRadarTracker:
         inst_vlat = max(-4.0, min(4.0, (y_rel - float(prev[1])) / dt))
         v_lat = 0.65 * float(prev[4]) + 0.35 * inst_vlat
         streak = min(200, int(prev[5]) + 1)
+        # Track max outward lateral position on the same side so we can verify real >=0.55m inward travel
+        same_side = (y_rel * float(prev[1])) >= 0.0
+        peak_abs_y = max(float(prev[8]), abs(y_rel)) if same_side else abs(y_rel)
       else:
         v_lat = 0.0
         streak = 1
+        peak_abs_y = abs(y_rel)
     else:
       v_lat = 0.0
       streak = 1
+      peak_abs_y = abs(y_rel)
 
-    self._tracks[addr] = [d_rel, y_rel, v_rel, qual, v_lat, streak, t, src_tag]
+    self._tracks[addr] = [d_rel, y_rel, v_rel, qual, v_lat, streak, t, src_tag, peak_abs_y]
     return True
 
   def evaluate(
@@ -2083,7 +2088,8 @@ class Ev4MultiRadarTracker:
 
     available = self._last_rx_mono > 0.0 and (now - self._last_rx_mono) <= 1.0
     curv = (math.radians(yaw_rate_dps) / max(v_ego_ms, 5.0)) if v_ego_ms >= 5.0 else 0.0
-    straight_enough = abs(steer_deg) <= 22.0 and abs(curv) <= 0.0040
+    # Strict straight/gentle-road guard (<=10 deg steer & <=0.0020 curv) eliminates curve sagitta false cut-ins
+    straight_enough = abs(steer_deg) <= 10.0 and abs(curv) <= 0.0020
     allow_cutin = bool(available and v_ego_ms >= 8.3 and straight_enough and not left_blinker and not right_blinker)
 
     best_cutin: dict[str, Any] | None = None
@@ -2094,7 +2100,7 @@ class Ev4MultiRadarTracker:
     right_slow_v_kph = 0.0
     right_close = False
 
-    for d_rel, y_rel, v_rel, qual, v_lat, streak, _ts, src_tag in self._tracks.values():
+    for d_rel, y_rel, v_rel, qual, v_lat, streak, _ts, src_tag, peak_abs_y in self._tracks.values():
       v_abs = v_ego_ms + v_rel
       # Strictly ignore stationary clutter (guardrails, bridges, parked cars)
       if v_abs < 4.0:
@@ -2102,12 +2108,20 @@ class Ev4MultiRadarTracker:
       y_lane = y_rel - (0.5 * curv * d_rel * d_rel if abs(curv) <= 0.0040 else 0.0)
       high_q = (qual >= 20) if src_tag == "front" else (qual >= 50)
 
-      # 1) Anticipatory Cut-in Detection (strict inward motion + persistence)
-      if allow_cutin and high_q and streak >= 5 and 4.0 <= d_rel <= 52.0 and 0.85 <= abs(y_lane) <= 2.85:
+      # 1) Anticipatory Cut-in Detection (strict inward speed + >=0.55m actual inward travel + close range <=38m)
+      inward_travel = peak_abs_y - abs(y_rel)
+      if (
+        allow_cutin
+        and high_q
+        and streak >= 6
+        and 4.0 <= d_rel <= 38.0
+        and 1.15 <= abs(y_lane) <= 2.75
+        and inward_travel >= 0.55
+      ):
         v_inward = -math.copysign(1.0, y_lane) * v_lat
-        y_pred = abs(y_lane) - v_inward * 1.2
-        closing_or_close = (v_rel < -0.5) or (d_rel < max(14.0, v_ego_ms * 1.35))
-        if v_inward >= 0.45 and y_pred <= 1.25 and closing_or_close:
+        y_pred = abs(y_lane) - v_inward * 1.1
+        closing_or_close = (v_rel <= -1.0) or (d_rel < max(12.0, v_ego_ms * 1.1))
+        if v_inward >= 0.60 and y_pred <= 1.15 and closing_or_close:
           if best_cutin is None or d_rel < float(best_cutin["dist_m"]):
             best_cutin = {
               "active": True,
