@@ -1,118 +1,270 @@
-<div align="center" style="text-align: center;">
+<div align="center">
 
-<h1>openpilot</h1>
+# npilot-ev4 (`hkg_mici`)
 
-<p>
-  <b>openpilot is an operating system for robotics.</b>
-  <br>
-  Currently, it upgrades the driver assistance system in 300+ supported cars.
-</p>
+**Kia EV4 (HKG CAN-FD 각도조향) · comma four (`mici`) 전용 커스텀 openpilot 매뉴얼**
 
-<h3>
-  <a href="https://docs.comma.ai">Docs</a>
-  <span> · </span>
-  <a href="https://docs.comma.ai/contributing/roadmap/">Roadmap</a>
-  <span> · </span>
-  <a href="https://github.com/commaai/openpilot/blob/master/docs/CONTRIBUTING.md">Contribute</a>
-  <span> · </span>
-  <a href="https://discord.comma.ai">Community</a>
-  <span> · </span>
-  <a href="https://comma.ai/shop">Try it on a comma four</a>
-</h3>
-
-Quick start: `bash <(curl -fsSL openpilot.comma.ai)`
-
-[![openpilot tests](https://github.com/commaai/openpilot/actions/workflows/tests.yaml/badge.svg)](https://github.com/commaai/openpilot/actions/workflows/tests.yaml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![X Follow](https://img.shields.io/twitter/follow/comma_ai)](https://x.com/comma_ai)
-[![Discord](https://img.shields.io/discord/469524606043160576)](https://discord.comma.ai)
+[![Base: openpilot 0.11.3](https://img.shields.io/badge/openpilot-0.11.3%20(AGNOS%2020.8)-0EA5E9?style=flat-square)](https://github.com/commaai/openpilot)
+[![Target Car: Kia EV4](https://img.shields.io/badge/Target%20Car-Kia%20EV4%20(CAN--FD)-10B981?style=flat-square)](#1-적용-대상-및-지원-환경)
+[![Branch: hkg_mici](https://img.shields.io/badge/Branch-hkg__mici-6366F1?style=flat-square)](https://github.com/surfiex/npilot-ev4/tree/hkg_mici)
+[![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](LICENSE)
 
 </div>
 
-<table>
-  <tr>
-    <td><a href="https://youtu.be/NmBfgOanCyk" title="Video By Greer Viau"><img src="https://github.com/commaai/openpilot/assets/8762862/2f7112ae-f748-4f39-b617-fabd689c3772"></a></td>
-    <td><a href="https://youtu.be/VHKyqZ7t8Gw" title="Video By Logan LeGrand"><img src="https://github.com/commaai/openpilot/assets/8762862/92351544-2833-40d7-9e0b-7ef7ae37ec4c"></a></td>
-    <td><a href="https://youtu.be/SUIZYzxtMQs" title="A drive to Taco Bell"><img src="https://github.com/commaai/openpilot/assets/8762862/05ceefc5-2628-439c-a9b2-89ce77dc6f63"></a></td>
-  </tr>
-</table>
+---
 
+이 저장소는 순정 **openpilot 0.11.3 (AGNOS 20.8)** 기반 위에 **기아 EV4 실차 주행 데이터와 CAN-FD 신호 분석**을 바탕으로 조향·가감속 안정화, 순정/외부 내비 3중 통합, C-ITS 실시간 신호등 자동 정지, 내비 연동 자동 차선변경·IC 진출(ATC), TURZX 9.2" 3D 외장 HUD, 모바일 실시간 튜닝 웹(PWA)을 통합 구축한 전용 포크입니다.
 
-Using openpilot in a car
-------
+---
 
-To use openpilot in a car, you need four things:
-1. **Supported Device:** a comma four, available at [comma.ai/shop/comma-four](https://www.comma.ai/shop/comma-four).
-2. **Software:** The setup procedure for the comma four allows users to enter a URL for custom software. Use the URL `openpilot.comma.ai` to install the release version.
-3. **Supported Car:** Ensure that you have one of [the 300+ supported cars](docs/CARS.md).
-4. **Car Harness:** You will also need a [car harness](https://comma.ai/shop/car-harness) to connect your comma four to your car.
+## 📑 목차
 
-We have detailed instructions for [how to install the harness and device in a car](https://comma.ai/setup). Note that it's possible to run openpilot on [other hardware](https://blog.comma.ai/self-driving-car-for-free/), although it's not plug-and-play.
+1. [적용 대상 및 지원 환경](#1-적용-대상-및-지원-환경)
+2. [핵심 개발 기능 매뉴얼](#2-핵심-개발-기능-매뉴얼)
+   - [2.1 EV4 전용 주행 제어 (조향 · 가감속 · 안전)](#21-ev4-전용-주행-제어-조향--가감속--안전)
+   - [2.2 내비게이션 3순위 통합 & C-ITS 실시간 신호등 자동 정지](#22-내비게이션-3순위-통합--c-its-실시간-신호등-자동-정지)
+   - [2.3 목적지 연동 자동 차선변경 · IC 진출 (ATC) & 자동 깜빡이](#23-목적지-연동-자동-차선변경--ic-진출-atc--자동-깜빡이)
+   - [2.4 TURZX 9.2" 3D 외장 USB HUD](#24-turzx-92-3d-외장-usb-hud)
+   - [2.5 콤마 4 사운드 · 화면 밝기 제어 & 모바일 튜닝 웹 (PWA)](#25-콤마-4-사운드--화면-밝기-제어--모바일-튜닝-웹-pwa)
+   - [2.6 시스템 안정화 (AGNOS · USB HUD)](#26-시스템-안정화-agnos--usb-hud)
+3. [실시간 튜닝(nTune) 주요 항목 가이드](#3-실시간-튜닝ntune-주요-항목-가이드)
+4. [설치 · 업데이트 · 접속 방법](#4-설치--업데이트--접속-방법)
+5. [로그 · 주행 요약 · 실시간 진단 파일 위치](#5-로그--주행-요약--실시간-진단-파일-위치)
+6. [커스텀 모듈 구조 및 테스트](#6-커스텀-모듈-구조-및-테스트)
+7. [안전 고지 및 라이선스](#7-안전-고지-및-라이선스)
 
+---
 
-### Branches
+## 1. 적용 대상 및 지원 환경
 
-Running `master` and other branches directly is supported, but it's recommended to run one of the following prebuilt branches:
+| 구분 | 지원 사양 | 비고 |
+| :--- | :--- | :--- |
+| **대상 차량** | **Kia EV4 (HKG CAN-FD, LFA 각도조향)** | 순정 HDA2 / SCC2 / ADASIS / A-CAN·E-CAN 기반 검증 |
+| **디바이스** | **comma four (`mici`)** | 순정 openpilot `0.11.3` (`8201ea417`) · AGNOS `20.8` 병합 완료 |
+| **대표 브랜치** | `hkg_mici` (기본 브랜치) | 단일 유지보수 브랜치 |
+| **외장 HUD** | **TURZX 9.2" V2 USB 디스플레이** (`0x1CBE:0x0092`, `1920×462`) | 8.8" (`0x0088`) · 12.3" (`0x0123`) 해상도 호환 |
+| **연동 내비** | ① **nPilot NDA** (티맵·네이버지도) / **CarrotLink**<br>② **EV4 순정 내비 · CarPlay · Android Auto (CAN-FD)**<br>③ **전방카메라 표지판 인식(TSR)** | 1 → 2 → 3순위 자동 폴백 |
+| **실시간 튜닝** | 모바일/PC 웹 UI (`http://<콤마4 IP>:8080`) · 콤마4 터치 메뉴 | 재부팅·재빌드 없이 실시간 반영 (PWA 앱 설치 지원) |
 
-| comma four branch      | comma 3X branch        | URL                                    | description                                                                         |
-|------------------------|------------------------|----------------------------------------|-------------------------------------------------------------------------------------|
-| `release-mici`         | `release-tizi`         | openpilot.comma.ai                     | This is openpilot's release branch.                                                 |
-| `release-mici-staging` | `release-tizi-staging` | openpilot-test.comma.ai                | This is the staging branch for releases. Use it to get new releases slightly early. |
-| `nightly`              | `nightly`              | openpilot-nightly.comma.ai             | This is the bleeding edge development branch. Do not expect this to be stable.      |
-| `nightly-dev`          | `nightly-dev`          | installer.comma.ai/commaai/nightly-dev | Same as nightly, but includes experimental development features for some cars.      |
+---
 
-For [chestnut](https://comma.ai/shop/chestnut), use the following installer URLs:
+## 2. 핵심 개발 기능 매뉴얼
 
-| branch                       | URL                                                        | description                                                                         |
-|------------------------------|------------------------------------------------------------|-------------------------------------------------------------------------------------|
-| `nightly-chestnut`           | installer.comma.ai/commaai/nightly-chestnut                | This is the bleeding edge development branch. Do not expect this to be stable.      |
-| `nightly-chestnut-dev`       | installer.comma.ai/commaai/nightly-chestnut-dev            | Same as nightly, but includes experimental development features for some cars.      |
+### 2.1 EV4 전용 주행 제어 (조향 · 가감속 · 안전)
 
-To start developing openpilot
-------
+* **EV4 각도조향 정밀 튜닝 (`176.7°` 실차 한계)**
+  * EV4 MDPS 폴트 방지 상한(`176.7°`)을 반영해 저속·인터체인지 코너 조향 권한을 확보하고, 상한 초과 시 안전하게 자동 일시정지 후 복귀합니다.
+  * 코너 진입 반응 지연을 줄이고 연석/벽 쪽으로 파고드는 현상(`wall-cutting`), 코너 중 조향 토크 드롭아웃(`aTq=0`), 수동 조향 개입 시 에러 발생, 차선변경 시 좌우 핑퐁을 개선했습니다.
+  * `UseLanelines` 모드에서도 E2E 경로 대비 속도 비례 곡률 안전 경계를 적용해 급감속·급커브 시 MPC 폭주를 차단합니다.
+* **종방향(가감속) 승차감 및 출발 응답 개선**
+  * 크루즈·MAD 주행 중 발생하던 악셀 ON/OFF 울컥거림 3종을 제거하고, 정차 후 선행차 출발 시 뒤늦게 반응하던 지연 현상을 개선했습니다.
+  * 레이더 급제동 폴백 거리에 `nTune`의 `stopDistance`를 반영해 정차 감각을 일관되게 유지합니다.
+  * 크루즈 OFF(조향만 활성) 상태에서 EV4 순정 **스마트 회생제동(AUTO)** 이 간섭 없이 동작하도록 순정 선행차 신호와 `MainMode=0` 패스스루를 지원합니다.
+* **EV4 차량 특화 안전·편의 기능**
+  * **시동 OFF · 충전 중 유령 온로드 차단**: EV4 주차·충전 중 오인식 온로드 진입을 막아 불필요한 배터리 소모와 로그 오염을 방지합니다.
+  * **4륜 슬립 감지 커브 보수 감속 (`0x0A0`·`0x060`·`0x1FA`)**: 전·후륜 속도 편차(노면 슬립/결빙) 감지 시 커브 감속을 자동으로 보수화합니다.
+  * **EV4 계기판 차선/모드 시각화 (`ev4ClusterVisual`)**: 순정 계기판에 점선/실선 구분 및 E2E(초록)·차선(파랑)·수동개입(주황) 상태를 표시합니다.
 
-openpilot is developed by [comma](https://comma.ai/) and by users like you. We welcome both pull requests and issues on [GitHub](http://github.com/commaai/openpilot).
+---
 
-* Join the [community Discord](https://discord.comma.ai)
-* Check out [the contributing docs](docs/CONTRIBUTING.md)
-* Check out the [openpilot tools](openpilot/tools/)
-* Code documentation lives at https://docs.comma.ai
-* Information about running openpilot lives on the [community wiki](https://github.com/commaai/openpilot/wiki)
+### 2.2 내비게이션 3순위 통합 & C-ITS 실시간 신호등 자동 정지
 
-Want to get paid to work on openpilot? [comma is hiring](https://comma.ai/jobs#open-positions) and offers lots of [bounties](https://comma.ai/bounties) for external contributors.
+내비게이션 제한속도·카메라·방지턱·구간단속·TBT 경로는 **1 → 2 → 3순위 자동 우선순위**로 동작합니다.
 
-Safety and Testing
-----
+| 우선순위 | 소스 | 수신 방식 / CAN ID | 지원 정보 |
+| :---: | :--- | :--- | :--- |
+| **1순위** | **nPilot NDA** / **CarrotLink** | UDP 동시 수신<br>• NDA: `2899` / `3843`<br>• CarrotLink: `7705` / `7706` | 티맵·네이버지도 과속/후방/구간단속, 방지턱, TBT 턴(회전교차로 1~12시 포함), 도로명, C-ITS 신호등 |
+| **2순위** | **EV4 순정 내비 / CarPlay·AA** | CAN-FD (`ev4_adas_navi.py`)<br>• Bus 0: `0x2A3`, `0x363`, `0x364`, `0x093`, `0x094`, `0x098`, `0x099`, `0x09A`, `0x206`<br>• Bus 1: `0x380` (24B)<br>• Bus 2: `0x1EA`, `0x161`, `0x162`, `0x1BA`, `0x1E5` | TBT 회전·분기·회전교차로, **실차 차로 위치 (`0x1EA`)**, 구간단속 평균속도·여유시간 계산 및 조기 이탈 해제, 30 km/h 스쿨존, 터널/톨게이트/램프 사전 감속, 차량 GPS (`0x206`) |
+| **3순위** | **전방카메라 TSR** | Bus 0 `0x1FA` · Bus 2 `0x162` | 외부·순정 내비 미수신 시 전방 카메라 표지판 제한속도 및 보조표지(어린이보호·가변 등) 백업 |
 
-* openpilot observes [ISO26262](https://en.wikipedia.org/wiki/ISO_26262) guidelines, see [SAFETY.md](docs/SAFETY.md) for more details.
-* openpilot has software-in-the-loop [tests](.github/workflows/tests.yaml) that run on every commit.
-* The code enforcing the safety model lives in panda and is written in C, see [code rigor](https://github.com/commaai/panda#code-rigor) for more details.
-* panda has software-in-the-loop [safety tests](https://github.com/commaai/panda/tree/master/tests/safety).
-* Internally, we have a hardware-in-the-loop Jenkins test suite that builds and unit tests the various processes.
-* panda has additional hardware-in-the-loop [tests](https://github.com/commaai/panda/blob/master/Jenkinsfile).
-* We run the latest openpilot in a testing closet containing 10 comma devices continuously replaying routes.
+* **C-ITS 실시간 신호등 자동 감속 · 정지 (`cits_traffic_light.py`)**
+  * 실시간 신호 상태(적/황/녹·좌회전)와 교차로 정지선 거리(최대 `180 m`)를 수신해 부드럽게 감속·정지합니다.
+  * 실제 컴파일된 ACADOS MPC 솔버 기준으로 정지선 기본 마진 **`3.0 m`** 를 보정했으며(40/50/65 km/h 주행 시 정지선 앞 `+1.25 ~ +1.49 m` 정지), 2프레임(`0.10s`) 디바운스와 딜레마존 급제동 방지(`> 3.2 m/s²` 요구 시 통과) 로직을 포함합니다.
+  * `nTune`의 `citsStopLineOffset` (`-5.0 ~ +5.0 m`)으로 운전자 취향에 맞게 정지 위치를 미세 조정할 수 있습니다.
+
+---
+
+### 2.3 목적지 연동 자동 차선변경 · IC 진출 (ATC) & 자동 깜빡이
+
+내비게이션 목적지 경로(TBT)에 맞춰 **사전 차로 이동 → 자동 깜빡이 점등 → 차선변경/IC 진출 → 특수구간 감속**까지 일관되게 보조합니다 (`atc_controller.py`).
+
+* **4단계 ATC 동작 모드 (`atcMode`)**
+  * `0 (OFF)`: 비활성
+  * `1 (안내만)`: HUD 경로·배지 안내만 표시 (자동 조향/깜빡이 미실행)
+  * `2 (고속도로 IC/분기)` *(기본값)*: 고속도로·자동차전용도로 IC/JC 분기 사전 차로 이동 및 진출 자동 수행
+  * `3 (전체)`: 고속도로 + 시내 교차로 좌/우회전·회전교차로·유턴·톨게이트까지 확장 보조
+* **고속도로 IC/JC 끝차로 자동 사전 이동 (`atcPreLaneChange`)**
+  * 분기 `1 ~ 2 km` 전부터 EV4 실차 차로 위치(`0x1EA`)를 확인해 출구 쪽 끝차로까지 한 차로씩 안전하게 사전 이동합니다.
+* **SPAS2 (`0x16A`) 팬더 무충돌 자동 방향지시등 (`ev4AutoBlinkerKick`)**
+  * 차선변경·IC 진출 시 차량 자체 깜빡이를 피기백으로 자동 점등하고 **1초 선점멸** 후 진입합니다.
+  * 자차 깜빡이 에코와 운전자 물리 레버(`0x3E3`) 입력을 분리 판별해, 운전자가 깜빡이나 핸들에 개입하면 즉시 ATC를 취소하고 제어권을 넘깁니다.
+* **다중 안전 차단 가드**
+  * 순정 실선 차선(`0x161` 황색/백색 실선), 후측방 레이더(BSD), 전측방 코너 레이더(`0x1EA` LF/RF), 터널 구간에서는 자동 차선변경을 자동 차단합니다.
+* **특수구간(회전교차로 · 유턴 · 톨게이트) 대응**
+  * **회전교차로 12시계 전 방향(1시~12시, 4지·5지/6지 대각·6시 회차)**: Carrot/TMAP 코드 `131~142`와 순정/CarPlay `(우)/(직)/(좌)/회차`를 모두 해석해 진입 감속 및 탈출 우측 깜빡이를 보조합니다.
+  * **유턴 · 톨게이트**: 유턴 포켓 사전 감속 및 하이패스 톨게이트 진입 감속·시각화를 연동합니다.
+
+---
+
+### 2.4 TURZX 9.2" 3D 외장 USB HUD
+
+`turzx_hud.py` · `turzx_usb.py` 기반으로 콤마 4에서 직접 렌더링해 USB로 전송하는 고해상도(`1920×462`, 2× SSAA) 자동차 클러스터급 외장 HUD입니다.
+
+#### 지원 페이지 구성 (6개 주행 페이지 + 자동 주차 요약)
+
+| 페이지 | 이름 | 주요 표시 내용 |
+| :---: | :--- | :--- |
+| **Page 1** | **실시간 3D 주행 HUD** *(기본)* | 3존(좌 속도·카메라·구간단속 / 중앙 3D 도로 / 우 TPMS·배터리·제어상태) 클러스터<br>• **실차 다차로(1~8차로) 위치** 및 부드러운 차선변경 슬라이드·목표 차로 카펫<br>• **3D 도로 지형**: NATM 곡선 터널, 3D 과속방지턱, 구간단속 게이트, 3D 하이패스 톨게이트, IC 분기 핑크 리본<br>• **회전교차로 12방향(4지·5지/6지 대각·6시 회차)** & **3D 유턴 입체 화살촉**<br>• **볼류메트릭 LED 헤드라이트**, 차량 접지 그림자(AO), 선행차(R/V) 거리·속도, 측방 차량 레이더 시각화<br>• 다크/화이트 테마 자동 전환 (EV4 야간 점등 `0x2BA` 및 터널 진입 자동 다크 연동) |
+| **Page 2** | **조향(Lateral) 튜닝 & 파형** | 목표/실제 조향각, 드라이버 토크, 10초 실시간 파형 및 조향 파라미터 |
+| **Page 3** | **가감속(Long/SCC) 튜닝 & 파형** | 목표/실제 가속도, 선행차 상대속도·거리, 10초 실시간 파형 및 SCC 파라미터 |
+| **Page 4** | **실시간 주행 리포트 & 진단** | 현재 주행의 조향 안정성, 핑퐁 지수, 크루즈 비율, 이벤트 통계 요약 |
+| **Page 5** | **EV4 고전압 배터리 BMS** | SOC, 주행가능거리(DTE), 실시간 입출력(kW) 30초 그래프, 93셀 전압 편차·온도 |
+| **Page 6** | **EV4 93셀 전압 매트릭스** | 93개 개별 배터리 셀 전압 매트릭스 및 4모듈 뱅크별 상세 진단 |
+| **자동** | **주차 요약 화면** | 주행 종료(P단/시동 OFF) 시 30초간 이번 주행 요약 표시 후 자동 화면 절전 |
+
+#### 콤마 4 무손실 CPU 최적화 및 발열 보호
+* **단일 패스 2× RGB 스테이지 & 분할 세로 회전**: 좌·우 고정 영역(55%)은 변경 시에만 회전하고 평소에는 중앙 3D 스테이지만 회전(비트 단위 완전 일치), 2× 도로 데크·터널 바닥·배너·게이지·ATC 배지 캐싱으로 프레임당 `reduce(2)`를 1회로 최소화했습니다.
+* **콤마 4 실측 성능 (오프로드 리틀 코어 1.76GHz 기준)**: 회전교차로 `39~41 ms`, 고속도로 `49.8 ms`, 유턴 `50.9 ms`, 터널 `56.3 ms`, 세로 회전+JPEG `25.1 ms` (실주행 빅코어 2.8GHz 활성 시 전체 약 `40~50 ms`).
+* **스마트 FPS 캡 & 조기 발열 보호**: 자동(`fps=0`) 설정 시 15 FPS 상한을 유지해 CPU 여유를 확보하며, 콤마 온도에 따라 **`68°C → 12 FPS` · `75°C → 8 FPS` · `82°C → 5 FPS`** 로 자동 감속합니다. 웹 미리보기 JPEG도 최근 15초 내 요청 시에만 온디맨드로 인코딩합니다.
+
+---
+
+### 2.5 콤마 4 사운드 · 화면 밝기 제어 & 모바일 튜닝 웹 (PWA)
+
+* **콤마 4 사운드 · 화면 제어** (콤마4 본체 `nPilot` 설정 메뉴 & 모바일 웹 양방향 실시간 동기화)
+  * **사운드 볼륨 (`soundVolume`)**: `0% ~ 100%` (0% 시 위험 경보 포함 완전 무음, 10~90%는 순정 주변소음 자동 볼륨에 실시간 배율 적용)
+  * **일반 안내음만 무음 (`soundMuteNonCriticalOnly`)**: 크루즈 ON/OFF·감속 알림 등 일반음만 끄고 핸들 잡기 등 위험 경보만 유지
+  * **화면 밝기 (`screenBrightness`)**: `0% (자동)` 또는 `5% ~ 100%` 수동 즉시 반영 (`5~25%` 야간 구간은 백라이트 최저 + 소프트웨어 딤으로 깜빡임 최소화)
+  * **주행 중 화면 자동 끄기 (`screenOffOnroad`)**: 외장 HUD 사용 시 주행 중 5초 무터치 후 콤마4 화면 백라이트를 완전 OFF (화면 터치 또는 위험 경보 시 즉시 점등)
+* **모바일 실시간 튜닝 웹 (`ntune_web.py`, 포트 `8080`)**
+  * 스마트폰/PC 브라우저에서 **`http://<콤마4 IP>:8080`** 으로 접속 (PWA 지원 — 홈 화면에 앱처럼 추가 가능)
+  * **제공 기능**: SCC/공통·조향 파라미터 실시간 조절(재부팅 불필요), TURZX HUD 페이지·밝기·테마·FPS 변경 및 실시간 미리보기, NDA·CarrotLink·EV4 순정내비·배터리 상태 진단, 주행 요약 리포트 열람·JSON 다운로드, Git 원클릭 업데이트
+
+---
+
+### 2.6 시스템 안정화 (AGNOS · USB HUD)
+
+* **AGNOS 업데이트 `/data/tmp` 권한 자동 복구**: 부팅 시 `/data/tmp` 소유자·권한을 자동 복구해 AGNOS 업데이트 중 `failed to open '/data/tmp/agnos-apps.../agnos-apps.bin' for writing` 오류가 재발하지 않도록 방지합니다.
+* **USB HUD 연결 시 eGPU(Chestnut) 오인식 차단**: TURZX 외장 USB HUD를 연결해도 콤마4 UI에 잘못된 eGPU 아이콘이나 오류가 표시되지 않도록 필터링했습니다.
+
+---
+
+## 3. 실시간 튜닝(nTune) 주요 항목 가이드
+
+모든 항목은 모바일 웹(`http://<콤마4 IP>:8080`) 또는 `/data/ntune/*.json`에서 **주행 중에도 재부팅 없이 즉시 반영**됩니다.
+
+### 공통 · 조향 · ATC · 사운드/화면 (`/data/ntune/common.json`)
+
+| 파라미터 키 | 설명 | 기본값 | 범위 / 옵션 |
+| :--- | :--- | :---: | :--- |
+| `atcMode` | 내비 연동 자동 차선변경·IC 진출 (ATC) | `2` (고속도로) | `0` OFF / `1` 안내 / `2` 고속도로 / `3` 전체 |
+| `atcPreLaneChange` | IC/분기 1~2 km 전 끝차로 자동 사전 이동 | `ON (1)` | `OFF` / `ON` |
+| `ev4AutoBlinkerKick` | ATC SPAS2 (`0x16A`) 자동 방향지시등 점등 | `ON (1)` | `OFF` / `ON` |
+| `ev4SolidLineBlock` | 자동 차선변경 실선(`0x161`)·전측방(`0x1EA`) 차단 | `ON (1)` | `OFF` / `ON` |
+| `ev4FarBsdBlock` | 후측방 원거리(`25~88 m`) 차선변경 차단 | `OFF (0)` | `OFF` / `ON` |
+| `ev4ClusterVisual` | EV4 계기판 점선/실선·주행모드 하이라이트 | `ON (1)` | `OFF` / `ON` |
+| `angleRateScale` | EV4 각도조향 반응속도 배율 | `1.0x` | `0.5x ~ 1.5x` |
+| `angleMinTorque` / `angleMaxTorque` | EV4 조향 최소 개입 / 최대 권한 | `30` / `250` | `0~80` / `150~250` |
+| `soundVolume` | 콤마4 사운드 볼륨 (`0%` = 완전 무음) | `100%` | `0% ~ 100%` |
+| `soundMuteNonCriticalOnly` | 일반 안내음만 무음 (위험 경보 유지) | `OFF (0)` | `OFF` / `ON` |
+| `screenBrightness` | 콤마4 화면 밝기 (`0%` = 자동) | `0%` (자동) | `0%` / `5% ~ 100%` |
+| `screenOffOnroad` | 주행 중 5초 무터치 시 콤마4 화면 끄기 | `OFF (0)` | `OFF` / `ON` |
+
+### 종방향 · 내비 · C-ITS (`/data/ntune/scc_v3.json`)
+
+| 파라미터 키 | 설명 | 기본값 | 비고 |
+| :--- | :--- | :---: | :--- |
+| `ev4StockAdasisLimit` | EV4 순정 내비(ADASIS) 2순위 백업 | `ON (1)` | 1순위 외부 내비 미수신 시 자동 전환 |
+| `ev4AdasisCurveDecel` | EV4 순정 지도 램프·급커브 사전 감속 | `ON (1)` | `0x364`/`0x09A` 기반 |
+| `ev4CameraTsrLimit` | EV4 전방카메라 표지판(TSR) 3순위 백업 | `ON (1)` | 스쿨존·보조표지 인식 포함 |
+| `ev4SlipCurveGuard` | 4륜 슬립 감지 커브 보수 감속 | `ON (1)` | `0x0A0`·`0x060`·`0x1FA` 기반 |
+| `citsTrafficLightStop` | C-ITS 실시간 신호등 자동 감속·정지 | `ON (1)` | 최대 `180 m` 감속, 딜레마존 회피 |
+| `citsStopLineOffset` | C-ITS 정지선 정차 위치 보정 | `0.0 m` | `-5.0 ~ +5.0 m` (기본 마진 `3.0 m` 기준) |
+
+---
+
+## 4. 설치 · 업데이트 · 접속 방법
+
+### 4.1 최초 설치 (comma four SSH)
+
+```bash
+cd /data
+git clone --recurse-submodules -b hkg_mici https://github.com/surfiex/npilot-ev4.git openpilot
+sudo reboot
+```
+
+### 4.2 최신 버전 업데이트
+
+* **방법 1 (권장 — SSH)**:
+  ```bash
+  cd /data/openpilot
+  git pull --ff-only origin hkg_mici
+  ```
+  *(Python 제어·HUD 코드는 다음 시동/재부팅 시 자동 반영되며, C/C++·Panda·msgq 변경이 포함된 경우 `scons` 빌드 후 재부팅됩니다.)*
+* **방법 2 (모바일 웹)**: `http://<콤마4 IP>:8080` 접속 → 상단 **업데이트** 탭에서 원클릭 Git Pull 실행
+
+### 4.3 모바일 튜닝 웹 & 외장 HUD 사용
+
+1. 스마트폰을 콤마 4와 같은 Wi-Fi 또는 핫스팟에 연결합니다.
+2. 브라우저에서 **`http://<콤마4 IP>:8080`** 을 엽니다. (iOS Safari `공유 → 홈 화면에 추가` / Android Chrome `앱 설치`로 PWA 앱처럼 사용 가능)
+3. TURZX 9.2" 외장 HUD는 콤마 4 USB 포트에 연결 후 웹 **HUD 탭**에서 활성(`enabled: true`) 및 원하는 페이지·테마·밝기를 선택하면 자동 인식됩니다.
+
+---
+
+## 5. 로그 · 주행 요약 · 실시간 진단 파일 위치
+
+문제 분석이나 주행 데이터 점검 시 콤마 4 내부의 아래 파일들을 확인하면 됩니다.
+
+| 종류 | 경로 (comma four 내부) | 용도 |
+| :--- | :--- | :--- |
+| **에러 / 크래시 로그** | `/data/media/0/npilot_errors/error_YYYYMMDD.log` | `ERROR`/`CRITICAL` 로그 및 파이썬 트레이스백 (일별, 최대 5 MB) |
+| **차량 · 제어 진단 로그** | `/data/media/0/npilot_errors/car_diag_YYYYMMDD.log` | 차량 CAN·제어·온로드 진단 기록 (일별, 최대 2 MB) |
+| **C-ITS 신호등 진단 로그** | `/data/media/0/npilot_errors/cits_diag_YYYYMMDD.jsonl` | 실시간 신호 수신·정지선 제어 판단 기록 (JSONL, 최대 2 MB) |
+| **주행 요약 리포트** | `/data/ntune/drive_summaries/drive_YYYYMMDD_HHMMSS.json` | 주행별 조향·가감속·C-ITS·ATC 통계 요약 (웹 리포트 연동) |
+| **튜닝 / HUD 설정** | `/data/ntune/common.json`, `scc_v3.json`, `hud_turzx.json` | 실시간 튜닝 및 외장 HUD 영구 설정 |
+| **실시간 공유메모리 (SHM)** | `/dev/shm/ev4_adas_navi.json`<br>`/dev/shm/navi_nda_status.json`<br>`/dev/shm/cits_stop_status.json`<br>`/dev/shm/ev4_atc_status.json`<br>`/dev/shm/ev4_battery.json` | 순정내비/레이더, 외부내비 원문, C-ITS 상태, ATC 상태, EV4 BMS 실시간 스냅샷 |
+| **순정 주행 원본 로그** | `/data/media/0/realdata/` | openpilot 기본 `rlog` / `qlog` / 카메라 영상 |
+
+---
+
+## 6. 커스텀 모듈 구조 및 테스트
+
+### 주요 커스텀 파일 (`openpilot/selfdrive/controls/neokii/`)
+
+| 파일 | 역할 |
+| :--- | :--- |
+| `ev4_adas_navi.py` | EV4 CAN-FD 순정내비(ADASIS)·TBT(`0x2A3`)·차로위치(`0x1EA`)·TSR(`0x380`/`0x162`)·실선(`0x161`)·전/후측방 레이더·차량 GPS(`0x206`) 디코더 |
+| `navi_controller.py` | 1순위 외부 내비(NDA `2899/3843` · CarrotLink `7705/7706`) · 2순위 순정내비 · 3순위 TSR 통합 및 12시계 회전교차로 매핑 |
+| `cits_traffic_light.py` | C-ITS 실시간 신호등·정지선 거리 연동 MPC 감속/정지 제어 및 진단 로깅 |
+| `atc_controller.py` | 목적지 연동 자동 차선변경·IC 사전 끝차로 이동·특수구간 보조·SPAS2(`0x16A`) 자동 깜빡이 및 에코 분리 |
+| `turzx_hud.py` / `turzx_usb.py` | TURZX 9.2" 3D 외장 HUD 2× SSAA 렌더러, 분할 세로 회전, 6개 페이지 + 주차 요약, USB 프로토콜·발열 페이싱 |
+| `ev4_battery.py` | EV4 고전압 배터리 BMS · 93셀 전압/온도 · 주행 kW 모니터 |
+| `drive_summary.py` | 주행 종료 요약 리포트 수집·저장·통계 엔진 |
+| `ntune_web.py` | 모바일 실시간 튜닝·HUD·진단·업데이트 웹 서버 (포트 `8080`, PWA) |
+
+### 콤마 4 실기 단위 테스트 실행
+
+```bash
+cd /data/openpilot
+PYTHONPATH=/data/openpilot /usr/local/venv/bin/python -m unittest \
+  openpilot/selfdrive/controls/tests/test_ev4_atc_and_blinker_kick.py \
+  openpilot/selfdrive/controls/tests/test_launch_and_corner_guards.py \
+  openpilot/selfdrive/controls/tests/test_latcontrol.py \
+  openpilot/selfdrive/controls/tests/test_cits_traffic_light.py \
+  openpilot/selfdrive/controls/tests/test_sound_and_display_prefs.py
+```
+
+---
+
+## 7. 안전 고지 및 라이선스
 
 <details>
-<summary>MIT Licensed</summary>
+<summary>MIT License & 안전 고지 (클릭하여 펼치기)</summary>
 
-openpilot is released under the MIT license. Some parts of the software are released under other licenses as specified.
+이 소프트웨어는 [openpilot](https://github.com/commaai/openpilot)을 기반으로 한 MIT 라이선스 오픈소스 연구용 프로젝트입니다.
 
-Any user of this software shall indemnify and hold harmless Comma.ai, Inc. and its directors, officers, employees, agents, stockholders, affiliates, subcontractors and customers from and against all allegations, claims, actions, suits, demands, damages, liabilities, obligations, losses, settlements, judgments, costs and expenses (including without limitation attorneys’ fees and costs) which arise out of, relate to or result from any use of this software by user.
+* **운전자는 항상 전방을 주시하고 스티어링 휠과 페달을 즉시 제어할 수 있는 상태를 유지해야 합니다.**
+* 모든 자동 차선변경(ATC), 신호등 정지(C-ITS), 커브·카메라 감속 기능은 운전 보조 수단이며, 도로 교통법 준수 및 최종 안전 책임은 전적으로 운전자에게 있습니다.
+* 본 소프트웨어는 어떠한 명시적·묵시적 보증 없이 `"AS IS"` 상태로 제공됩니다.
 
-**THIS IS ALPHA QUALITY SOFTWARE FOR RESEARCH PURPOSES ONLY. THIS IS NOT A PRODUCT.
-YOU ARE RESPONSIBLE FOR COMPLYING WITH LOCAL LAWS AND REGULATIONS.
-NO WARRANTY EXPRESSED OR IMPLIED.**
-</details>
-
-<details>
-<summary>User Data and comma Account</summary>
-
-By default, openpilot uploads driving data to our servers. You can also access your data through [comma connect](https://connect.comma.ai/). We use your data to train better models and improve openpilot for everyone.
-
-openpilot is open source software, and users can disable data collection if they wish.
-
-openpilot logs the road-facing cameras, CAN, GPS, IMU, magnetometer, thermal sensors, crashes, and operating system logs.
-The driver-facing camera and microphone are only logged if you explicitly opt-in in settings.
-
-By using openpilot, you agree to [our Privacy Policy](https://comma.ai/privacy). You understand that use of this software or its related services will generate certain types of user data, which may be logged and stored at the sole discretion of comma. By accepting this agreement, you grant an irrevocable, perpetual, worldwide right to comma for the use of this data.
 </details>
