@@ -643,14 +643,17 @@ class Ev4AtcController:
       cruise_on = bool(cruise_enabled)
     else:
       cruise_on = bool(getattr(cs_obj, "enabled", False)) if cs_obj is not None else True
-    if v_cruise_kph is not None and math.isfinite(float(v_cruise_kph)) and float(v_cruise_kph) > 0.0:
+    if v_cruise_kph is not None and math.isfinite(float(v_cruise_kph)) and 0.0 < float(v_cruise_kph) < 250.0:
       return cruise_on, float(v_cruise_kph)
     vc = float(getattr(carstate, "vCruise", 0.0) or 0.0)
-    if math.isfinite(vc) and vc > 0.0:
+    if math.isfinite(vc) and 0.0 < vc < 250.0:
       return cruise_on, vc
+    vc_clu = float(getattr(carstate, "vCruiseCluster", 0.0) or 0.0)
+    if math.isfinite(vc_clu) and 0.0 < vc_clu < 250.0:
+      return cruise_on, vc_clu
     if cs_obj is not None:
       sp = float(getattr(cs_obj, "speed", 0.0) or 0.0)
-      if math.isfinite(sp) and sp > 0.0:
+      if math.isfinite(sp) and 0.0 < sp < 70.0:
         return cruise_on, sp * CV.MS_TO_KPH
     return False, 0.0
 

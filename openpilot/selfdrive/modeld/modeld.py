@@ -333,7 +333,7 @@ def main(demo=False):
   pub_socks = ["modelV2", "drivingModelData", "cameraOdometry"] + (["chestnutGpuState"] if CHESTNUT else [])
   pm = PubMaster(pub_socks)
   sm = SubMaster(["deviceState", "carState", "narrowRoadCameraState", "extrinsicsCalibration", "driverMonitoringState",
-                  "carControl", "controlsState", "lateralDelay", "radarState", "selfdriveState"])
+                  "carControl", "controlsState", "lateralDelay", "radarState"])
 
   publish_state = PublishState()
   params = Params()
@@ -463,19 +463,19 @@ def main(demo=False):
       r_lane_change_prob = desire_state[log.Desire.laneChangeRight]
       lane_change_prob = l_lane_change_prob + r_lane_change_prob
       radar_st = sm['radarState'] if sm.alive['radarState'] else None
-      v_cruise_kph = (
-        float(sm['selfdriveState'].vCruise)
-        if (sm.alive['selfdriveState'] and sm['selfdriveState'].vCruise > 0.0)
-        else (
-          float(sm['carState'].vCruise)
-          if sm['carState'].vCruise > 0.0
-          else float(sm['carState'].cruiseState.speed) * 3.6
-        )
-      )
-      cruise_on_live = bool(sm['carState'].cruiseState.enabled or sm['carControl'].longActive)
+      cs_now = sm['carState']
+      vc_raw = float(cs_now.vCruise)
+      vc_clu = float(cs_now.vCruiseCluster)
+      if 0.0 < vc_raw < 250.0:
+        v_cruise_kph = vc_raw
+      elif 0.0 < vc_clu < 250.0:
+        v_cruise_kph = vc_clu
+      else:
+        v_cruise_kph = float(cs_now.cruiseState.speed) * 3.6
+      cruise_on_live = bool(cs_now.cruiseState.enabled or sm['carControl'].longActive)
       curv_live = float(sm['controlsState'].curvature) if sm.alive['controlsState'] else 0.0
       DH.update(
-        sm['carState'], sm['carControl'].latActive, lane_change_prob,
+        cs_now, sm['carControl'].latActive, lane_change_prob,
         modeldata=modelv2_send.modelV2,
         radar_state=radar_st,
         v_cruise_kph=v_cruise_kph,

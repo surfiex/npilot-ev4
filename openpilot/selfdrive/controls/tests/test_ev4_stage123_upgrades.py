@@ -198,6 +198,18 @@ class TestEv4Stage123Upgrades(unittest.TestCase):
       im = r.render(st, {"page": 1, "theme": theme})
       self.assertEqual(im.size, (1920, 462))
 
+  def test_modeld_capnp_vcruise_and_dh_update_no_invalid_fields(self):
+    # Guard against accessing non-existent capnp fields (e.g. selfdriveState.vCruise) in modeld.py
+    import pathlib
+    modeld_src = (pathlib.Path(__file__).resolve().parents[2] / "modeld" / "modeld.py").read_text(encoding="utf-8")
+    self.assertNotIn("sm['selfdriveState'].vCruise", modeld_src)
+    self.assertNotIn('sm["selfdriveState"].vCruise', modeld_src)
+    # Also verify _resolve_v_cruise_kph ignores V_CRUISE_UNSET (255.0)
+    cs_unset = SimpleNamespace(vCruise=255.0, vCruiseCluster=255.0, cruiseState=SimpleNamespace(enabled=False, speed=0.0))
+    on, spd = Ev4AtcController._resolve_v_cruise_kph(cs_unset, 255.0, False)
+    self.assertFalse(on)
+    self.assertEqual(spd, 0.0)
+
 
 if __name__ == "__main__":
   unittest.main()
