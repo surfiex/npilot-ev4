@@ -116,7 +116,10 @@ function launch {
   fi
   python3 "$DIR/opendbc/car/hyundai/values.py" > /data/params/d/SupportedCars 2>/dev/null || true
   if [ -f /AGNOS ] && command -v taskset >/dev/null 2>&1; then
-    taskset -c 0-5 ./manager.py
+    # Keep manager and ordinary services on little cores 0-2 so pandad (3),
+    # card/controlsd/selfdrived (4), ui (5), camerad/plannerd/radard (6),
+    # and modeld (7) stay isolated via their explicit affinities.
+    taskset -c 0-2 ./manager.py
   else
     ./manager.py
   fi

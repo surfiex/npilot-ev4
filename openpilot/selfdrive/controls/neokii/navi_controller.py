@@ -1795,7 +1795,7 @@ def publish_thread(server):
 
 def main():
   try:
-    set_core_affinity([0, 1, 2, 3])
+    set_core_affinity([0, 1, 2])
   except Exception:
     pass
 

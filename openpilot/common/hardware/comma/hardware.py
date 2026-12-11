@@ -374,7 +374,8 @@ class HardwareComma(HardwareBase):
     # *** IRQ config ***
 
     # move these off the default core, and off the cores AGNOS keeps for everything but openpilot
-    affine_irq(2, "msm_vidc")  # encoders
+    # keep msm_vidc IRQ on CPU 1 with encoderd so sensord stays isolated on CPU 2 and pandad on CPU 3
+    affine_irq(1, "msm_vidc")  # encoders
     affine_irq(2, "i2c_geni")  # sensors
 
     # *** GPU config ***

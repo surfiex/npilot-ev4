@@ -1084,7 +1084,7 @@ def main(exit_event: threading.Event | None = None):
 
   exit_event = exit_event or threading.Event()
   try:
-    set_core_affinity([0, 1, 2, 3])
+    set_core_affinity([0, 1, 2])
   except Exception:
     cloudlog.exception("failed to set core affinity")
 

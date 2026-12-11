@@ -224,7 +224,9 @@ int main(int argc, char* argv[]) {
     int ret;
     ret = util::set_realtime_priority(52);
     assert(ret == 0);
-    ret = util::set_core_affinity({3});
+    // Colocate logging encoders with the msm_vidc IRQ on CPU 1 to avoid
+    // contending with pandad/SPI on CPU 3 and sensord/I2C on CPU 2.
+    ret = util::set_core_affinity({1});
     assert(ret == 0);
   }
   if (argc > 1) {
