@@ -740,26 +740,62 @@ def _get_storage_info() -> dict[str, float]:
     return {"free_gb": 0.0, "used_gb": 0.0, "total_gb": 0.0, "free_pct": 0.0, "used_pct": 0.0}
 
 
-def _read_max_thermal_c() -> float:
-  best = 0.0
-  tdir = "/sys/class/thermal"
+_COMMA_CPU_GPU_THERMAL_TYPES: frozenset[str] = frozenset({
+  "cpu0-silver-usr", "cpu1-silver-usr", "cpu2-silver-usr", "cpu3-silver-usr",
+  "cpu0-gold-usr", "cpu1-gold-usr", "cpu2-gold-usr", "cpu3-gold-usr",
+  "gpu0-usr", "gpu1-usr",
+})
+_GENERIC_CPU_GPU_THERMAL_PREFIXES: tuple[str, ...] = (
+  "cpu", "gpu", "x86_pkg_temp", "coretemp", "k10temp", "soc",
+)
+
+
+def _is_ignored_thermal_zone_type(ztype: str) -> bool:
+  t = ztype.strip().lower()
+  if not t:
+    return False
+  return t.startswith(("lmh-dcvs", "bcl")) or ("dcvs" in t) or ("limits" in t)
+
+
+def _read_max_thermal_c(tdir: str = "/sys/class/thermal") -> float:
+  best_exact = 0.0
+  best_cpu_gpu = 0.0
+  best_fallback = 0.0
   if not os.path.isdir(tdir):
     return 0.0
   try:
     for entry in os.listdir(tdir):
       if not entry.startswith("thermal_zone"):
         continue
-      p = os.path.join(tdir, entry, "temp")
+      zdir = os.path.join(tdir, entry)
+      ztype = ""
+      try:
+        with open(os.path.join(zdir, "type"), "r", encoding="utf-8") as tf:
+          ztype = tf.read().strip().lower()
+      except Exception:
+        ztype = ""
+      if _is_ignored_thermal_zone_type(ztype):
+        continue
+      p = os.path.join(zdir, "temp")
       try:
         with open(p, "r", encoding="utf-8") as f:
           raw = float(f.read().strip())
         c = raw / 1000.0 if raw > 200.0 else raw
-        if 0.0 < c < 120.0 and c > best:
-          best = c
+        if not (0.0 < c < 120.0):
+          continue
+        if ztype in _COMMA_CPU_GPU_THERMAL_TYPES:
+          if c > best_exact:
+            best_exact = c
+        elif ztype.startswith(_GENERIC_CPU_GPU_THERMAL_PREFIXES):
+          if c > best_cpu_gpu:
+            best_cpu_gpu = c
+        elif c > best_fallback:
+          best_fallback = c
       except Exception:
         continue
   except Exception:
     pass
+  best = best_exact or best_cpu_gpu or best_fallback
   return round(best, 1)
 
 
@@ -1000,11 +1036,17 @@ def _run_git_check(repo_path: str) -> tuple[int, dict[str, Any]]:
       capture_output=True, text=True, timeout=5, env=env,
     )
     commits = [line.strip() for line in log_res.stdout.splitlines() if line.strip()] if log_res.returncode == 0 else []
+    head_res = subprocess.run(
+      git_cmd + ["rev-parse", "--short", "HEAD"],
+      capture_output=True, text=True, timeout=5, env=env,
+    )
+    head_commit = head_res.stdout.strip() if head_res.returncode == 0 else ""
     msg = f"새 업데이트 {behind}건이 있습니다." if behind > 0 else "이미 최신 커밋입니다."
     return 200, {
       "ok": True,
       "action": "git_check",
       "branch": branch,
+      "head": head_commit,
       "behind": behind,
       "commits": commits,
       "output": fetch_out or msg,
@@ -1184,6 +1226,15 @@ def _check_internet_online(host: str = "github.com", port: int = 443, timeout: f
     return False
 
 
+def _commits_match(a: str, b: str) -> bool:
+  sa, sb = (a or "").strip(), (b or "").strip()
+  if not sa or not sb:
+    return False
+  if sa == sb:
+    return True
+  return min(len(sa), len(sb)) >= 7 and (sa.startswith(sb) or sb.startswith(sa))
+
+
 class GitAutoUpdater:
   """Background internet-triggered Git auto-pull + P-gear-only safe auto-reboot manager."""
 
@@ -1199,6 +1250,7 @@ class GitAutoUpdater:
     check_online_fn: Any | None = None,
     git_check_fn: Any | None = None,
     git_pull_fn: Any | None = None,
+    git_info_fn: Any | None = None,
     park_hold_target_s: float = PARK_REBOOT_HOLD_S,
   ) -> None:
     self.conf_path = conf_path
@@ -1210,6 +1262,7 @@ class GitAutoUpdater:
     self._check_online_fn = check_online_fn
     self._git_check_fn = git_check_fn or _run_git_check
     self._git_pull_fn = git_pull_fn or _run_git_pull
+    self._git_info_fn = git_info_fn or _get_git_info
     self.park_hold_target_s = max(1.0, float(park_hold_target_s))
 
     self._lock = threading.RLock()
@@ -1219,8 +1272,8 @@ class GitAutoUpdater:
     self._config = load_git_updater_config(conf_path)
     self._remote_host, self._remote_port = _resolve_git_remote_host(repo_path)
 
-    boot_info = _get_git_info(repo_path)
-    self._boot_commit = str(boot_info.get("commit", "") or "")
+    boot_info = self._git_info_fn(repo_path)
+    self._boot_commit = str((boot_info or {}).get("commit", "") or "")
     self._head_commit = self._boot_commit
     self._online = False
     self._prev_online = False
@@ -1290,14 +1343,53 @@ class GitAutoUpdater:
     self._wake_event.set()
     return out
 
+  def sync_head_commit(self, current_commit: str | None = None) -> bool:
+    """Sync on-disk HEAD commit and detect external (e.g. SSH) git pulls."""
+    head = (current_commit or "").strip() if current_commit is not None else ""
+    if not head:
+      try:
+        info = self._git_info_fn(self.repo_path) or {}
+        head = str(info.get("commit", "") or "").strip()
+      except Exception:
+        head = ""
+    if not head:
+      return False
+    with self._lock:
+      self._head_commit = head
+      if not self._boot_commit:
+        self._boot_commit = head
+        return False
+      if not _commits_match(self._boot_commit, self._head_commit):
+        if not self._pending_reboot:
+          self._pending_reboot = True
+          self._auto_reboot_armed = bool(self._config.get("auto_reboot_park", True))
+          self._park_since_mono = None
+          self._park_hold_s = 0.0
+          if (not self._last_message) or ("이미 최신" in self._last_message):
+            self._last_message = f"외부 업데이트 감지 ({self._boot_commit} → {self._head_commit}). 적용을 위해 재부팅이 필요합니다."
+        return True
+      if self._pending_reboot and not self._reboot_requested:
+        self._pending_reboot = False
+        self._auto_reboot_armed = False
+        self._park_since_mono = None
+        self._park_hold_s = 0.0
+      return False
+
   def record_manual_check(self, payload: dict[str, Any]) -> None:
+    head = str(payload.get("head", "") or "").strip()
+    if payload.get("ok"):
+      self.sync_head_commit(head or None)
     with self._lock:
       self._last_check_ts = time.time()
       if payload.get("ok"):
         self._online = True
         self._behind = int(payload.get("behind", 0) or 0)
         self._commits = list(payload.get("commits") or [])
-        self._last_message = str(payload.get("message", "") or "")
+        msg = str(payload.get("message", "") or "")
+        if self._pending_reboot and self._behind == 0 and "이미 최신" in msg:
+          self._last_message = f"업데이트 반영됨 ({self._boot_commit} → {self._head_commit}). 적용을 위해 재부팅이 필요합니다."
+        else:
+          self._last_message = msg
         self._last_output = str(payload.get("output", "") or "")
         self._last_error = ""
       else:
@@ -1316,7 +1408,7 @@ class GitAutoUpdater:
         after = str(payload.get("after", "") or "")
         if after:
           self._head_commit = after
-        if payload.get("updated") or (self._boot_commit and self._head_commit and self._head_commit != self._boot_commit):
+        if payload.get("updated") or (self._boot_commit and self._head_commit and not _commits_match(self._boot_commit, self._head_commit)):
           self._last_pull_ts = time.time()
           self._pending_reboot = True
           self._auto_reboot_armed = bool(self._config.get("auto_reboot_park", True))
@@ -1445,11 +1537,15 @@ class GitAutoUpdater:
     boot_mono = time.monotonic()
     last_net_probe = -100.0
     last_auto_check = -10000.0
+    last_head_sync = -100.0
     first_check_done = False
 
     while not self._stop_event.is_set():
       try:
         now = time.monotonic()
+        if (now - last_head_sync) >= 30.0:
+          self.sync_head_commit()
+          last_head_sync = now
         cfg = self.get_config()
 
         if cfg.get("auto_pull", True):
@@ -1492,6 +1588,8 @@ def _build_state_payload(server: "NTuneWebServer") -> dict[str, Any]:
   port = server.bind_port
   selected_car = _read_selected_car(server.params)
   veh = server.summary_collector.get_live_vehicle_state()
+  git_info = _get_git_info(server.repo_path)
+  server.git_updater.sync_head_commit(git_info.get("commit"))
   return {
     "device": {
       "ip": ip,
@@ -1506,7 +1604,7 @@ def _build_state_payload(server: "NTuneWebServer") -> dict[str, Any]:
       "car_alive": bool(veh.get("car_alive", False)),
     },
     "system": {
-      "git": _get_git_info(server.repo_path),
+      "git": git_info,
       "git_updater": server.git_updater.get_payload(),
       "calibration": _get_calibration_info(server.params),
       "storage": _get_storage_info(),

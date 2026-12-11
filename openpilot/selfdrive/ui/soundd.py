@@ -205,7 +205,7 @@ class Soundd:
           pass
 
   def trigger_nav_cue(self, cue_name: str, now: float | None = None) -> bool:
-    if self.nav_sound_mode <= 0 or self.user_volume_scale <= 0.0 or self.mute_non_critical_only:
+    if self.nav_sound_mode <= 0 or self.user_volume_scale <= 0.0:
       return False
     if self.current_alert != AudibleAlert.none:
       return False
@@ -310,9 +310,10 @@ class Soundd:
           break
       return ret * self.effective_volume()
 
-    # Play non-critical ATC / overtake / C-ITS / speed-bump cue only while no alert is active
+    # Play ATC / overtake / C-ITS / speed-bump cue while no alert is active
+    # (independent of mute_non_critical_only; silenced when nav_sound_mode == 0 or volume == 0%)
     cue_key = self._cue_sound_key
-    if cue_key is not None and not self.mute_non_critical_only and self.user_volume_scale > 0.0:
+    if cue_key is not None and self.nav_sound_mode > 0 and self.user_volume_scale > 0.0:
       cue_data = self.loaded_nav_cues.get(cue_key)
       if cue_data is not None and self._cue_frame < len(cue_data):
         n_write = min(frames, len(cue_data) - self._cue_frame)

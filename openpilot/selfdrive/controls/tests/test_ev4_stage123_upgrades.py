@@ -210,6 +210,85 @@ class TestEv4Stage123Upgrades(unittest.TestCase):
     self.assertFalse(on)
     self.assertEqual(spd, 0.0)
 
+  def test_read_max_thermal_c_ignores_lmh_dcvs_and_prefers_cpu_gpu(self):
+    from openpilot.selfdrive.controls.neokii.ntune_web import _read_max_thermal_c
+
+    def _write_zone(root: str, idx: int, ztype: str, temp_mc: int) -> None:
+      zdir = os.path.join(root, f"thermal_zone{idx}")
+      os.makedirs(zdir, exist_ok=True)
+      with open(os.path.join(zdir, "type"), "w", encoding="utf-8") as f:
+        f.write(ztype + "\n")
+      with open(os.path.join(zdir, "temp"), "w", encoding="utf-8") as f:
+        f.write(str(temp_mc) + "\n")
+
+    # comma4-style zones: lmh-dcvs fixed 75000 must be ignored; exact cpu/gpu-usr sensors take precedence
+    with tempfile.TemporaryDirectory() as td:
+      _write_zone(td, 1, "cpu0-silver-usr", 42800)
+      _write_zone(td, 7, "cpu0-gold-usr", 44100)
+      _write_zone(td, 11, "gpu0-usr", 41500)
+      _write_zone(td, 33, "lmh-dcvs-01", 75000)
+      _write_zone(td, 34, "lmh-dcvs-00", 75000)
+      _write_zone(td, 35, "pm8998_tz", 50000)
+      self.assertEqual(_read_max_thermal_c(td), 44.1)
+
+    # Only lmh-dcvs virtual limit sensors present -> never report fake 75.0C
+    with tempfile.TemporaryDirectory() as td:
+      _write_zone(td, 33, "lmh-dcvs-01", 75000)
+      _write_zone(td, 34, "lmh-dcvs-00", 75000)
+      self.assertEqual(_read_max_thermal_c(td), 0.0)
+
+    # Generic Linux CPU sensor fallback still works while ignoring lmh-dcvs
+    with tempfile.TemporaryDirectory() as td:
+      _write_zone(td, 0, "x86_pkg_temp", 51200)
+      _write_zone(td, 1, "lmh-dcvs-00", 75000)
+      self.assertEqual(_read_max_thermal_c(td), 51.2)
+
+  def test_git_auto_updater_detects_external_pull_and_preserves_disarm(self):
+    import threading
+    from openpilot.selfdrive.controls.neokii.ntune_web import GitAutoUpdater
+
+    head_box = {"commit": "01529cf39"}
+    with tempfile.TemporaryDirectory() as td:
+      updater = GitAutoUpdater(
+        conf_path=td,
+        params=SimpleNamespace(put_bool=lambda *_a, **_kw: None),
+        repo_path=td,
+        action_lock=threading.Lock(),
+        write_lock=threading.Lock(),
+        summary_collector=None,
+        git_info_fn=lambda _p: {"commit": head_box["commit"]},
+      )
+      st0 = updater.get_payload()["status"]
+      self.assertEqual(st0["boot_commit"], "01529cf39")
+      self.assertEqual(st0["head_commit"], "01529cf39")
+      self.assertFalse(st0["pending_reboot"])
+
+      # Same commit with shorter prefix (7 chars vs 9 chars) must NOT trigger pending_reboot
+      self.assertFalse(updater.sync_head_commit("01529cf"))
+      self.assertFalse(updater.get_payload()["status"]["pending_reboot"])
+
+      # External SSH git pull changes disk HEAD -> detected via check & sets pending_reboot
+      head_box["commit"] = "946862f68"
+      updater.record_manual_check({
+        "ok": True,
+        "behind": 0,
+        "commits": [],
+        "message": "이미 최신 커밋입니다.",
+        "output": "",
+      })
+      st1 = updater.get_payload()["status"]
+      self.assertEqual(st1["head_commit"], "946862f68")
+      self.assertTrue(st1["pending_reboot"])
+      self.assertTrue(st1["auto_reboot_armed"])
+      self.assertIn("재부팅", st1["last_message"])
+
+      # User manually disarms auto-reboot -> subsequent sync must NOT re-arm it
+      updater.update_config({"auto_reboot_armed": False})
+      self.assertFalse(updater.get_payload()["status"]["auto_reboot_armed"])
+      self.assertTrue(updater.sync_head_commit("946862f68"))
+      self.assertFalse(updater.get_payload()["status"]["auto_reboot_armed"])
+      self.assertTrue(updater.get_payload()["status"]["pending_reboot"])
+
 
 if __name__ == "__main__":
   unittest.main()

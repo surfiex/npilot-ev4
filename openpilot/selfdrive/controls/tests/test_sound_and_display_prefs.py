@@ -82,6 +82,40 @@ class TestSoundAndDisplayPrefs:
     assert abs(s.effective_volume() - 0.4) < 1e-6
     assert float(np.max(np.abs(s.get_sound_data(1024)))) > 1e-4
 
+  def test_nav_sound_independent_of_non_critical_mute(self):
+    from openpilot.selfdrive.ui.soundd import AudibleAlert, Soundd
+
+    s = Soundd()
+    s.current_volume = 0.6
+    s.user_volume_scale = 0.5
+    s.mute_non_critical_only = True
+    s.nav_sound_mode = 2  # Korean voice
+    s.current_alert = AudibleAlert.none
+
+    # Option A: nav cue plays even when mute_non_critical_only is enabled
+    assert s.trigger_nav_cue("overtake_start", now=100.0) is True
+    cue_buf = s.get_sound_data(1024)
+    assert float(np.max(np.abs(cue_buf))) > 1e-4
+
+    # Turning nav_sound_mode off immediately silences in-progress cue and blocks new triggers
+    s.nav_sound_mode = 0
+    assert float(np.max(np.abs(s.get_sound_data(1024)))) == 0.0
+    assert s.trigger_nav_cue("atc_left", now=200.0) is False
+
+    # 0% volume remains complete silence for nav cues too
+    s.nav_sound_mode = 2
+    s.user_volume_scale = 0.0
+    assert s.trigger_nav_cue("atc_right", now=300.0) is False
+
+    # Critical alert immediately preempts an active nav cue
+    s.user_volume_scale = 0.5
+    assert s.trigger_nav_cue("cits_red", now=400.0) is True
+    assert s._cue_sound_key == "voice_cits_red"
+    s.update_alert(AudibleAlert.warningImmediateSystem)
+    alert_buf = s.get_sound_data(1024)
+    assert s._cue_sound_key is None
+    assert float(np.max(np.abs(alert_buf))) > 1e-4
+
   def test_device_brightness_and_screen_off_onroad(self):
     from openpilot.cereal import log
     from openpilot.selfdrive.ui import ui_state as ui_mod
