@@ -13,7 +13,8 @@ from openpilot.selfdrive.controls.neokii.navi_controller import (
   NaviServer,
   extract_road_limit_dict,
 )
-from openpilot.system.hardware.hardwared import CanSilentIgnitionGuard
+from openpilot.selfdrive.selfdrived.selfdrived import AVG_FREQ_IGNORED_SERVICES, _collect_comm_issue_logs
+from openpilot.system.hardware.hardwared import CanSilentIgnitionGuard, DeviceStateCadence
 
 
 def _lead(present=False, d_rel=100.0):
@@ -423,4 +424,63 @@ class TestCruiseAntiSurgingAndMadDecel:
                                  plan_should_stop=True, plan_source='e2e', lead_one=_lead(True, 40.0))
     assert not lead_stop
     assert not active
+
+
+class TestDeviceStateCadenceAndCommIssueLogs:
+  def test_device_state_cadence_holds_2hz_under_normal_and_timeout_panda_states(self):
+    # Normal 10Hz pandaStates -> exact 0.5s intervals
+    c = DeviceStateCadence(dt=0.5, early_tol_s=0.05)
+    pub_t = []
+    for frame in range(21):
+      t = frame * 0.1
+      if c.should_publish(t, frame % 5 == 0, ign_edge=False):
+        pub_t.append(t)
+    assert len(pub_t) == 5
+    for a, b in zip(pub_t[:-1], pub_t[1:], strict=True):
+      assert abs((b - a) - 0.5) < 1e-9
+
+    # pandaStates timing out every 150ms -> stays near 2.0Hz instead of dropping to 1.33Hz
+    c2 = DeviceStateCadence(dt=0.5, early_tol_s=0.05)
+    pub_t2 = []
+    for frame in range(40):
+      t = frame * 0.15
+      if c2.should_publish(t, frame % 5 == 0, ign_edge=False):
+        pub_t2.append(t)
+    dts = [b - a for a, b in zip(pub_t2[:-1], pub_t2[1:], strict=True)]
+    avg_freq = 1.0 / (sum(dts) / len(dts))
+    assert 1.8 <= avg_freq <= 2.2
+    assert all(0.4 <= dt <= 0.65 for dt in dts)
+
+    # ign_edge publishes immediately and resets next slot without back-to-back double fire
+    c3 = DeviceStateCadence(dt=0.5, early_tol_s=0.05)
+    assert c3.should_publish(0.0, True, ign_edge=False)
+    assert c3.should_publish(0.2, False, ign_edge=True)
+    assert not c3.should_publish(0.5, True, ign_edge=False)
+    assert c3.should_publish(0.7, False, ign_edge=False)
+
+    # Recovery after a long stall does not burst-fire
+    c4 = DeviceStateCadence(dt=0.5, early_tol_s=0.05)
+    assert c4.should_publish(0.0, True, ign_edge=False)
+    assert c4.should_publish(2.0, False, ign_edge=False)
+    assert not c4.should_publish(2.1, True, ign_edge=False)
+    assert c4.should_publish(2.5, False, ign_edge=False)
+
+  def test_comm_issue_logs_exclude_ignored_services_and_keep_real_faults(self):
+    assert 'deviceState' in AVG_FREQ_IGNORED_SERVICES
+    assert 'managerState' in AVG_FREQ_IGNORED_SERVICES
+
+    sm = SimpleNamespace(
+      valid={'alertDebug': False, 'lateralManeuverPlan': False, 'deviceState': True, 'radarState': False},
+      alive={'alertDebug': False, 'lateralManeuverPlan': False, 'deviceState': False, 'managerState': True},
+      freq_ok={'alertDebug': False, 'lateralManeuverPlan': False, 'deviceState': False, 'managerState': False, 'modelV2': False},
+      ignore_valid=['alertDebug', 'lateralManeuverPlan'],
+      ignore_alive=['alertDebug', 'lateralManeuverPlan'],
+      _check_avg_freq=lambda s: s not in ('alertDebug', 'lateralManeuverPlan', 'deviceState', 'managerState'),
+    )
+    logs = _collect_comm_issue_logs(sm)
+    assert logs == {
+      'invalid': ['radarState'],
+      'not_alive': ['deviceState'],
+      'not_freq_ok': ['modelV2'],
+    }
 

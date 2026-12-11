@@ -44,6 +44,15 @@ AlertLevel = log.DriverMonitoringState.AlertLevel
 MonitoringPolicy = log.DriverMonitoringState.MonitoringPolicy
 
 IGNORED_SAFETY_MODES = (SafetyModel.silent, SafetyModel.noOutput)
+AVG_FREQ_IGNORED_SERVICES = ['deviceState', 'managerState']
+
+
+def _collect_comm_issue_logs(sm) -> dict[str, list[str]]:
+  return {
+    'invalid': [s for s, valid in sm.valid.items() if not valid and s not in sm.ignore_valid],
+    'not_alive': [s for s, alive in sm.alive.items() if not alive and s not in sm.ignore_alive],
+    'not_freq_ok': [s for s, freq_ok in sm.freq_ok.items() if not freq_ok and sm._check_avg_freq(s)],
+  }
 
 
 class SelfdriveD:
@@ -88,14 +97,17 @@ class SelfdriveD:
     if REPLAY:
       # no vipc in replay will make them ignored anyways
       ignore += ['narrowRoadCameraState', 'wideRoadCameraState']
+    # deviceState/managerState are non-control 2Hz management packets; keep alive/valid checks active
+    # while ignoring brief average-frequency jitter caused by disk/CPU contention.
+    ignore_avg_freq = ignore + [s for s in AVG_FREQ_IGNORED_SERVICES if s not in ignore]
     self.sm = messaging.SubMaster(['deviceState', 'pandaStates', 'peripheralState', 'modelV2', 'extrinsicsCalibration',
                                    'carOutput', 'driverMonitoringState', 'longitudinalPlan', 'deviceMotion', 'lateralDelay',
                                    'managerState', 'vehicleParameters', 'radarState', 'lateralTorqueParameters',
                                    'controlsState', 'carControl', 'driverAssistance', 'alertDebug', 'userBookmark',
                                    'lateralManeuverPlan'] + \
                                    self.camera_packets + self.sensor_packets + self.gps_packets,
-                                  ignore_alive=ignore, ignore_avg_freq=ignore,
-                                  ignore_valid=ignore, frequency=int(1/DT_CTRL))
+                                  ignore_alive=list(ignore), ignore_avg_freq=ignore_avg_freq,
+                                  ignore_valid=list(ignore), frequency=int(1/DT_CTRL))
 
     # read params
     self.is_metric = self.params.get_bool("IsMetric")
@@ -401,11 +413,7 @@ class SelfdriveD:
       else:
         self.events.add(EventName.commIssue)
 
-      logs = {
-        'invalid': [s for s, valid in self.sm.valid.items() if not valid],
-        'not_alive': [s for s, alive in self.sm.alive.items() if not alive],
-        'not_freq_ok': [s for s, freq_ok in self.sm.freq_ok.items() if not freq_ok],
-      }
+      logs = _collect_comm_issue_logs(self.sm)
       if logs != self.logged_comm_issue:
         cloudlog.event("commIssue", error=True, **logs)
         self.logged_comm_issue = logs
@@ -498,14 +506,13 @@ class SelfdriveD:
           self.state_machine.state = State.enabled
 
         self.initialized = True
+        init_logs = _collect_comm_issue_logs(self.sm)
         cloudlog.event(
           "selfdrived.initialized",
           dt=self.sm.frame*DT_CTRL,
           timeout=timed_out,
           canValid=CS.canValid,
-          invalid=[s for s, valid in self.sm.valid.items() if not valid],
-          not_alive=[s for s, alive in self.sm.alive.items() if not alive],
-          not_freq_ok=[s for s, freq_ok in self.sm.freq_ok.items() if not freq_ok],
+          **init_logs,
           error=True,
         )
 

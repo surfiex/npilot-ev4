@@ -46,6 +46,29 @@ CAN_WAKE_MIN_DELTA = 50
 CAN_WAKE_CONFIRM_TICKS = 2
 
 
+class DeviceStateCadence:
+  """Maintains a stable 2Hz deviceState publish cadence even when pandaStates jitters or times out."""
+
+  def __init__(self, dt: float = DT_HW, early_tol_s: float = 0.05):
+    self.dt = float(dt)
+    self.early_tol_s = float(early_tol_s)
+    self.next_pub_ts: float | None = None
+
+  def should_publish(self, now: float, frame_tick: bool, ign_edge: bool) -> bool:
+    if self.next_pub_ts is None:
+      self.next_pub_ts = now
+
+    due_pub = (frame_tick and now >= (self.next_pub_ts - self.early_tol_s)) or (now >= self.next_pub_ts)
+    if not due_pub and not ign_edge:
+      return False
+
+    if ign_edge or now > (self.next_pub_ts + self.dt):
+      self.next_pub_ts = now + self.dt
+    else:
+      self.next_pub_ts += self.dt
+    return True
+
+
 class CanSilentIgnitionGuard:
   """Prevents ghost onroad drain when vehicle harness ignitionLine stays HIGH after CAN bus sleeps or while EV4 charges (bus 1 silent, canValid=False)."""
 
@@ -327,6 +350,7 @@ def hardware_thread(end_event, hw_queue) -> None:
   pm = messaging.PubMaster(['deviceState'])
   sm = messaging.SubMaster(["peripheralState", "gpsLocationExternal", "selfdriveState", "pandaStates", "chestnutState", "carState"], poll="pandaStates")
   can_ign_guard = CanSilentIgnitionGuard()
+  device_state_cadence = DeviceStateCadence(DT_HW)
 
   count = 0
 
@@ -431,9 +455,10 @@ def hardware_thread(end_event, hw_queue) -> None:
         onroad_conditions["ignition"] = False
         cloudlog.error("panda timed out onroad")
 
-    # Run at 2Hz, plus either edge of ignition
+    # Run at 2Hz, plus either edge of ignition (with monotonic fallback if pandaStates jitters/times out)
     ign_edge = (started_ts is not None) != all(onroad_conditions.values())
-    if (sm.frame % round(SERVICE_LIST['pandaStates'].frequency * DT_HW) != 0) and not ign_edge:
+    frame_tick = (sm.frame % round(SERVICE_LIST['pandaStates'].frequency * DT_HW)) == 0
+    if not device_state_cadence.should_publish(time.monotonic(), frame_tick, ign_edge):
       continue
 
     msg = messaging.new_message('deviceState', valid=True)
@@ -538,13 +563,13 @@ def hardware_thread(end_event, hw_queue) -> None:
       should_start = should_start and all(startup_conditions.values())
 
     if should_start != should_start_prev or (count == 0):
-      params.put_bool("IsEngaged", False, block=True)
+      params.put_bool("IsEngaged", False, block=False)
       engaged_prev = False
 
     if sm.updated['selfdriveState']:
       engaged = sm['selfdriveState'].enabled
       if engaged != engaged_prev:
-        params.put_bool("IsEngaged", engaged, block=True)
+        params.put_bool("IsEngaged", engaged, block=False)
         engaged_prev = engaged
 
       try:
@@ -620,7 +645,7 @@ def hardware_thread(end_event, hw_queue) -> None:
       # save last one before going onroad
       if rising_edge_started:
         try:
-          params.put("LastOffroadStatusPacket", dat, block=True)
+          params.put("LastOffroadStatusPacket", dat, block=False)
         except Exception:
           cloudlog.exception("failed to save offroad status")
 
@@ -637,8 +662,8 @@ def hardware_thread(end_event, hw_queue) -> None:
     last_uptime_ts = now_ts
 
     if (count % int(60. / DT_HW)) == 0:
-      params.put("UptimeOffroad", uptime_offroad, block=True)
-      params.put("UptimeOnroad", uptime_onroad, block=True)
+      params.put("UptimeOffroad", uptime_offroad, block=False)
+      params.put("UptimeOnroad", uptime_onroad, block=False)
 
     count += 1
     should_start_prev = should_start
