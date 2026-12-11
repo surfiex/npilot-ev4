@@ -92,9 +92,9 @@ class TestSoundAndDisplayPrefs:
     s.nav_sound_mode = 2  # Korean voice
     s.current_alert = AudibleAlert.none
 
-    # Option A: nav cue plays even when mute_non_critical_only is enabled
+    # Option A: nav cue plays even when mute_non_critical_only is enabled (skip ~21ms TTS lead-in)
     assert s.trigger_nav_cue("overtake_start", now=100.0) is True
-    cue_buf = s.get_sound_data(1024)
+    cue_buf = s.get_sound_data(4096)
     assert float(np.max(np.abs(cue_buf))) > 1e-4
 
     # Turning nav_sound_mode off immediately silences in-progress cue and blocks new triggers

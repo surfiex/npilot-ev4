@@ -115,7 +115,8 @@ class TestCornerLaneCenterGuard(unittest.TestCase):
     g = CornerLaneCenterGuard(DT_CTRL)
     md = _make_model_v2(l_y0=-1.55, r_y0=1.85)  # +0.15 m offset on straight (< 0.35 m deadzone)
     for _ in range(30):
-      delta = g.update(True, 15.0, 0.001, md, lane_changing=False, camera_offset=0.0)
+      delta = g.update(True, 15.0, 0.001, md, lane_changing=False, camera_offset=0.0,
+                       center_gain=1.0, straight_deadzone=0.15)
     self.assertAlmostEqual(delta, 0.0, places=5)
     # Lane change decays to 0 even with large offset
     md_off = _make_model_v2(l_y0=-2.8, r_y0=0.6)
@@ -129,7 +130,8 @@ class TestCornerLaneCenterGuard(unittest.TestCase):
     md = _make_model_v2(l_y0=-3.16, r_y0=0.44, l_p=0.86, r_p=0.97, l_std=0.30, r_std=0.17)
     delta = 0.0
     for _ in range(50):
-      delta = g.update(True, 14.0, 0.015, md, lane_changing=False, camera_offset=0.0)
+      delta = g.update(True, 14.0, 0.015, md, lane_changing=False, camera_offset=0.0,
+                       center_gain=1.0, straight_deadzone=0.15)
     # Must steer LEFT (negative delta_curv reduces positive right curvature) and stay bounded
     self.assertLess(delta, -0.0025)
     self.assertGreaterEqual(delta, -0.0050)
@@ -140,7 +142,8 @@ class TestCornerLaneCenterGuard(unittest.TestCase):
     md = _make_model_v2(l_y0=-0.45, r_y0=2.55, l_p=0.75, r_p=0.85, l_std=0.25, r_std=0.25)
     delta = 0.0
     for _ in range(50):
-      delta = g.update(True, 10.0, -0.020, md, lane_changing=False, camera_offset=0.0)
+      delta = g.update(True, 10.0, -0.020, md, lane_changing=False, camera_offset=0.0,
+                       center_gain=1.0, straight_deadzone=0.15)
     # Must steer RIGHT (positive delta_curv reduces negative left curvature)
     self.assertGreater(delta, 0.0030)
     self.assertLessEqual(delta, 0.0060)
