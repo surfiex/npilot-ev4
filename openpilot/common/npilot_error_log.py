@@ -1,6 +1,7 @@
 import datetime
 import json
 import os
+import time
 from pathlib import Path
 
 try:
@@ -12,6 +13,15 @@ ERROR_LOG_MAX_BYTES = 5 * 1024 * 1024
 DIAG_LOG_MAX_BYTES = 2 * 1024 * 1024
 CITS_LOG_MAX_BYTES = 2 * 1024 * 1024
 DEFAULT_KEEP_FILES = 14
+
+# Benign repetitive noise signatures throttled to once per hour
+_NOISE_PATTERNS: tuple[tuple[str, str], ...] = (
+  ("pigeond", "Received NACK from ublox"),
+  ("pigeond", "Error storing almanac"),
+)
+_NOISE_COOLDOWN_S = 3600.0
+_DUP_COOLDOWN_S = 60.0
+_err_dedup_state: dict[tuple[str, str, str], list] = {}  # key -> [last_logged_mono, suppressed_count]
 
 
 def get_error_log_dir() -> Path:
@@ -90,7 +100,23 @@ def append_error_record(raw_record: str, max_bytes: int = ERROR_LOG_MAX_BYTES) -
         header = f"[{ts}] [{level}] [{daemon}]"
         if loc:
           header += f" {loc}"
-        lines = [f"{header} - {msg}"]
+        dedup_key = (str(daemon), str(loc), str(msg)[:160])
+        now_m = time.monotonic()
+        is_noise = any(d_pat == str(daemon) and m_pat in str(msg) for d_pat, m_pat in _NOISE_PATTERNS)
+        cooldown_s = _NOISE_COOLDOWN_S if is_noise else _DUP_COOLDOWN_S
+        prev_rec = _err_dedup_state.get(dedup_key)
+        suppressed_note = ""
+        if prev_rec is not None:
+          if (now_m - float(prev_rec[0])) < cooldown_s:
+            prev_rec[1] = int(prev_rec[1]) + 1
+            return
+          if int(prev_rec[1]) > 0:
+            suppressed_note = f" (suppressed {int(prev_rec[1])} repeats)"
+        if len(_err_dedup_state) > 256:
+          _err_dedup_state.clear()
+        _err_dedup_state[dedup_key] = [now_m, 0]
+
+        lines = [f"{header} - {msg}{suppressed_note}"]
         exc = rec.get("exc_info")
         if exc:
           lines.append(str(exc).rstrip())

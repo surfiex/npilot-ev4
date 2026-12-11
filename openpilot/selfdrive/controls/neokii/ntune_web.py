@@ -713,10 +713,222 @@ def _get_storage_info() -> dict[str, float]:
     du = shutil.disk_usage(target)
     total_gb = round(du.total / (1024 ** 3), 1)
     free_gb = round(du.free / (1024 ** 3), 1)
+    used_gb = round(du.used / (1024 ** 3), 1)
     free_pct = round((du.free / du.total) * 100.0, 1) if du.total > 0 else 0.0
-    return {"free_gb": free_gb, "total_gb": total_gb, "free_pct": free_pct}
+    used_pct = round((du.used / du.total) * 100.0, 1) if du.total > 0 else 0.0
+    return {"free_gb": free_gb, "used_gb": used_gb, "total_gb": total_gb, "free_pct": free_pct, "used_pct": used_pct}
   except OSError:
-    return {"free_gb": 0.0, "total_gb": 0.0, "free_pct": 0.0}
+    return {"free_gb": 0.0, "used_gb": 0.0, "total_gb": 0.0, "free_pct": 0.0, "used_pct": 0.0}
+
+
+def _read_max_thermal_c() -> float:
+  best = 0.0
+  tdir = "/sys/class/thermal"
+  if not os.path.isdir(tdir):
+    return 0.0
+  try:
+    for entry in os.listdir(tdir):
+      if not entry.startswith("thermal_zone"):
+        continue
+      p = os.path.join(tdir, entry, "temp")
+      try:
+        with open(p, "r", encoding="utf-8") as f:
+          raw = float(f.read().strip())
+        c = raw / 1000.0 if raw > 200.0 else raw
+        if 0.0 < c < 120.0 and c > best:
+          best = c
+      except Exception:
+        continue
+  except Exception:
+    pass
+  return round(best, 1)
+
+
+def _read_mem_info() -> dict[str, float]:
+  try:
+    vals: dict[str, int] = {}
+    with open("/proc/meminfo", "r", encoding="utf-8") as f:
+      for line in f:
+        if line.startswith(("MemTotal:", "MemAvailable:")):
+          k, rest = line.split(":", 1)
+          vals[k] = int(rest.strip().split()[0])
+    tot_kb = vals.get("MemTotal", 0)
+    avail_kb = vals.get("MemAvailable", 0)
+    if tot_kb > 0:
+      used_mb = round((tot_kb - avail_kb) / 1024.0, 0)
+      tot_mb = round(tot_kb / 1024.0, 0)
+      pct = round(((tot_kb - avail_kb) / tot_kb) * 100.0, 1)
+      return {"used_mb": used_mb, "total_mb": tot_mb, "used_pct": pct}
+  except Exception:
+    pass
+  return {"used_mb": 0.0, "total_mb": 0.0, "used_pct": 0.0}
+
+
+def _read_proc_core_map() -> dict[str, str]:
+  targets = ("./pandad", "ntune_web", "navi_controller", "manager.py", "./encoderd")
+  out: dict[str, str] = {}
+  if not os.path.isdir("/proc"):
+    return out
+  try:
+    for entry in os.listdir("/proc"):
+      if not entry.isdigit():
+        continue
+      try:
+        with open(f"/proc/{entry}/cmdline", "rb") as f:
+          cmd = f.read().replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+        if not cmd:
+          continue
+        matched = None
+        for t in targets:
+          if t in cmd and t not in out:
+            matched = t
+            break
+        if matched is None:
+          continue
+        with open(f"/proc/{entry}/status", "r", encoding="utf-8") as sf:
+          for sl in sf:
+            if sl.startswith("Cpus_allowed_list:"):
+              out[matched.lstrip("./").replace(".py", "")] = sl.split(":", 1)[1].strip()
+              break
+      except Exception:
+        continue
+  except Exception:
+    pass
+  return out
+
+
+def _get_system_health() -> dict[str, Any]:
+  load_1m, load_5m = 0.0, 0.0
+  try:
+    l1, l5, _ = os.getloadavg()
+    load_1m, load_5m = round(l1, 2), round(l5, 2)
+  except Exception:
+    pass
+
+  online_cpus = ""
+  try:
+    with open("/sys/devices/system/cpu/online", "r", encoding="utf-8") as f:
+      online_cpus = f.read().strip()
+  except Exception:
+    pass
+
+  err_dir = "/data/media/0/npilot_errors"
+  err_bytes = 0
+  err_count = 0
+  if os.path.isdir(err_dir):
+    try:
+      for fn in os.listdir(err_dir):
+        fp = os.path.join(err_dir, fn)
+        if os.path.isfile(fp):
+          err_count += 1
+          err_bytes += os.path.getsize(fp)
+    except Exception:
+      pass
+
+  realdata_dir = "/data/media/0/realdata"
+  route_count = 0
+  if os.path.isdir(realdata_dir):
+    try:
+      route_count = sum(1 for fn in os.listdir(realdata_dir) if os.path.isdir(os.path.join(realdata_dir, fn)))
+    except Exception:
+      pass
+
+  return {
+    "cpu_temp_c": _read_max_thermal_c(),
+    "load_1m": load_1m,
+    "load_5m": load_5m,
+    "mem": _read_mem_info(),
+    "online_cpus": online_cpus,
+    "cores": _read_proc_core_map(),
+    "error_log_kb": round(err_bytes / 1024.0, 1),
+    "error_log_count": err_count,
+    "realdata_segments": route_count,
+  }
+
+
+def _cleanup_error_and_tmp_logs(keep_per_group: int = 3) -> dict[str, Any]:
+  removed_files = 0
+  freed_bytes = 0
+  err_dir = "/data/media/0/npilot_errors"
+  if os.path.isdir(err_dir):
+    for prefix in ("error_", "car_diag_", "cits_diag_", "console_"):
+      try:
+        matches = []
+        for fn in os.listdir(err_dir):
+          fp = os.path.join(err_dir, fn)
+          if fn.startswith(prefix) and os.path.isfile(fp):
+            matches.append((os.path.getmtime(fp), fp))
+        matches.sort(reverse=True)
+        for _mt, old_fp in matches[keep_per_group:]:
+          try:
+            sz = os.path.getsize(old_fp)
+            os.unlink(old_fp)
+            removed_files += 1
+            freed_bytes += sz
+          except OSError:
+            pass
+      except OSError:
+        pass
+
+  tmp_dir = "/data/tmp"
+  if os.path.isdir(tmp_dir):
+    now_s = time.time()
+    try:
+      for fn in os.listdir(tmp_dir):
+        fp = os.path.join(tmp_dir, fn)
+        try:
+          if now_s - os.path.getmtime(fp) < 300.0:
+            continue
+          if os.path.isfile(fp):
+            sz = os.path.getsize(fp)
+            os.unlink(fp)
+            removed_files += 1
+            freed_bytes += sz
+          elif os.path.isdir(fp) and fn.startswith("agnos-"):
+            for root, _dirs, files in os.walk(fp):
+              for f2 in files:
+                try:
+                  freed_bytes += os.path.getsize(os.path.join(root, f2))
+                except OSError:
+                  pass
+            shutil.rmtree(fp, ignore_errors=True)
+            removed_files += 1
+        except OSError:
+          pass
+    except OSError:
+      pass
+
+  return {"removed_files": removed_files, "freed_mb": round(freed_bytes / (1024.0 * 1024.0), 2)}
+
+
+def _cleanup_old_realdata_routes(keep_segments: int = 40) -> dict[str, Any]:
+  removed_dirs = 0
+  freed_bytes = 0
+  rdir = "/data/media/0/realdata"
+  if not os.path.isdir(rdir):
+    return {"removed_segments": 0, "freed_gb": 0.0}
+  try:
+    segs = []
+    for fn in os.listdir(rdir):
+      fp = os.path.join(rdir, fn)
+      if os.path.isdir(fp) and not fn.startswith("."):
+        segs.append((os.path.getmtime(fp), fp))
+    segs.sort(reverse=True)
+    for _mt, old_seg in segs[keep_segments:]:
+      try:
+        for root, _dirs, files in os.walk(old_seg):
+          for f2 in files:
+            try:
+              freed_bytes += os.path.getsize(os.path.join(root, f2))
+            except OSError:
+              pass
+        shutil.rmtree(old_seg, ignore_errors=True)
+        removed_dirs += 1
+      except OSError:
+        pass
+  except OSError:
+    pass
+  return {"removed_segments": removed_dirs, "freed_gb": round(freed_bytes / (1024.0 ** 3), 2)}
 
 
 def _validate_branch_name(branch: str) -> str:
@@ -1279,6 +1491,7 @@ def _build_state_payload(server: "NTuneWebServer") -> dict[str, Any]:
       "git_updater": server.git_updater.get_payload(),
       "calibration": _get_calibration_info(server.params),
       "storage": _get_storage_info(),
+      "health": _get_system_health(),
     },
     "car_options": _load_hkg_cars(server.params),
     "groups": NTUNE_GROUPS,
@@ -1287,6 +1500,86 @@ def _build_state_payload(server: "NTuneWebServer") -> dict[str, Any]:
     "params_schema": WEB_PARAMS_SCHEMA,
     "params": _read_web_params(server.params),
   }
+
+
+_HUD_KIOSK_HTML = r"""<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<title>nPilot 무선 외장 HUD</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent;}
+html,body{width:100%;height:100%;background:#000;color:#e2e8f0;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans KR",sans-serif;}
+#wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#000;}
+#hud{width:100%;height:100%;object-fit:contain;display:block;background:#000;}
+#bar{position:fixed;left:50%;bottom:14px;transform:translateX(-50%);display:flex;gap:8px;align-items:center;padding:8px 12px;border-radius:999px;background:rgba(15,23,42,.82);border:1px solid rgba(148,163,184,.28);backdrop-filter:blur(10px);transition:opacity .25s ease;z-index:20;flex-wrap:wrap;justify-content:center;}
+#bar.hide{opacity:0;pointer-events:none;}
+.b{background:#1e293b;color:#f8fafc;border:1px solid #334155;border-radius:999px;padding:6px 12px;font-size:12px;font-weight:700;cursor:pointer;}
+.b.on{background:#2563eb;border-color:#60a5fa;}
+#st{font-size:11px;color:#94a3b8;padding:0 6px;font-variant-numeric:tabular-nums;}
+</style>
+</head>
+<body>
+<div id="wrap"><img id="hud" alt="nPilot 무선 HUD"></div>
+<div id="bar">
+  <span id="st">연결 중...</span>
+  <button class="b" data-p="1">1 주행</button>
+  <button class="b" data-p="2">2 제어</button>
+  <button class="b" data-p="3">3 배터리</button>
+  <button class="b" data-p="4">4 리포트</button>
+  <button class="b" id="b-fps">10 FPS</button>
+  <button class="b" id="b-fs">전체화면</button>
+  <button class="b" onclick="location.href='/'">설정</button>
+</div>
+<script>
+let fps = 10, q = 82, hideTimer = null, wakeLock = null;
+const img = document.getElementById("hud"), bar = document.getElementById("bar"), st = document.getElementById("st");
+function connect(){
+  st.textContent = "무선 " + fps + " FPS";
+  img.src = "/api/hud/stream.mjpg?fps=" + fps + "&q=" + q + "&t=" + Date.now();
+}
+img.onerror = () => { st.textContent = "재연결 중..."; setTimeout(connect, 1500); };
+function showBar(){
+  bar.classList.remove("hide");
+  if(hideTimer) clearTimeout(hideTimer);
+  hideTimer = setTimeout(() => bar.classList.add("hide"), 4000);
+}
+document.body.addEventListener("click", (e) => {
+  if(e.target.closest("#bar")){ showBar(); return; }
+  if(bar.classList.contains("hide")) showBar(); else bar.classList.add("hide");
+});
+document.querySelectorAll("[data-p]").forEach(btn => {
+  btn.onclick = async () => {
+    const p = Number(btn.dataset.p);
+    await fetch("/api/hud", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({page:p})});
+    showBar();
+  };
+});
+document.getElementById("b-fps").onclick = () => {
+  fps = fps === 10 ? 15 : (fps === 15 ? 5 : 10);
+  document.getElementById("b-fps").textContent = fps + " FPS";
+  connect(); showBar();
+};
+document.getElementById("b-fs").onclick = async () => {
+  try{
+    if(!document.fullscreenElement) await document.documentElement.requestFullscreen();
+    else await document.exitFullscreen();
+  }catch(_e){}
+  showBar();
+};
+async function keepAwake(){
+  try{ if("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen"); }catch(_e){}
+}
+document.addEventListener("visibilitychange", () => { if(document.visibilityState === "visible") keepAwake(); });
+keepAwake(); connect(); showBar();
+</script>
+</body>
+</html>
+"""
 
 
 _HTML_PAGE = r"""<!DOCTYPE html>
@@ -2252,11 +2545,46 @@ function renderDeviceTab(root){
       </div>
       <div class="stat-box">
         <div class="stat-k">내부 저장소 (/data) · 보정</div>
-        <div class="stat-v">여유 ${st.free_gb || 0} GB (${st.free_pct || 0}%)</div>
+        <div class="stat-v">여유 ${st.free_gb || 0} GB (${st.free_pct || 0}%) · 사용 ${st.used_pct || 0}%</div>
         <div class="stat-sub">${escHtml(cal.summary || (cal.calibrated ? "보정 완료" : "미보정 / 진행중"))}</div>
       </div>
     </div>`;
   grid.appendChild(infoCard);
+
+  const hl = sys.health || {};
+  const mem = hl.mem || {};
+  const cores = hl.cores || {};
+  const corePairs = Object.entries(cores).map(([k, v]) => k + ":" + v).join(" · ") || "-";
+  const tempVal = Number(hl.cpu_temp_c || 0);
+  const tempCol = tempVal >= 78 ? "var(--danger)" : (tempVal >= 68 ? "var(--warn)" : "var(--ok)");
+  const healthCard = document.createElement("div");
+  healthCard.className = "card span-2";
+  healthCard.innerHTML = `
+    <div class="card-title">실시간 발열 · CPU 코어 격리 · 저장소 진단</div>
+    <div class="stat-grid">
+      <div class="stat-box">
+        <div class="stat-k">CPU 온도 · 시스템 부하</div>
+        <div class="stat-v" style="color:${tempCol}">${tempVal > 0 ? tempVal + "°C" : "-"} · Load ${hl.load_1m ?? "-"}</div>
+        <div class="stat-sub">메모리 ${mem.used_mb || 0} / ${mem.total_mb || 0} MB (${mem.used_pct || 0}%) · 활성 코어 ${escHtml(hl.online_cpus || "-")}</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-k">프로세스 CPU 코어 격리</div>
+        <div class="stat-v" style="font-size:13px">${escHtml(corePairs)}</div>
+        <div class="stat-sub">pandad(CPU 3) · HUD/웹/내비(CPU 0–2) 격리 상태</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-k">진단 로그 · 주행 영상 세그먼트</div>
+        <div class="stat-v">에러/진단 ${hl.error_log_kb || 0} KB (${hl.error_log_count || 0}개)</div>
+        <div class="stat-sub">저장된 realdata 세그먼트 ${hl.realdata_segments || 0}개 · 남은 공간 ${st.free_gb || 0} GB</div>
+      </div>
+    </div>
+    <div class="row-btns">
+      <button class="btn" id="btn-clean-logs" ${curBusy ? "disabled" : ""}>오래된 에러·임시 로그 정리</button>
+      <button class="btn warn" id="btn-clean-routes" ${(onroad || curBusy) ? "disabled" : ""}>오래된 주행영상 정리 (최근 40개 유지)</button>
+    </div>`;
+  healthCard.querySelector("#btn-clean-logs").onclick = () => runAction("cleanup_logs", "최근 3개만 남기고 오래된 에러/진단/임시 로그를 정리할까요?");
+  healthCard.querySelector("#btn-clean-routes").onclick = () => runAction("cleanup_old_routes", "최근 주행 세그먼트 40개를 제외하고 오래된 주행 영상(realdata)을 삭제해 저장 공간을 확보할까요?");
+  grid.appendChild(healthCard);
 
   if(onroad){
     const b = document.createElement("div");
@@ -2957,6 +3285,7 @@ function renderHudTab(root){
   prevCard.innerHTML = `<div class="card-head">
       <div><div class="card-title">실시간 HUD 화면 미리보기</div><div class="card-desc">현재 선택된 페이지(${cfg.page}페이지)와 테마가 실제 1920 × 462 해상도로 생성됩니다.</div></div>
       <div class="row-btns" style="margin-top:0">
+        <a class="btn ok" href="/hud" target="_blank" style="text-decoration:none">무선 전체화면 HUD (/hud)</a>
         <button class="btn" id="btn-hud-ref">미리보기 갱신</button>
         <button class="btn ${hudAutoPreview ? "primary" : ""}" id="btn-hud-auto">${hudAutoPreview ? "자동갱신 ON (2초)" : "자동갱신 OFF"}</button>
       </div>
@@ -3278,6 +3607,9 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
     if path in ("/", "/index.html"):
       self._send_html(200, _HTML_PAGE)
       return
+    if path in ("/hud", "/hud/"):
+      self._send_html(200, _HUD_KIOSK_HTML)
+      return
     if path == "/manifest.json":
       body = json.dumps(_PWA_MANIFEST, ensure_ascii=False).encode("utf-8")
       self._send_bytes(200, "application/manifest+json; charset=utf-8", body, cache_control="no-cache")
@@ -3325,6 +3657,9 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       return
     if path == "/api/hud/preview.jpg":
       self._handle_hud_preview()
+      return
+    if path == "/api/hud/stream.mjpg":
+      self._handle_hud_stream(query)
       return
     if path == "/api/battery":
       self._send_json(200, {"ok": True, **self.server.hud_controller.get_battery_payload()})
@@ -3511,14 +3846,14 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
 
   def _handle_device_action(self, body: dict[str, Any]) -> None:
     action = body.get("action")
-    if action not in ("git_check", "git_pull", "reset_calibration", "reboot", "poweroff"):
+    if action not in ("git_check", "git_pull", "reset_calibration", "reboot", "poweroff", "cleanup_logs", "cleanup_old_routes"):
       self._send_json(400, {"ok": False, "error": f"Unsupported action: {action!r}"})
       return
 
-    # Allow manual git_check, git_pull, and user-chosen reboot even while onroad;
-    # keep reset_calibration and poweroff strictly offroad-only for safety.
-    if action in ("reset_calibration", "poweroff") and _is_onroad(self.server.params):
-      self._send_json(409, {"ok": False, "error": "주행 중(Onroad)에는 캘리브레이션 리셋 및 전원 종료를 실행할 수 없습니다."})
+    # Allow manual git_check, git_pull, cleanup_logs, and user-chosen reboot even while onroad;
+    # keep reset_calibration, cleanup_old_routes, and poweroff strictly offroad-only for safety.
+    if action in ("reset_calibration", "poweroff", "cleanup_old_routes") and _is_onroad(self.server.params):
+      self._send_json(409, {"ok": False, "error": "주행 중(Onroad)에는 해당 유지보수 작업을 실행할 수 없습니다."})
       return
 
     if not self.server.action_lock.acquire(blocking=False):
@@ -3560,6 +3895,22 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
         with self.server.write_lock:
           self.server.params.put_bool("DoShutdown", True, block=True)
         status, payload = 200, {"ok": True, "action": "poweroff", "message": "콤마4 전원 종료를 요청했습니다."}
+      elif action == "cleanup_logs":
+        res = _cleanup_error_and_tmp_logs(keep_per_group=3)
+        status, payload = 200, {
+          "ok": True,
+          "action": "cleanup_logs",
+          **res,
+          "message": f"오래된 로그 {res['removed_files']}개 정리 완료 ({res['freed_mb']} MB 확보).",
+        }
+      elif action == "cleanup_old_routes":
+        res = _cleanup_old_realdata_routes(keep_segments=40)
+        status, payload = 200, {
+          "ok": True,
+          "action": "cleanup_old_routes",
+          **res,
+          "message": f"오래된 주행 세그먼트 {res['removed_segments']}개 정리 완료 ({res['freed_gb']} GB 확보).",
+        }
     finally:
       self.server.action_lock.release()
 
@@ -3638,6 +3989,66 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
     self._send_common_headers("image/jpeg", len(jpg))
     self.end_headers()
     self.wfile.write(jpg)
+
+  def _handle_hud_stream(self, query: dict[str, list[str]]) -> None:
+    try:
+      req_fps = max(2, min(15, int((query.get("fps") or ["10"])[0])))
+    except Exception:
+      req_fps = 10
+    try:
+      req_q = max(55, min(92, int((query.get("q") or ["82"])[0])))
+    except Exception:
+      req_q = 82
+
+    ctrl = self.server.hud_controller
+    if not ctrl.register_stream_client(fps=req_fps, quality=req_q, max_clients=3):
+      self._send_json(503, {"ok": False, "error": "동시 무선 HUD 스트림 제한(최대 3대)을 초과했습니다."})
+      return
+
+    try:
+      self.send_response(200)
+      self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+      self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+      self.send_header("Pragma", "no-cache")
+      self.send_header("Connection", "close")
+      self.end_headers()
+
+      # Send an initial frame immediately so clients render without waiting
+      first_jpg = ctrl.get_preview_jpeg(force=True)
+      self.wfile.write(
+        b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+        + str(len(first_jpg)).encode("ascii")
+        + b"\r\n\r\n"
+        + first_jpg
+        + b"\r\n"
+      )
+      self.wfile.flush()
+
+      last_seq = 0
+      min_gap = 1.0 / float(req_fps)
+      last_sent = time.monotonic()
+      while not ctrl._stop_event.is_set():
+        seq, jpg = ctrl.wait_stream_jpeg(last_seq, timeout=1.0)
+        if jpg is None:
+          continue
+        now = time.monotonic()
+        if (now - last_sent) < min_gap * 0.85:
+          last_seq = seq
+          continue
+        last_seq = seq
+        last_sent = now
+        self.wfile.write(
+          b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+          + str(len(jpg)).encode("ascii")
+          + b"\r\n\r\n"
+          + jpg
+          + b"\r\n"
+        )
+        self.wfile.flush()
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+      pass
+    finally:
+      ctrl.unregister_stream_client()
 
 
 def create_server(

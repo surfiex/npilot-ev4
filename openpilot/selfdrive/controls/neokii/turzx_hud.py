@@ -705,6 +705,9 @@ class HudTelemetryState:
     self.cits_stop_active = False
     self.cits_stop_state = "idle"
     self.cits_stop_dist_m = 0.0
+    self.cutin_active = False
+    self.cutin_side = ""
+    self.cutin_dist_m = 0.0
 
     self.lead_present = False
     self.lead_radar = False
@@ -1105,6 +1108,12 @@ class HudTelemetryState:
     self.ambient_dark_active = bool(ch.get("ambient_dark", False))
     self.chassis_axle_slip_pct = max(0.0, _finite(ch.get("axle_slip_pct", 0.0), 0.0))
     self.chassis_slip_active = bool(ch.get("slip_active", False))
+
+    mr = data.get("multi_radar") if isinstance(data.get("multi_radar"), dict) else {}
+    ci = mr.get("cutin") if isinstance(mr.get("cutin"), dict) else {}
+    self.cutin_active = bool(ci.get("active", False))
+    self.cutin_side = str(ci.get("side") or "")
+    self.cutin_dist_m = max(0.0, _finite(ci.get("dist_m", 0.0), 0.0))
 
     tbt = data.get("tbt") if isinstance(data.get("tbt"), dict) else {}
     self.tbt_active = bool(tbt.get("active", False))
@@ -4347,6 +4356,14 @@ class TurzxHudRenderer:
         cw_ct = d.textbbox((0, 0), cits_tag, font=fo_ct)[2] + 20
         cx_ct = (ts_x0 + ts_x1 - cw_ct) // 2
         self._pill(d, cx_ct, 82, cits_tag, cits_bg, cits_fg, None, size=17, pad_x=10, pad_y=2, radius=10, min_h=24)
+
+    if st.cutin_active and st.cutin_dist_m > 0.0:
+      ci_arrow = "←" if st.cutin_side == "left" else ("→" if st.cutin_side == "right" else "")
+      ci_tag = f"끼어들기 감속 {ci_arrow} {int(round(st.cutin_dist_m))}m".strip()
+      fo_ci, _ = self._smart_font(ci_tag, 19, bold=True)
+      cw_ci = d.textbbox((0, 0), ci_tag, font=fo_ci)[2] + 28
+      cx_ci = (960 - cw_ci // 2)
+      self._pill(d, cx_ci, 114, ci_tag, "#D97706", "#FFFFFF", "#FDE68A", size=19, pad_x=14, pad_y=4, radius=12, min_h=30)
 
     # Progressive + Sharp + S-Curve 2.5D Road Geometry:
     # Uses live drivingModelData.path.yCoefficients (0~4.2s lookahead trajectory) blended with
@@ -9010,12 +9027,12 @@ class TurzxHudRenderer:
     )
     return im
 
-  def encode_preview_jpeg(self, img: Image.Image, quality: int = 90) -> bytes:
+  def encode_preview_jpeg(self, img: Image.Image, quality: int = 90, subsampling: int = 0) -> bytes:
     buf = self._preview_buf
     buf.seek(0)
     buf.truncate(0)
     rgb = img.convert("RGB") if img.mode != "RGB" else img
-    rgb.save(buf, format="JPEG", quality=quality, optimize=False, progressive=False, subsampling=0)
+    rgb.save(buf, format="JPEG", quality=quality, optimize=False, progressive=False, subsampling=subsampling)
     return buf.getvalue()
 
 
@@ -9059,6 +9076,13 @@ class TurzxHudController:
     self._preview_jpeg: bytes | None = None
     self._preview_ts = 0.0
     self._last_preview_req_mono = 0.0
+    self._stream_clients: int = 0
+    self._stream_jpeg: bytes | None = None
+    self._stream_ts: float = 0.0
+    self._stream_seq: int = 0
+    self._stream_quality: int = 82
+    self._stream_fps_cap: int = 10
+    self._stream_cond = threading.Condition(self._lock)
     self._render_ms = 0.0
     self._usb_ms = 0.0
     self._live_fps = 0.0
@@ -9285,6 +9309,7 @@ class TurzxHudController:
         "ev4_batt": self._batt_monitor.get_debug_dict(self.telemetry.aux_12v),
         "ev4_adas": adas_data,
         "navi_source": self._build_navi_source_status(adas_data),
+        "stream_clients": self._stream_clients,
       }
 
   def get_battery_payload(self) -> dict[str, Any]:
@@ -9317,6 +9342,29 @@ class TurzxHudController:
       self._preview_ts = now
       return jpg
 
+  def register_stream_client(self, *, fps: int = 10, quality: int = 82, max_clients: int = 3) -> bool:
+    with self._lock:
+      if self._stream_clients >= max_clients:
+        return False
+      self._stream_clients += 1
+      self._stream_fps_cap = max(2, min(15, int(fps)))
+      self._stream_quality = max(55, min(92, int(quality)))
+    self._wake_event.set()
+    return True
+
+  def unregister_stream_client(self) -> None:
+    with self._lock:
+      self._stream_clients = max(0, self._stream_clients - 1)
+      self._stream_cond.notify_all()
+
+  def wait_stream_jpeg(self, last_seq: int, timeout: float = 1.0) -> tuple[int, bytes | None]:
+    with self._lock:
+      if self._stream_seq == last_seq and not self._stop_event.is_set():
+        self._stream_cond.wait(timeout=timeout)
+      if self._stream_jpeg is not None and self._stream_seq != last_seq:
+        return self._stream_seq, self._stream_jpeg
+      return self._stream_seq, None
+
   def start(self) -> None:
     with self._lock:
       if self._thread is not None and self._thread.is_alive():
@@ -9337,6 +9385,8 @@ class TurzxHudController:
     self._wake_event.set()
     self._usb_has_frame.set()
     self._usb_ready_for_next.set()
+    with self._lock:
+      self._stream_cond.notify_all()
     th = self._thread
     if th is not None and th.is_alive():
       th.join(timeout=2.0)
@@ -9495,8 +9545,13 @@ class TurzxHudController:
             pass
           asleep = False
 
+        with self._lock:
+          has_stream = self._stream_clients > 0
+          stream_fps_cap = self._stream_fps_cap
+          stream_quality = self._stream_quality
+
         in_park_grace = offroad and (self._last_onroad_mono > 0.0) and ((now - self._last_onroad_mono) < 30.0) and bool(cfg["auto_park_summary"])
-        if offroad and not in_park_grace and not offroad_output:
+        if offroad and not in_park_grace and not offroad_output and not has_stream:
           self._clear_pending_usb_frame()
           if self.usb.is_connected and not asleep:
             self.usb.sleep_screen()
@@ -9514,7 +9569,8 @@ class TurzxHudController:
 
         if not self.usb.is_connected:
           self._clear_pending_usb_frame()
-          if (now - last_usb_probe_mono) >= 2.0:
+          probe_interval = 5.0 if has_stream else 2.0
+          if (now - last_usb_probe_mono) >= probe_interval:
             last_usb_probe_mono = now
             hw_fps = 60 if int(cfg["fps"]) == 0 else int(cfg["fps"])
             if self.usb.open(brightness=cfg["brightness"], fps=hw_fps):
@@ -9533,19 +9589,22 @@ class TurzxHudController:
               if uerr and (now - last_usb_err_log_mono) >= 10.0:
                 cloudlog.warning(f"turzx_hud usb open failed: {uerr}")
                 last_usb_err_log_mono = now
-              self._wake_event.wait(2.0)
-              self._wake_event.clear()
-              continue
-          else:
+              if not has_stream:
+                self._wake_event.wait(2.0)
+                self._wake_event.clear()
+                continue
+          elif not has_stream:
             self._wake_event.wait(0.5)
             self._wake_event.clear()
             continue
 
-        # ACK-Paced 1:1 Lockstep: wait until USB sender picks up previous frame (zero wasted renders!)
-        if not self._usb_ready_for_next.wait(0.25):
-          continue
-        if self._stop_event.is_set() or not self.usb.is_connected:
-          continue
+        # ACK-Paced 1:1 Lockstep when USB HUD is attached (skip wait when streaming wireless-only)
+        usb_active = self.usb.is_connected and not (offroad and not in_park_grace and not offroad_output)
+        if usb_active:
+          if not self._usb_ready_for_next.wait(0.25):
+            continue
+          if self._stop_event.is_set():
+            continue
         frame_start = time.monotonic()
         now = frame_start
 
@@ -9632,34 +9691,50 @@ class TurzxHudController:
           summary_data = self._current_summary_data() if (int(cfg["page"]) == 4 or show_park) else None
           renderer = self._get_renderer()
           img = renderer.render(self.telemetry, cfg, cached_ntune_all, summary_data, show_park_summary=show_park)
-          p_size = self.usb.portrait_size
-          if self._pad_canvas is None or self._pad_canvas.size != p_size:
-            self._pad_canvas = Image.new("RGB", p_size, (0, 0, 0))
-          portrait_jpg = encode_portrait_jpeg(
-            img,
-            portrait_size=p_size,
-            quality=84,
-            subsampling=2,
-            rotate_180=bool(cfg["rotate_180"]),
-            buf=self._portrait_buf,
-            pad_canvas=self._pad_canvas,
-            zone_keys=renderer.last_p1_zone_keys,
-            zone_cache=self._portrait_zone_cache,
-          )
+          portrait_jpg: bytes | None = None
+          if usb_active:
+            p_size = self.usb.portrait_size
+            if self._pad_canvas is None or self._pad_canvas.size != p_size:
+              self._pad_canvas = Image.new("RGB", p_size, (0, 0, 0))
+            portrait_jpg = encode_portrait_jpeg(
+              img,
+              portrait_size=p_size,
+              quality=84,
+              subsampling=2,
+              rotate_180=bool(cfg["rotate_180"]),
+              buf=self._portrait_buf,
+              pad_canvas=self._pad_canvas,
+              zone_keys=renderer.last_p1_zone_keys,
+              zone_cache=self._portrait_zone_cache,
+            )
           render_ms = (time.perf_counter() - t0) * 1000.0
           interval, pacing_mode = self._compute_pacing(cfg, in_park_grace=in_park_grace, show_park=show_park)
+          if not usb_active and has_stream:
+            eff_fps = 3 if (offroad and not in_park_grace) else (5 if self.telemetry.max_temp_c >= 75.0 else stream_fps_cap)
+            interval = max(interval, 1.0 / max(1, eff_fps))
+            pacing_mode = f"무선 {eff_fps}fps"
           self._render_ms = render_ms
           self._pacing_mode = pacing_mode
+          # Encode wireless MJPEG stream frame on demand when clients are connected (0 CPU when 0 clients)
+          if self._stream_clients > 0:
+            s_jpg = renderer.encode_preview_jpeg(img, quality=stream_quality, subsampling=2)
+            self._stream_jpeg = s_jpg
+            self._stream_ts = now
+            self._stream_seq += 1
+            self._preview_jpeg = s_jpg
+            self._preview_ts = now
+            self._stream_cond.notify_all()
           # Only encode secondary web preview JPEG while a client has recently requested it (saves ~22ms/s idle!)
-          if self._last_preview_req_mono > 0.0 and (now - self._last_preview_req_mono) < 15.0 and (now - self._preview_ts) >= 1.0:
+          elif self._last_preview_req_mono > 0.0 and (now - self._last_preview_req_mono) < 15.0 and (now - self._preview_ts) >= 1.0:
             self._preview_jpeg = renderer.encode_preview_jpeg(img, quality=85)
             self._preview_ts = now
 
         # Hand off encoded JPEG to dedicated USB sender thread (0ms gap after TURZX ACK!)
-        with self._usb_slot_lock:
-          self._usb_pending_jpg = portrait_jpg
-          self._usb_ready_for_next.clear()
-          self._usb_has_frame.set()
+        if portrait_jpg is not None:
+          with self._usb_slot_lock:
+            self._usb_pending_jpg = portrait_jpg
+            self._usb_ready_for_next.clear()
+            self._usb_has_frame.set()
 
         if interval > 0.0:
           elapsed = time.monotonic() - frame_start

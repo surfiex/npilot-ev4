@@ -1,4 +1,5 @@
 import math
+import time
 import numpy as np
 import raylib_nb as rl
 from dataclasses import dataclass
@@ -14,6 +15,24 @@ from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.widgets import Widget
 from openpilot.common.filter_simple import FirstOrderFilter
+
+try:
+  from openpilot.selfdrive.controls.neokii.cits_traffic_light import read_cits_stop_status_shm
+except Exception:
+  def read_cits_stop_status_shm(*_args, **_kwargs):
+    return None
+
+try:
+  from opendbc.car.hyundai.spas import read_ev4_atc_status_shm
+except Exception:
+  def read_ev4_atc_status_shm(*_args, **_kwargs):
+    return None
+
+try:
+  from openpilot.selfdrive.controls.ntune import ntune_common_get
+except Exception:
+  def ntune_common_get(_key: str) -> float:
+    return 0.0
 
 
 # Constants
@@ -170,6 +189,11 @@ class HudRenderer(Widget):
     self._accel_filter = FirstOrderFilter(0.0, 0.15, 1 / gui_app.target_fps)
     self._personality_alpha_filter = FirstOrderFilter(0.0, 0.1, 1 / gui_app.target_fps)
     self._chestnut_alpha_filter = FirstOrderFilter(0.0, 0.1, 1 / gui_app.target_fps)
+    self._aux_shm_t: float = 0.0
+    self._atc_shm: dict | None = None
+    self._cits_shm: dict | None = None
+    self._atc_mode_cfg: int = 0
+    self._overtake_cfg: bool = False
 
   def set_wheel_critical_icon(self, critical: bool):
     """Set the wheel icon to critical or normal state."""
@@ -550,6 +574,76 @@ class HudRenderer(Widget):
         )
         rl.draw_texture_ex(self._txt_satellite, rl.Vector2(gx_pill + 7.0, rect.y + 42.5), 0.0, 1.0, _with_alpha(rl.Color(255, 255, 255, 230), alpha))
         self._draw_text_aligned(self._font_bold, f"GPS {gps_acc:.1f}m", gx_pill + 49.0, rect.y + 48.0, 9, _with_alpha(rl.Color(210, 230, 245, 235), alpha))
+
+    # Row 3: Live ATC / Auto Overtake / C-ITS Stop Mini Badge (y=66..86, strictly x<=486)
+    now_m = time.monotonic()
+    if now_m - self._aux_shm_t >= 0.2:
+      self._aux_shm_t = now_m
+      try:
+        self._atc_shm = read_ev4_atc_status_shm()
+      except Exception:
+        self._atc_shm = None
+      try:
+        self._cits_shm = read_cits_stop_status_shm()
+      except Exception:
+        self._cits_shm = None
+      try:
+        self._atc_mode_cfg = int(round(float(ntune_common_get("atcMode"))))
+        self._overtake_cfg = float(ntune_common_get("autoOvertakeEnabled")) >= 0.5
+      except Exception:
+        pass
+
+    pill_txt = ""
+    pill_bg = rl.Color(12, 18, 28, 195)
+    pill_bd = rl.Color(255, 255, 255, 70)
+    pill_fg = rl.Color(205, 220, 235, 235)
+    cits_s = self._cits_shm if isinstance(self._cits_shm, dict) else None
+    atc_s = self._atc_shm if isinstance(self._atc_shm, dict) else None
+
+    if cits_s and bool(cits_s.get("active")):
+      c_st = str(cits_s.get("state") or "")
+      c_dist = int(round(float(cits_s.get("dist_m") or 0.0)))
+      if c_st == "stop":
+        pill_txt = "신호 정지" if c_dist <= 4 else f"적신호 {c_dist}m"
+        pill_bg, pill_bd, pill_fg = rl.Color(85, 16, 20, 235), rl.Color(255, 85, 85, 245), rl.Color(255, 225, 225, 255)
+      elif c_st == "pre_red":
+        pill_txt = f"곧 적신호 {c_dist}m" if c_dist > 0 else "곧 적신호"
+        pill_bg, pill_bd, pill_fg = rl.Color(74, 42, 10, 230), rl.Color(251, 191, 36, 240), rl.Color(254, 240, 138, 255)
+    elif atc_s and bool(atc_s.get("active")):
+      act = str(atc_s.get("action") or "")
+      phase = str(atc_s.get("phase") or "")
+      if act == "overtake_left":
+        pill_txt = "추월 대기" if phase in ("blocked", "waiting") else "자동추월 ←"
+        pill_bg, pill_bd, pill_fg = rl.Color(10, 50, 68, 235), rl.Color(56, 189, 248, 240), rl.Color(186, 230, 253, 255)
+      elif act == "overtake_return_right":
+        pill_txt = "복귀 대기" if phase in ("blocked", "waiting") else "우측복귀 →"
+        pill_bg, pill_bd, pill_fg = rl.Color(12, 54, 42, 235), rl.Color(52, 211, 153, 240), rl.Color(167, 243, 208, 255)
+      elif act in ("pre_lane_left", "fork_left", "turn_left", "uturn"):
+        pill_txt = "ATC 대기←" if phase in ("blocked", "waiting") else ("유턴 감속" if act == "uturn" else "ATC ←")
+        pill_bg, pill_bd, pill_fg = rl.Color(14, 52, 40, 230), rl.Color(74, 222, 128, 235), rl.Color(187, 247, 208, 255)
+      elif act in ("pre_lane_right", "fork_right", "turn_right"):
+        pill_txt = "ATC 대기→" if phase in ("blocked", "waiting") else "ATC →"
+        pill_bg, pill_bd, pill_fg = rl.Color(14, 52, 40, 230), rl.Color(74, 222, 128, 235), rl.Color(187, 247, 208, 255)
+      elif act == "roundabout":
+        pill_txt = "회전교차로"
+        pill_bg, pill_bd, pill_fg = rl.Color(68, 44, 12, 230), rl.Color(251, 191, 36, 235), rl.Color(254, 240, 138, 255)
+    else:
+      if self._atc_mode_cfg >= 2 and self._overtake_cfg:
+        pill_txt = "ATC · 추월"
+        pill_bg, pill_bd, pill_fg = rl.Color(12, 34, 46, 180), rl.Color(56, 189, 248, 130), rl.Color(165, 225, 255, 215)
+      elif self._overtake_cfg:
+        pill_txt = "자동추월 ON"
+        pill_bg, pill_bd, pill_fg = rl.Color(12, 34, 46, 180), rl.Color(56, 189, 248, 130), rl.Color(165, 225, 255, 215)
+      elif self._atc_mode_cfg >= 2:
+        pill_txt = "ATC 전체" if self._atc_mode_cfg >= 3 else "ATC IC"
+        pill_bg, pill_bd, pill_fg = rl.Color(12, 38, 28, 175), rl.Color(74, 222, 128, 120), rl.Color(165, 245, 200, 210)
+
+    if pill_txt:
+      self._draw_rounded_box(
+        z4_x, rect.y + 66.0, 102.0, 20.0, 7.0,
+        _with_alpha(pill_bg, alpha), _with_alpha(pill_bd, alpha), 1.1
+      )
+      self._draw_text_aligned(self._font_bold, pill_txt, z4_x + 51.0, rect.y + 76.0, 9, _with_alpha(pill_fg, alpha))
 
     # =========================================================================
     # ZONE 5: Bottom-Left Status — Brake Light + AUTO HOLD (x=80..163, y=196..230)

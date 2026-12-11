@@ -125,6 +125,7 @@ def manager_thread() -> None:
   ignition_prev = False
   last_panda_diag_t = 0.0
   prev_panda_sig = None
+  prev_car_params_line: str | None = None
   prev_dead_procs: set[str] = set()
 
   while True:
@@ -134,6 +135,7 @@ def manager_thread() -> None:
 
     if started and not started_prev:
       params.clear_all(ParamKeyFlag.CLEAR_ON_ONROAD_TRANSITION)
+      prev_car_params_line = None
     elif not started and started_prev:
       params.clear_all(ParamKeyFlag.CLEAR_ON_OFFROAD_TRANSITION)
 
@@ -154,13 +156,15 @@ def manager_thread() -> None:
     if sm.updated['carParams']:
       cp = sm['carParams']
       safeties = [(str(sc.safetyModel), sc.safetyParam) for sc in cp.safetyConfigs]
-      append_diag_line(
-        "CAR_PARAMS",
+      cp_line = (
         f"fp={cp.carFingerprint} brand={cp.brand} sccBus={getattr(cp, 'sccBus', 0)} "
         f"steerCtrl={cp.steerControlType} opLong={cp.openpilotLongitudinalControl} pcmCruise={cp.pcmCruise} "
         f"radarUnavail={cp.radarUnavailable} passive={cp.passive} source={cp.fingerprintSource} "
-        f"safety={safeties} fwCount={len(cp.carFw)}",
+        f"safety={safeties} fwCount={len(cp.carFw)}"
       )
+      if cp_line != prev_car_params_line:
+        append_diag_line("CAR_PARAMS", cp_line)
+        prev_car_params_line = cp_line
 
     if sm.updated['pandaStates']:
       sig = [

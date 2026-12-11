@@ -16,11 +16,22 @@ SOUND_VOLUME_OPTIONS: list[tuple[str, int]] = [
   ("보통 (60%)", 60),
   ("기본 (100%)", 100),
 ]
+NAV_SOUND_MODE_OPTIONS: list[tuple[str, int]] = [
+  ("끄기", 0),
+  ("구분 차임음", 1),
+  ("한국어 음성", 2),
+]
 SCREEN_BRIGHTNESS_OPTIONS: list[tuple[str, int]] = [
   ("자동", 0),
   ("야간 (15%)", 15),
   ("중간 (50%)", 50),
   ("최대 (100%)", 100),
+]
+ATC_MODE_OPTIONS: list[tuple[str, int]] = [
+  ("OFF", 0),
+  ("안내만", 1),
+  ("고속도로 IC", 2),
+  ("전체 (IC+교차로)", 3),
 ]
 OFFROAD_POWER_OPTIONS: list[tuple[str, int]] = [
   ("30분", 30),
@@ -127,6 +138,35 @@ class SoundVolumeToggleMici(BigMultiToggle):
     self.set_value(nearest_label)
 
 
+class NavSoundModeToggleMici(BigMultiToggle):
+  """Multi-state toggle bound to ntune common.navSoundMode (0=Off, 1=Chime, 2=Korean Voice)."""
+
+  def __init__(self):
+    super().__init__(
+      "ATC·추월·신호 안내음",
+      [label for label, _ in NAV_SOUND_MODE_OPTIONS],
+      select_callback=self._on_select,
+      description="ATC 자동 차선변경·자동 추월·C-ITS 적신호 정지·과속방지턱 감속 시 구분 차임음 또는 한국어 음성으로 안내합니다.",
+    )
+    self._label_to_val = dict(NAV_SOUND_MODE_OPTIONS)
+    self.refresh()
+
+  def _on_select(self, value: str):
+    val = self._label_to_val.get(value, 1)
+    try:
+      ntune_write_group(GroupType.COMMON, {"navSoundMode": float(val)})
+    except Exception:
+      pass
+
+  def refresh(self):
+    try:
+      cur = int(round(float(ntune_common_get("navSoundMode"))))
+    except Exception:
+      cur = 1
+    nearest_label = min(NAV_SOUND_MODE_OPTIONS, key=lambda item: abs(item[1] - cur))[0]
+    self.set_value(nearest_label)
+
+
 class ScreenBrightnessToggleMici(BigMultiToggle):
   """Multi-state toggle bound to ntune common.screenBrightness (0=Auto, 15/50/100%)."""
 
@@ -154,6 +194,35 @@ class ScreenBrightnessToggleMici(BigMultiToggle):
     except Exception:
       cur = 0.0
     nearest_label = min(SCREEN_BRIGHTNESS_OPTIONS, key=lambda item: abs(item[1] - cur))[0]
+    self.set_value(nearest_label)
+
+
+class AtcModeToggleMici(BigMultiToggle):
+  """Multi-state toggle bound to ntune common.atcMode (0=OFF, 1=Guide, 2=Highway IC, 3=All)."""
+
+  def __init__(self):
+    super().__init__(
+      "내비 자동 차선변경 (ATC)",
+      [label for label, _ in ATC_MODE_OPTIONS],
+      select_callback=self._on_select,
+      description="목적지 TBT 경로에 맞춰 고속도로 IC/분기 진출 및 끝차로 사전 이동(또는 교차로 포함 전체)을 자동 수행합니다.",
+    )
+    self._label_to_val = dict(ATC_MODE_OPTIONS)
+    self.refresh()
+
+  def _on_select(self, value: str):
+    val = self._label_to_val.get(value, 2)
+    try:
+      ntune_write_group(GroupType.COMMON, {"atcMode": float(val)})
+    except Exception:
+      pass
+
+  def refresh(self):
+    try:
+      cur = int(round(float(ntune_common_get("atcMode"))))
+    except Exception:
+      cur = 2
+    nearest_label = min(ATC_MODE_OPTIONS, key=lambda item: abs(item[1] - cur))[0]
     self.set_value(nearest_label)
 
 
@@ -303,6 +372,7 @@ class NPilotLayoutMici(NavScroller):
     self._lane_mode_toggle = LaneModeToggleMici()
 
     self._sound_volume_toggle = SoundVolumeToggleMici()
+    self._nav_sound_mode_toggle = NavSoundModeToggleMici()
     self._mute_non_crit_toggle = NtCommonBoolToggleMici(
       "일반 안내음만 무음",
       "soundMuteNonCriticalOnly",
@@ -327,6 +397,14 @@ class NPilotLayoutMici(NavScroller):
       "citsTrafficLightStop",
       group=GroupType.SCC,
       description="NDA/CarrotLink C-ITS 실시간 신호등(빨간불·좌회전·초록불 종료 임박)과 정지선 거리를 감지해 자동 감속·정지합니다. 엑셀 시 즉시 통과.",
+    )
+
+    self._atc_mode_toggle = AtcModeToggleMici()
+    self._auto_overtake_toggle = NtCommonBoolToggleMici(
+      "자동 추월 (좌측)",
+      "autoOvertakeEnabled",
+      group=GroupType.COMMON,
+      description="크루즈 주행 중 앞차로 감속이 지속되거나 고속도로 선제 추월 조건 충족 시 좌측 차로 안전 확인 후 자동 추월 및 우측 복귀합니다.",
     )
 
     self._haptic_cam_toggle = BigParamControl(
@@ -387,6 +465,7 @@ class NPilotLayoutMici(NavScroller):
     self._scroller.add_widgets([
       self._car_select_btn,
       self._sound_volume_toggle,
+      self._nav_sound_mode_toggle,
       self._mute_non_crit_toggle,
       self._screen_brightness_toggle,
       self._screen_off_onroad_toggle,
@@ -394,6 +473,8 @@ class NPilotLayoutMici(NavScroller):
       self._lane_mode_toggle,
       self._navi_toggle,
       self._cits_tl_toggle,
+      self._atc_mode_toggle,
+      self._auto_overtake_toggle,
       self._haptic_cam_toggle,
       self._sync_gas_toggle,
       self._cruise_ctrl_toggle,
@@ -433,10 +514,13 @@ class NPilotLayoutMici(NavScroller):
       cur_car = cur_car.decode("utf-8", errors="ignore")
     self._car_select_btn.set_value(_short_car_label(cur_car.strip()))
     self._sound_volume_toggle.refresh()
+    self._nav_sound_mode_toggle.refresh()
     self._mute_non_crit_toggle.refresh()
     self._screen_brightness_toggle.refresh()
     self._screen_off_onroad_toggle.refresh()
     self._cits_tl_toggle.refresh()
+    self._atc_mode_toggle.refresh()
+    self._auto_overtake_toggle.refresh()
     self._lane_mode_toggle.refresh()
     self._offroad_power_toggle.refresh()
     self._tuning_web_btn.set_value(get_web_url())
