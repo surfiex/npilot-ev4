@@ -197,10 +197,16 @@ class DesireHelper:
     now: float | None = None,
     ev4_shm=None,
     nda_shm=None,
+    cits_shm=None,
     blinker_shm=None,
+    radar_state=None,
+    v_cruise_kph: float | None = None,
+    cruise_enabled: bool | None = None,
+    curvature: float = 0.0,
     atc_mode: int | None = None,
     pre_lane_enabled: bool | None = None,
     blinker_kick_enabled: bool | None = None,
+    overtake_cfg=None,
     publish_atc_shm: bool = True,
   ):
     t = time.monotonic() if now is None else float(now)
@@ -259,7 +265,7 @@ class DesireHelper:
     lc_prob_raw = float(lane_change_prob)
     lc_prob = lc_prob_raw if math.isfinite(lc_prob_raw) else 0.0
 
-    # Evaluate TBT ATC navigation planner (Priority 1 external NDA/CarrotLink -> Priority 2 EV4 stock 0x2A3)
+    # Evaluate TBT ATC navigation planner + Auto Overtake (Priority 1 TBT -> Auto Overtake when idle)
     atc_dec = None
     if self.enable_atc and self.atc is not None:
       atc_dec = self.atc.update(
@@ -272,9 +278,15 @@ class DesireHelper:
         now=t,
         ev4_shm=ev4_shm,
         nda_shm=nda_shm,
+        cits_shm=cits_shm,
+        radar_state=radar_state,
+        v_cruise_kph=v_cruise_kph,
+        cruise_enabled=cruise_enabled,
+        curvature=curvature,
         atc_mode=atc_mode,
         pre_lane_enabled=pre_lane_enabled,
         blinker_kick_enabled=blinker_kick_enabled,
+        overtake_cfg=overtake_cfg,
         publish_shm=False,
       )
       self.last_atc_decision = atc_dec
@@ -510,8 +522,15 @@ class DesireHelper:
         atc_dec.blinker_req_id = self.atc_blinker_req_id
         phase = "pre_blink" if self.lane_change_state == LaneChangeState.preLaneChange else "lane_change"
         side_kr = "좌측" if cur_side == "left" else "우측"
-        act_kr = "진출" if self.atc_action.startswith("fork_") else "차로이동"
-        atc_dec.hud_badge = f"ATC {side_kr} 깜빡이" if phase == "pre_blink" else f"ATC {side_kr} {act_kr}"
+        if self.atc_action == "overtake_left":
+          is_fast_ot = "선제" in str(atc_dec.hud_badge or "")
+          ot_lbl = "선제 추월" if is_fast_ot else "자동 추월"
+          atc_dec.hud_badge = f"{ot_lbl} 깜빡이" if phase == "pre_blink" else f"{ot_lbl} 좌측"
+        elif self.atc_action == "overtake_return_right":
+          atc_dec.hud_badge = "우측 복귀 깜빡이" if phase == "pre_blink" else "추월 후 우측 복귀"
+        else:
+          act_kr = "진출" if self.atc_action.startswith("fork_") else "차로이동"
+          atc_dec.hud_badge = f"ATC {side_kr} 깜빡이" if phase == "pre_blink" else f"ATC {side_kr} {act_kr}"
       elif self.atc_active_lc and self.lane_change_state == LaneChangeState.laneChangeFinishing:
         atc_dec.blinker_req = "none"
         atc_dec.blinker_req_id = 0

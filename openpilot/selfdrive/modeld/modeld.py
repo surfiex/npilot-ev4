@@ -334,7 +334,7 @@ def main(demo=False):
   pub_socks = ["modelV2", "drivingModelData", "cameraOdometry"] + (["chestnutGpuState"] if CHESTNUT else [])
   pm = PubMaster(pub_socks)
   sm = SubMaster(["deviceState", "carState", "narrowRoadCameraState", "extrinsicsCalibration", "driverMonitoringState",
-                  "carControl", "controlsState", "lateralDelay"])
+                  "carControl", "controlsState", "lateralDelay", "radarState", "selfdriveState"])
 
   publish_state = PublishState()
   params = Params()
@@ -463,7 +463,26 @@ def main(demo=False):
       l_lane_change_prob = desire_state[log.Desire.laneChangeLeft]
       r_lane_change_prob = desire_state[log.Desire.laneChangeRight]
       lane_change_prob = l_lane_change_prob + r_lane_change_prob
-      DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, modeldata=modelv2_send.modelV2)
+      radar_st = sm['radarState'] if sm.alive['radarState'] else None
+      v_cruise_kph = (
+        float(sm['selfdriveState'].vCruise)
+        if (sm.alive['selfdriveState'] and sm['selfdriveState'].vCruise > 0.0)
+        else (
+          float(sm['carState'].vCruise)
+          if sm['carState'].vCruise > 0.0
+          else float(sm['carState'].cruiseState.speed) * 3.6
+        )
+      )
+      cruise_on_live = bool(sm['carState'].cruiseState.enabled or sm['carControl'].longActive)
+      curv_live = float(sm['controlsState'].curvature) if sm.alive['controlsState'] else 0.0
+      DH.update(
+        sm['carState'], sm['carControl'].latActive, lane_change_prob,
+        modeldata=modelv2_send.modelV2,
+        radar_state=radar_st,
+        v_cruise_kph=v_cruise_kph,
+        cruise_enabled=cruise_on_live,
+        curvature=curv_live,
+      )
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
 

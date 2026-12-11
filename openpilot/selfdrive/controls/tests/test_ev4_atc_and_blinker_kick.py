@@ -775,6 +775,242 @@ class TestEv4AtcControllerAndDesireHelper(unittest.TestCase):
     self.assertAlmostEqual(iv3, 1.0 / 5.0, places=4)
     self.assertIn("5FPS", m3)
 
+  def test_auto_overtake_slow_lead_preemptive_fast_and_return_right(self):
+    from openpilot.selfdrive.controls.neokii.atc_controller import (
+      ATC_MODE_OFF,
+      AutoOvertakeConfig,
+    )
+
+    def _lead(present=True, radar=True, d_rel=45.0, v_kph=75.0):
+      return {"leadOne": {"present": present, "radar": radar, "dRel": d_rel, "vLead": v_kph / 3.6, "vLeadK": v_kph / 3.6}}
+
+    # 1. Slow-lead normal Auto Overtake works even with atc_mode=OFF!
+    atc = Ev4AtcController()
+    ot_cfg = AutoOvertakeConfig(
+      enabled=True, min_speed_kph=60.0, speed_drop_pct=10.0, max_drop_pct=30.0,
+      fast_speed_diff_kph=0.0, slow_time_s=4.0, cooldown_s=20.0, return_right=True, far_bsd_guard=True,
+    )
+    ev4_l2 = _make_ev4_shm(tbt_dir="none", tbt_dist_m=0.0, current_lane=2, lane_count=3, left_style="dashed", right_style="dashed", link_class=1)
+    cs_slow = _make_cs(v_ego=86.0 / 3.6)  # 14% drop below 100 km/h cruise
+    t = 100.0
+    # Warmup dashed sustain + accumulate 4.0s slow timer (dt=0.2s * 22 = 4.4s)
+    dec = None
+    for _ in range(22):
+      t += 0.2
+      dec = atc.update(
+        cs_slow, True, now=t, ev4_shm=ev4_l2, nda_shm={}, cits_shm={},
+        radar_state=_lead(True, True, 42.0, 85.0), v_cruise_kph=100.0, cruise_enabled=True,
+        atc_mode=ATC_MODE_OFF, overtake_cfg=ot_cfg, publish_shm=False,
+      )
+    self.assertIsNotNone(dec)
+    self.assertTrue(dec.active)
+    self.assertEqual(dec.action, "overtake_left")
+    self.assertEqual(dec.side, "left")
+    self.assertTrue(dec.gates_clear)
+    self.assertEqual(dec.blinker_req, "left")
+    self.assertIn("자동 추월", dec.hud_badge)
+
+    # 2. Complete overtake -> right-lane auto-return after receding vehicle + clear confirmation
+    atc.notify_lane_change_completed("overtake_left", t)
+    ev4_l1_rec = _make_ev4_shm(tbt_dir="none", tbt_dist_m=0.0, current_lane=1, lane_count=3, left_style="solid", right_style="dashed", link_class=1)
+    ev4_l1_rec["rear_radar"]["right"] = {"dist_m": 0.0, "far_approach": False, "receding": True, "oem_bsd": False}
+    cs_pass = _make_cs(v_ego=100.0 / 3.6)
+    # First 4.6s (< 5.0s receding hold) must NOT trigger return yet
+    for _ in range(23):
+      t += 0.2
+      d_hold = atc.update(
+        cs_pass, True, now=t, ev4_shm=ev4_l1_rec, nda_shm={}, cits_shm={},
+        radar_state=_lead(False), v_cruise_kph=100.0, cruise_enabled=True,
+        atc_mode=ATC_MODE_OFF, overtake_cfg=ot_cfg, publish_shm=False,
+      )
+      self.assertFalse(d_hold.active)
+    # After 5.0s hold + 2.5s clear confirmation -> triggers overtake_return_right!
+    ev4_l1_clear = _make_ev4_shm(tbt_dir="none", tbt_dist_m=0.0, current_lane=1, lane_count=3, left_style="solid", right_style="dashed", link_class=1)
+    d_ret = None
+    for _ in range(18):
+      t += 0.2
+      d_ret = atc.update(
+        cs_pass, True, now=t, ev4_shm=ev4_l1_clear, nda_shm={}, cits_shm={},
+        radar_state=_lead(False), v_cruise_kph=100.0, cruise_enabled=True,
+        atc_mode=ATC_MODE_OFF, overtake_cfg=ot_cfg, publish_shm=False,
+      )
+    self.assertIsNotNone(d_ret)
+    self.assertTrue(d_ret.active)
+    self.assertEqual(d_ret.action, "overtake_return_right")
+    self.assertEqual(d_ret.side, "right")
+    self.assertEqual(d_ret.blinker_req, "right")
+    self.assertIn("우측 복귀", d_ret.hud_badge)
+
+    # Complete return -> cooldown suppresses immediate re-overtake
+    atc.notify_lane_change_completed("overtake_return_right", t)
+    for _ in range(25):
+      t += 0.2
+      d_cd = atc.update(
+        cs_slow, True, now=t, ev4_shm=ev4_l2, nda_shm={}, cits_shm={},
+        radar_state=_lead(True, True, 40.0, 84.0), v_cruise_kph=100.0, cruise_enabled=True,
+        atc_mode=ATC_MODE_OFF, overtake_cfg=ot_cfg, publish_shm=False,
+      )
+      self.assertFalse(d_cd.active)
+
+    # 3. Congestion guard (drop >= max_drop_pct=30%) suppresses overtake
+    atc_cong = Ev4AtcController()
+    cs_jam = _make_cs(v_ego=65.0 / 3.6)  # 35% drop >= 30%
+    t2 = 300.0
+    for _ in range(30):
+      t2 += 0.2
+      d_j = atc_cong.update(
+        cs_jam, True, now=t2, ev4_shm=ev4_l2, nda_shm={}, cits_shm={},
+        radar_state=_lead(True, True, 30.0, 64.0), v_cruise_kph=100.0, cruise_enabled=True,
+        atc_mode=ATC_MODE_OFF, overtake_cfg=ot_cfg, publish_shm=False,
+      )
+      self.assertFalse(d_j.active)
+
+    # 4. Preemptive Fast Highway Overtake (25..100m radar lead >= 20 km/h slower -> triggers in 1.5s BEFORE slowing down!)
+    atc_fast = Ev4AtcController()
+    ot_fast = AutoOvertakeConfig(
+      enabled=True, min_speed_kph=60.0, speed_drop_pct=10.0, max_drop_pct=30.0,
+      fast_speed_diff_kph=20.0, slow_time_s=15.0, cooldown_s=30.0, return_right=True, far_bsd_guard=True,
+    )
+    cs_full = _make_cs(v_ego=99.0 / 3.6)  # Still at full cruise speed (only 1% drop!)
+    # Non-highway (link_class=5) MUST NOT preemptively overtake
+    ev4_city = _make_ev4_shm(tbt_dir="none", tbt_dist_m=0.0, current_lane=2, lane_count=3, left_style="dashed", link_class=5)
+    t3 = 400.0
+    for _ in range(12):
+      t3 += 0.2
+      d_nf = atc_fast.update(
+        cs_full, True, now=t3, ev4_shm=ev4_city, nda_shm={}, cits_shm={},
+        radar_state=_lead(True, True, 60.0, 74.0), v_cruise_kph=100.0, cruise_enabled=True,
+        atc_mode=ATC_MODE_OFF, overtake_cfg=ot_fast, publish_shm=False,
+      )
+      self.assertFalse(d_nf.active)
+    # Controlled-access highway (link_class=1): triggers after 1.5s confirm!
+    d_pf = None
+    for _ in range(9):
+      t3 += 0.2
+      d_pf = atc_fast.update(
+        cs_full, True, now=t3, ev4_shm=ev4_l2, nda_shm={}, cits_shm={},
+        radar_state=_lead(True, True, 60.0, 74.0), v_cruise_kph=100.0, cruise_enabled=True,
+        atc_mode=ATC_MODE_OFF, overtake_cfg=ot_fast, publish_shm=False,
+      )
+    self.assertIsNotNone(d_pf)
+    self.assertTrue(d_pf.active)
+    self.assertEqual(d_pf.action, "overtake_left")
+    self.assertIn("선제 추월", d_pf.hud_badge)
+
+  def test_auto_overtake_safety_guards_driver_cancel_and_hud(self):
+    from openpilot.selfdrive.controls.neokii.atc_controller import (
+      ATC_MODE_HIGHWAY,
+      ATC_MODE_OFF,
+      AutoOvertakeConfig,
+    )
+    from openpilot.selfdrive.controls.neokii.turzx_hud import HudTelemetryState, TurzxHudRenderer
+
+    lead_fast = {"leadOne": {"present": True, "radar": True, "dRel": 55.0, "vLead": 72.0 / 3.6, "vLeadK": 72.0 / 3.6}}
+    ot_cfg = AutoOvertakeConfig(
+      enabled=True, min_speed_kph=60.0, speed_drop_pct=10.0, max_drop_pct=30.0,
+      fast_speed_diff_kph=20.0, slow_time_s=4.0, cooldown_s=20.0, return_right=True, far_bsd_guard=True,
+    )
+    cs_ok = _make_cs(v_ego=98.0 / 3.6)
+
+    def _run_10(ev4_d, *, curv=0.0, cits=None, cruise_on=True, atc_mode=ATC_MODE_OFF):
+      a = Ev4AtcController()
+      t = 500.0
+      out = None
+      for _ in range(10):
+        t += 0.2
+        out = a.update(
+          cs_ok, True, now=t, ev4_shm=ev4_d, nda_shm={}, cits_shm=(cits or {}),
+          radar_state=lead_fast, v_cruise_kph=100.0, cruise_enabled=cruise_on, curvature=curv,
+          atc_mode=atc_mode, overtake_cfg=ot_cfg, publish_shm=False,
+        )
+      return out
+
+    # 1. Lane 1 (leftmost) -> NEVER overtakes left
+    ev4_l1 = _make_ev4_shm(tbt_dir="none", tbt_dist_m=0.0, current_lane=1, lane_count=3, left_style="dashed", link_class=1)
+    self.assertFalse(_run_10(ev4_l1).active)
+
+    # 2. Far-rear fast approaching car in left lane (25~88m) -> blocked!
+    ev4_far = _make_ev4_shm(tbt_dir="none", tbt_dist_m=0.0, current_lane=2, lane_count=3, left_style="dashed", link_class=1)
+    ev4_far["rear_radar"]["left"] = {"dist_m": 25.0, "far_approach": True, "receding": False, "oem_bsd": False}
+    d_far = _run_10(ev4_far)
+    self.assertFalse(d_far.gates_clear)
+    self.assertIn("후방접근", d_far.blocked_reason)
+
+    # 3. Close rear car (14m) in left lane -> blocked!
+    ev4_near = _make_ev4_shm(tbt_dir="none", tbt_dist_m=0.0, current_lane=2, lane_count=3, left_style="dashed", link_class=1)
+    ev4_near["rear_radar"]["left"] = {"dist_m": 14.0, "far_approach": False, "receding": False, "oem_bsd": False}
+    d_near = _run_10(ev4_near)
+    self.assertFalse(d_near.gates_clear)
+    self.assertIn("근접", d_near.blocked_reason)
+
+    # 4. Left solid line -> blocked!
+    ev4_sol = _make_ev4_shm(tbt_dir="none", tbt_dist_m=0.0, current_lane=2, lane_count=3, left_style="solid", left_solid=True, link_class=1)
+    d_sol = _run_10(ev4_sol)
+    self.assertFalse(d_sol.gates_clear)
+    self.assertIn("실선", d_sol.blocked_reason)
+
+    # 5. Sharp curve, tunnel, school zone, 4-wheel slip, C-ITS red light, MADS (cruise OFF), near TBT -> ALL blocked!
+    ev4_base = _make_ev4_shm(tbt_dir="none", tbt_dist_m=0.0, current_lane=2, lane_count=3, left_style="dashed", link_class=1)
+    self.assertFalse(_run_10(ev4_base, curv=0.004).active)
+    self.assertFalse(_run_10(ev4_base, cruise_on=False).active)
+    self.assertFalse(_run_10(ev4_base, cits={"active": True}).active)
+
+    ev4_tun = _make_ev4_shm(tbt_dir="none", tbt_dist_m=0.0, current_lane=2, lane_count=3, left_style="dashed", link_class=1, tunnel=True)
+    self.assertFalse(_run_10(ev4_tun).active)
+
+    ev4_slip = _make_ev4_shm(tbt_dir="none", tbt_dist_m=0.0, current_lane=2, lane_count=3, left_style="dashed", link_class=1)
+    ev4_slip["chassis"] = {"slip_active": True}
+    self.assertFalse(_run_10(ev4_slip).active)
+
+    ev4_tbt_near = _make_ev4_shm(tbt_dir="fork_right", tbt_dist_m=800.0, current_lane=2, lane_count=3, left_style="dashed", right_style="dashed", link_class=1)
+    d_tbt = _run_10(ev4_tbt_near, atc_mode=ATC_MODE_HIGHWAY)
+    self.assertNotEqual(d_tbt.action, "overtake_left")
+
+    # 6. Driver cancel immediately cancels active overtake & clears pending right return
+    atc_c = Ev4AtcController()
+    t = 600.0
+    for _ in range(10):
+      t += 0.2
+      atc_c.update(
+        cs_ok, True, now=t, ev4_shm=ev4_base, nda_shm={}, cits_shm={},
+        radar_state=lead_fast, v_cruise_kph=100.0, cruise_enabled=True,
+        atc_mode=ATC_MODE_OFF, overtake_cfg=ot_cfg, publish_shm=False,
+      )
+    atc_c.notify_driver_cancel(t)
+    d_after_cancel = atc_c.update(
+      cs_ok, True, now=t + 0.2, ev4_shm=ev4_base, nda_shm={}, cits_shm={},
+      radar_state=lead_fast, v_cruise_kph=100.0, cruise_enabled=True,
+      atc_mode=ATC_MODE_OFF, overtake_cfg=ot_cfg, publish_shm=False,
+    )
+    self.assertFalse(d_after_cancel.active)
+
+    # 7. TURZX HUD renders overtake_left and overtake_return_right cleanly in Dark & Light themes!
+    renderer = TurzxHudRenderer()
+    for action, side, badge, theme in (
+      ("overtake_left", "left", "선제 추월 좌측", "dark"),
+      ("overtake_return_right", "right", "추월 후 우측 복귀", "light"),
+    ):
+      st = HudTelemetryState("KIA EV4")
+      st.onroad = True
+      st.enabled = True
+      st.lat_active = True
+      st.long_active = True
+      st.v_kph = 96.0
+      st.set_kph = 100.0
+      st.gear = "D"
+      st.lane_current = 2 if side == "left" else 1
+      st.lane_count = 3
+      st.lead_present = (side == "left")
+      st.lead_radar = True
+      st.lead_d_rel = 52.0
+      st.lead_v_kph = 74.0
+      st.apply_ev4_atc_status({
+        "active": True, "mode": 2, "phase": "lane_change",
+        "action": action, "blinker_req": side, "hud_badge": badge,
+      })
+      im = renderer.render(st, {"page": 1, "theme": theme})
+      self.assertEqual(im.size, (1920, 462))
+
 
 if __name__ == "__main__":
   unittest.main()

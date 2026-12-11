@@ -1936,6 +1936,8 @@ const SCC_SUBGROUPS = [
 
 const COMMON_SUBGROUPS = [
   {title: "콤마4 사운드 · 화면 밝기", keys: ["soundVolume", "soundMuteNonCriticalOnly", "screenBrightness", "screenOffOnroad"]},
+  {title: "자동 추월 · 선제 추월 (Auto Overtake)", keys: ["autoOvertakeEnabled", "autoOvertakeMinSpeed", "autoOvertakeSpeedDropPct", "autoOvertakeMaxDropPct", "autoOvertakeFastSpeedDiff", "autoOvertakeSlowTime", "autoOvertakeCooldown", "autoOvertakeReturnRight", "autoOvertakeFarBsdGuard"]},
+  {title: "내비 연동 자동 차선변경 · IC 진출 (ATC)", keys: ["atcMode", "atcPreLaneChange", "ev4AutoBlinkerKick"]},
   {title: "조향 · 각도제어 · 오프셋", keys: ["useLiveSteerRatio", "steerRatio", "pathFactor", "angleRateScale", "angleMinTorque", "angleMaxTorque", "cameraYawTrimDeg", "cameraOffset", "latSuspendAngleDeg"]},
   {title: "차선변경 · EV4 계기판", keys: ["autoLaneChange", "autoLaneChangeDelay", "ev4SolidLineBlock", "ev4FarBsdBlock", "ev4ClusterVisual"]},
 ];

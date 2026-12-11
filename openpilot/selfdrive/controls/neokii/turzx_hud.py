@@ -4434,7 +4434,7 @@ class TurzxHudRenderer:
     atc_pre_or_turn_visual = bool(
       st.atc_active
       and st.atc_phase in ("pre_blink", "lane_change", "turn", "waiting")
-      and (st.atc_action.startswith("pre_lane_") or st.atc_action.startswith("turn_"))
+      and (st.atc_action.startswith("pre_lane_") or st.atc_action.startswith("turn_") or st.atc_action.startswith("overtake_"))
     )
     toll_arch_active = bool((st.adasis_toll_active or (tbt_show and st.tbt_dir == "toll")) and not is_stop_hold)
     rb_clock = _parse_roundabout_clock(st.tbt_dir, st.tbt_label)
