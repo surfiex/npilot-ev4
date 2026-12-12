@@ -26,6 +26,11 @@ UBLOX_SOS_ACK = b"\xb5\x62\x09\x14\x08\x00\x02\x00\x00\x00\x01\x00\x00\x00"
 UBLOX_SOS_NACK = b"\xb5\x62\x09\x14\x08\x00\x02\x00\x00\x00\x00\x00\x00\x00"
 UBLOX_BACKUP_RESTORE_MSG = b"\xb5\x62\x09\x14\x08\x00\x03"
 UBLOX_ASSIST_ACK = b"\xb5\x62\x13\x60\x08\x00"
+UBLOX_CONTROLLED_GNSS_STOP = b"\xB5\x62\x06\x04\x04\x00\x00\x00\x08\x00\x16\x74"
+
+_almanac_backup_supported = True
+_pigeon_ready = False
+_exiting = False
 
 def set_power(enabled: bool) -> None:
   gpio_init(GPIO.UBLOX_SAFEBOOT_N, True)
@@ -93,7 +98,7 @@ class TTYPigeon:
   def set_baud(self, baud: int) -> None:
     self.tty.baudrate = baud
 
-  def wait_for_ack(self, ack: bytes = UBLOX_ACK, nack: bytes = UBLOX_NACK, timeout: float = 0.5) -> bool:
+  def wait_for_ack(self, ack: bytes = UBLOX_ACK, nack: bytes = UBLOX_NACK, timeout: float = 0.5, log_errors: bool = True) -> bool:
     dat = b''
     st = time.monotonic()
     while True:
@@ -101,10 +106,16 @@ class TTYPigeon:
       if ack in dat:
         return True
       elif nack in dat:
-        cloudlog.error("Received NACK from ublox")
+        if log_errors:
+          cloudlog.error("Received NACK from ublox")
+        else:
+          cloudlog.warning("Received NACK from ublox")
         return False
       elif time.monotonic() - st > timeout:
-        cloudlog.error("No response from ublox")
+        if log_errors:
+          cloudlog.error("No response from ublox")
+        else:
+          cloudlog.warning("No response from ublox")
         raise TimeoutError('No response from ublox')
       time.sleep(0.001)
 
@@ -150,16 +161,23 @@ def send_time(pigeon: TTYPigeon) -> None:
   ))
   pigeon.send_with_ack(msg, ack=UBLOX_ASSIST_ACK)
 
-def save_almanac(pigeon: TTYPigeon) -> None:
-  # store almanac in flash
+def save_almanac(pigeon: TTYPigeon, timeout: float = 0.5) -> bool:
+  global _almanac_backup_supported
+  if not _almanac_backup_supported:
+    return False
+
+  # store almanac in flash (UBX-UPD-SOS: create backup in flash)
   pigeon.send(b"\xB5\x62\x09\x14\x04\x00\x00\x00\x00\x00\x21\xEC")
   try:
-    if pigeon.wait_for_ack(ack=UBLOX_SOS_ACK, nack=UBLOX_SOS_NACK):
+    if pigeon.wait_for_ack(ack=UBLOX_SOS_ACK, nack=UBLOX_SOS_NACK, timeout=timeout, log_errors=False):
       cloudlog.info("Done storing almanac")
-    else:
-      cloudlog.error("Error storing almanac")
+      return True
+    _almanac_backup_supported = False
+    cloudlog.warning("Almanac flash backup not acknowledged by ublox; skipping further attempts")
+    return False
   except TimeoutError:
-    pass
+    cloudlog.warning("Timed out waiting for almanac flash backup ack from ublox")
+    return False
 
 def init_baudrate(pigeon: TTYPigeon):
   # ublox default setting on startup is 9600 baudrate
@@ -252,15 +270,29 @@ def init_pigeon(pigeon: TTYPigeon) -> bool:
   return True
 
 def deinitialize_and_exit(pigeon: TTYPigeon | None):
-  if pigeon is not None:
-    # controlled GNSS stop
-    pigeon.send(b"\xB5\x62\x06\x04\x04\x00\x00\x00\x08\x00\x16\x74")
-
-  # turn off power and exit cleanly
-  set_power(False)
-  sys.exit(0)
+  global _exiting
+  if _exiting:
+    return
+  _exiting = True
+  try:
+    if pigeon is not None:
+      # controlled GNSS stop (required by u-blox spec before UBX-UPD-SOS flash backup)
+      pigeon.send(UBLOX_CONTROLLED_GNSS_STOP)
+      if _pigeon_ready and _almanac_backup_supported:
+        time.sleep(0.05)
+        # flush residual GNSS frames queued before stop took effect
+        pigeon.receive()
+        save_almanac(pigeon, timeout=0.5)
+  except Exception:
+    cloudlog.warning("Exception during pigeond deinitialize")
+  finally:
+    # turn off power and exit cleanly
+    set_power(False)
+    sys.exit(0)
 
 def init(pigeon: TTYPigeon) -> None:
+  global _pigeon_ready
+  _pigeon_ready = False
   # register exit handler
   signal.signal(signal.SIGINT, lambda sig, frame: deinitialize_and_exit(pigeon))
 
@@ -271,7 +303,7 @@ def init(pigeon: TTYPigeon) -> None:
   time.sleep(0.5)
 
   init_baudrate(pigeon)
-  init_pigeon(pigeon)
+  _pigeon_ready = init_pigeon(pigeon)
 
   if system_time_valid():
     try:
@@ -287,7 +319,6 @@ def run_receiving(duration: int = 0):
   init(pigeon)
 
   start_time = time.monotonic()
-  last_almanac_save = time.monotonic()
   assist_attempted = False
   assist_messages = None
 
@@ -330,11 +361,6 @@ def run_receiving(duration: int = 0):
       msg = messaging.new_message('ubloxRaw', len(dat), valid=True)
       msg.ubloxRaw = dat[:]
       pm.send('ubloxRaw', msg)
-
-      # save almanac every 5 minutes
-      if (time.monotonic() - last_almanac_save) > 60*5:
-        save_almanac(pigeon)
-        last_almanac_save = time.monotonic()
     else:
       # prevent locking up a CPU core if ublox disconnects
       time.sleep(0.001)

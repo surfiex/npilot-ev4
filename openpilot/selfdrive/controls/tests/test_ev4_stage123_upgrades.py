@@ -52,15 +52,27 @@ class TestEv4Stage123Upgrades(unittest.TestCase):
       os.environ["NPILOT_ERROR_LOG_DIR"] = td
       errlog._err_dedup_state.clear()
       try:
-        rec_noise = json.dumps({
-          "ctx": {"daemon": "pigeond"},
+        for msg in ("Received NACK from ublox", "Error storing almanac"):
+          rec_noise = json.dumps({
+            "ctx": {"daemon": "pigeond"},
+            "level": "ERROR",
+            "filename": "pigeond.py",
+            "lineno": 157,
+            "msg": msg,
+          })
+          for _ in range(5):
+            errlog.append_error_record(rec_noise)
+        self.assertEqual([p for p in os.listdir(td) if p.startswith("error_")], [])
+
+        rec_real = json.dumps({
+          "ctx": {"daemon": "selfdrived"},
           "level": "ERROR",
-          "filename": "pigeond.py",
-          "lineno": 157,
-          "msg": "Received NACK from ublox",
+          "filename": "selfdrived.py",
+          "lineno": 410,
+          "msg": "commIssue sample",
         })
         for _ in range(10):
-          errlog.append_error_record(rec_noise)
+          errlog.append_error_record(rec_real)
         logs = [p for p in os.listdir(td) if p.startswith("error_")]
         self.assertEqual(len(logs), 1)
         with open(os.path.join(td, logs[0]), encoding="utf-8") as f:

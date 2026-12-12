@@ -14,12 +14,11 @@ DIAG_LOG_MAX_BYTES = 2 * 1024 * 1024
 CITS_LOG_MAX_BYTES = 2 * 1024 * 1024
 DEFAULT_KEEP_FILES = 14
 
-# Benign repetitive noise signatures throttled to once per hour
+# Benign repetitive noise signatures dropped from persistent error logs
 _NOISE_PATTERNS: tuple[tuple[str, str], ...] = (
   ("pigeond", "Received NACK from ublox"),
   ("pigeond", "Error storing almanac"),
 )
-_NOISE_COOLDOWN_S = 3600.0
 _DUP_COOLDOWN_S = 60.0
 _err_dedup_state: dict[tuple[str, str, str], list] = {}  # key -> [last_logged_mono, suppressed_count]
 
@@ -100,14 +99,14 @@ def append_error_record(raw_record: str, max_bytes: int = ERROR_LOG_MAX_BYTES) -
         header = f"[{ts}] [{level}] [{daemon}]"
         if loc:
           header += f" {loc}"
+        if any(d_pat == str(daemon) and m_pat in str(msg) for d_pat, m_pat in _NOISE_PATTERNS):
+          return
         dedup_key = (str(daemon), str(loc), str(msg)[:160])
         now_m = time.monotonic()
-        is_noise = any(d_pat == str(daemon) and m_pat in str(msg) for d_pat, m_pat in _NOISE_PATTERNS)
-        cooldown_s = _NOISE_COOLDOWN_S if is_noise else _DUP_COOLDOWN_S
         prev_rec = _err_dedup_state.get(dedup_key)
         suppressed_note = ""
         if prev_rec is not None:
-          if (now_m - float(prev_rec[0])) < cooldown_s:
+          if (now_m - float(prev_rec[0])) < _DUP_COOLDOWN_S:
             prev_rec[1] = int(prev_rec[1]) + 1
             return
           if int(prev_rec[1]) > 0:
