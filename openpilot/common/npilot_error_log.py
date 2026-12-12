@@ -14,10 +14,11 @@ DIAG_LOG_MAX_BYTES = 2 * 1024 * 1024
 CITS_LOG_MAX_BYTES = 2 * 1024 * 1024
 DEFAULT_KEEP_FILES = 14
 
-# Benign repetitive noise signatures dropped from persistent error logs
+# Benign repetitive / informational signatures dropped from persistent error logs
 _NOISE_PATTERNS: tuple[tuple[str, str], ...] = (
   ("pigeond", "Received NACK from ublox"),
   ("pigeond", "Error storing almanac"),
+  ("card", '"event": "fingerprinted"'),
 )
 _DUP_COOLDOWN_S = 60.0
 _err_dedup_state: dict[tuple[str, str, str], list] = {}  # key -> [last_logged_mono, suppressed_count]

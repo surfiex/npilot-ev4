@@ -109,6 +109,23 @@ class TestLongControlLaunchBoost(unittest.TestCase):
     out = lc.update(True, cs_stop, 0.0, False, (-2.2, 0.0))
     self.assertLessEqual(out, 0.0)
 
+  def test_stopping_decel_never_stalls_at_minus_0_6_and_honors_urgent_target(self):
+    lc = self._make_lc()
+    cs_creep = SimpleNamespace(vEgo=0.55, aEgo=-0.2, brakePressed=False, cruiseState=SimpleNamespace(standstill=False))
+    # Enter stopping from -0.3 m/s^2; must ramp past -0.6 cleanly within 1.2s (no 0.05 m/s^3 stall)
+    lc.last_output_accel = -0.3
+    out = -0.3
+    for _ in range(120):  # 1.2s at 100 Hz
+      out = lc.update(True, cs_creep, -0.3, True, (-3.5, 2.0))
+    self.assertEqual(lc.long_control_state, LongCtrlState.stopping)
+    self.assertLess(out, -1.0)
+    # Urgent planner braking target (-1.8 m/s^2) while moving must pull stopping decel down promptly
+    lc2 = self._make_lc()
+    lc2.last_output_accel = -0.2
+    for _ in range(60):  # 0.6s
+      out2 = lc2.update(True, cs_creep, -1.8, True, (-3.5, 2.0))
+    self.assertLess(out2, -1.0)
+
 
 class TestCornerLaneCenterGuard(unittest.TestCase):
   def test_zero_on_straight_and_lane_change(self):
@@ -272,14 +289,52 @@ class TestCornerLaneCenterGuard(unittest.TestCase):
                            camera_offset=0.22, center_gain=1.0, straight_deadzone=0.10)
     self.assertGreater(delta_off, 0.00015)
 
-    # Physical right-line proximity (raw r_y0=0.75 m < 1.32 m barrier) still steers LEFT even if user offset is +0.25 m
+    # Physical right-line proximity (raw r_y0=0.75 m < 1.12 m barrier) still steers LEFT even if user offset is +0.25 m
     g_safe = CornerLaneCenterGuard(DT_CTRL)
     md_close_right = _make_model_v2(l_y0=-2.65, r_y0=0.75, l_p=0.9, r_p=0.95)
     delta_safe = 0.0
     for _ in range(60):
       delta_safe = g_safe.update(True, 15.0, 0.005, md_close_right, lane_changing=False,
                                  camera_offset=0.25, center_gain=1.0, straight_deadzone=0.15)
-    self.assertLess(delta_safe, -0.0020)
+    self.assertLess(delta_safe, -0.0015)
+
+  def test_today_ping_pong_scenarios_suppressed_even_at_max_gain_and_tight_deadzone(self):
+    # 1. 00000558--2 straight/mild bend (45.6 kph, e2e=+4.5 deg -> -0.0020 1/m, lErr=+0.24 m, gain=1.3, dz=0.05)
+    g1 = CornerLaneCenterGuard(DT_CTRL)
+    md_s2 = _make_model_v2(l_y0=-1.46, r_y0=1.94, l_p=0.95, r_p=0.85, l_std=0.15, r_std=0.15)
+    e2e_s2 = -0.0020
+    deltas_s2 = [
+      g1.update(True, 12.7, e2e_s2, md_s2, lane_changing=False, camera_offset=0.0,
+                center_gain=1.3, straight_deadzone=0.05)
+      for _ in range(100)
+    ]
+    # Must stay gentle (< 2.5 deg) and NEVER reverse e2e's turn sign across zero
+    self.assertLess(max(abs(d) for d in deltas_s2), 0.0012)
+    self.assertTrue(all((e2e_s2 + d) < 0.0 for d in deltas_s2))
+
+    # 2. 00000558--8 narrow 3.0 m Korean city lane (20.2 kph, e2e=+10.5 deg -> -0.0046 1/m, lErr=+0.18 m, gain=1.3, dz=0.05)
+    g2 = CornerLaneCenterGuard(DT_CTRL)
+    md_s8 = _make_model_v2(l_y0=-1.32, r_y0=1.68, l_p=0.79, r_p=0.81, l_std=0.18, r_std=0.18,
+                           re_l0=-1.40, re_r0=1.75, re_l_std=0.4, re_r_std=0.4)
+    e2e_s8 = -0.0046
+    deltas_s8 = [
+      g2.update(True, 5.6, e2e_s8, md_s8, lane_changing=False, camera_offset=0.0,
+                center_gain=1.3, straight_deadzone=0.05)
+      for _ in range(100)
+    ]
+    # Previously exploded to +0.0095 (~-21.7 deg) and flipped steering to -11.7 deg; now calm & never reverses E2E!
+    self.assertLess(max(abs(d) for d in deltas_s8), 0.0026)
+    self.assertTrue(all((e2e_s8 + d) < 0.0 for d in deltas_s8))
+
+    # 3. High-frequency +/-9 cm vision lane-line jitter at dz=0.05 m, gain=1.3x -> virtually zero chatter (< 0.5 deg)
+    g3 = CornerLaneCenterGuard(DT_CTRL)
+    jitter_out = []
+    for i in range(200):
+      off = 0.09 if ((i // 10) % 2 == 0) else -0.09
+      md_j = _make_model_v2(l_y0=-1.7 + off, r_y0=1.7 + off, l_p=0.9, r_p=0.9)
+      jitter_out.append(g3.update(True, 15.0, 0.0, md_j, lane_changing=False,
+                                  camera_offset=0.0, center_gain=1.3, straight_deadzone=0.05))
+    self.assertLess(max(abs(d) for d in jitter_out), 0.00025)
 
 
 class TestHyundaiAngleAuthorityCornerFixes(unittest.TestCase):

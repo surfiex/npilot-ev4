@@ -74,30 +74,52 @@ class MadDecelAssistGuard:
 
     lead_present = bool(lead_one is not None and getattr(lead_one, 'present', False))
     lead_d = float(getattr(lead_one, 'dRel', 999.0)) if lead_present else 999.0
+    lead_v = float(getattr(lead_one, 'vLead', 99.0)) if lead_present else 99.0
     lead_ok = lead_present and math.isfinite(lead_d) and lead_d > 0.5
     close_lead_dist = max(MAD_DECEL_CLOSE_LEAD_MIN_D, float(v_ego) * MAD_DECEL_CLOSE_LEAD_TIME_S)
     has_close_lead = lead_ok and lead_d < close_lead_dist
-    plan_lead_stop = bool(plan_should_stop and lead_ok and lead_d < MAD_DECEL_STOP_LEAD_MAX_D and v_ego < 2.0 and plan_a_target < 0.05)
+    lead_stopped_or_slow = bool(lead_ok and lead_d < MAD_DECEL_STOP_LEAD_MAX_D and math.isfinite(lead_v) and lead_v < 1.5)
+    plan_lead_stop = bool(
+      lead_ok
+      and lead_d < MAD_DECEL_STOP_LEAD_MAX_D
+      and v_ego < 2.2
+      and (
+        (plan_should_stop and plan_a_target < 0.05)
+        or (lead_stopped_or_slow and v_ego < 0.85 and plan_a_target < 0.05)
+      )
+    )
     is_cruise_src = (plan_source == LongitudinalPlanSource.cruise or str(plan_source) == 'cruise')
 
     if not self.active:
       if is_cruise_src:
         self.req_frames = 0
         return False, plan_lead_stop
+      low_speed_lead_approach = bool(
+        lead_stopped_or_slow
+        and 0.25 < v_ego <= 1.5
+        and plan_a_target <= MAD_DECEL_LEAD_ENTER_ACCEL
+      )
       want_decel = (
         (has_close_lead and v_ego > 1.5 and plan_a_target <= MAD_DECEL_LEAD_ENTER_ACCEL)
         or (not has_close_lead and v_ego > 1.5 and plan_a_target <= MAD_DECEL_OPEN_ROAD_ENTER_ACCEL)
-        or (v_ego > 0.35 and plan_lead_stop)
+        or low_speed_lead_approach
+        or (v_ego > 0.25 and plan_lead_stop)
       )
       if want_decel:
         self.req_frames += 1
-        if self.req_frames >= self.confirm_frames:
+        needed = min(self.confirm_frames, 8) if (lead_stopped_or_slow and plan_a_target <= -0.8) else self.confirm_frames
+        if self.req_frames >= needed:
           self.active = True
       else:
         self.req_frames = 0
     else:
       exit_accel = MAD_DECEL_LEAD_EXIT_ACCEL if has_close_lead else MAD_DECEL_OPEN_ROAD_EXIT_ACCEL
-      if (is_cruise_src or plan_a_target >= exit_accel) and not plan_lead_stop:
+      # Never drop out mid-stop behind a close stopped/crawling lead when decel eases near standstill
+      holding_lead_stop = bool(
+        plan_lead_stop
+        or (lead_stopped_or_slow and v_ego < 2.2 and plan_a_target < 0.05)
+      )
+      if (is_cruise_src or plan_a_target >= exit_accel) and not holding_lead_stop:
         self.reset()
 
     return self.active, plan_lead_stop
@@ -288,7 +310,7 @@ class Controls:
     # accel PID loop
     pid_accel_limits = self.CI.get_pid_accel_limits(self.CP, CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
     if self.mad_decel_active and not CC.longActive:
-      decel_limits = (max(float(pid_accel_limits[0]), -2.2), 0.0)
+      decel_limits = (max(float(pid_accel_limits[0]), -3.0), 0.0)
       actuators.accel = float(self.LoC.update(True, CS, min(0.0, plan_a_target), plan_lead_stop, decel_limits))
     else:
       actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits))

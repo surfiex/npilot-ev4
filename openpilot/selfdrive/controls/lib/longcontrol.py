@@ -69,14 +69,18 @@ class LongControl:
 
     elif self.long_control_state == LongCtrlState.stopping:
       output_accel = self.last_output_accel
+      stopping_decel_rate = float(np.clip(ntune_scc_get('stoppingDecelRate'), 0.4, 2.0))
       if output_accel > self.CP.stopAccel:
         output_accel = min(output_accel, 0.0)
-        m_accel = -0.6
-        stopping_decel_rate = float(ntune_scc_get('stoppingDecelRate'))
-        d_accel = np.interp(output_accel,
-                            [m_accel - 0.5, m_accel, m_accel + 0.5],
-                            [stopping_decel_rate, 0.05, stopping_decel_rate])
+        # Smooth monotonic stopping ramp without stalling at -0.6 m/s^2; keep firmer rate while still moving.
+        if CS.vEgo >= 0.35:
+          d_accel = max(0.8, stopping_decel_rate)
+        else:
+          d_accel = max(0.35, stopping_decel_rate * 0.65)
         output_accel -= d_accel * DT_CTRL
+      # Never weaken braking below planner's urgent deceleration target while car is still moving
+      if CS.vEgo >= 0.15 and a_target < output_accel:
+        output_accel = max(float(a_target), output_accel - max(1.5, stopping_decel_rate) * DT_CTRL)
       self.pid.reset()
       self.launch_boost_armed = True
       self.launch_boost_timer = 0.0

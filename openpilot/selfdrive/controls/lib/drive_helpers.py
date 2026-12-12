@@ -24,8 +24,8 @@ def max_lateral_accel_no_roll(v_ego: float) -> float:
   ))
 
 
-def should_stop(v_ego: float, a_target: float) -> bool:
-  return bool(v_ego < 0.3 and a_target < 0.1)
+def should_stop(v_ego: float, a_target: float, v_stop: float = 0.5) -> bool:
+  return bool(v_ego < v_stop and a_target < 0.1)
 
 def clamp(val, min_val, max_val):
   clamped_val = float(np.clip(val, min_val, max_val))

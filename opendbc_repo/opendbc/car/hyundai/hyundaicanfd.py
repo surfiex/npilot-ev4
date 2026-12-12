@@ -388,7 +388,12 @@ def create_acc_control_scc2(packer, CAN, enabled, accel_value_last, accel, stopp
 
   blocked = (not CS.out.canValid or CS.out.brakePressed or CS.out.gasPressed or
              CS.out.gearShifter != structs.CarState.GearShifter.drive or interlock)
-  stop_req = 1 if (acc_mode == 1 and not blocked and stopping and CS.out.vEgo < 0.35 and a_raw <= 0.0) else 0
+  if acc_mode == 1 and not blocked and stopping and not (CS.canfd_scc_hold or CS.out.standstill):
+    if CS.out.vEgo >= 0.15:
+      # Maintain a firm low-speed stopping deceleration floor so EV4 IEB never creeps past the stop point
+      a_raw = min(a_raw, -0.60)
+      a_val = min(0.0, float(np.clip(a_raw, accel_value_last - jerk_l * ACC_CONTROL_DT, accel_value_last + jerk_u * ACC_CONTROL_DT)))
+  stop_req = 1 if (acc_mode == 1 and not blocked and stopping and CS.out.vEgo < 0.65 and a_raw <= 0.0) else 0
   if blocked or acc_mode != 1:
     stop_req = 0
     if not acc_enabled or gas_override:

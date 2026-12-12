@@ -425,8 +425,128 @@ class TestCruiseAntiSurgingAndMadDecel:
     assert not lead_stop
     assert not active
 
+  def test_mad_decel_assist_completes_stop_behind_stopped_lead_without_early_release(self):
+    g = MadDecelAssistGuard(confirm_frames=25)
+    stopped_lead = SimpleNamespace(present=True, dRel=6.5, vLead=0.0)
+    # 1. Engage during approach (v=2.8 m/s, d=6.5m, a=-1.2) — fast 8-frame confirmation for urgent close stopped lead
+    for i in range(8):
+      active, _ = g.update(eligible=True, v_ego=2.8, plan_a_target=-1.2,
+                           plan_should_stop=False, plan_source='e2e', lead_one=stopped_lead)
+      assert active == (i == 7)
+    # 2. As car slows to 1.0 m/s -> 0.55 m/s and planner eases braking to -0.08 (above -0.15 exit!),
+    #    MadDecelAssistGuard MUST stay active and enter plan_lead_stop below 0.85 m/s!
+    active, lead_stop = g.update(eligible=True, v_ego=1.0, plan_a_target=-0.08,
+                                 plan_should_stop=False, plan_source='lead0', lead_one=SimpleNamespace(present=True, dRel=5.2, vLead=0.0))
+    assert active
+    assert not lead_stop
+    active, lead_stop = g.update(eligible=True, v_ego=0.55, plan_a_target=-0.05,
+                                 plan_should_stop=False, plan_source='lead0', lead_one=SimpleNamespace(present=True, dRel=4.8, vLead=0.0))
+    assert active
+    assert lead_stop
+    # Holds cleanly at v=0.0 m/s while lead remains stopped
+    active, lead_stop = g.update(eligible=True, v_ego=0.0, plan_a_target=-0.02,
+                                 plan_should_stop=True, plan_source='lead0', lead_one=SimpleNamespace(present=True, dRel=4.6, vLead=0.0))
+    assert active
+    assert lead_stop
+    # Releases immediately when lead departs (vLead=2.0, plan_a_target=+0.20)
+    active, lead_stop = g.update(eligible=True, v_ego=0.0, plan_a_target=0.20,
+                                 plan_should_stop=False, plan_source='lead0', lead_one=SimpleNamespace(present=True, dRel=6.5, vLead=2.0))
+    assert not active
+    assert not lead_stop
+
+    # 3. Low-speed entry in previously dead 0.35..1.5 m/s band now engages cleanly behind stopped lead
+    g2 = MadDecelAssistGuard(confirm_frames=25)
+    for _ in range(8):
+      active2, _ = g2.update(eligible=True, v_ego=1.0, plan_a_target=-0.95,
+                             plan_should_stop=False, plan_source='lead0', lead_one=SimpleNamespace(present=True, dRel=5.5, vLead=0.0))
+    assert active2
+
+  def test_ev4_scc2_stop_req_at_0_65_and_approach_floor(self):
+    from unittest.mock import patch
+    from opendbc.can import CANPacker, CANParser
+    from opendbc.car import structs
+    from opendbc.car.hyundai import hyundaicanfd
+
+    packer = CANPacker("hyundai_canfd_generated")
+    CAN = SimpleNamespace(ECAN=0, ACAN=1, CAM=2)
+    _, raw_rx, _ = packer.make_can_msg("SCC_CONTROL", 0, {"MainMode_ACC": 1, "ACCMode": 1})
+    hud = SimpleNamespace(leadDistanceBars=2)
+
+    def _run(v_ego, accel, stopping, standstill=False, scc_hold=False, a_last=-0.3):
+      cs = SimpleNamespace(
+        scc_control={"InfoDisplay": 0},
+        scc_control_raw=raw_rx,
+        canfd_scc_hold=scc_hold,
+        is_metric=True,
+        paddle_button=0,
+        paddle_hold_frames=0,
+        radar_state=None,
+        model_v2=None,
+        out=SimpleNamespace(
+          vEgo=v_ego, vEgoCluster=v_ego, canValid=True,
+          brakePressed=False, gasPressed=False, regenBraking=False,
+          brakeHoldActive=False, parkingBrake=False, standstill=standstill,
+          gearShifter=structs.CarState.GearShifter.drive,
+          cruiseState=SimpleNamespace(available=True),
+        ),
+      )
+      with patch.object(hyundaicanfd, "_stock_auto_regen_pass_enabled", return_value=True):
+        msg, a_out = hyundaicanfd.create_acc_control_scc2(
+          packer, CAN, True, a_last, accel, stopping, False, 50.0, hud, cs, decel_assist=False
+        )
+      cp = CANParser("hyundai_canfd_generated", [("SCC_CONTROL", 0)], bus=0)
+      cp.update([(0, [(msg[0], msg[1], msg[2])])])
+      return cp.vl["SCC_CONTROL"], a_out
+
+    # Moving at 0.55 m/s (~2 km/h) with stopping=True and weak accel=-0.20 -> StopReq=1 AND firm approach floor <= -0.60
+    sc, _ = _run(v_ego=0.55, accel=-0.20, stopping=True, standstill=False)
+    assert int(sc["StopReq"]) == 1
+    assert float(sc["aReqRaw"]) <= -0.59
+    # Once standstill is reached -> StopReq=1 and aReq zeroed cleanly for smooth hold
+    sc_hold, a_hold = _run(v_ego=0.0, accel=-0.80, stopping=True, standstill=True)
+    assert int(sc_hold["StopReq"]) == 1
+    assert abs(float(sc_hold["aReqRaw"])) < 0.02
+    assert abs(a_hold) < 0.02
+
 
 class TestDeviceStateCadenceAndCommIssueLogs:
+  def test_set_offroad_alert_if_changed_avoids_repeated_fsync_on_inactive_temp_drift(self):
+    from unittest.mock import patch
+    from openpilot.system.hardware import hardwared
+
+    hardwared.prev_offroad_states.pop("Offroad_TemperatureTooHigh", None)
+    calls = []
+    with patch.object(hardwared, "set_offroad_alert", side_effect=lambda *a: calls.append(a)):
+      hardwared.set_offroad_alert_if_changed("Offroad_TemperatureTooHigh", False, "71.1C")
+      hardwared.set_offroad_alert_if_changed("Offroad_TemperatureTooHigh", False, "71.2C")
+      hardwared.set_offroad_alert_if_changed("Offroad_TemperatureTooHigh", False, "71.3C")
+      assert len(calls) == 1
+      # When show_alert transitions to True, it writes immediately and updates when temp changes
+      hardwared.set_offroad_alert_if_changed("Offroad_TemperatureTooHigh", True, "95.0C")
+      hardwared.set_offroad_alert_if_changed("Offroad_TemperatureTooHigh", True, "96.0C")
+      assert len(calls) == 3
+
+  def test_error_log_filters_normal_card_fingerprint_event(self, tmp_path, monkeypatch):
+    import json
+    from openpilot.common import npilot_error_log
+
+    monkeypatch.setenv("NPILOT_ERROR_LOG_DIR", str(tmp_path))
+    npilot_error_log._err_dedup_state.clear()
+    fp_rec = json.dumps({
+      "ctx": {"daemon": "card"}, "level": "ERROR", "filename": "car_helpers.py", "lineno": 175,
+      "msg": {"event": "fingerprinted", "car_fingerprint": "KIA_EV4"},
+    })
+    real_rec = json.dumps({
+      "ctx": {"daemon": "card"}, "level": "ERROR", "filename": "car_helpers.py", "lineno": 189,
+      "msg": {"event": "car doesn't match any fingerprints"},
+    })
+    npilot_error_log.append_error_record(fp_rec)
+    npilot_error_log.append_error_record(real_rec)
+    logs = list(tmp_path.glob("error_*.log"))
+    assert len(logs) == 1
+    txt = logs[0].read_text(encoding="utf-8")
+    assert "fingerprinted" not in txt
+    assert "car doesn't match any fingerprints" in txt
   def test_device_state_cadence_holds_2hz_under_normal_and_timeout_panda_states(self):
     # Normal 10Hz pandaStates -> exact 0.5s intervals
     c = DeviceStateCadence(dt=0.5, early_tol_s=0.05)

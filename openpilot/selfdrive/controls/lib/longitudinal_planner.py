@@ -313,6 +313,16 @@ class LongitudinalPlanner:
 
     # Prevent divergence, smooth in current v_ego
     self.v_desired_filter.x = max(0.0, self.v_desired_filter.update(v_ego))
+    # During low-speed braking or close lead approach, prevent v_desired_filter from
+    # lagging below real v_ego (otherwise MPC assumes v=0 and releases brakes while creeping).
+    lead_one_now = sm['radarState'].leadOne
+    close_lead_now = bool(
+      getattr(lead_one_now, 'present', False)
+      and math.isfinite(lead_one_now.dRel)
+      and lead_one_now.dRel < 25.0
+    )
+    if not reset_state and (self.output_a_target < -0.05 or close_lead_now) and v_ego < 8.0:
+      self.v_desired_filter.x = max(self.v_desired_filter.x, max(0.0, v_ego - 0.15))
 
     # No change cost when user is controlling the speed, or when standstill
     prev_accel_constraint = not (reset_state or sm['carState'].standstill)
@@ -406,7 +416,19 @@ class LongitudinalPlanner:
     action_t = ntune_scc_get('longActuatorDelay') + DT_MDL
     output_a_target_mpc = get_accel_from_plan(self.v_desired_trajectory, self.a_desired_trajectory, CONTROL_N_T_IDX,
                                               action_t=action_t)
-    output_should_stop_mpc = should_stop(v_ego, output_a_target_mpc) or cits_should_stop
+    lead_one_stop = sm['radarState'].leadOne
+    stopped_lead_close = bool(
+      getattr(lead_one_stop, 'present', False)
+      and math.isfinite(lead_one_stop.dRel) and math.isfinite(lead_one_stop.vLead)
+      and 0.5 < lead_one_stop.dRel <= (stop_dist_m + 1.5)
+      and lead_one_stop.vLead < 0.5
+    )
+    mpc_v_target = float(np.interp(action_t, CONTROL_N_T_IDX, self.v_desired_trajectory))
+    output_should_stop_mpc = (
+      should_stop(v_ego, output_a_target_mpc)
+      or (v_ego < 0.75 and output_a_target_mpc < 0.05 and (stopped_lead_close or mpc_v_target < 0.35))
+      or cits_should_stop
+    )
     curve_offset = self.curve_speed.update(sm['modelV2'], sm['vehicleParameters'].roll)
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration + curve_offset
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
@@ -422,9 +444,12 @@ class LongitudinalPlanner:
       self.a_cruise = a_max_car
       cruise_should_stop = False
 
-    output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
-    # Re-evaluate E2E stop state after AccelBoost so green-light / lead-launch boost isn't locked by pre-boost shouldStop.
-    output_should_stop_e2e = bool(output_should_stop_e2e) and should_stop(v_ego, output_a_target_e2e)
+    if stopped_lead_close:
+      self.accel_boost.reset()
+    else:
+      output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
+    # Honor modelV2.action.shouldStop cleanly below 1.2 m/s while still releasing when AccelBoost commands launch (>= 0.1).
+    output_should_stop_e2e = bool(output_should_stop_e2e) and (output_a_target_e2e < 0.1) and (v_ego < 1.2)
 
     lead_launch_override = self.lead_launch_guard.update(
       reset=reset_state,

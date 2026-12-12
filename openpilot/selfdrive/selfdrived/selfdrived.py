@@ -492,7 +492,7 @@ class SelfdriveD:
 
     if not self.initialized:
       all_valid = CS.canValid and self.sm.all_checks()
-      timed_out = self.sm.frame * DT_CTRL > 6.
+      timed_out = self.sm.frame * DT_CTRL > 12.
       if all_valid or timed_out or (SIMULATION and not REPLAY):
         available_streams = VisionIpcClient.available_streams("camerad", block=False)
         if VisionStreamType.VISION_STREAM_NARROW_ROAD not in available_streams:
@@ -507,13 +507,14 @@ class SelfdriveD:
 
         self.initialized = True
         init_logs = _collect_comm_issue_logs(self.sm)
+        init_has_error = bool(timed_out or not CS.canValid or init_logs['invalid'] or init_logs['not_alive'])
         cloudlog.event(
           "selfdrived.initialized",
           dt=self.sm.frame*DT_CTRL,
           timeout=timed_out,
           canValid=CS.canValid,
           **init_logs,
-          error=True,
+          error=init_has_error,
         )
 
     # When the panda and selfdrived do not agree on controls_allowed

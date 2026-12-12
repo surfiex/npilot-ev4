@@ -261,9 +261,12 @@ prev_offroad_states: dict[str, tuple[bool, str | None]] = {}
 
 
 def set_offroad_alert_if_changed(offroad_alert: str, show_alert: bool, extra_text: str | None=None):
-  if prev_offroad_states.get(offroad_alert, None) == (show_alert, extra_text):
+  # When show_alert is False, extra_text (e.g. changing CPU temp) is unused; normalize so we don't
+  # hammer Params().remove() + fsync every 0.5s onroad and stall deviceState heartbeat!
+  state = (bool(show_alert), extra_text if show_alert else None)
+  if prev_offroad_states.get(offroad_alert, None) == state:
     return
-  prev_offroad_states[offroad_alert] = (show_alert, extra_text)
+  prev_offroad_states[offroad_alert] = state
   set_offroad_alert(offroad_alert, show_alert, extra_text)
 
 def touch_thread(end_event):
@@ -366,6 +369,7 @@ def hardware_thread(end_event, hw_queue) -> None:
   started_ts: float | None = None
   started_seen = False
   startup_blocked_ts: float | None = None
+  startup_blocked_is_error = False
   thermal_status = ThermalStatus.ok
 
   last_hw_state = HardwareState(
@@ -591,11 +595,19 @@ def hardware_thread(end_event, hw_queue) -> None:
         if startup_blocked_ts is not None:
           cloudlog.event("Startup after block", block_duration=(time.monotonic() - startup_blocked_ts),
                          startup_conditions=startup_conditions, onroad_conditions=onroad_conditions,
-                         startup_conditions_prev=startup_conditions_prev, error=True)
+                         startup_conditions_prev=startup_conditions_prev, error=startup_blocked_is_error)
       startup_blocked_ts = None
+      startup_blocked_is_error = False
     else:
       if onroad_conditions["ignition"] and (startup_conditions != startup_conditions_prev):
-        cloudlog.event("Startup blocked", startup_conditions=startup_conditions, onroad_conditions=onroad_conditions, error=True)
+        only_onroad_cycle = (
+          all(startup_conditions.values())
+          and onroad_conditions.get("device_temp_good", True)
+          and not onroad_conditions.get("not_onroad_cycle", True)
+        )
+        startup_blocked_is_error = not only_onroad_cycle
+        cloudlog.event("Startup blocked", startup_conditions=startup_conditions,
+                       onroad_conditions=onroad_conditions, error=startup_blocked_is_error)
         startup_conditions_prev = startup_conditions.copy()
         startup_blocked_ts = time.monotonic()
 
@@ -651,7 +663,7 @@ def hardware_thread(end_event, hw_queue) -> None:
 
     # a param write is a file write and two fsyncs, which keep the storage from going idle. only write on change
     if msg.deviceState.networkMetered != network_metered_prev:
-      params.put_bool("NetworkMetered", msg.deviceState.networkMetered)
+      params.put_bool("NetworkMetered", msg.deviceState.networkMetered, block=False)
       network_metered_prev = msg.deviceState.networkMetered
 
     now_ts = time.monotonic()
