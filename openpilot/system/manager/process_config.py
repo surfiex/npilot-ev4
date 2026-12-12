@@ -66,6 +66,12 @@ def livestream(started: bool, params: Params, CP: car.CarParams) -> bool:
 def record_audio(started: bool, params: Params, CP: car.CarParams) -> bool:
   return params.get_bool("RecordAudio")
 
+NPILOT_PROCLOG_FLAG = "/data/media/0/npilot_proclog_on"
+
+def npilot_proclog(started: bool, params: Params, CP: car.CarParams) -> bool:
+  # Opt-in per-process CPU profiling (procLog @0.5Hz) for diagnosing core-4 load: touch the flag file to enable
+  return started and os.path.exists(NPILOT_PROCLOG_FLAG)
+
 def or_(*fns):
   return lambda *args: operator.or_(*(fn(*args) for fn in fns))
 
@@ -82,7 +88,7 @@ procs = [
 
   NativeProcess("camerad", "openpilot/system/camerad", ["./camerad"], or_(driverview, livestream), enabled=not WEBCAM),
   PythonProcess("webcamerad", "openpilot.system.camerad.webcam.camerad", driverview, enabled=WEBCAM),
-  PythonProcess("proclogd", "openpilot.system.proclogd", only_onroad, enabled=False),
+  PythonProcess("proclogd", "openpilot.system.proclogd", npilot_proclog),
   PythonProcess("journald", "openpilot.system.journald", only_onroad, enabled=False),
   PythonProcess("micd", "openpilot.system.micd", and_(iscar, record_audio)),
   PythonProcess("timed", "openpilot.system.timed", always_run, enabled=not PC),
