@@ -137,6 +137,8 @@ class SelfdriveD:
     self.last_functional_fan_frame = 0
     self.events_prev = []
     self.logged_comm_issue = None
+    self.initialized_t: float | None = None
+    self.lagging_logged = False
     self.not_running_prev = None
     self.personality = self._personality_param = self.params.get("LongitudinalPersonality", return_default=True)
     self.recalibrating_seen = False
@@ -388,6 +390,13 @@ class SelfdriveD:
           self.events.add(EventName.cameraFrameRate)
     if not REPLAY and self.rk.lagging:
       self.events.add(EventName.selfdrivedLagging)
+      if not self.lagging_logged:
+        # One record per lag episode so core-4 CPU saturation shows up in the daily error log
+        cloudlog.event("selfdrivedLagging", avg_dt_ms=round(float(self.rk.avg_dt.get_average()) * 1000.0, 2),
+                       enabled=self.enabled, **({'error': True} if self.enabled else {}))
+        self.lagging_logged = True
+    else:
+      self.lagging_logged = False
     if self.CP.openpilotLongitudinalControl:
       if self.sm['radarState'].radarErrors.canError:
         self.events.add(EventName.canError)
@@ -415,7 +424,12 @@ class SelfdriveD:
 
       logs = _collect_comm_issue_logs(self.sm)
       if logs != self.logged_comm_issue:
-        cloudlog.event("commIssue", error=True, **logs)
+        # Startup valid-flag cascade (services coming up one by one) is normal while disengaged:
+        # keep the event, but only record it as an error when engaged or after the startup grace window.
+        in_startup_grace = (self.initialized_t is None) or (time.monotonic() - self.initialized_t < 20.0)
+        # NOTE: cloudlog.event treats the mere presence of the 'error' kwarg as ERROR level, so only pass it when true.
+        log_as_error = bool(self.enabled or not in_startup_grace)
+        cloudlog.event("commIssue", **logs, **({'error': True} if log_as_error else {}))
         self.logged_comm_issue = logs
     else:
       self.logged_comm_issue = None
@@ -506,6 +520,7 @@ class SelfdriveD:
           self.state_machine.state = State.enabled
 
         self.initialized = True
+        self.initialized_t = time.monotonic()
         init_logs = _collect_comm_issue_logs(self.sm)
         init_has_error = bool(timed_out or not CS.canValid or init_logs['invalid'] or init_logs['not_alive'])
         cloudlog.event(
@@ -514,7 +529,7 @@ class SelfdriveD:
           timeout=timed_out,
           canValid=CS.canValid,
           **init_logs,
-          error=init_has_error,
+          **({'error': True} if init_has_error else {}),
         )
 
     # When the panda and selfdrived do not agree on controls_allowed

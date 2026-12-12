@@ -595,7 +595,7 @@ def hardware_thread(end_event, hw_queue) -> None:
         if startup_blocked_ts is not None:
           cloudlog.event("Startup after block", block_duration=(time.monotonic() - startup_blocked_ts),
                          startup_conditions=startup_conditions, onroad_conditions=onroad_conditions,
-                         startup_conditions_prev=startup_conditions_prev, error=startup_blocked_is_error)
+                         startup_conditions_prev=startup_conditions_prev, **({'error': True} if startup_blocked_is_error else {}))
       startup_blocked_ts = None
       startup_blocked_is_error = False
     else:
@@ -607,7 +607,7 @@ def hardware_thread(end_event, hw_queue) -> None:
         )
         startup_blocked_is_error = not only_onroad_cycle
         cloudlog.event("Startup blocked", startup_conditions=startup_conditions,
-                       onroad_conditions=onroad_conditions, error=startup_blocked_is_error)
+                       onroad_conditions=onroad_conditions, **({'error': True} if startup_blocked_is_error else {}))
         startup_conditions_prev = startup_conditions.copy()
         startup_blocked_ts = time.monotonic()
 
