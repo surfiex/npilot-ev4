@@ -1,7 +1,8 @@
+import math
 import time
 import numpy as np
 from opendbc.can import CANPacker
-from opendbc.car import Bus, DT_CTRL, make_tester_present_msg, rate_limit, structs
+from opendbc.car import Bus, DT_CTRL, make_tester_present_msg, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai import hyundaican, hyundaican_community, hyundaicanfd, spas
 from opendbc.car.hyundai.hyundaicanfd import CanBus
@@ -221,6 +222,21 @@ def process_hud_alert(enabled, fingerprint, hud_control):
   return sys_warning, sys_state, left_lane_warning, right_lane_warning
 
 
+def _sinterp(x: float, xp, fp) -> float:
+  """Pure-Python scalar interp (np.interp costs ~20 us per scalar call; this runs 6x per 10 ms in card)."""
+  if x <= xp[0]:
+    return float(fp[0])
+  for i in range(1, len(xp)):
+    if x <= xp[i]:
+      x0, x1 = xp[i - 1], xp[i]
+      return float(fp[i - 1] + (fp[i] - fp[i - 1]) * (x - x0) / (x1 - x0))
+  return float(fp[-1])
+
+
+def _sclip(x: float, lo: float, hi: float) -> float:
+  return lo if x < lo else (hi if x > hi else x)
+
+
 def apply_steer_angle_limits_physics(desired_sw_deg: float,
                                      last_sw_deg: float,
                                      v_ego: float,
@@ -231,51 +247,50 @@ def apply_steer_angle_limits_physics(desired_sw_deg: float,
                                      steer_sw_max_deg: float,
                                      model_v2=None,
                                      angle_rate_scale: float = 1.0) -> float:
-  scale = float(np.clip(angle_rate_scale, 0.5, 1.5))
+  scale = _sclip(float(angle_rate_scale), 0.5, 1.5)
   max_lat_accel = 8.5   # m/s^2
   # Align effective lateral jerk with EU guideline 5.0 m/s^3 (previously 4.0/1.2 = 3.33 m/s^3)
   # and allow angleRateScale to gently tune mid/high-speed turn-in responsiveness.
-  max_lat_jerk = 5.0 * float(np.clip(scale, 0.6, 1.3))
+  max_lat_jerk = 5.0 * _sclip(scale, 0.6, 1.3)
   y_std_1s = 0.1
   if model_v2 is not None and hasattr(model_v2, "position") and len(model_v2.position.yStd) > 10:
     model_y_std_1s = float(model_v2.position.yStd[10])
-    if np.isfinite(model_y_std_1s) and model_y_std_1s >= 0.0:
+    if math.isfinite(model_y_std_1s) and model_y_std_1s >= 0.0:
       y_std_1s = model_y_std_1s
-  max_sw_rate_deg_per_tick = float(np.interp(y_std_1s, [0.1, 0.25, 0.5], [2.6, 2.0, 1.2]))
+  max_sw_rate_deg_per_tick = _sinterp(y_std_1s, (0.1, 0.25, 0.5), (2.6, 2.0, 1.2))
   v = max(float(v_ego), 1.0)
 
   eff_sw_max_deg = min(float(steer_sw_max_deg), EV4_MDPS_MAX_STEER_ANGLE_DEG)
-  target_sw = float(np.clip(desired_sw_deg, -eff_sw_max_deg, eff_sw_max_deg))
+  target_sw = _sclip(float(desired_sw_deg), -eff_sw_max_deg, eff_sw_max_deg)
   if v_ego < MID_SPEED_ANGLE_RATE_LIMIT_SPEED:
     # Keep mild straight low-speed damping while unlocking crisp turn-in on corners (> 8..20 deg).
-    straight_cap = float(np.interp(
+    straight_cap = _sinterp(
       v_ego,
-      [0.0, LOW_SPEED_ANGLE_RATE_RAMP_SPEED, MID_SPEED_ANGLE_RATE_LIMIT_SPEED],
-      [1.1, 1.4, 1.2],
-    ))
+      (0.0, LOW_SPEED_ANGLE_RATE_RAMP_SPEED, MID_SPEED_ANGLE_RATE_LIMIT_SPEED),
+      (1.1, 1.4, 1.2),
+    )
     corner_mag = max(abs(target_sw), abs(float(last_sw_deg)))
-    low_mid_speed_cap = float(np.interp(
+    low_mid_speed_cap = _sinterp(
       corner_mag,
       LOW_SPEED_CORNER_ANGLE_BP,
-      [straight_cap, LOW_SPEED_CORNER_RATE_CAP],
-    ))
+      (straight_cap, LOW_SPEED_CORNER_RATE_CAP),
+    )
     max_sw_rate_deg_per_tick = min(max_sw_rate_deg_per_tick, low_mid_speed_cap)
 
   target_rw = target_sw / steer_ratio
-  last_rw = float(np.clip(float(last_sw_deg), -eff_sw_max_deg, eff_sw_max_deg)) / steer_ratio
+  last_rw = _sclip(float(last_sw_deg), -eff_sw_max_deg, eff_sw_max_deg) / steer_ratio
 
-  rw_max_rad = np.arctan((max_lat_accel * wheelbase_m) / (v * v))
-  rw_max = float(np.degrees(rw_max_rad))
+  rw_max = math.degrees(math.atan((max_lat_accel * wheelbase_m) / (v * v)))
 
   max_drw_dt = (max_lat_jerk * wheelbase_m) / (v * v)
-  max_drw_per_tick_deg = float(np.degrees(max_drw_dt * DT_CTRL))
+  max_drw_per_tick_deg = math.degrees(max_drw_dt * DT_CTRL)
 
   if abs(target_sw - last_sw_deg) > 20.0:
-    large_err_cap = float(np.interp(
+    large_err_cap = _sinterp(
       abs(target_sw),
       LOW_SPEED_CORNER_ANGLE_BP,
-      [LARGE_ERROR_STRAIGHT_RATE_CAP, LARGE_ERROR_CORNER_RATE_CAP],
-    ))
+      (LARGE_ERROR_STRAIGHT_RATE_CAP, LARGE_ERROR_CORNER_RATE_CAP),
+    )
     max_sw_rate_deg_per_tick = min(max_sw_rate_deg_per_tick, large_err_cap)
 
   max_sw_rate_deg_per_tick *= scale
@@ -285,13 +300,13 @@ def apply_steer_angle_limits_physics(desired_sw_deg: float,
     max_sw_rate_deg_per_tick = max(max_sw_rate_deg_per_tick, LARGE_ANGLE_UNWIND_RATE)
 
   max_drw_per_tick_deg = min(max_drw_per_tick_deg, max_sw_rate_deg_per_tick / steer_ratio)
-  cmd_rw = float(rate_limit(target_rw, last_rw, -max_drw_per_tick_deg, max_drw_per_tick_deg))
-  cmd_rw = float(np.clip(cmd_rw, -rw_max, rw_max))
+  cmd_rw = _sclip(target_rw, last_rw - max_drw_per_tick_deg, last_rw + max_drw_per_tick_deg)
+  cmd_rw = _sclip(cmd_rw, -rw_max, rw_max)
 
   if not lat_active:
-    cmd_rw = float(np.clip(float(steering_sw_deg), -eff_sw_max_deg, eff_sw_max_deg)) / steer_ratio
+    cmd_rw = _sclip(float(steering_sw_deg), -eff_sw_max_deg, eff_sw_max_deg) / steer_ratio
 
-  return float(np.clip(cmd_rw * steer_ratio, -eff_sw_max_deg, eff_sw_max_deg))
+  return float(_sclip(cmd_rw * steer_ratio, -eff_sw_max_deg, eff_sw_max_deg))
 
 
 class CarController(CarControllerBase):

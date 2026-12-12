@@ -1,5 +1,7 @@
+import math
 import numpy as np
 from openpilot.common.constants import ACCELERATION_DUE_TO_GRAVITY
+from openpilot.common.numpy_fast import clip as _fclip, interp as _finterp
 from openpilot.common.realtime import DT_CTRL, DT_MDL
 from openpilot.selfdrive.controls.ntune import ntune_common_get
 
@@ -17,7 +19,8 @@ LATERAL_ACCEL_SPEED_BP_MS = (75.0 / 3.6, 120.0 / 3.6)
 
 
 def max_lateral_accel_no_roll(v_ego: float) -> float:
-  return float(np.interp(
+  # Pure-Python scalar interp (np.interp costs ~20 us per scalar call on comma 4 at 100 Hz)
+  return float(_finterp(
     float(v_ego),
     LATERAL_ACCEL_SPEED_BP_MS,
     [MAX_LATERAL_ACCEL_NO_ROLL_LOW_SPEED, MAX_LATERAL_ACCEL_NO_ROLL],
@@ -28,11 +31,11 @@ def should_stop(v_ego: float, a_target: float, v_stop: float = 0.5) -> bool:
   return bool(v_ego < v_stop and a_target < 0.1)
 
 def clamp(val, min_val, max_val):
-  clamped_val = float(np.clip(val, min_val, max_val))
+  clamped_val = float(_fclip(float(val), min_val, max_val))
   return clamped_val, clamped_val != val
 
 def smooth_value(val, prev_val, tau, dt=DT_MDL):
-  alpha = 1 - np.exp(-dt/tau) if tau > 0 else 1
+  alpha = 1 - math.exp(-dt/tau) if tau > 0 else 1
   return alpha * val + (1 - alpha) * prev_val
 
 
@@ -49,11 +52,11 @@ LANELESS_LOW_SPEED_CURV_BP = (0.003, 0.009)          # 1/m (R ~ 333..111 m): str
 
 def laneless_curvature_smooth_tau(v_ego: float, target_curvature: float, prev_curvature: float) -> float:
   curv_mag = max(abs(float(target_curvature)), abs(float(prev_curvature)))
-  base_tau = float(np.interp(curv_mag, LANELESS_TURN_IN_CURV_BP, [LANELESS_CURVATURE_SMOOTH_TAU, LANELESS_CURVE_TURN_IN_TAU]))
-  speed_weight = float(np.interp(v_ego, LANELESS_LOW_SPEED_SMOOTH_BP_MS, [1.0, 0.0]))
+  base_tau = float(_finterp(curv_mag, LANELESS_TURN_IN_CURV_BP, [LANELESS_CURVATURE_SMOOTH_TAU, LANELESS_CURVE_TURN_IN_TAU]))
+  speed_weight = float(_finterp(v_ego, LANELESS_LOW_SPEED_SMOOTH_BP_MS, [1.0, 0.0]))
   if speed_weight <= 0.0:
     return base_tau
-  straight_weight = float(np.interp(curv_mag, LANELESS_LOW_SPEED_CURV_BP, [1.0, 0.0]))
+  straight_weight = float(_finterp(curv_mag, LANELESS_LOW_SPEED_CURV_BP, [1.0, 0.0]))
   return base_tau + LANELESS_LOW_SPEED_SMOOTH_EXTRA_TAU * speed_weight * straight_weight
 
 def clip_curvature(v_ego, prev_curvature, new_curvature, roll, apply_path_factor: bool = True) -> tuple[float, bool]:
@@ -61,9 +64,9 @@ def clip_curvature(v_ego, prev_curvature, new_curvature, roll, apply_path_factor
   v_ego = max(v_ego, MIN_SPEED)
   max_curvature_rate = MAX_LATERAL_JERK / (v_ego ** 2)  # inexact calculation, check https://github.com/commaai/openpilot/pull/24755
   scaled_curvature = new_curvature * ntune_common_get('pathFactor') if apply_path_factor else new_curvature
-  new_curvature = np.clip(scaled_curvature,
-                          prev_curvature - max_curvature_rate * DT_CTRL,
-                          prev_curvature + max_curvature_rate * DT_CTRL)
+  new_curvature = _fclip(float(scaled_curvature),
+                         prev_curvature - max_curvature_rate * DT_CTRL,
+                         prev_curvature + max_curvature_rate * DT_CTRL)
 
   roll_compensation = roll * ACCELERATION_DUE_TO_GRAVITY
   lat_accel_limit = max_lateral_accel_no_roll(v_ego)

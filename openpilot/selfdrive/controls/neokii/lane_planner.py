@@ -210,6 +210,68 @@ class CornerLaneCenterGuard:
     self._prev_err = 0.0
     self._prev_out = 0.0
     self._lc_ramp = 1.0
+    self._md_obj = None
+    self._md_frame = None
+    self._md_inputs = None
+
+  def _model_inputs(self, model_v2):
+    """Parse Cap'n Proto modelV2 once per model frame (20 Hz) instead of every 100 Hz control tick."""
+    frame_id = getattr(model_v2, 'frameId', None)
+    if model_v2 is self._md_obj and frame_id == self._md_frame:
+      return self._md_inputs
+    inputs = self._parse_model(model_v2)
+    # Hold a reference so the object id can never be recycled for a different frame
+    self._md_obj = model_v2
+    self._md_frame = frame_id
+    self._md_inputs = inputs
+    return inputs
+
+  @staticmethod
+  def _parse_model(model_v2):
+    lane_lines = getattr(model_v2, 'laneLines', None)
+    lane_probs = getattr(model_v2, 'laneLineProbs', None)
+    lane_stds = getattr(model_v2, 'laneLineStds', None)
+    if not lane_lines or len(lane_lines) < 3 or not lane_probs or len(lane_probs) < 3 or not lane_stds or len(lane_stds) < 3:
+      return None
+    l_line = lane_lines[1]
+    r_line = lane_lines[2]
+    l_ys = l_line.y
+    r_ys = r_line.y
+    if len(l_ys) < 1 or len(r_ys) < 1:
+      return None
+    vals = (float(l_ys[0]), float(r_ys[0]), float(lane_probs[1]), float(lane_probs[2]),
+            float(lane_stds[1]), float(lane_stds[2]))
+    if not all(math.isfinite(v) for v in vals):
+      return None
+
+    edges = None
+    road_edges = getattr(model_v2, 'roadEdges', None)
+    edge_stds = getattr(model_v2, 'roadEdgeStds', None)
+    if road_edges and len(road_edges) >= 2 and edge_stds and len(edge_stds) >= 2:
+      if len(road_edges[0].y) >= 1 and len(road_edges[1].y) >= 1:
+        e = (float(road_edges[0].y[0]), float(road_edges[1].y[0]), float(edge_stds[0]), float(edge_stds[1]))
+        if all(math.isfinite(v) for v in e):
+          edges = e
+
+    look = None
+    pos = getattr(model_v2, 'position', None)
+    pos_x = getattr(pos, 'x', None) if pos is not None else None
+    pos_y = getattr(pos, 'y', None) if pos is not None else None
+    ll_x = getattr(l_line, 'x', None)
+    if (pos_x is not None and pos_y is not None and ll_x is not None and
+        len(pos_x) >= 12 and len(pos_y) == len(pos_x) and
+        len(ll_x) >= 12 and len(l_ys) == len(ll_x) and len(r_ys) == len(ll_x)):
+      # Cap'n Proto _DynamicListReader does not support slice indexing ([:12]); index elements explicitly.
+      px_arr = np.fromiter((pos_x[i] for i in range(12)), dtype=float, count=12)
+      py_arr = np.fromiter((pos_y[i] for i in range(12)), dtype=float, count=12)
+      lx_arr = np.fromiter((ll_x[i] for i in range(12)), dtype=float, count=12)
+      l_ya_arr = np.fromiter((l_ys[i] for i in range(12)), dtype=float, count=12)
+      r_ya_arr = np.fromiter((r_ys[i] for i in range(12)), dtype=float, count=12)
+      if all(np.all(np.isfinite(a)) for a in (px_arr, py_arr, lx_arr, l_ya_arr, r_ya_arr)):
+        px_mono = np.maximum.accumulate(np.maximum(px_arr, 0.0))
+        lx_mono = np.maximum.accumulate(np.maximum(lx_arr, 0.0))
+        look = (px_mono, py_arr, lx_mono, l_ya_arr, r_ya_arr)
+    return vals, edges, look
 
   def reset(self):
     self.err_filter.x = 0.0
@@ -266,29 +328,17 @@ class CornerLaneCenterGuard:
     if self._lc_ramp < 1.0:
       self._lc_ramp = min(1.0, self._lc_ramp + self.dt / self.POST_LC_RAMP_S)
 
-    lane_lines = getattr(model_v2, 'laneLines', None)
-    lane_probs = getattr(model_v2, 'laneLineProbs', None)
-    lane_stds = getattr(model_v2, 'laneLineStds', None)
-    if not lane_lines or len(lane_lines) < 3 or not lane_probs or len(lane_probs) < 3 or not lane_stds or len(lane_stds) < 3:
+    md_inputs = self._model_inputs(model_v2)
+    if md_inputs is None:
       return self._decay()
-    if len(lane_lines[1].y) < 1 or len(lane_lines[2].y) < 1:
-      return self._decay()
+    (raw_l_y0, raw_r_y0, l_p, r_p, l_std, r_std), md_edges, md_look = md_inputs
 
     cam_off = float(ntune_common_get('cameraOffset')) if camera_offset is None else float(camera_offset)
     if not math.isfinite(cam_off):
       cam_off = 0.0
     cam_off = float(clip(cam_off, -0.25, 0.25))
-    raw_l_y0 = float(lane_lines[1].y[0])
-    raw_r_y0 = float(lane_lines[2].y[0])
     l_y0 = raw_l_y0 + cam_off
     r_y0 = raw_r_y0 + cam_off
-    l_p = float(lane_probs[1])
-    r_p = float(lane_probs[2])
-    l_std = float(lane_stds[1])
-    r_std = float(lane_stds[2])
-
-    if not all(math.isfinite(val) for val in (raw_l_y0, raw_r_y0, l_p, r_p, l_std, r_std)):
-      return self._decay()
 
     w_l = float(interp(l_p, self.LINE_PROB_BP, [0.0, 1.0]) * interp(l_std, self.LINE_STD_BP, [1.0, 0.0]))
     w_r = float(interp(r_p, self.LINE_PROB_BP, [0.0, 1.0]) * interp(r_std, self.LINE_STD_BP, [1.0, 0.0]))
@@ -315,44 +365,27 @@ class CornerLaneCenterGuard:
         lane_conf = 0.85 * w_l
 
     curve_blend = float(interp(abs(e2e_curv), self.CURVE_BLEND_BP, [0.0, 1.0]))
-    if curve_blend > 0.0 and lane_conf > 0.2:
-      pos = getattr(model_v2, 'position', None)
-      pos_x = getattr(pos, 'x', None) if pos is not None else None
-      pos_y = getattr(pos, 'y', None) if pos is not None else None
-      ll_x = getattr(lane_lines[1], 'x', None)
-      l_ys = getattr(lane_lines[1], 'y', None)
-      r_ys = getattr(lane_lines[2], 'y', None)
-      if (pos_x is not None and pos_y is not None and ll_x is not None and
-          len(pos_x) >= 12 and len(pos_y) == len(pos_x) and
-          len(ll_x) >= 12 and len(l_ys) == len(ll_x) and len(r_ys) == len(ll_x)):
-        x_look = float(clip(float(v_ego) * self.LOOKAHEAD_TIME_S, self.LOOKAHEAD_MIN_X_M, self.LOOKAHEAD_MAX_X_M))
-        # Cap'n Proto _DynamicListReader does not support slice indexing ([:12]); index elements explicitly.
-        px_arr = np.fromiter((pos_x[i] for i in range(12)), dtype=float, count=12)
-        py_arr = np.fromiter((pos_y[i] for i in range(12)), dtype=float, count=12)
-        lx_arr = np.fromiter((ll_x[i] for i in range(12)), dtype=float, count=12)
-        if np.all(np.isfinite(px_arr)) and np.all(np.isfinite(py_arr)) and np.all(np.isfinite(lx_arr)):
-          px_mono = np.maximum.accumulate(np.maximum(px_arr, 0.0))
-          lx_mono = np.maximum.accumulate(np.maximum(lx_arr, 0.0))
-          if float(px_mono[-1]) >= x_look and float(lx_mono[-1]) >= x_look:
-            path_y_a = float(np.interp(x_look, px_mono, py_arr))
-            l_ya_arr = np.fromiter((l_ys[i] for i in range(12)), dtype=float, count=12)
-            r_ya_arr = np.fromiter((r_ys[i] for i in range(12)), dtype=float, count=12)
-            l_ya = float(np.interp(x_look, lx_mono, l_ya_arr)) + cam_off
-            r_ya = float(np.interp(x_look, lx_mono, r_ya_arr)) + cam_off
-            if all(math.isfinite(val) for val in (path_y_a, l_ya, r_ya)):
-              wa = r_ya - l_ya
-              ahead_err = None
-              if w_l > 0.25 and w_r > 0.25 and 2.4 <= wa <= 4.6:
-                ahead_err = 0.5 * (l_ya + r_ya) - path_y_a
-              elif max(w_l, w_r) > 0.35:
-                lane_ctr_a = (r_ya - 0.5 * est_w) if w_r >= w_l else (l_ya + 0.5 * est_w)
-                ahead_err = lane_ctr_a - path_y_a
-              if ahead_err is not None and math.isfinite(ahead_err):
-                ahead_err = float(clip(ahead_err, -self.LOOKAHEAD_MAX_ERR_M, self.LOOKAHEAD_MAX_ERR_M))
-                # Ignore lookahead when it contradicts a real near-field drift (e.g. intersection turn)
-                if abs(lane_err) < 0.08 or (ahead_err * lane_err) >= 0.0:
-                  la_w = self.LOOKAHEAD_WEIGHT * curve_blend
-                  lane_err = (1.0 - la_w) * lane_err + la_w * ahead_err
+    if curve_blend > 0.0 and lane_conf > 0.2 and md_look is not None:
+      px_mono, py_arr, lx_mono, l_ya_arr, r_ya_arr = md_look
+      x_look = float(clip(float(v_ego) * self.LOOKAHEAD_TIME_S, self.LOOKAHEAD_MIN_X_M, self.LOOKAHEAD_MAX_X_M))
+      if float(px_mono[-1]) >= x_look and float(lx_mono[-1]) >= x_look:
+        path_y_a = float(np.interp(x_look, px_mono, py_arr))
+        l_ya = float(np.interp(x_look, lx_mono, l_ya_arr)) + cam_off
+        r_ya = float(np.interp(x_look, lx_mono, r_ya_arr)) + cam_off
+        if all(math.isfinite(val) for val in (path_y_a, l_ya, r_ya)):
+          wa = r_ya - l_ya
+          ahead_err = None
+          if w_l > 0.25 and w_r > 0.25 and 2.4 <= wa <= 4.6:
+            ahead_err = 0.5 * (l_ya + r_ya) - path_y_a
+          elif max(w_l, w_r) > 0.35:
+            lane_ctr_a = (r_ya - 0.5 * est_w) if w_r >= w_l else (l_ya + 0.5 * est_w)
+            ahead_err = lane_ctr_a - path_y_a
+          if ahead_err is not None and math.isfinite(ahead_err):
+            ahead_err = float(clip(ahead_err, -self.LOOKAHEAD_MAX_ERR_M, self.LOOKAHEAD_MAX_ERR_M))
+            # Ignore lookahead when it contradicts a real near-field drift (e.g. intersection turn)
+            if abs(lane_err) < 0.08 or (ahead_err * lane_err) >= 0.0:
+              la_w = self.LOOKAHEAD_WEIGHT * curve_blend
+              lane_err = (1.0 - la_w) * lane_err + la_w * ahead_err
 
     # Physical lane-boundary barrier using unshifted raw measurements (never weakened by cameraOffset)
     barrier_err = 0.0
@@ -363,19 +396,13 @@ class CornerLaneCenterGuard:
 
     # Physical road-edge / wall repulsion using unshifted raw measurements
     edge_err = 0.0
-    road_edges = getattr(model_v2, 'roadEdges', None)
-    edge_stds = getattr(model_v2, 'roadEdgeStds', None)
-    if road_edges and len(road_edges) >= 2 and edge_stds and len(edge_stds) >= 2:
-      if len(road_edges[0].y) >= 1 and len(road_edges[1].y) >= 1:
-        raw_re_l0 = float(road_edges[0].y[0])
-        raw_re_r0 = float(road_edges[1].y[0])
-        re_l_std = float(edge_stds[0])
-        re_r_std = float(edge_stds[1])
-        if all(math.isfinite(val) for val in (raw_re_l0, raw_re_r0, re_l_std, re_r_std)) and (raw_re_r0 - raw_re_l0) >= self.EDGE_MIN_SPAN_M:
-          if re_l_std < self.EDGE_STD_MAX and raw_re_l0 > -self.EDGE_MARGIN_M:
-            edge_err += (raw_re_l0 + self.EDGE_MARGIN_M) * 0.85
-          if re_r_std < self.EDGE_STD_MAX and raw_re_r0 < self.EDGE_MARGIN_M:
-            edge_err += (raw_re_r0 - self.EDGE_MARGIN_M) * 0.85
+    if md_edges is not None:
+      raw_re_l0, raw_re_r0, re_l_std, re_r_std = md_edges
+      if (raw_re_r0 - raw_re_l0) >= self.EDGE_MIN_SPAN_M:
+        if re_l_std < self.EDGE_STD_MAX and raw_re_l0 > -self.EDGE_MARGIN_M:
+          edge_err += (raw_re_l0 + self.EDGE_MARGIN_M) * 0.85
+        if re_r_std < self.EDGE_STD_MAX and raw_re_r0 < self.EDGE_MARGIN_M:
+          edge_err += (raw_re_r0 - self.EDGE_MARGIN_M) * 0.85
 
     deadzone = dz_straight + curve_blend * (self.CURVE_DEADZONE_M - dz_straight)
     raw_center = lane_err * lane_conf
