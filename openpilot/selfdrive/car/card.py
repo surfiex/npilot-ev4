@@ -175,8 +175,13 @@ class Car:
     # Update carState from CAN
     CS = self.CI.update(can_list)
 
-    # Update radar tracks from CAN
-    RD: structs.RadarDataT | None = self.RI.update(can_list)
+    # Update radar tracks from CAN (reuse pre-partitioned bus slice when available)
+    can_for_ri = can_list
+    rcp = getattr(self.RI, "rcp", None)
+    by_bus = getattr(self.CI, "_last_can_by_bus", None)
+    if rcp is not None and by_bus is not None and rcp.bus in by_bus:
+      can_for_ri = by_bus[rcp.bus]
+    RD: structs.RadarDataT | None = self.RI.update(can_for_ri)
 
     self.sm.update(0)
     self.CI.CS.radar_state = self.sm['radarState'] if self.sm.seen['radarState'] else None

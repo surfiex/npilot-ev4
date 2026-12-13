@@ -320,7 +320,7 @@ class CitsTrafficLightController:
     tmp_path = f"{path}.tmp.{os.getpid()}"
     try:
       with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(self.to_dict(), f, separators=(",", ":"))
+        f.write(json.dumps(self.to_dict(), separators=(",", ":")))
       os.replace(tmp_path, path)
       self._last_shm_write_mono = t
       self._last_shm_sig = sig

@@ -604,3 +604,210 @@ class TestDeviceStateCadenceAndCommIssueLogs:
       'not_freq_ok': ['modelV2'],
     }
 
+
+class TestCanHotPathAndRelayBurstFixes:
+  def test_can_silent_guard_ignores_relay_open_burst_during_suppress_hold(self):
+    g = CanSilentIgnitionGuard(silent_offroad_s=45.0, invalid_offroad_s=90.0,
+                               wake_min_delta=50, wake_confirm_ticks=2, suppress_hold_s=3.5)
+    rx01 = 1000
+    rx1 = 0
+    for i in range(182):  # 0..90.5s charging (Bus 0 active, Bus 1 silent, canValid=False)
+      rx01 += 500
+      res = g.update(now=i * 0.5, raw_ignition=True, ignition_can=False, in_car=True,
+                     bus01_rx_total=rx01, bus1_rx_total=rx1, started=True, can_valid=False, v_ego=0.0)
+    assert res is False
+    assert g.suppressed
+
+    # Panda opens relay 0.3s after offroad -> transient Bus 1 burst for 3 ticks within 3.5s hold must NOT wake
+    for dt in (0.3, 0.8, 1.3):
+      rx01 += 600
+      rx1 += 600
+      assert g.update(now=90.5 + dt, raw_ignition=True, ignition_can=False, in_car=True,
+                      bus01_rx_total=rx01, bus1_rx_total=rx1, started=False, can_valid=None, v_ego=0.0) is False
+      assert g.suppressed
+
+    # Real restart after hold expires (at +4.0s and +4.5s) wakes cleanly in 2 ticks
+    rx01 += 1000
+    rx1 += 900
+    assert g.update(now=94.5, raw_ignition=True, ignition_can=False, in_car=True,
+                    bus01_rx_total=rx01, bus1_rx_total=rx1, started=False, can_valid=None, v_ego=0.0) is False
+    rx01 += 1000
+    rx1 += 900
+    assert g.update(now=95.0, raw_ignition=True, ignition_can=False, in_car=True,
+                    bus01_rx_total=rx01, bus1_rx_total=rx1, started=False, can_valid=None, v_ego=0.0) is True
+    assert not g.suppressed
+
+  def test_signal_get_raw_value_and_checksums_bit_exact(self):
+    import random
+    from opendbc.can.dbc import DBC
+    from opendbc.car.crc import CRC16_XMODEM
+    from opendbc.car.hyundai import spas
+    from opendbc.car.hyundai.hyundaicanfd import hkg_can_fd_checksum
+
+    def ref_get_raw(sig, dat):
+      ret = 0
+      i = sig.msb // 8
+      bits = sig.size
+      while 0 <= i < len(dat) and bits > 0:
+        lsb = sig.lsb if (sig.lsb // 8) == i else i * 8
+        msb = sig.msb if (sig.msb // 8) == i else (i + 1) * 8 - 1
+        size = msb - lsb + 1
+        d = (dat[i] >> (lsb - (i * 8))) & ((1 << size) - 1)
+        ret |= d << (bits - size)
+        bits -= size
+        i = i - 1 if sig.is_little_endian else i + 1
+      return ret
+
+    dbc = DBC("hyundai_canfd_generated")
+    rng = random.Random(42)
+    tested_sigs = 0
+    for msg in dbc.addr_to_msg.values():
+      full_dat = bytes(rng.getrandbits(8) for _ in range(max(msg.size, 8)))
+      short_dat = full_dat[:max(1, msg.size // 2)]
+      for sig in msg.sigs.values():
+        assert sig.get_raw_value(full_dat) == ref_get_raw(sig, full_dat), f"mismatch on {msg.name}.{sig.name} (full)"
+        assert sig.get_raw_value(short_dat) == ref_get_raw(sig, short_dat), f"mismatch on {msg.name}.{sig.name} (short)"
+        tested_sigs += 1
+    assert tested_sigs > 500
+
+    # Verify hkg_can_fd_checksum and spas.checksum against reference implementation on bytes input
+    ref_xor = {8: 0x5F29, 16: 0x041D, 24: 0x819D, 32: 0x9F5B}
+    for size in (8, 16, 24, 32):
+      addr = 0x165 if size == 24 else 0x16A if size == 32 else 0x10B
+      raw = bytes(rng.getrandbits(8) for _ in range(size))
+      crc_ref = 0x0000
+      for b in raw[2:] + addr.to_bytes(2, "little"):
+        crc_ref = ((crc_ref << 8) & 0xFFFF) ^ CRC16_XMODEM[(crc_ref >> 8) ^ b]
+      crc_ref ^= ref_xor[size]
+      assert hkg_can_fd_checksum(addr, None, raw) == crc_ref
+      if size in (24, 32):
+        assert spas.checksum(addr, raw) == crc_ref
+
+  def test_can_parser_dirty_vl_all_and_update_seq(self):
+    from opendbc.can import CANPacker, CANParser
+
+    packer = CANPacker("hyundai_canfd_generated")
+    cp = CANParser("hyundai_canfd_generated", [("WHEEL_SPEEDS", 50), ("STEERING_SENSORS", 50)], bus=0)
+    assert cp._update_seq == 0
+    assert cp.last_updated_addrs is None
+
+    _, w1, _ = packer.make_can_msg("WHEEL_SPEEDS", 0, {"WHL_SpdFLVal": 36.0})
+    _, w2, _ = packer.make_can_msg("WHEEL_SPEEDS", 0, {"WHL_SpdFLVal": 72.0})
+    upd = cp.update([(1_000_000_000, [(0xA0, w1, 0), (0xA0, w2, 0)])])
+    assert cp._update_seq == 1
+    assert upd == {0xA0}
+    assert cp.last_updated_addrs == {0xA0}
+    assert len(cp.vl_all["WHEEL_SPEEDS"]["WHL_SpdFLVal"]) == 2
+    assert abs(cp.vl["WHEEL_SPEEDS"]["WHL_SpdFLVal"] - 72.0) < 0.1
+    assert cp.ts_nanos["WHEEL_SPEEDS"]["WHL_SpdFLVal"] == 1_000_000_000
+
+    # Next tick with no 0xA0 clears vl_all for 0xA0 while keeping latest vl
+    upd2 = cp.update([(1_010_000_000, [])])
+    assert cp._update_seq == 2
+    assert upd2 == set()
+    assert cp.vl_all["WHEEL_SPEEDS"]["WHL_SpdFLVal"] == []
+    assert abs(cp.vl["WHEEL_SPEEDS"]["WHL_SpdFLVal"] - 72.0) < 0.1
+
+  def test_ev4_multi_radar_inplace_and_shm_cache_priming(self, tmp_path):
+    from unittest.mock import patch
+    from openpilot.selfdrive.controls.neokii import ev4_adas_navi as ean
+
+    tr = ean.Ev4MultiRadarTracker()
+    # Build valid front radar 0x3A5 frame: vcnt=25, d_rel=20.0m (400), y_rel=-1.5m (-30), v_rel=-2.5m/s (-250)
+    raw_val = (400 << 63) | ((0x1000 - 30) << 76) | ((0x4000 - 250) << 88)
+    buf = bytearray(raw_val.to_bytes(16, "little"))
+    buf[5] = 25
+    assert tr.feed_frame(1, 0x3A5, bytes(buf), now=10.0) is True
+    rec1 = tr._tracks[0x3A5]
+    assert abs(rec1[0] - 20.0) < 1e-6
+    assert abs(rec1[1] - (-1.5)) < 1e-6
+    assert abs(rec1[2] - (-2.5)) < 1e-6
+    # Second frame mutates same track list in-place (zero list allocation)
+    assert tr.feed_frame(1, 0x3A5, bytes(buf), now=10.05) is True
+    assert tr._tracks[0x3A5] is rec1
+    assert rec1[5] == 2
+
+    # Valid corner radar 0x235 frame: qual=60, age=10, d_rel=15.0m (300), y_rel=+2.0m (2088), v_rel=-1.0m/s (1980)
+    c_val = (60 << 24) | (10 << 32) | (300 << 64) | (2088 << 78) | (1980 << 91)
+    assert tr.feed_frame(1, 0x235, c_val.to_bytes(16, "little"), now=10.05) is True
+    crec = tr._tracks[0x235]
+    assert abs(crec[0] - 15.0) < 1e-6
+    assert abs(crec[1] - 2.0) < 1e-6
+    assert abs(crec[2] - (-1.0)) < 1e-6
+
+    # maybe_write_shm primes in-process cache so read_ev4_adas_navi_shm skips json.load
+    mgr = ean.Ev4AdasNaviManager()
+    mgr._dirty = True
+    shm_path = str(tmp_path / "ev4_adas_navi.json")
+    assert mgr.maybe_write_shm(now=100.0, min_interval=0.0, path=shm_path) is True
+    with patch.object(ean.json, "load", side_effect=AssertionError("should hit in-process SHM cache")):
+      cached = ean.read_ev4_adas_navi_shm(path=shm_path, max_age_s=60.0)
+    assert isinstance(cached, dict) and "adasis" in cached
+
+  def test_shm_writers_create_no_gc_cycles_when_gc_disabled(self, tmp_path):
+    import gc
+    from opendbc.car.hyundai import spas
+    from openpilot.selfdrive.controls.neokii import ev4_adas_navi as ean
+    from openpilot.selfdrive.controls.neokii.ev4_battery import Ev4BatteryDecoder
+
+    mgr = ean.Ev4AdasNaviManager()
+    batt = Ev4BatteryDecoder()
+    batt.last_rx_mono = 10.0
+    p1 = str(tmp_path / "adas.json")
+    p2 = str(tmp_path / "batt.json")
+    p3 = str(tmp_path / "spas.json")
+
+    was_enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+      for i in range(25):
+        mgr._dirty = True
+        assert mgr.maybe_write_shm(now=100.0 + i, min_interval=0.0, path=p1) is True
+        batt._dirty = True
+        assert batt.maybe_write_shm(now=100.0 + i, min_interval=0.0, path=p2) is True
+        assert spas.write_shm_json(p3, {"i": i, "ok": True}) is True
+      leaked = gc.collect()
+      assert leaked == 0, f"SHM JSON writers leaked {leaked} cyclic objects under gc.disable()"
+    finally:
+      if was_enabled:
+        gc.enable()
+
+  def test_create_lfahda_cluster_masks_stock_hod_popups_and_chime(self):
+    from opendbc.can import CANPacker, CANParser
+    from opendbc.car.hyundai import hyundaicanfd
+    from opendbc.car.hyundai.values import HyundaiFlags
+
+    packer = CANPacker("hyundai_canfd_generated")
+    CAN = SimpleNamespace(ECAN=0, ACAN=1, CAM=2)
+    # Reproduce real EV4 seg33/seg37 stock camera HOD timeout on 0x1E0 (HDA_InfoPUDis=6, HDA_LFA_WrnSnd=1)
+    _, raw_1e0, _ = packer.make_can_msg("LFAHDA_CLUSTER", 2, {
+      "HDA_OptUsmSta": 2,
+      "HDA_CntrlModSta": 2,
+      "HDA_LFA_SymSta": 3,
+      "HDA_InfoPUDis": 6,
+      "HDA_InfoPUDis1": 2,
+      "HDA_LFA_WrnSnd": 1,
+      "HDA_TDMRMDclReq": 1,
+    })
+    cs = SimpleNamespace(
+      CP=SimpleNamespace(flags=HyundaiFlags.CANFD_CAMERA_SCC),
+      lfahda_cluster={"HDA_LFA_SymSta": 3},
+      lfahda_cluster_raw=raw_1e0,
+    )
+    msg = hyundaicanfd.create_lfahda_cluster(packer, CAN, True, CS=cs, lat_active=True)
+    assert msg is not None
+    cp = CANParser("hyundai_canfd_generated", [("LFAHDA_CLUSTER", 0)], bus=0)
+    cp.update([(0, [msg])])
+    vl = cp.vl["LFAHDA_CLUSTER"]
+    assert int(vl["HDA_OptUsmSta"]) == 2
+    assert int(vl["HDA_CntrlModSta"]) == 2
+    assert int(vl["HDA_LFA_SymSta"]) == 2
+    assert int(vl["HDA_InfoPUDis"]) == 0
+    assert int(vl["HDA_InfoPUDis1"]) == 0
+    assert int(vl["HDA_LFA_WrnSnd"]) == 0
+    assert int(vl["HDA_TDMRMDclReq"]) == 0
+
+
+
+

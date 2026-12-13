@@ -62,11 +62,67 @@ class Signal:
   checksum_fields: tuple['Signal', ...] = ()
   max_counter: int = field(init=False)  # a counter's last value before it wraps to 0
   counter_shift: int = 0  # where this signal's bits go in a counter split across signals
+  _byte_start: int = field(init=False)
+  _byte_end: int = field(init=False)
+  _byte_end_excl: int = field(init=False)
+  _shift: int = field(init=False)
+  _mask: int = field(init=False)
+  _sign_bit: int = field(init=False)
+  _sign_sub: int = field(init=False)
+  _fast_mode: int = field(init=False)  # 0=fallback, 1=single-byte, 2=2-byte LE, 3=from_bytes LE, 4=from_bytes BE
 
   def __post_init__(self):
     self.max_counter = (1 << self.size) - 1
+    self._mask = self.max_counter
+    if self.is_signed and self.size > 0:
+      self._sign_bit = 1 << (self.size - 1)
+      self._sign_sub = 1 << self.size
+    else:
+      self._sign_bit = 0
+      self._sign_sub = 0
+    if self.size <= 0:
+      self._byte_start = 0
+      self._byte_end = 0
+      self._byte_end_excl = 0
+      self._shift = 0
+      self._fast_mode = 0
+    elif self.is_little_endian:
+      b0 = self.lsb // 8
+      b1 = self.msb // 8
+      self._byte_start = b0
+      self._byte_end = b1
+      self._byte_end_excl = b1 + 1
+      self._shift = self.lsb & 7
+      if b0 == b1:
+        self._fast_mode = 1
+      elif b1 == b0 + 1:
+        self._fast_mode = 2
+      else:
+        self._fast_mode = 3
+    else:
+      b0 = self.msb // 8
+      b1 = self.lsb // 8
+      self._byte_start = b0
+      self._byte_end = b1
+      self._byte_end_excl = b1 + 1
+      self._shift = self.lsb & 7
+      if b0 == b1:
+        self._fast_mode = 1
+      else:
+        self._fast_mode = 4
 
   def get_raw_value(self, dat: bytes | bytearray) -> int:
+    mode = self._fast_mode
+    if mode and len(dat) > self._byte_end:
+      if mode == 1:
+        return (dat[self._byte_start] >> self._shift) & self._mask
+      if mode == 2:
+        b = self._byte_start
+        return ((dat[b] | (dat[b + 1] << 8)) >> self._shift) & self._mask
+      if mode == 3:
+        return (int.from_bytes(dat[self._byte_start:self._byte_end_excl], 'little') >> self._shift) & self._mask
+      return (int.from_bytes(dat[self._byte_start:self._byte_end_excl], 'big') >> self._shift) & self._mask
+
     ret = 0
     i = self.msb // 8
     bits = self.size

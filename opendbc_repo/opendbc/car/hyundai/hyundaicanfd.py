@@ -278,6 +278,11 @@ def create_lfahda_cluster(packer, CAN, enabled, CS=None, lat_active=None):
   updates = {
     "HDA_CntrlModSta": 2 if enabled else 0,
     "HDA_LFA_SymSta": 2 if lat_active else 0,
+    # Suppress stock camera LFA/HDA hands-off popups & chimes (e.g. HDA_InfoPUDis=6, HDA_LFA_WrnSnd=1)
+    "HDA_InfoPUDis": 0,
+    "HDA_InfoPUDis1": 0,
+    "HDA_LFA_WrnSnd": 0,
+    "HDA_TDMRMDclReq": 0,
   }
   if CS is not None:
     if CS.lfahda_cluster is not None:
@@ -875,18 +880,20 @@ def create_adrv_messages(packer, CAN, frame, CP=None):
   return ret
 
 
-def hkg_can_fd_checksum(address: int, sig, d: bytearray) -> int:
+_HKG_CANFD_CRC_XOR = {8: 0x5F29, 16: 0x041D, 24: 0x819D, 32: 0x9F5B}
+
+
+def hkg_can_fd_checksum(address: int, sig, d: bytes | bytearray) -> int:
+  tbl = CRC16_XMODEM
   crc = 0
-  for i in range(2, len(d)):
-    crc = ((crc << 8) ^ CRC16_XMODEM[(crc >> 8) ^ d[i]]) & 0xFFFF
-  crc = ((crc << 8) ^ CRC16_XMODEM[(crc >> 8) ^ ((address >> 0) & 0xFF)]) & 0xFFFF
-  crc = ((crc << 8) ^ CRC16_XMODEM[(crc >> 8) ^ ((address >> 8) & 0xFF)]) & 0xFFFF
-  if len(d) == 8:
-    crc ^= 0x5F29
-  elif len(d) == 16:
-    crc ^= 0x041D
-  elif len(d) == 24:
-    crc ^= 0x819D
-  elif len(d) == 32:
-    crc ^= 0x9F5B
+  for b in d[2:]:
+    crc = ((crc << 8) & 0xFFFF) ^ tbl[(crc >> 8) ^ b]
+  crc = ((crc << 8) & 0xFFFF) ^ tbl[(crc >> 8) ^ (address & 0xFF)]
+  crc = ((crc << 8) & 0xFFFF) ^ tbl[(crc >> 8) ^ ((address >> 8) & 0xFF)]
+  xor_val = _HKG_CANFD_CRC_XOR.get(len(d))
+  if xor_val is not None:
+    crc ^= xor_val
   return crc
+
+
+hkg_can_fd_checksum._readonly = True  # type: ignore[attr-defined]

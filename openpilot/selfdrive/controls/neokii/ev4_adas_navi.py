@@ -172,6 +172,7 @@ TBT_CODE_MAP: dict[int, tuple[str, str, int]] = {
   0x09: ("경로 재탐색", "reroute", 0),
 }
 
+_SHM_CACHE_PATH: str | None = None
 _SHM_CACHE_MTIME: float | None = None
 _SHM_CACHE_DATA: dict[str, Any] | None = None
 
@@ -2006,69 +2007,88 @@ class Ev4MultiRadarTracker:
   def feed_frame(self, src: int, addr: int, dat: bytes, now: float | None = None) -> bool:
     if src != 1 or len(dat) < 16:
       return False
-    t = time.monotonic() if now is None else float(now)
 
     d_rel: float
     y_rel: float
     v_rel: float
     qual: int
     src_tag: str
+    tracks = self._tracks
 
     if 0x3A5 <= addr <= 0x3C4:
-      vcnt = int(dat[5])
+      vcnt = dat[5]
       if vcnt <= 12:
-        self._tracks.pop(addr, None)
+        if addr in tracks:
+          del tracks[addr]
         return False
-      val = int.from_bytes(dat[:16], "little")
-      d_rel = ((val >> 63) & 0x1FFF) * 0.05
-      lr_v = (val >> 76) & 0xFFF
+      w = int.from_bytes(dat[7:13], "little")
+      d_rel = ((w >> 7) & 0x1FFF) * 0.05
+      lr_v = (w >> 20) & 0xFFF
       if lr_v & 0x800:
         lr_v -= 0x1000
       y_rel = lr_v * 0.05
-      vr = (val >> 88) & 0x3FFF
+      vr = (w >> 32) & 0x3FFF
       if vr & 0x2000:
         vr -= 0x4000
       v_rel = vr * 0.01
-      if not (1.0 <= d_rel <= 120.0 and abs(y_rel) <= 12.0):
-        self._tracks.pop(addr, None)
+      if not (1.0 <= d_rel <= 120.0 and -12.0 <= y_rel <= 12.0):
+        if addr in tracks:
+          del tracks[addr]
         return False
       qual = vcnt
       src_tag = "front"
     elif 0x235 <= addr <= 0x248:
-      val = int.from_bytes(dat[:16], "little")
-      qual = (val >> 24) & 0x7F
-      age = (val >> 32) & 0xFF
-      d_rel = ((val >> 64) & 0x1FFF) * 0.05
-      y_rel = ((val >> 78) & 0xFFF) * 0.05 - 102.4
-      v_rel = ((val >> 91) & 0xFFF) * 0.05 - 100.0
-      if not (qual >= 35 and age >= 4 and v_rel > -99.0 and 0.5 <= d_rel <= 80.0 and abs(y_rel) <= 12.0):
-        self._tracks.pop(addr, None)
+      qual = dat[3] & 0x7F
+      if qual < 35 or dat[4] < 4:
+        if addr in tracks:
+          del tracks[addr]
+        return False
+      w = int.from_bytes(dat[8:13], "little")
+      d_rel = (w & 0x1FFF) * 0.05
+      y_rel = ((w >> 14) & 0xFFF) * 0.05 - 102.4
+      v_rel = ((w >> 27) & 0xFFF) * 0.05 - 100.0
+      if not (v_rel > -99.0 and 0.5 <= d_rel <= 80.0 and -12.0 <= y_rel <= 12.0):
+        if addr in tracks:
+          del tracks[addr]
         return False
       src_tag = "corner"
     else:
       return False
 
+    t = time.monotonic() if now is None else float(now)
     self._last_rx_mono = t
-    prev = self._tracks.get(addr)
+    prev = tracks.get(addr)
     if prev is not None:
-      dt = t - float(prev[6])
-      if 0.015 <= dt <= 0.35 and abs(d_rel - float(prev[0])) <= 3.5 and abs(y_rel - float(prev[1])) <= 1.5:
-        inst_vlat = max(-4.0, min(4.0, (y_rel - float(prev[1])) / dt))
-        v_lat = 0.65 * float(prev[4]) + 0.35 * inst_vlat
-        streak = min(200, int(prev[5]) + 1)
+      dt = t - prev[6]
+      prev_y = prev[1]
+      if 0.015 <= dt <= 0.35 and abs(d_rel - prev[0]) <= 3.5 and abs(y_rel - prev_y) <= 1.5:
+        inst_vlat = (y_rel - prev_y) / dt
+        if inst_vlat > 4.0:
+          inst_vlat = 4.0
+        elif inst_vlat < -4.0:
+          inst_vlat = -4.0
+        v_lat = 0.65 * prev[4] + 0.35 * inst_vlat
+        streak = prev[5] + 1
+        if streak > 200:
+          streak = 200
         # Track max outward lateral position on the same side so we can verify real >=0.55m inward travel
-        same_side = (y_rel * float(prev[1])) >= 0.0
-        peak_abs_y = max(float(prev[8]), abs(y_rel)) if same_side else abs(y_rel)
+        abs_y = -y_rel if y_rel < 0.0 else y_rel
+        peak_abs_y = max(prev[8], abs_y) if (y_rel * prev_y) >= 0.0 else abs_y
       else:
         v_lat = 0.0
         streak = 1
-        peak_abs_y = abs(y_rel)
+        peak_abs_y = -y_rel if y_rel < 0.0 else y_rel
+      prev[0] = d_rel
+      prev[1] = y_rel
+      prev[2] = v_rel
+      prev[3] = qual
+      prev[4] = v_lat
+      prev[5] = streak
+      prev[6] = t
+      prev[7] = src_tag
+      prev[8] = peak_abs_y
     else:
-      v_lat = 0.0
-      streak = 1
-      peak_abs_y = abs(y_rel)
-
-    self._tracks[addr] = [d_rel, y_rel, v_rel, qual, v_lat, streak, t, src_tag, peak_abs_y]
+      tracks[addr] = [d_rel, y_rel, v_rel, qual, 0.0, 1, t, src_tag, -y_rel if y_rel < 0.0 else y_rel]
     return True
 
   def evaluate(
@@ -2274,6 +2294,11 @@ class Ev4AdasNaviManager:
     self.chassis.update_context(steer_deg=steer_deg, icy_warn=self.tsr.icy_warn_1fa, gear_str=gear_str)
 
   def feed_frame(self, src: int, addr: int, dat: bytes, now: float | None = None) -> bool:
+    if src == 1 and ((0x3A5 <= addr <= 0x3C4) or (0x235 <= addr <= 0x248)):
+      hit = self.multi_radar.feed_frame(src, addr, dat, now)
+      if hit:
+        self._dirty = True
+      return hit
     t = time.monotonic() if now is None else float(now)
     hit = False
     if addr == 0x161:
@@ -2292,8 +2317,6 @@ class Ev4AdasNaviManager:
       hit = self.lane_cam.feed_frame(src, addr, dat, t)
     elif addr in (0x1FA, 0x380):
       hit = self.tsr.feed_frame(src, addr, dat, t)
-    elif src == 1 and ((0x3A5 <= addr <= 0x3C4) or (0x235 <= addr <= 0x248)):
-      hit = self.multi_radar.feed_frame(src, addr, dat, t)
     elif addr in (0x04A, 0x060, 0x0A0, 0x175, 0x2BA):
       hit = self.chassis.feed_frame(src, addr, dat, t)
     elif addr == 0x206:
@@ -2409,8 +2432,15 @@ class Ev4AdasNaviManager:
     tmp_path = f"{path}.tmp.{os.getpid()}"
     try:
       with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, separators=(",", ":"))
+        f.write(json.dumps(payload, separators=(",", ":")))
       os.replace(tmp_path, path)
+      global _SHM_CACHE_PATH, _SHM_CACHE_MTIME, _SHM_CACHE_DATA
+      try:
+        _SHM_CACHE_PATH = path
+        _SHM_CACHE_MTIME = os.stat(path).st_mtime
+        _SHM_CACHE_DATA = payload
+      except OSError:
+        pass
       self._last_shm_write_mono = t
       self._dirty = False
       return True
@@ -2427,19 +2457,20 @@ def read_ev4_adas_navi_shm(
   path: str = EV4_ADAS_NAVI_SHM_PATH,
   max_age_s: float = 5.0,
 ) -> dict[str, Any] | None:
-  global _SHM_CACHE_MTIME, _SHM_CACHE_DATA
+  global _SHM_CACHE_PATH, _SHM_CACHE_MTIME, _SHM_CACHE_DATA
   try:
     st = os.stat(path)
   except OSError:
     return None
   if max_age_s > 0.0 and (time.time() - st.st_mtime) > max_age_s:
     return None
-  if _SHM_CACHE_MTIME == st.st_mtime and _SHM_CACHE_DATA is not None:
+  if _SHM_CACHE_PATH == path and _SHM_CACHE_MTIME == st.st_mtime and _SHM_CACHE_DATA is not None:
     return _SHM_CACHE_DATA
   try:
     with open(path, "r", encoding="utf-8") as f:
       data = json.load(f)
     if isinstance(data, dict):
+      _SHM_CACHE_PATH = path
       _SHM_CACHE_MTIME = st.st_mtime
       _SHM_CACHE_DATA = data
       return data

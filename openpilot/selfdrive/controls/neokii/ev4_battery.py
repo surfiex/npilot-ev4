@@ -355,7 +355,7 @@ class Ev4BatteryDecoder:
     tmp_path = f"{path}.tmp.{os.getpid()}"
     try:
       with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, separators=(",", ":"))
+        f.write(json.dumps(payload, separators=(",", ":")))
       os.replace(tmp_path, path)
       self._last_shm_write_mono = now_mono
       self._dirty = False

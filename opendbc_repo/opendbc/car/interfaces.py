@@ -119,6 +119,7 @@ class CarInterfaceBase(ABC):
 
     self.frame = 0
     self.v_ego_cluster_seen = False
+    self._last_can_by_bus: dict[int, list[tuple[int, list]]] | None = None
 
     self.CS: CarStateBase = self.CarState(CP)
     self.can_parsers: dict[StrEnum, CANParser] = self.CS.get_can_parsers(CP)
@@ -238,9 +239,46 @@ class CarInterfaceBase(ABC):
     tune.torque.steeringAngleDeadzoneDeg = steering_angle_deadzone_deg
 
   def update(self, can_packets: list[tuple[int, list[CanData]]]) -> structs.CarState:
-    # parse can
-    for cp in self.can_parsers.values():
-      if cp is not None:
+    # parse can (pre-partition by bus once when multiple parsers exist to avoid N*M frame scans)
+    parsers = [cp for cp in self.can_parsers.values() if cp is not None]
+    if len(parsers) > 1 and can_packets and isinstance(can_packets[0], (list, tuple)):
+      by_bus: dict[int, list[tuple[int, list]]] = {cp.bus: [] for cp in parsers}
+      if len(by_bus) == 3 and 0 in by_bus and 1 in by_bus and 2 in by_bus:
+        b0_out, b1_out, b2_out = by_bus[0], by_bus[1], by_bus[2]
+        for entry in can_packets:
+          t = entry[0]
+          f0: list = []
+          f1: list = []
+          f2: list = []
+          a0, a1, a2 = f0.append, f1.append, f2.append
+          for frame in entry[1]:
+            src = frame[2]
+            if src == 0:
+              a0(frame)
+            elif src == 1:
+              a1(frame)
+            elif src == 2:
+              a2(frame)
+          b0_out.append((t, f0))
+          b1_out.append((t, f1))
+          b2_out.append((t, f2))
+      else:
+        for entry in can_packets:
+          t = entry[0]
+          per_t: dict[int, list] = {b: [] for b in by_bus}
+          per_t_get = per_t.get
+          for frame in entry[1]:
+            bucket = per_t_get(frame[2])
+            if bucket is not None:
+              bucket.append(frame)
+          for b, bucket in per_t.items():
+            by_bus[b].append((t, bucket))
+      for cp in parsers:
+        cp.update(by_bus[cp.bus])
+      self._last_can_by_bus = by_bus
+    else:
+      self._last_can_by_bus = None
+      for cp in parsers:
         cp.update(can_packets)
 
     # get CarState

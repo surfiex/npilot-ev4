@@ -16,7 +16,7 @@ from openpilot.common.api import is_comma_api_enabled
 from openpilot.common.utils import strip_deprecated_keys
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.params import Params
-from openpilot.common.realtime import DT_HW
+from openpilot.common.realtime import DT_HW, set_core_affinity
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 from openpilot.common.hardware import HARDWARE, COMMA_HARDWARE, PC
 from openpilot.common.basedir import BASEDIR
@@ -44,6 +44,7 @@ CAN_SILENT_OFFROAD_S = 45.0
 CAN_INVALID_OFFROAD_S = 90.0
 CAN_WAKE_MIN_DELTA = 50
 CAN_WAKE_CONFIRM_TICKS = 2
+CAN_SUPPRESS_HOLD_S = 3.5
 
 
 class DeviceStateCadence:
@@ -75,12 +76,15 @@ class CanSilentIgnitionGuard:
   def __init__(self, silent_offroad_s: float = CAN_SILENT_OFFROAD_S,
                wake_min_delta: int = CAN_WAKE_MIN_DELTA,
                wake_confirm_ticks: int = CAN_WAKE_CONFIRM_TICKS,
-               invalid_offroad_s: float = CAN_INVALID_OFFROAD_S):
+               invalid_offroad_s: float = CAN_INVALID_OFFROAD_S,
+               suppress_hold_s: float = CAN_SUPPRESS_HOLD_S):
     self.silent_offroad_s = float(silent_offroad_s)
     self.invalid_offroad_s = float(invalid_offroad_s)
     self.wake_min_delta = int(wake_min_delta)
     self.wake_confirm_ticks = int(wake_confirm_ticks)
+    self.suppress_hold_s = float(suppress_hold_s)
     self.suppressed = False
+    self._suppressed_since: float | None = None
     self._prev_rx_total: int | None = None
     self._prev_bus1_rx_total: int | None = None
     self._rx_progress_total = 0
@@ -136,6 +140,7 @@ class CanSilentIgnitionGuard:
 
     if not raw_ignition or not in_car:
       self.suppressed = False
+      self._suppressed_since = None
       self._wake_requires_bus1 = False
       self._can_invalid_since = None
       self._wake_ticks = 0
@@ -143,12 +148,17 @@ class CanSilentIgnitionGuard:
 
     if ignition_can:
       self.suppressed = False
+      self._suppressed_since = None
       self._wake_requires_bus1 = False
       self._can_invalid_since = None
       self._wake_ticks = 0
       return True
 
     if self.suppressed:
+      # Hold offroad briefly after suppressing so panda relay-open transient bursts (e.g. EV4 Bus 1) don't cause instant ghost re-wake
+      if self._suppressed_since is not None and (now - self._suppressed_since) < self.suppress_hold_s:
+        self._wake_ticks = 0
+        return False
       if self._wake_requires_bus1 and (now - self._last_rx_activity_ts) >= 10.0:
         self._wake_requires_bus1 = False
       wake_delta = delta_bus1 if (self._wake_requires_bus1 and bus1_rx_total is not None) else delta_rx
@@ -156,6 +166,7 @@ class CanSilentIgnitionGuard:
         self._wake_ticks += 1
         if self._wake_ticks >= self.wake_confirm_ticks:
           self.suppressed = False
+          self._suppressed_since = None
           self._wake_requires_bus1 = False
           self._can_invalid_since = None
           self._wake_ticks = 0
@@ -170,6 +181,7 @@ class CanSilentIgnitionGuard:
     armed = self._saw_bus01_traffic or self._saw_can_invalid_onroad
     if armed and car_stopped and can_sleep_confirmed and silent_s >= self.silent_offroad_s:
       self.suppressed = True
+      self._suppressed_since = now
       self._wake_requires_bus1 = False
       self._wake_ticks = 0
       return False
@@ -180,6 +192,7 @@ class CanSilentIgnitionGuard:
     if (started and car_stopped and can_valid is False and can_invalid_s >= self.invalid_offroad_s
         and (bus1_rx_total is None or bus1_silent_s >= self.silent_offroad_s)):
       self.suppressed = True
+      self._suppressed_since = now
       self._wake_requires_bus1 = bool(bus1_rx_total is not None and delta_rx > 0)
       self._wake_ticks = 0
       return False
@@ -306,6 +319,11 @@ def touch_thread(end_event):
 
 def hw_state_thread(end_event, hw_queue):
   """Handles non critical hardware state, and sends over queue"""
+  if COMMA_HARDWARE:
+    try:
+      set_core_affinity([0, 2])
+    except Exception:
+      pass
   count = 0
   prev_hw_state = None
   prev_usb_topology = set()
@@ -349,6 +367,12 @@ def hw_state_thread(end_event, hw_queue):
 
 
 def hardware_thread(end_event, hw_queue) -> None:
+  if COMMA_HARDWARE:
+    try:
+      # Pin 2Hz deviceState publisher to quiet Silver core 3 so Core 4/Core 1 load never stalls heartbeat
+      set_core_affinity([3])
+    except Exception:
+      pass
   system_stats = LinuxSystemStats() if sys.platform == "linux" else None
   pm = messaging.PubMaster(['deviceState'])
   sm = messaging.SubMaster(["peripheralState", "gpsLocationExternal", "selfdriveState", "pandaStates", "chestnutState", "carState"], poll="pandaStates")
@@ -575,12 +599,11 @@ def hardware_thread(end_event, hw_queue) -> None:
       if engaged != engaged_prev:
         params.put_bool("IsEngaged", engaged, block=False)
         engaged_prev = engaged
-
-      try:
-        with open('/dev/kmsg', 'w') as kmsg:
-          kmsg.write(f"<3>[hardware] engaged: {engaged}\n")
-      except Exception:
-        pass
+        try:
+          with open('/dev/kmsg', 'w') as kmsg:
+            kmsg.write(f"<3>[hardware] engaged: {engaged}\n")
+        except Exception:
+          pass
 
     should_pwrsave = not onroad_conditions["ignition"] and msg.deviceState.screenBrightnessPercent < 1e-3
     if should_pwrsave != pwrsave or (count == 0):

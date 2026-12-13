@@ -678,7 +678,7 @@ def write_navi_nda_status_shm(payload: dict, path: str = NAVI_NDA_STATUS_SHM_PAT
   tmp_path = f"{path}.tmp.{os.getpid()}"
   try:
     with open(tmp_path, "w", encoding="utf-8") as f:
-      json.dump(payload, f, separators=(",", ":"), ensure_ascii=False)
+      f.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
     os.replace(tmp_path, path)
     return True
   except Exception:
@@ -1795,7 +1795,7 @@ def publish_thread(server):
 
 def main():
   try:
-    set_core_affinity([0, 1, 2])
+    set_core_affinity([0, 2])
   except Exception:
     pass
 

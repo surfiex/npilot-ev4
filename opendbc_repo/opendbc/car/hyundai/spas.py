@@ -23,11 +23,17 @@ EV4_ATC_STATUS_SHM_PATH = "/dev/shm/ev4_atc_status.json"
 _SHM_READ_CACHE: dict[str, tuple[float | None, dict[str, Any] | None]] = {}
 
 
+_SPAS_XOR = {24: 0x819D, 32: 0x9F5B}
+
+
 def checksum(address: int, data: bytes | bytearray) -> int:
   crc = 0
-  for b in bytes(data[2:]) + address.to_bytes(2, "little"):
-    crc = ((crc << 8) ^ CRC16_XMODEM[(crc >> 8) ^ b]) & 0xFFFF
-  return crc ^ {24: 0x819D, 32: 0x9F5B}[len(data)]
+  tbl = CRC16_XMODEM
+  for b in data[2:]:
+    crc = ((crc << 8) ^ tbl[(crc >> 8) ^ b]) & 0xFFFF
+  crc = ((crc << 8) ^ tbl[(crc >> 8) ^ (address & 0xFF)]) & 0xFFFF
+  crc = ((crc << 8) ^ tbl[(crc >> 8) ^ ((address >> 8) & 0xFF)]) & 0xFFFF
+  return crc ^ _SPAS_XOR[len(data)]
 
 
 def compatible(fingerprint: dict[int, dict[int, int]], bus: int) -> bool:
@@ -101,7 +107,7 @@ def write_shm_json(path: str, payload: dict[str, Any]) -> bool:
   tmp_path = f"{path}.tmp.{os.getpid()}"
   try:
     with open(tmp_path, "w", encoding="utf-8") as f:
-      json.dump(payload, f, separators=(",", ":"), ensure_ascii=False)
+      f.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
     os.replace(tmp_path, path)
     return True
   except Exception:
