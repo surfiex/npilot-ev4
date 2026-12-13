@@ -751,7 +751,12 @@ class CarState(CarStateBase):
     self.paddle_button = paddle_button
     self.paddle_hold_frames = 30 if paddle_button > 0 else max(0, self.paddle_hold_frames - 1)
 
+    cp_alt = can_parsers.get(Bus.alt)
     lane_raw = cam_dat.get(0x362)
+    if (lane_raw is None or len(lane_raw) < 7) and cp_alt is not None:
+      alt_dat_lane = getattr(cp_alt, "dat", None)
+      if isinstance(alt_dat_lane, dict):
+        lane_raw = alt_dat_lane.get(0x362)
     if lane_raw is None or len(lane_raw) < 7:
       lane_raw = cam_dat.get(0x2A4)
     if lane_raw is not None and len(lane_raw) >= 7:
@@ -762,9 +767,9 @@ class CarState(CarStateBase):
       self.left_lane_dashed = bool(left_color > 0 and left_type in (0, 5))
       self.right_lane_dashed = bool(right_color > 0 and right_type in (0, 5))
     elif self.ccnc_0x161 is not None:
-      # Kia EV4 CAN-FD: 0x362 is on Bus 1, so fall back to CCNC_0x161 (Bus 2) where 2/6 = dashed
-      self.left_lane_dashed = int(self.ccnc_0x161.get("LANELINE_LEFT", 0)) in (2, 6)
-      self.right_lane_dashed = int(self.ccnc_0x161.get("LANELINE_RIGHT", 0)) in (2, 6)
+      # Kia EV4 CAN-FD: verified against 0x362@b1, 8/10 = dashed and 2/4/6 = solid
+      self.left_lane_dashed = int(self.ccnc_0x161.get("LANELINE_LEFT", 0)) in (8, 10)
+      self.right_lane_dashed = int(self.ccnc_0x161.get("LANELINE_RIGHT", 0)) in (8, 10)
     else:
       self.left_lane_dashed = False
       self.right_lane_dashed = False
@@ -779,7 +784,7 @@ class CarState(CarStateBase):
     self._update_spas_monitor(cp, now_blink)
     self.publish_ev4_blinker_driver_shm(now_blink)
     self._update_ev4_battery(cp)
-    self._update_ev4_adas_navi(cp, cp_cam, ret, cp_alt=can_parsers.get(Bus.alt), now=now_blink)
+    self._update_ev4_adas_navi(cp, cp_cam, ret, cp_alt=cp_alt, now=now_blink)
     return ret
 
   def _update_ev4_driver_blinker_state(self, left_blinker: bool, right_blinker: bool, now: float) -> None:

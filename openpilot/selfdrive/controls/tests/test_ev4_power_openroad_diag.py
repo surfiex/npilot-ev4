@@ -808,6 +808,34 @@ class TestCanHotPathAndRelayBurstFixes:
     assert int(vl["HDA_LFA_WrnSnd"]) == 0
     assert int(vl["HDA_TDMRMDclReq"]) == 0
 
+  def test_ev4_lane_solid_vs_dashed_0x161_and_bus1_0x362(self):
+    from openpilot.selfdrive.controls.neokii import ev4_adas_navi as ean
+
+    assert 0x362 in ean.EV4_NAVI_BUS1_ADDRS
+    # Real EV4 0x161 mapping: 8/10 = dashed, 2/4/6 = solid
+    assert ean.CCNC_LANE_STYLE_MAP[8] == "dashed"
+    assert ean.CCNC_LANE_STYLE_MAP[10] == "dashed"
+    assert ean.CCNC_LANE_STYLE_MAP[2] == "solid_white"
+    assert ean.CCNC_LANE_STYLE_MAP[6] == "solid_white"
+
+    # Highway 2/2 rightmost lane: 0x161 has left=10 (green dashed), right=2 (white solid shoulder)
+    lc = ean.Ev4LaneCamDecoder()
+    lc.update_161_decoded(left_raw=10, right_raw=2, now=10.0)
+    d = lc.to_dict(10.0)
+    assert d["left_style"] == "dashed" and d["left_solid"] is False
+    assert d["right_style"] == "solid_white" and d["right_solid"] is True
+
+    # Bus 1 0x362 primary source adds exact yellow vs white solid distinction (left=solid yellow, right=dashed white)
+    raw_362 = bytearray(16)
+    raw_362[5] = 1 | (0 << 4)   # left type=1 (solid), right type=0 (dashed)
+    raw_362[6] = 2 | (1 << 4)   # left color=2 (yellow), right color=1 (white)
+    mgr = ean.Ev4AdasNaviManager()
+    assert mgr.feed_frame(1, 0x362, bytes(raw_362), now=20.0) is True
+    d2 = mgr.lane_cam.to_dict(20.0)
+    assert d2["left_style"] == "solid_yellow" and d2["left_solid"] is True and d2["left_yellow"] is True
+    assert d2["right_style"] == "dashed" and d2["right_solid"] is False
+
+
 
 
 

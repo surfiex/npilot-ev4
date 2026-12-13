@@ -9,7 +9,7 @@ from typing import Any
 
 EV4_NAVI_BUS0_ADDRS = (0x093, 0x094, 0x098, 0x099, 0x09A, 0x206, 0x2A3, 0x363, 0x364)
 EV4_MULTI_RADAR_BUS1_ADDRS = tuple(range(0x3A5, 0x3C5)) + tuple(range(0x235, 0x249))
-EV4_NAVI_BUS1_ADDRS = (0x380,) + EV4_MULTI_RADAR_BUS1_ADDRS
+EV4_NAVI_BUS1_ADDRS = (0x362, 0x380) + EV4_MULTI_RADAR_BUS1_ADDRS
 EV4_EXTRA_BUS0_ADDRS = (0x04A, 0x060, 0x0A0, 0x175, 0x1B5, 0x1FA, 0x2BA)
 EV4_RADAR_BUS2_ADDRS = (0x1EA, 0x161, 0x162, 0x1BA, 0x1E5)
 EV4_ADAS_NAVI_SHM_PATH = "/dev/shm/ev4_adas_navi.json"
@@ -39,14 +39,14 @@ SLIP_SUSTAIN_S = 0.25        # Must persist >= 0.25s to reject 1-frame road bump
 SLIP_LATCH_HOLD_S = 5.0      # Hold warning & conservative curve speed for 5.0s after slip clears
 
 # Verified 0x161 CCNC_0x161 lane-line code -> canonical lane style
-# Validated against Kia EV4 live logs (0x161@b2 vs 0x362@b1):
-#   2 = white dashed, 6 = green dashed, 8 = white solid, 10 = yellow solid, 4 = orange solid
+# Validated against 4,800+ real Kia EV4 frames (0x161@b2 vs 0x362@b1 & 0x1EA 1/2·2/2·2/3 lane pos):
+#   2 = white solid, 6 = green solid, 4 = orange solid, 8 = white dashed, 10 = green dashed
 CCNC_LANE_STYLE_MAP: dict[int, str] = {
-  2: "dashed",
-  6: "dashed",
-  8: "solid_white",
+  2: "solid_white",
   4: "solid_white",
-  10: "solid_yellow",
+  6: "solid_white",
+  8: "dashed",
+  10: "dashed",
 }
 
 # Verified 0x1FA ISLA_AddtnlSign / 0x162 SIGNS -> Korean HUD label
@@ -1602,6 +1602,8 @@ class Ev4LaneCamDecoder:
     self.right_raw: int = 0
     self.left_style: str = "none"   # "none" | "dashed" | "solid_white" | "solid_yellow"
     self.right_style: str = "none"
+    self._left_style_362: str = "none"
+    self._right_style_362: str = "none"
     self.centerline: int = 0
     self.hba_icon: int = 0
     self.left_qual: int = 0
@@ -1612,8 +1614,19 @@ class Ev4LaneCamDecoder:
     self.current_lane: int = 0
     self.lane_count: int = 0
     self._ts_161: float = 0.0
+    self._ts_362: float = 0.0
     self._ts_1b5: float = 0.0
     self._ts_1ea_lane: float = 0.0
+
+  @staticmethod
+  def _decode_362_side(ltype: int, lcol: int) -> str:
+    if lcol == 0:
+      return "none"
+    if ltype in (0, 5):
+      return "dashed"
+    if lcol == 2:
+      return "solid_yellow"
+    return "solid_white"
 
   def update_1ea_lane_pos(self, packed_b15: int, now: float | None = None) -> None:
     t = time.monotonic() if now is None else float(now)
@@ -1649,6 +1662,13 @@ class Ev4LaneCamDecoder:
   def feed_frame(self, src: int, addr: int, dat: bytes, now: float | None = None) -> bool:
     t = time.monotonic() if now is None else float(now)
     n = len(dat)
+    if addr == 0x362 and src in (0, 1, 2) and n >= 7:
+      # EV4 Bus 1 CAM_0x362: exact lane type (0/5=dashed, 1=solid) + color (1=white, 2=yellow, 3=blue)
+      b5, b6 = dat[5], dat[6]
+      self._left_style_362 = self._decode_362_side(b5 & 0x0F, b6 & 0x0F)
+      self._right_style_362 = self._decode_362_side((b5 >> 4) & 0x0F, (b6 >> 4) & 0x0F)
+      self._ts_362 = t
+      return True
     if addr == 0x161 and src in (0, 2) and n >= 16:
       val = int.from_bytes(dat[:16], "little")
       hba = (val >> 33) & 0x7
@@ -1671,14 +1691,17 @@ class Ev4LaneCamDecoder:
 
   def to_dict(self, now: float) -> dict[str, Any]:
     fresh_161 = self._ts_161 > 0.0 and (now - self._ts_161) <= 1.2
+    fresh_362 = self._ts_362 > 0.0 and (now - self._ts_362) <= 1.2
     fresh_1b5 = self._ts_1b5 > 0.0 and (now - self._ts_1b5) <= 1.2
     fresh_1ea_lane = self._ts_1ea_lane > 0.0 and (now - self._ts_1ea_lane) <= 0.5 and (1 <= self.current_lane <= self.lane_count < 15)
-    ls = self.left_style if fresh_161 else "none"
-    rs = self.right_style if fresh_161 else "none"
+    ls_161 = self.left_style if fresh_161 else "none"
+    rs_161 = self.right_style if fresh_161 else "none"
+    ls = self._left_style_362 if (fresh_362 and self._left_style_362 != "none") else ls_161
+    rs = self._right_style_362 if (fresh_362 and self._right_style_362 != "none") else rs_161
     cur_lane = self.current_lane if fresh_1ea_lane else 0
     tot_lanes = self.lane_count if fresh_1ea_lane else 0
     return {
-      "available": bool(fresh_161 or fresh_1b5 or fresh_1ea_lane),
+      "available": bool(fresh_161 or fresh_362 or fresh_1b5 or fresh_1ea_lane),
       "left_style": ls,
       "right_style": rs,
       "left_solid": ls in ("solid_white", "solid_yellow"),
@@ -2313,7 +2336,7 @@ class Ev4AdasNaviManager:
       hit = h1 or h2
     elif addr in (0x1BA, 0x1E5):
       hit = self.rear_radar.feed_frame(src, addr, dat, t)
-    elif addr == 0x1B5:
+    elif addr in (0x1B5, 0x362):
       hit = self.lane_cam.feed_frame(src, addr, dat, t)
     elif addr in (0x1FA, 0x380):
       hit = self.tsr.feed_frame(src, addr, dat, t)
