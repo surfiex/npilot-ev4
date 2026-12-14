@@ -835,6 +835,39 @@ class TestCanHotPathAndRelayBurstFixes:
     assert d2["left_style"] == "solid_yellow" and d2["left_solid"] is True and d2["left_yellow"] is True
     assert d2["right_style"] == "dashed" and d2["right_solid"] is False
 
+  def test_cold_silent_ghost_boot_suppresses_after_45s_and_never_false_triggers_on_normal_start(self):
+    # Reproduces 2026-12-14 routes 00000010/12/13: parked wake with ignitionLine=True,
+    # ignitionCan=False, 0 CAN frames (card never publishes carState -> can_valid=None).
+    g = CanSilentIgnitionGuard(silent_offroad_s=45.0, wake_min_delta=50, wake_confirm_ticks=2, suppress_hold_s=3.5)
+    # Sit offroad for 200s first (simulates normal parked sleep before ignition turns on)
+    assert g.update(now=0.0, raw_ignition=False, ignition_can=False, in_car=True,
+                    bus01_rx_total=0, started=False, can_valid=None, v_ego=0.0) is False
+    assert g.update(now=200.0, raw_ignition=False, ignition_can=False, in_car=True,
+                    bus01_rx_total=0, started=False, can_valid=None, v_ego=0.0) is False
+
+    # Ignition goes high and manager transitions to started=True with can_valid=None:
+    # must NOT false-suppress on tick 1 even though _last_rx_activity_ts was 200s ago.
+    for step in range(90):  # 200.0 .. 244.5s (<45s)
+      t = 200.0 + step * 0.5
+      assert g.update(now=t, raw_ignition=True, ignition_can=False, in_car=True,
+                      bus01_rx_total=0, started=True, can_valid=None, v_ego=0.0) is True
+    assert not g.suppressed
+
+    # At >=45s of continuous zero-CAN cold-silent onroad -> suppresses to offroad
+    assert g.update(now=245.5, raw_ignition=True, ignition_can=False, in_car=True,
+                    bus01_rx_total=0, started=True, can_valid=None, v_ego=0.0) is False
+    assert g.suppressed
+
+    # Stray tiny frames (<50) keep it offroad; real EV4 CAN resume after hold wakes within 1.0s (2 ticks)
+    assert g.update(now=250.0, raw_ignition=True, ignition_can=False, in_car=True,
+                    bus01_rx_total=8, started=False, can_valid=None, v_ego=0.0) is False
+    assert g.update(now=250.5, raw_ignition=True, ignition_can=False, in_car=True,
+                    bus01_rx_total=600, started=False, can_valid=None, v_ego=0.0) is False
+    assert g.update(now=251.0, raw_ignition=True, ignition_can=False, in_car=True,
+                    bus01_rx_total=1200, started=False, can_valid=None, v_ego=0.0) is True
+    assert not g.suppressed
+
+
 
 
 

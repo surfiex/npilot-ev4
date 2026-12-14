@@ -52,11 +52,11 @@ COOP_HELP_TARGET_TORQUE = 80.0
 CORNER_REACTION_MIN_ANGLE_DEG = 8.0
 CORNER_PRE_OVERRIDE_RAW_MIN_RATIO = 0.90
 CORNER_RELEASE_TORQUE_RATIO = 0.92
-STRAIGHT_RELEASE_TORQUE_RATIO = 0.72
+STRAIGHT_RELEASE_TORQUE_RATIO = 0.85
 CORNER_OVERRIDE_RELEASE_FRAMES = int(0.05 / DT_CTRL)
 STRAIGHT_OVERRIDE_RELEASE_FRAMES = int(0.10 / DT_CTRL)
 CORNER_RECOVERY_RATIO_BP = (0.85, 1.10)
-STRAIGHT_RECOVERY_RATIO_BP = (0.65, 0.90)
+STRAIGHT_RECOVERY_RATIO_BP = (0.75, 0.98)
 CORNER_RECOVERY_MAX_TIME_S = 0.35
 HANDS_FREE_RECOVERY_MIN_SCALE = 0.25
 OVERRIDE_RECOVERY_RATE_SCALE_CAP = 0.82
@@ -439,15 +439,18 @@ class CarController(CarControllerBase):
     heavy_ratio_lim = CORNER_HEAVY_OVERRIDE_RATIO if in_sharp_corner else HEAVY_OVERRIDE_RATIO
     heavy_confirm_lim = CORNER_HEAVY_OVERRIDE_CONFIRM_FRAMES if in_sharp_corner else HEAVY_OVERRIDE_CONFIRM_FRAMES
     heavy_instant_lim = CORNER_HEAVY_OVERRIDE_INSTANT_RATIO if in_sharp_corner else HEAVY_OVERRIDE_INSTANT_RATIO
+    # Preserve calibrated EV4 absolute emergency-yank cutoffs (~412/550 straight, ~525/675 corner)
+    # even when STEER_THRESHOLD is raised to 300 to reject light hand-resting on highways.
+    heavy_ref = min(torque_threshold, 250.0)
 
     heavy_override_candidate = (
       CC.latActive and CS.out.steeringPressed and not same_dir_assist
-      and (driver_torque_abs >= torque_threshold * heavy_ratio_lim)
+      and (driver_torque_abs >= heavy_ref * heavy_ratio_lim)
     )
     self.heavy_override_frames = self.heavy_override_frames + 1 if heavy_override_candidate else 0
     heavy_instant_candidate = (
       CC.latActive and CS.out.steeringPressed and not same_dir_assist
-      and (driver_torque_abs >= torque_threshold * heavy_instant_lim)
+      and (driver_torque_abs >= heavy_ref * heavy_instant_lim)
     )
     self.heavy_override_instant_frames = self.heavy_override_instant_frames + 1 if heavy_instant_candidate else 0
     heavy_override = (

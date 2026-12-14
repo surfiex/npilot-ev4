@@ -427,6 +427,27 @@ class TestHyundaiAngleAuthorityCornerFixes(unittest.TestCase):
     # Low-speed curvature smoothing opens promptly on turn-in
     self.assertLessEqual(laneless_curvature_smooth_tau(5.0, 0.012, 0.010), 0.035)
 
+  def test_ev4_steer_threshold_300_and_straight_hand_rest_recovery(self):
+    from opendbc.car.hyundai.values import CarControllerParams
+    cc = self._make_cc()
+    self.assertEqual(cc.params.STEER_THRESHOLD, 300)
+    # Non-EV4 CAN-FD retains default 250 threshold
+    cp_other = CarParams.new_message()
+    cp_other.carFingerprint = CAR.KIA_EV6
+    cp_other.flags = int(HyundaiFlags.CANFD | HyundaiFlags.EV)
+    self.assertEqual(CarControllerParams(cp_other).STEER_THRESHOLD, 250)
+
+    # Brief highway override (340 torque, steeringPressed=True), then relax to light hand-rest (230, steeringPressed=False):
+    # authority must unlatch and recover above 200 instead of staying starved at angleMinTorque=30.
+    for _ in range(15):
+      self._step(cc, -1.0, -1.0, 340.0, True)
+    tq = 0
+    for _ in range(80):
+      tq = self._step(cc, -1.0, -1.0, 230.0, False)
+    self.assertFalse(cc.override_latched)
+    self.assertGreater(tq, 200)
+
+
 
 class TestLaneChangeFinishingAndSteerFaultDebounce(unittest.TestCase):
   def test_desire_helper_enters_lane_change_finishing_before_off(self):

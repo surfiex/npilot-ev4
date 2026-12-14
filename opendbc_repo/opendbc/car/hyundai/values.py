@@ -37,7 +37,9 @@ class CarControllerParams:
       self.STEER_MAX = 270
       self.STEER_DRIVER_ALLOWANCE = 250
       self.STEER_DRIVER_MULTIPLIER = 2
-      self.STEER_THRESHOLD = 250
+      # EV4 angle-control MDPS torsion bar registers +250~300 during light one-hand highway resting;
+      # raising to 300 avoids constant authority starvation while keeping intentional overrides (~450+) instant.
+      self.STEER_THRESHOLD = 300 if CP.carFingerprint == CAR.KIA_EV4 else 250
       self.STEER_DELTA_UP = 2
       self.STEER_DELTA_DOWN = 3
 

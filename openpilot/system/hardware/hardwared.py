@@ -91,6 +91,7 @@ class CanSilentIgnitionGuard:
     self._last_rx_activity_ts: float | None = None
     self._last_bus1_rx_ts: float | None = None
     self._can_invalid_since: float | None = None
+    self._cold_silent_since: float | None = None
     self._wake_requires_bus1 = False
     self._wake_ticks = 0
     self._saw_bus01_traffic = False
@@ -138,11 +139,18 @@ class CanSilentIgnitionGuard:
       self._saw_can_invalid_onroad = False
       self._can_invalid_since = None
 
+    if started and can_valid is None and delta_rx == 0 and v_ego < 0.3:
+      if self._cold_silent_since is None:
+        self._cold_silent_since = now
+    else:
+      self._cold_silent_since = None
+
     if not raw_ignition or not in_car:
       self.suppressed = False
       self._suppressed_since = None
       self._wake_requires_bus1 = False
       self._can_invalid_since = None
+      self._cold_silent_since = None
       self._wake_ticks = 0
       return raw_ignition
 
@@ -151,6 +159,7 @@ class CanSilentIgnitionGuard:
       self._suppressed_since = None
       self._wake_requires_bus1 = False
       self._can_invalid_since = None
+      self._cold_silent_since = None
       self._wake_ticks = 0
       return True
 
@@ -169,6 +178,7 @@ class CanSilentIgnitionGuard:
           self._suppressed_since = None
           self._wake_requires_bus1 = False
           self._can_invalid_since = None
+          self._cold_silent_since = None
           self._wake_ticks = 0
           return True
       else:
@@ -176,12 +186,15 @@ class CanSilentIgnitionGuard:
       return False
 
     silent_s = max(0.0, now - self._last_rx_activity_ts)
+    cold_silent_s = max(0.0, now - self._cold_silent_since) if self._cold_silent_since is not None else 0.0
     car_stopped = (v_ego < 0.3)
     can_sleep_confirmed = (can_valid is False) if (can_valid is not None) else True
     armed = self._saw_bus01_traffic or self._saw_can_invalid_onroad
-    if armed and car_stopped and can_sleep_confirmed and silent_s >= self.silent_offroad_s:
+    cold_silent_timeout = bool(started and car_stopped and can_valid is None and cold_silent_s >= self.silent_offroad_s)
+    if (armed and car_stopped and can_sleep_confirmed and silent_s >= self.silent_offroad_s) or cold_silent_timeout:
       self.suppressed = True
       self._suppressed_since = now
+      self._cold_silent_since = None
       self._wake_requires_bus1 = False
       self._wake_ticks = 0
       return False

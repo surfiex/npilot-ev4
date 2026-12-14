@@ -2151,20 +2151,47 @@ class Ev4MultiRadarTracker:
       y_lane = y_rel - (0.5 * curv * d_rel * d_rel if abs(curv) <= 0.0040 else 0.0)
       high_q = (qual >= 20) if src_tag == "front" else (qual >= 50)
 
-      # 1) Anticipatory Cut-in Detection (strict inward speed + >=0.55m actual inward travel + close range <=38m)
+      # 1) Anticipatory Cut-in Detection:
+      #    (a) Standard zone (1.15..2.75m): inward speed >=0.60 m/s + >=0.55m inward travel
+      #    (b) Inner handover zone (<1.15m): keep tracking an already-cutting-in car (>=0.80m inward travel)
+      #        so it is never dropped in the gap before stock SCC_CONTROL locks onto it
+      #    (c) Fast aggressive dive zone (2.75..3.70m, front radar qual>=50, streak>=10): catch rapid merges
+      #        closing >=9 km/h with >=1.15 m/s lateral speed & >=1.20m inward travel 0.4~0.8s earlier
       inward_travel = peak_abs_y - abs(y_rel)
-      if (
-        allow_cutin
-        and high_q
-        and streak >= 6
-        and 4.0 <= d_rel <= 38.0
-        and 1.15 <= abs(y_lane) <= 2.75
-        and inward_travel >= 0.55
-      ):
-        v_inward = -math.copysign(1.0, y_lane) * v_lat
-        y_pred = abs(y_lane) - v_inward * 1.1
-        closing_or_close = (v_rel <= -1.0) or (d_rel < max(12.0, v_ego_ms * 1.1))
-        if v_inward >= 0.60 and y_pred <= 1.15 and closing_or_close:
+      abs_y_lane = abs(y_lane)
+      if allow_cutin and high_q and streak >= 6 and 2.5 <= d_rel <= 38.0 and abs_y_lane <= 3.70:
+        v_inward = -math.copysign(1.0, y_lane) * v_lat if abs_y_lane > 1e-3 else 0.0
+        # Reject fast-overtaking vehicles pulling away at mid-range (e.g. d=20m, v_rel=+3.8 m/s) while keeping bumper-close merges guarded
+        closing_or_close = (
+          (v_rel <= -1.0)
+          or (v_rel <= 1.5 and d_rel < max(12.0, v_ego_ms * 1.1))
+          or (d_rel < 10.0 and v_rel <= 3.0)
+        )
+        std_cutin = (
+          1.15 <= abs_y_lane <= 2.75
+          and inward_travel >= 0.55
+          and v_inward >= 0.60
+          and (abs_y_lane - v_inward * 1.1) <= 1.15
+          and closing_or_close
+        )
+        inner_cutin = (
+          abs_y_lane < 1.15
+          and inward_travel >= 0.80
+          and (v_inward >= 0.30 or d_rel <= 15.0)
+          and closing_or_close
+        )
+        fast_dive_cutin = (
+          src_tag == "front"
+          and qual >= 50
+          and streak >= 10
+          and 2.5 <= d_rel <= 20.0
+          and 2.75 < abs_y_lane <= 3.70
+          and inward_travel >= 1.20
+          and v_inward >= 1.15
+          and v_rel <= -2.5
+          and (abs_y_lane - v_inward * 1.5) <= 1.50
+        )
+        if std_cutin or inner_cutin or fast_dive_cutin:
           if best_cutin is None or d_rel < float(best_cutin["dist_m"]):
             best_cutin = {
               "active": True,

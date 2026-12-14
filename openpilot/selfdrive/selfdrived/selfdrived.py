@@ -138,6 +138,7 @@ class SelfdriveD:
     self.events_prev = []
     self.logged_comm_issue = None
     self.initialized_t: float | None = None
+    self.can_valid_since: float | None = None
     self.lagging_logged = False
     self.not_running_prev = None
     self.personality = self._personality_param = self.params.get("LongitudinalPersonality", return_default=True)
@@ -404,6 +405,12 @@ class SelfdriveD:
         self.events.add(EventName.radarTempUnavailable)
       elif any(self.sm['radarState'].radarErrors.to_dict().values()):
         self.events.add(EventName.radarFault)
+    if CS.canValid:
+      if self.can_valid_since is None:
+        self.can_valid_since = time.monotonic()
+    else:
+      self.can_valid_since = None
+
     if CS.canTimeout:
       self.events.add(EventName.canBusMissing)
     elif not CS.canValid:
@@ -424,11 +431,13 @@ class SelfdriveD:
 
       logs = _collect_comm_issue_logs(self.sm)
       if logs != self.logged_comm_issue:
-        # Startup valid-flag cascade (services coming up one by one) is normal while disengaged:
-        # keep the event, but only record it as an error when engaged or after the startup grace window.
-        in_startup_grace = (self.initialized_t is None) or (time.monotonic() - self.initialized_t < 20.0)
+        # Startup / delayed-EV-ready CAN bringup valid-flag cascade is normal while disengaged:
+        # keep the event active, but only record it at ERROR level when engaged or after the 20s bringup grace window.
+        now_m = time.monotonic()
+        in_startup_grace = (self.initialized_t is None) or (now_m - self.initialized_t < 20.0)
+        in_can_bringup_grace = (self.can_valid_since is not None) and (now_m - self.can_valid_since < 20.0)
         # NOTE: cloudlog.event treats the mere presence of the 'error' kwarg as ERROR level, so only pass it when true.
-        log_as_error = bool(self.enabled or not in_startup_grace)
+        log_as_error = bool(self.enabled or not (in_startup_grace or in_can_bringup_grace))
         cloudlog.event("commIssue", **logs, **({'error': True} if log_as_error else {}))
         self.logged_comm_issue = logs
     else:
@@ -521,8 +530,13 @@ class SelfdriveD:
 
         self.initialized = True
         self.initialized_t = time.monotonic()
+        if CS.canValid:
+          self.can_valid_since = self.initialized_t
         init_logs = _collect_comm_issue_logs(self.sm)
-        init_has_error = bool(timed_out or not CS.canValid or init_logs['invalid'] or init_logs['not_alive'])
+        # Parked pre-EV-Ready boots (canValid=False, standstill) naturally time out before vehicle CAN starts;
+        # still log ERROR if CAN is valid (or vehicle is moving) and services failed to initialize.
+        parked_can_asleep = (not CS.canValid) and (abs(CS.vEgo) < 0.3)
+        init_has_error = bool((not parked_can_asleep) and (timed_out or init_logs['invalid'] or init_logs['not_alive']))
         cloudlog.event(
           "selfdrived.initialized",
           dt=self.sm.frame*DT_CTRL,

@@ -382,9 +382,10 @@ class LongitudinalPlanner:
           v_ci = max(0.0, float(ci.get("v_abs_ms", 0.0) or 0.0))
           lo = sm['radarState'].leadOne
           lead_closer = bool(getattr(lo, "present", False) and float(lo.dRel) <= d_ci + 1.5)
-          if 4.0 <= d_ci <= 38.0 and not lead_closer:
-            # Add gentle +2.5m anticipatory buffer so ACADOS smoothly pre-decelerates without shock
-            x_t = np.maximum(0.0, (d_ci + 2.5) + v_ci * T_IDXS_MPC)
+          if 2.5 <= d_ci <= 38.0 and not lead_closer:
+            # Scale anticipatory buffer at close range so bumper-close cut-ins get immediate braking authority
+            buf_m = min(2.5, max(0.5, d_ci * 0.25))
+            x_t = np.maximum(0.0, (d_ci + buf_m) + v_ci * T_IDXS_MPC)
             v_t = np.full_like(T_IDXS_MPC, v_ci, dtype=np.float64)
             cutin_obs = x_t + get_stopped_equivalence_factor(v_t, brake=comfort_brake)
             extra_obstacles.append(cutin_obs)

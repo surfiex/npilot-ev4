@@ -149,6 +149,45 @@ class TestEv4Stage123Upgrades(unittest.TestCase):
     mgr.update_vehicle_state(v_ego_ms=25.0, left_blinker=True, right_blinker=False, left_bsd_oem=False, right_bsd_oem=False, steer_deg=0.5, gear_str="drive", now=t3 + 0.50)
     self.assertFalse(mgr.to_dict(t3 + 0.50)["multi_radar"]["cutin"]["active"])
 
+    # 5. Aggressive fast-diving cut-in from right (reproduces 0000001d--78 0x3b3: y=-5.5 -> -3.4m, d=7.2m, v_rel=-6.2m/s)
+    #    triggers early BEFORE crossing 2.75m, and stays active in inner handover zone (y=-0.9m, d=3.5m) until SCC locks on.
+    t4 = 220.0
+    mgr.update_vehicle_state(v_ego_ms=27.0, left_blinker=False, right_blinker=False, left_bsd_oem=False, right_bsd_oem=False, steer_deg=0.0, gear_str="drive", now=t4)
+    for i in range(12):
+      ti = t4 + i * 0.05
+      y_cur = -5.5 + i * 0.19  # ends at -3.41m (v_inward ~3.8 m/s, inward_travel ~2.1m)
+      mgr.feed_frame(1, 0x3B3, _pack_3a5(11.0 - i * 0.30, y_cur, -6.2, vcnt=200), now=ti)
+    ci_dive = mgr.to_dict(t4 + 0.55)["multi_radar"]["cutin"]
+    self.assertTrue(ci_dive["active"])
+    self.assertEqual(ci_dive["side"], "right")
+    self.assertLessEqual(ci_dive["dist_m"], 8.5)
+
+    # Continue diving into inner handover zone (<1.15m, d=3.5m) -> must NOT drop prematurely
+    for i in range(12, 24):
+      ti = t4 + i * 0.05
+      y_cur = min(-0.9, -3.41 + (i - 11) * 0.22)
+      mgr.feed_frame(1, 0x3B3, _pack_3a5(max(3.5, 7.7 - (i - 11) * 0.35), y_cur, -3.0, vcnt=200), now=ti)
+    ci_inner = mgr.to_dict(t4 + 1.15)["multi_radar"]["cutin"]
+    self.assertTrue(ci_inner["active"])
+    self.assertEqual(ci_inner["side"], "right")
+
+    # Steady normal in-lane lead (y=-0.2m, no inward travel) must NEVER trigger cut-in
+    t5 = 230.0
+    mgr.update_vehicle_state(v_ego_ms=25.0, left_blinker=False, right_blinker=False, left_bsd_oem=False, right_bsd_oem=False, steer_deg=0.0, gear_str="drive", now=t5)
+    for i in range(12):
+      ti = t5 + i * 0.05
+      mgr.feed_frame(1, 0x3B4, _pack_3a5(18.0, -0.2, -2.0, vcnt=200), now=ti)
+    self.assertFalse(mgr.to_dict(t5 + 0.55)["multi_radar"]["cutin"]["active"])
+
+    # Fast-overtaking car pulling away (d=20m, v_rel=+3.8 m/s) merging ahead must NOT trigger phantom braking cut-in
+    t6 = 240.0
+    mgr.update_vehicle_state(v_ego_ms=27.0, left_blinker=False, right_blinker=False, left_bsd_oem=False, right_bsd_oem=False, steer_deg=0.0, gear_str="drive", now=t6)
+    for i in range(10):
+      ti = t6 + i * 0.05
+      mgr.feed_frame(1, 0x3B5, _pack_3a5(20.0 + i * 0.19, 2.3 - i * 0.11, 3.8, vcnt=200), now=ti)
+    self.assertFalse(mgr.to_dict(t6 + 0.45)["multi_radar"]["cutin"]["active"])
+
+
   def test_auto_overtake_multi_radar_anti_futile_and_close_block(self):
     atc = Ev4AtcController()
     ot_cfg = AutoOvertakeConfig(enabled=True, min_speed_kph=60.0, fast_speed_diff_kph=15.0, slow_time_s=10.0, multi_radar_guard=True)
