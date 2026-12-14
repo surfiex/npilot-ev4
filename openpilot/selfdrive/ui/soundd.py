@@ -242,9 +242,9 @@ class Soundd:
       act = str(atc.get("action") or "")
       phase = str(atc.get("phase") or "")
       cur_sig = (act, phase)
-      if cur_sig != self._prev_atc_sig and phase in ("pre_blinker", "lane_change"):
-        # Avoid re-firing when transitioning pre_blinker -> lane_change for the same maneuver
-        if not (self._prev_atc_sig[0] == act and self._prev_atc_sig[1] in ("pre_blinker", "lane_change")):
+      if cur_sig != self._prev_atc_sig and phase in ("pre_blink", "lane_change", "turn"):
+        # Avoid re-firing when transitioning pre_blink -> lane_change/turn for the same maneuver
+        if not (self._prev_atc_sig[0] == act and self._prev_atc_sig[1] in ("pre_blink", "lane_change", "turn")):
           if act == "overtake_left":
             self.trigger_nav_cue("overtake_start", t_now)
           elif act == "overtake_return_right":

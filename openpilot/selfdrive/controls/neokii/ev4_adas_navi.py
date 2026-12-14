@@ -201,7 +201,7 @@ def _extract_be_uint(dat: bytes, start_bit: int, length: int) -> int:
 
 
 class _SideRearState:
-  """Tracks one rear corner radar side (left or right) to distinguish approaching vs receding saturation."""
+  """Tracks one rear corner radar side (left or right): closing speed, TTC, and approaching vs receding."""
 
   def __init__(self) -> None:
     self.dist_m: float = 0.0
@@ -209,7 +209,10 @@ class _SideRearState:
     self.front_bsd: bool = False
     self.far_approach: bool = False
     self.receding: bool = False
+    self.closing_ms: float = 0.0       # >0 means rear car closing toward ego; <0 means receding
+    self.rear_ttc_s: float = 99.0
     self.prev_dist_m: float = 0.0
+    self.prev_meas_mono: float = 0.0
     self.sat_start_mono: float = 0.0
     self.last_far_mono: float = 0.0
     self.last_rx_mono: float = 0.0
@@ -217,6 +220,7 @@ class _SideRearState:
   def update(self, dist_m: float, now: float) -> None:
     d = round(max(0.0, float(dist_m)), 1)
     prev = self.prev_dist_m
+    dt = (now - self.prev_meas_mono) if self.prev_meas_mono > 0.0 else 0.0
     self.dist_m = d
     self.last_rx_mono = now
 
@@ -240,15 +244,29 @@ class _SideRearState:
           self.receding = False
           self.far_approach = True
           self.last_far_mono = now
+      self.closing_ms *= 0.6
+      self.rear_ttc_s = 99.0
+      self.prev_meas_mono = 0.0
     elif d > 0.05:
-      # Measured 0.1 .. 24.8 m range
+      # Measured 0.1 .. 24.8 m range: estimate EMA closing speed (m/s) & TTC
       self.far_approach = False
-      self.receding = False
       self.sat_start_mono = 0.0
+      if 0.05 < prev < REAR_SATURATION_M and 0.015 <= dt <= 0.50 and abs(d - prev) <= 6.0:
+        inst_close = (prev - d) / dt  # positive when gap shrinks (rear car faster than ego)
+        inst_close = max(-25.0, min(35.0, inst_close))
+        self.closing_ms = 0.65 * self.closing_ms + 0.35 * inst_close
+      else:
+        self.closing_ms = 0.0
+      self.prev_meas_mono = now
+      self.receding = bool(self.closing_ms <= -1.0 and d >= 7.0)
+      self.rear_ttc_s = round(d / self.closing_ms, 2) if self.closing_ms > 0.5 else 99.0
     else:
       # Clear (0.0 m) - keep brief hold on far_approach against 1-2 dropped frames
       self.receding = False
       self.sat_start_mono = 0.0
+      self.closing_ms = 0.0
+      self.rear_ttc_s = 99.0
+      self.prev_meas_mono = 0.0
       if self.far_approach and (now - self.last_far_mono) > REAR_FAR_HOLD_S:
         self.far_approach = False
 
@@ -266,6 +284,8 @@ class _SideRearState:
       "saturated": bool(fresh and self.dist_m >= REAR_SATURATION_M),
       "far_approach": self.is_far_approach_active(now),
       "receding": bool(fresh and self.receding),
+      "closing_ms": round(self.closing_ms, 2) if fresh else 0.0,
+      "rear_ttc_s": round(self.rear_ttc_s, 2) if fresh else 99.0,
       "oem_bsd": bool(self.oem_bsd or self.front_bsd),
     }
 
@@ -986,6 +1006,7 @@ class Ev4AdasisDecoder:
       "frw_info": self.frw_info if fresh_364 else 0,
       "highway_exit_active": highway_exit_active,
       "stub_dist_m": stub_dist,
+      "stub_exit_side": int(self.stub_exit_side) if stub_dist > 0.0 else 0,
       "toll_exist": self.toll_exist if fresh_364 else 0,
       "toll_active": bool(fresh_364 and self.toll_exist == 1),
       "tunnel_exist": self.tunnel_exist if fresh_364 else 0,
@@ -1600,10 +1621,16 @@ class Ev4LaneCamDecoder:
   def __init__(self) -> None:
     self.left_raw: int = 0
     self.right_raw: int = 0
-    self.left_style: str = "none"   # "none" | "dashed" | "solid_white" | "solid_yellow"
+    self.left_style: str = "none"   # "none"|"dashed"|"solid_white"|"solid_yellow"|"dashed_yellow"|"blue_solid"|"blue_dashed"|"undecided"
     self.right_style: str = "none"
     self._left_style_362: str = "none"
     self._right_style_362: str = "none"
+    self._left_type_362: int = 0
+    self._right_type_362: int = 0
+    self._left_color_362: int = 0
+    self._right_color_362: int = 0
+    self._left_conf_362: int = 0
+    self._right_conf_362: int = 0
     self.centerline: int = 0
     self.hba_icon: int = 0
     self.left_qual: int = 0
@@ -1620,12 +1647,30 @@ class Ev4LaneCamDecoder:
 
   @staticmethod
   def _decode_362_side(ltype: int, lcol: int) -> str:
+    # Hyundai/Kia CAN-FD CAM_0x362:
+    #   ltype: 0=dashed, 1=solid, 2=undecided, 3=road_edge, 4=DLM_inner_solid,
+    #          5=DLM_inner_dashed, 6=DLM_inner_undecided, 7=botts_dots, 8=barrier
+    #   lcol:  0=none, 1=white, 2=yellow, 3=blue (Korea bus-only lane)
     if lcol == 0:
+      if ltype in (1, 3, 4, 8):
+        return "solid_white"
+      if ltype in (2, 6):
+        return "undecided"
       return "none"
+    if lcol == 3:
+      # Korean bus-only lane (blue): separate dashed vs solid so BOTH can be blocked by law guard!
+      return "blue_dashed" if ltype in (0, 5) else "blue_solid"
+    if lcol == 2:
+      if ltype in (0, 5):
+        return "dashed_yellow"
+      if ltype in (2, 6):
+        return "undecided"
+      return "solid_yellow"
+    # White (or other valid non-yellow/non-blue)
     if ltype in (0, 5):
       return "dashed"
-    if lcol == 2:
-      return "solid_yellow"
+    if ltype in (2, 6):
+      return "undecided"
     return "solid_white"
 
   def update_1ea_lane_pos(self, packed_b15: int, now: float | None = None) -> None:
@@ -1663,10 +1708,20 @@ class Ev4LaneCamDecoder:
     t = time.monotonic() if now is None else float(now)
     n = len(dat)
     if addr == 0x362 and src in (0, 1, 2) and n >= 7:
-      # EV4 Bus 1 CAM_0x362: exact lane type (0/5=dashed, 1=solid) + color (1=white, 2=yellow, 3=blue)
+      # EV4 Bus 1 CAM_0x362: exact lane type (0/5=dashed, 1/4=solid, 2/6=undecided, 3/8=edge/barrier) + color (1=white, 2=yellow, 3=blue)
       b5, b6 = dat[5], dat[6]
-      self._left_style_362 = self._decode_362_side(b5 & 0x0F, b6 & 0x0F)
-      self._right_style_362 = self._decode_362_side((b5 >> 4) & 0x0F, (b6 >> 4) & 0x0F)
+      lt, rt = b5 & 0x0F, (b5 >> 4) & 0x0F
+      lc, rc = b6 & 0x0F, (b6 >> 4) & 0x0F
+      self._left_type_362 = lt
+      self._right_type_362 = rt
+      self._left_color_362 = lc
+      self._right_color_362 = rc
+      if n >= 8:
+        b7 = dat[7]
+        self._left_conf_362 = b7 & 0x03
+        self._right_conf_362 = (b7 >> 4) & 0x03
+      self._left_style_362 = self._decode_362_side(lt, lc)
+      self._right_style_362 = self._decode_362_side(rt, rc)
       self._ts_362 = t
       return True
     if addr == 0x161 and src in (0, 2) and n >= 16:
@@ -1704,10 +1759,20 @@ class Ev4LaneCamDecoder:
       "available": bool(fresh_161 or fresh_362 or fresh_1b5 or fresh_1ea_lane),
       "left_style": ls,
       "right_style": rs,
-      "left_solid": ls in ("solid_white", "solid_yellow"),
-      "right_solid": rs in ("solid_white", "solid_yellow"),
-      "left_yellow": ls == "solid_yellow",
-      "right_yellow": rs == "solid_yellow",
+      "left_solid": ls in ("solid_white", "solid_yellow", "blue_solid"),
+      "right_solid": rs in ("solid_white", "solid_yellow", "blue_solid"),
+      "left_yellow": ls in ("solid_yellow", "dashed_yellow"),
+      "right_yellow": rs in ("solid_yellow", "dashed_yellow"),
+      "left_blue": ls in ("blue_solid", "blue_dashed"),
+      "right_blue": rs in ("blue_solid", "blue_dashed"),
+      "left_undecided": ls == "undecided",
+      "right_undecided": rs == "undecided",
+      "left_type": self._left_type_362 if fresh_362 else 0,
+      "right_type": self._right_type_362 if fresh_362 else 0,
+      "left_color": self._left_color_362 if fresh_362 else 0,
+      "right_color": self._right_color_362 if fresh_362 else 0,
+      "left_conf": self._left_conf_362 if fresh_362 else 0,
+      "right_conf": self._right_conf_362 if fresh_362 else 0,
       "left_raw": self.left_raw if fresh_161 else 0,
       "right_raw": self.right_raw if fresh_161 else 0,
       "centerline": self.centerline if fresh_161 else 0,
@@ -2138,10 +2203,23 @@ class Ev4MultiRadarTracker:
     best_cutin: dict[str, Any] | None = None
     left_slow_d = 0.0
     left_slow_v_kph = 0.0
+    left_slow_v_rel = 0.0
+    left_closest_d = 0.0
+    left_closest_v_kph = 0.0
     left_close = False
+    left_ttc_unsafe = False
     right_slow_d = 0.0
     right_slow_v_kph = 0.0
+    right_slow_v_rel = 0.0
+    right_closest_d = 0.0
+    right_closest_v_kph = 0.0
     right_close = False
+    right_ttc_unsafe = False
+    min_side_gap = max(6.0, min(12.0, v_ego_ms * 0.30))
+    if v_ego_ms <= 15.0:
+      ttc_lim = 2.2 + (3.0 - 2.2) * (max(0.0, v_ego_ms) / 15.0)
+    else:
+      ttc_lim = 3.0 + (3.5 - 3.0) * min(1.0, (v_ego_ms - 15.0) / 15.0)
 
     for d_rel, y_rel, v_rel, qual, v_lat, streak, _ts, src_tag, peak_abs_y in self._tracks.values():
       v_abs = v_ego_ms + v_rel
@@ -2205,24 +2283,52 @@ class Ev4MultiRadarTracker:
               "source": src_tag,
             }
 
-      # 2) Adjacent Left / Right Lane Monitoring for Auto Overtake
+      # 2) Adjacent Left / Right Lane Monitoring for 4-Zone Side Shield, Overtake Pass Verification & Target-Lane TTC
       if streak >= 3 and 1.65 <= abs(y_lane) <= 5.2:
         is_left = y_lane > 0.0
-        if 0.5 <= d_rel <= 16.0:
-          if is_left:
+        vk = max(0.0, v_abs * 3.6)
+        # Velocity-aware close-blocking (0.5..7m always blocks; 7..16m blocks unless target is rapidly pulling away >= +2.5 m/s)
+        is_close_blk = (0.5 <= d_rel <= 7.0) or (7.0 < d_rel <= 16.0 and v_rel < 2.5)
+        # Carrot-aligned target-lane front TTC safety check (prevents diving into a slower target-lane vehicle)
+        closing = max(0.0, -v_rel)
+        is_ttc_bad = bool(
+          d_rel <= 6.0
+          or (d_rel < min_side_gap and v_rel < 1.0)
+          or (
+            closing > 0.5
+            and (
+              (d_rel < max(min_side_gap + 6.0, v_ego_ms * 1.25) and (d_rel / closing) < ttc_lim)
+              or (d_rel + v_rel * 1.5 < min_side_gap)
+            )
+          )
+        )
+        if is_left:
+          if is_close_blk:
             left_close = True
-          else:
+          if is_ttc_bad:
+            left_ttc_unsafe = True
+          if 0.5 <= d_rel <= 85.0 and (left_closest_d <= 0.0 or d_rel < left_closest_d):
+            left_closest_d = round(d_rel, 1)
+            left_closest_v_kph = round(vk, 1)
+        else:
+          if is_close_blk:
             right_close = True
+          if is_ttc_bad:
+            right_ttc_unsafe = True
+          if 0.5 <= d_rel <= 85.0 and (right_closest_d <= 0.0 or d_rel < right_closest_d):
+            right_closest_d = round(d_rel, 1)
+            right_closest_v_kph = round(vk, 1)
         if streak >= 4 and 5.0 <= d_rel <= 85.0:
-          vk = max(0.0, v_abs * 3.6)
           if is_left:
             if left_slow_d <= 0.0 or d_rel < left_slow_d:
               left_slow_d = round(d_rel, 1)
               left_slow_v_kph = round(vk, 1)
+              left_slow_v_rel = round(v_rel, 2)
           else:
             if right_slow_d <= 0.0 or d_rel < right_slow_d:
               right_slow_d = round(d_rel, 1)
               right_slow_v_kph = round(vk, 1)
+              right_slow_v_rel = round(v_rel, 2)
 
     if best_cutin is not None:
       self._cutin_latch_data = best_cutin
@@ -2240,8 +2346,24 @@ class Ev4MultiRadarTracker:
       "available": available,
       "track_count": len(self._tracks),
       "cutin": cutin_out,
-      "left_lane": {"close_blocking": left_close, "front_slow_dist_m": left_slow_d, "front_slow_v_kph": left_slow_v_kph},
-      "right_lane": {"close_blocking": right_close, "front_slow_dist_m": right_slow_d, "front_slow_v_kph": right_slow_v_kph},
+      "left_lane": {
+        "close_blocking": left_close,
+        "front_ttc_unsafe": left_ttc_unsafe,
+        "front_closest_d_m": left_closest_d,
+        "front_closest_v_kph": left_closest_v_kph,
+        "front_slow_dist_m": left_slow_d,
+        "front_slow_v_kph": left_slow_v_kph,
+        "front_slow_v_rel_ms": left_slow_v_rel,
+      },
+      "right_lane": {
+        "close_blocking": right_close,
+        "front_ttc_unsafe": right_ttc_unsafe,
+        "front_closest_d_m": right_closest_d,
+        "front_closest_v_kph": right_closest_v_kph,
+        "front_slow_dist_m": right_slow_d,
+        "front_slow_v_kph": right_slow_v_kph,
+        "front_slow_v_rel_ms": right_slow_v_rel,
+      },
     }
 
 

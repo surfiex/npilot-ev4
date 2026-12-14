@@ -615,9 +615,17 @@ class CarState(CarStateBase):
         ret.rightBlindspot = bool(bsm["BCW_RtIndSta"])
     if self.adrv_0x1ea is not None:
       adrv = self.adrv_0x1ea
-      if 0 < adrv.get("LF_DETECT_DISTANCE", 0) < 7.0 or 0 < adrv.get("LR_DETECT_DISTANCE", 0) < 7.0:
+      lf_d = float(adrv.get("LF_DETECT_DISTANCE", 0) or 0)
+      lr_d = float(adrv.get("LR_DETECT_DISTANCE", 0) or 0)
+      lf_det = int(adrv.get("LF_DETECT", 1) or 0) if "LF_DETECT" in adrv else 1
+      lf_lat = float(adrv.get("LF_LATERAL", 2.5) or 0) if "LF_LATERAL" in adrv else 2.5
+      if (lf_det > 0 and 0.0 < lf_d < 7.0 and 1.2 <= lf_lat <= 4.2) or (0.0 < lr_d < 7.0):
         ret.leftBlindspot = True
-      if 0 < adrv.get("RF_DETECT_DISTANCE", 0) < 7.0 or 0 < adrv.get("RR_DETECT_DISTANCE", 0) < 7.0:
+      rf_d = float(adrv.get("RF_DETECT_DISTANCE", 0) or 0)
+      rr_d = float(adrv.get("RR_DETECT_DISTANCE", 0) or 0)
+      rf_det = int(adrv.get("RF_DETECT", 1) or 0) if "RF_DETECT" in adrv else 1
+      rf_lat = float(adrv.get("RF_LATERAL", 2.5) or 0) if "RF_LATERAL" in adrv else 2.5
+      if (rf_det > 0 and 0.0 < rf_d < 7.0 and 1.2 <= rf_lat <= 4.2) or (0.0 < rr_d < 7.0):
         ret.rightBlindspot = True
 
     # AutoHold & BrakeHold (ESP_STATUS 0x60)
@@ -764,8 +772,9 @@ class CarState(CarStateBase):
       right_type = (lane_raw[5] >> 4) & 0x0F
       left_color = lane_raw[6] & 0x0F
       right_color = (lane_raw[6] >> 4) & 0x0F
-      self.left_lane_dashed = bool(left_color > 0 and left_type in (0, 5))
-      self.right_lane_dashed = bool(right_color > 0 and right_type in (0, 5))
+      # Color 3 = Korean bus-only blue lane: never flag as ordinary white dashed lane
+      self.left_lane_dashed = bool(left_color in (1, 2) and left_type in (0, 5))
+      self.right_lane_dashed = bool(right_color in (1, 2) and right_type in (0, 5))
     elif self.ccnc_0x161 is not None:
       # Kia EV4 CAN-FD: verified against 0x362@b1, 8/10 = dashed and 2/4/6 = solid
       self.left_lane_dashed = int(self.ccnc_0x161.get("LANELINE_LEFT", 0)) in (8, 10)

@@ -889,6 +889,10 @@ class HudTelemetryState:
     self.atc_blinker_req: str = "none"
     self.atc_blocked_reason: str = ""
     self.atc_target_speed_kph: float = 0.0
+    self.atc_overtake_stage: str = "none"
+    self.atc_overtake_boost_kph: float = 0.0
+    self.atc_manual_blocked_reason: str = ""
+    self.atc_queued_dir: str = "none"
     self.gps_valid: bool = False
     self.gps_lat: float = 0.0
     self.gps_lon: float = 0.0
@@ -1169,6 +1173,10 @@ class HudTelemetryState:
       self.atc_blinker_req = "none"
       self.atc_blocked_reason = ""
       self.atc_target_speed_kph = 0.0
+      self.atc_overtake_stage = "none"
+      self.atc_overtake_boost_kph = 0.0
+      self.atc_manual_blocked_reason = ""
+      self.atc_queued_dir = "none"
       return
     self.atc_active = bool(atc.get("active", False))
     self.atc_mode = max(0, int(_finite(atc.get("mode", 0), 0)))
@@ -1178,6 +1186,24 @@ class HudTelemetryState:
     self.atc_blinker_req = str(atc.get("blinker_req") or "none")
     self.atc_blocked_reason = str(atc.get("blocked_reason") or "")
     self.atc_target_speed_kph = max(0.0, _finite(atc.get("target_speed_kph", 0.0), 0.0))
+    self.atc_overtake_stage = str(atc.get("overtake_stage") or "none")
+    self.atc_overtake_boost_kph = max(0.0, _finite(atc.get("overtake_boost_kph", 0.0), 0.0))
+    self.atc_manual_blocked_reason = str(atc.get("manual_blocked_reason") or "")
+    self.atc_queued_dir = str(atc.get("queued_dir") or "none")
+    if not self.atc_hud_badge:
+      if self.atc_queued_dir in ("left", "right"):
+        arrow = "←" if self.atc_queued_dir == "left" else "→"
+        self.atc_hud_badge = f"연속 2차선 변경 {arrow} 예약"
+        self.atc_phase = "ready"
+      elif self.atc_manual_blocked_reason:
+        self.atc_hud_badge = f"차선변경 대기 · {self.atc_manual_blocked_reason}"
+        self.atc_phase = "waiting"
+      elif self.atc_overtake_stage == "passing":
+        self.atc_hud_badge = (
+          f"추월 가속 +{int(round(self.atc_overtake_boost_kph))}"
+          if self.atc_overtake_boost_kph >= 1.0 else "추월 통과중"
+        )
+        self.atc_phase = "passing"
 
   def notify_param_change(self, group: str, key: str, old_val: float, new_val: float) -> None:
     if abs(float(old_val) - float(new_val)) < 1e-6:
@@ -7571,8 +7597,8 @@ class TurzxHudRenderer:
         self._p1_tbt_cache = (tbt_key, (bx0, by0), tbt_spr)
       im.paste(tbt_spr, (bx0, by0), tbt_spr)
       if st.atc_hud_badge:
-        atc_exec = st.atc_phase in ("pre_blink", "lane_change", "turn")
-        atc_wait = st.atc_phase == "waiting"
+        atc_exec = st.atc_phase in ("pre_blink", "lane_change", "turn", "passing")
+        atc_wait = st.atc_phase in ("waiting", "manual_hold")
         atc_b_key = (theme, st.atc_phase, st.atc_hud_badge, True)
         if self._p1_atc_badge_cache is not None and self._p1_atc_badge_cache[0] == atc_b_key:
           atc_spr = self._p1_atc_badge_cache[1]
@@ -7602,8 +7628,8 @@ class TurzxHudRenderer:
         ax_p = int(round((bx0 + (bx0 + tbt_spr.width)) / 2.0 - atc_spr.width / 2.0))
         im.paste(atc_spr, (ax_p, by0 + tbt_spr.height + 4), atc_spr)
     elif st.atc_hud_badge:
-      atc_exec = st.atc_phase in ("pre_blink", "lane_change", "turn")
-      atc_wait = st.atc_phase == "waiting"
+      atc_exec = st.atc_phase in ("pre_blink", "lane_change", "turn", "passing")
+      atc_wait = st.atc_phase in ("waiting", "manual_hold")
       atc_b_key = (theme, st.atc_phase, st.atc_hud_badge, False)
       if self._p1_atc_badge_cache is not None and self._p1_atc_badge_cache[0] == atc_b_key:
         atc_spr = self._p1_atc_badge_cache[1]

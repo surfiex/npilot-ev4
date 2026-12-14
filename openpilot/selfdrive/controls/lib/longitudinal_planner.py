@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 import math
+import time
 import numpy as np
 
 import openpilot.cereal.messaging as messaging
+from openpilot.cereal import log
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
 from openpilot.common.constants import CV
 from openpilot.common.filter_simple import FirstOrderFilter
@@ -22,7 +24,59 @@ try:
 except Exception:
   def read_ev4_adas_navi_shm(*_args, **_kwargs):
     return None
+try:
+  from opendbc.car.hyundai.spas import read_ev4_atc_status_shm
+except Exception:
+  def read_ev4_atc_status_shm(*_args, **_kwargs):
+    return None
 from openpilot.common.swaglog import cloudlog
+
+
+def compute_target_lane_obstacle(
+  *,
+  lc_state,
+  lc_dir,
+  v_ego: float,
+  multi_radar: dict | None,
+  lead_one,
+  comfort_brake: float = 2.6,
+):
+  """Build a smooth virtual MPC obstacle for a slower target-lane vehicle during laneChangeStarting.
+
+  Prevents surprise hard braking (-4.7 m/s^2) when changing lanes behind a slower vehicle.
+  """
+  if v_ego < 8.3 or not isinstance(multi_radar, dict):
+    return None
+  if lc_state != log.LaneChangeState.laneChangeStarting:
+    return None
+  if lc_dir == log.LaneChangeDirection.left:
+    lane_key = "left_lane"
+  elif lc_dir == log.LaneChangeDirection.right:
+    lane_key = "right_lane"
+  else:
+    return None
+  mr_t = multi_radar.get(lane_key)
+  if not isinstance(mr_t, dict):
+    return None
+  d_tl = float(mr_t.get("front_slow_dist_m", 0.0) or 0.0)
+  v_tl_kph = float(mr_t.get("front_slow_v_kph", 0.0) or 0.0)
+  v_rel_tl = float(mr_t.get("front_slow_v_rel_ms", 0.0) or 0.0)
+  if not (5.0 <= d_tl <= 65.0 and v_tl_kph > 0.0 and v_rel_tl <= -2.0):
+    return None
+  if d_tl > 45.0 and v_rel_tl > -3.0:
+    return None
+  ttc_tl = d_tl / max(0.5, -v_rel_tl)
+  if ttc_tl > 9.0:
+    return None
+  if lead_one is not None and bool(getattr(lead_one, "present", False)):
+    d_lead = float(getattr(lead_one, "dRel", 0.0) or 0.0)
+    if math.isfinite(d_lead) and d_lead > 0.0 and d_lead <= d_tl + 1.5:
+      return None
+  v_tl = max(0.0, v_tl_kph * CV.KPH_TO_MS)
+  buf_m = min(3.0, max(1.0, d_tl * 0.15))
+  x_t = np.maximum(0.0, (d_tl + buf_m) + v_tl * T_IDXS_MPC)
+  v_t = np.full_like(T_IDXS_MPC, v_tl, dtype=np.float64)
+  return x_t + get_stopped_equivalence_factor(v_t, brake=comfort_brake)
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
@@ -243,6 +297,7 @@ class LongitudinalPlanner:
     self.open_road_guard = OpenRoadCruiseGuard()
     self.cits_tl_ctrl = CitsTrafficLightController()
     self._ev4_shm_cache: dict | None = None
+    self._atc_shm_cache: dict | None = None
     self._ev4_shm_poll_mono: float = 0.0
     self._get_pid_accel_limits = None
     try:
@@ -356,26 +411,33 @@ class LongitudinalPlanner:
     self.cits_tl_ctrl.maybe_write_shm()
     extra_obstacles = [cits_obs] if cits_obs is not None else []
 
-    # EV4 Bus 1 multi-radar anticipatory Cut-in obstacle (0.5-1.0s smooth pre-decel before SCC locks on)
+    # Poll EV4 multi-radar & ATC status SHM at 10 Hz when longitudinal control is active
     cutin_obs = None
+    target_lane_obs = None
     try:
       cutin_enabled = float(ntune_scc_get('ev4MultiRadarCutin')) >= 0.5
       comfort_brake = float(ntune_scc_get('comportBrake'))
     except Exception:
       cutin_enabled = True
       comfort_brake = 2.6
+    if (not long_control_off) and v_cruise_initialized:
+      now_m = time.monotonic()
+      if (now_m - self._ev4_shm_poll_mono) >= 0.10:
+        self._ev4_shm_poll_mono = now_m
+        try:
+          self._ev4_shm_cache = read_ev4_adas_navi_shm()
+        except Exception:
+          self._ev4_shm_cache = None
+        try:
+          self._atc_shm_cache = read_ev4_atc_status_shm(max_age_s=1.5)
+        except Exception:
+          self._atc_shm_cache = None
+
+    # EV4 Bus 1 multi-radar anticipatory Cut-in & Target-Lane Speed-Matching obstacles
     if cutin_enabled and (not long_control_off) and v_cruise_initialized and v_ego >= 8.3:
       cs_now = sm['carState']
+      mr = self._ev4_shm_cache.get("multi_radar") if isinstance(self._ev4_shm_cache, dict) else None
       if not (cs_now.gasPressed or cs_now.leftBlinker or cs_now.rightBlinker):
-        import time as _time
-        now_m = _time.monotonic()
-        if (now_m - self._ev4_shm_poll_mono) >= 0.10:
-          self._ev4_shm_poll_mono = now_m
-          try:
-            self._ev4_shm_cache = read_ev4_adas_navi_shm()
-          except Exception:
-            self._ev4_shm_cache = None
-        mr = self._ev4_shm_cache.get("multi_radar") if isinstance(self._ev4_shm_cache, dict) else None
         ci = mr.get("cutin") if isinstance(mr, dict) else None
         if isinstance(ci, dict) and bool(ci.get("active")):
           d_ci = float(ci.get("dist_m", 0.0) or 0.0)
@@ -389,6 +451,18 @@ class LongitudinalPlanner:
             v_t = np.full_like(T_IDXS_MPC, v_ci, dtype=np.float64)
             cutin_obs = x_t + get_stopped_equivalence_factor(v_t, brake=comfort_brake)
             extra_obstacles.append(cutin_obs)
+      if not cs_now.gasPressed and isinstance(mr, dict):
+        meta_now = sm['modelV2'].meta
+        target_lane_obs = compute_target_lane_obstacle(
+          lc_state=meta_now.laneChangeState,
+          lc_dir=meta_now.laneChangeDirection,
+          v_ego=v_ego,
+          multi_radar=mr,
+          lead_one=sm['radarState'].leadOne,
+          comfort_brake=comfort_brake,
+        )
+        if target_lane_obs is not None:
+          extra_obstacles.append(target_lane_obs)
 
     extra_obstacles_arg = extra_obstacles if extra_obstacles else None
 
@@ -475,7 +549,7 @@ class LongitudinalPlanner:
       open_road_enabled = True
 
     open_road_alpha = self.open_road_guard.update(
-      enabled=(open_road_enabled and cutin_obs is None),
+      enabled=(open_road_enabled and cutin_obs is None and target_lane_obs is None),
       reset=reset_state,
       v_cruise_initialized=v_cruise_initialized,
       force_decel=bool(sm['controlsState'].forceDecel),
@@ -494,6 +568,23 @@ class LongitudinalPlanner:
       plan_ahead=plan_ahead,
       dt=self.dt,
     )
+
+    # Smart Overtake v2 passing acceleration release: prevent E2E from holding back during clean left-lane passing
+    atc_pass = self._atc_shm_cache
+    if (
+      not reset_state
+      and v_cruise_initialized
+      and not sm['controlsState'].forceDecel
+      and cutin_obs is None
+      and target_lane_obs is None
+      and isinstance(atc_pass, dict)
+      and atc_pass.get("overtake_stage") == "passing"
+      and float(atc_pass.get("overtake_boost_kph") or 0.0) > 0.0
+      and abs(desired_curv) <= 0.0018
+      and curve_offset >= OPEN_ROAD_CURVE_OFFSET_GUARD
+      and not (getattr(lead_one_now, 'present', False) and math.isfinite(lead_one_now.dRel) and lead_one_now.dRel < 45.0)
+    ):
+      open_road_alpha = max(open_road_alpha, 0.90)
 
     if lead_launch_override:
       candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),

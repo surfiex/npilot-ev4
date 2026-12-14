@@ -31,9 +31,118 @@ except Exception:
     return None
 
 State = log.SelfdriveState.OpenpilotState
+Desire = log.Desire
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
 LongitudinalPlanSource = log.LongitudinalPlan.LongitudinalPlanSource
+
+ABORT_GUARD_MAX_SEC = 3.2
+ABORT_GUARD_MIN_SEC = 0.6
+ABORT_GUARD_PROB_RELEASE = 0.08
+ABORT_GUARD_CURV_MARGIN = 0.0004
+ABORT_GUARD_REF_TAU = 0.35
+
+
+class LaneChangeAbortCurvatureGuard:
+  """Layer-2 deterministic guard preventing zombie E2E lane changes after an abort.
+
+  In openpilot E2E, modeld only sends rising-edge desire pulses, so modelV2.meta.desireState
+  can stay pinned near 1.0 for 2-3 s after DesireHelper aborts (e.g. mid-LC BSD trigger).
+  This guard latches the pre-LC road curvature and clamps desiredCurvature so E2E can NEVER
+  steer further toward the aborted lane (left = negative curv, right = positive curv), while
+  forcing CornerLaneCenterGuard active to pull the vehicle back into its original lane.
+  """
+
+  def __init__(self, dt: float = DT_CTRL):
+    self.dt = float(dt)
+    self.active_dir: str = "none"
+    self.timer: float = 0.0
+    self.ref_curv: float = 0.0
+    self._prev_lc_state = LaneChangeState.off
+    self._prev_lc_dir = LaneChangeDirection.none
+
+  def reset(self) -> None:
+    self.active_dir = "none"
+    self.timer = 0.0
+    self.ref_curv = 0.0
+    self._prev_lc_state = LaneChangeState.off
+    self._prev_lc_dir = LaneChangeDirection.none
+
+  @staticmethod
+  def _aborted_desire_prob(model_v2, direction: str) -> float:
+    meta = getattr(model_v2, "meta", None)
+    ds = getattr(meta, "desireState", None) if meta is not None else None
+    if ds is None or len(ds) <= max(int(Desire.laneChangeLeft), int(Desire.laneChangeRight)):
+      return 0.0
+    idx = int(Desire.laneChangeLeft) if direction == "left" else int(Desire.laneChangeRight)
+    val = float(ds[idx])
+    return val if math.isfinite(val) else 0.0
+
+  def update(
+    self,
+    *,
+    lat_active: bool,
+    lc_state,
+    lc_dir,
+    e2e_curv: float,
+    model_v2,
+    shm_abort_dir: str = "none",
+  ) -> tuple[bool, float]:
+    """Returns (guard_active, clamped_e2e_curv)."""
+    curv = float(e2e_curv) if math.isfinite(float(e2e_curv)) else 0.0
+    if not lat_active:
+      self.reset()
+      return False, curv
+
+    # Trigger 1: Local edge detection (laneChangeStarting -> off/preLaneChange without finishing)
+    aborted_locally = (
+      self._prev_lc_state == LaneChangeState.laneChangeStarting
+      and lc_state in (LaneChangeState.off, LaneChangeState.preLaneChange)
+    )
+    if aborted_locally:
+      if self._prev_lc_dir == LaneChangeDirection.left:
+        self.active_dir = "left"
+        self.timer = 0.0
+      elif self._prev_lc_dir == LaneChangeDirection.right:
+        self.active_dir = "right"
+        self.timer = 0.0
+
+    # Trigger 2: Authoritative SHM abort_guard_dir from DesireHelper (only when not actively starting LC)
+    if lc_state == LaneChangeState.laneChangeStarting:
+      self.active_dir = "none"
+      self.timer = 0.0
+    elif shm_abort_dir in ("left", "right") and self.active_dir != shm_abort_dir:
+      self.active_dir = shm_abort_dir
+      self.timer = 0.0
+
+    # Track road curvature smoothly ONLY while genuinely not lane-changing and not abort-guarded
+    if self.active_dir == "none" and not aborted_locally and lc_state in (LaneChangeState.off, LaneChangeState.preLaneChange):
+      alpha = self.dt / (ABORT_GUARD_REF_TAU + self.dt)
+      self.ref_curv += alpha * (curv - self.ref_curv)
+
+    self._prev_lc_state = lc_state
+    self._prev_lc_dir = lc_dir
+
+    if self.active_dir == "none":
+      return False, curv
+
+    self.timer += self.dt
+    prob = self._aborted_desire_prob(model_v2, self.active_dir)
+    if self.timer >= ABORT_GUARD_MAX_SEC or (
+      self.timer >= ABORT_GUARD_MIN_SEC
+      and prob < ABORT_GUARD_PROB_RELEASE
+      and shm_abort_dir != self.active_dir
+    ):
+      self.active_dir = "none"
+      self.timer = 0.0
+      return False, curv
+
+    # Openpilot curvature sign: negative = LEFT steer, positive = RIGHT steer.
+    if self.active_dir == "left":
+      clamped = max(curv, self.ref_curv - ABORT_GUARD_CURV_MARGIN)
+    else:
+      clamped = min(curv, self.ref_curv + ABORT_GUARD_CURV_MARGIN)
+    return True, clamped
 
 ACTUATOR_FIELDS = tuple(car.CarControl.Actuators.schema.fields.keys())
 
@@ -156,6 +265,7 @@ class Controls:
     self.LoC = LongControl(self.CP)
     self.VM = VehicleModel(self.CP)
     self.corner_lane_guard = CornerLaneCenterGuard(DT_CTRL)
+    self.lc_abort_guard = LaneChangeAbortCurvatureGuard(DT_CTRL)
     self.LaC: LatControl
     if self.CP.steerControlType == car.CarParams.SteerControlType.angle:
       self.LaC = LatControlAngle(self.CP, self.CI, DT_CTRL)
@@ -259,21 +369,23 @@ class Controls:
 
     actuators = CC.actuators
 
-    # Enable blinkers while lane changing (or during ATC city turn)
+    # Enable blinkers while lane changing (or during ATC city turn / roundabout exit / U-turn / one-touch hold)
+    atc_st = read_ev4_atc_status_shm(max_age_s=0.6)
     atc_turn_active = False
     if model_v2.meta.laneChangeState != LaneChangeState.off:
       CC.leftBlinker = model_v2.meta.laneChangeDirection == LaneChangeDirection.left
       CC.rightBlinker = model_v2.meta.laneChangeDirection == LaneChangeDirection.right
-    else:
-      atc_st = read_ev4_atc_status_shm(max_age_s=0.6)
-      if isinstance(atc_st, dict) and atc_st.get("desire_type") == "turn":
-        breq = str(atc_st.get("blinker_req") or "none")
-        if breq == "left":
-          CC.leftBlinker = True
-          atc_turn_active = True
-        elif breq == "right":
-          CC.rightBlinker = True
-          atc_turn_active = True
+    elif isinstance(atc_st, dict) and (
+      atc_st.get("desire_type") == "turn"
+      or atc_st.get("action") in ("roundabout", "uturn", "manual_hold")
+    ):
+      breq = str(atc_st.get("blinker_req") or "none")
+      if breq == "left":
+        CC.leftBlinker = True
+        atc_turn_active = (atc_st.get("desire_type") == "turn")
+      elif breq == "right":
+        CC.rightBlinker = True
+        atc_turn_active = (atc_st.get("desire_type") == "turn")
 
     if not CC.latActive:
       self.LaC.reset()
@@ -323,9 +435,11 @@ class Controls:
     if not CC.latActive:
       # Reset desired curvature to current to avoid violating limits on engage
       self.corner_lane_guard.reset()
+      self.lc_abort_guard.reset()
       new_desired_curvature = self.curvature
     elif lat_plan.useLaneLines and len(lat_plan.curvatures) > 0:
       self.corner_lane_guard.update(False, CS.vEgo, 0.0, model_v2, lane_changing=True)
+      self.lc_abort_guard.reset()
       scaled_target, _ = LanePlanner.get_lag_adjusted_curvature(
         CS.vEgo, lat_plan.psis, lat_plan.curvatures, lat_plan.distances, lp.roll,
         self.sm["lateralDelay"].lateralDelay, prev_curvature=self.desired_curvature, apply_path_factor=True,
@@ -348,7 +462,16 @@ class Controls:
       else:
         target_curvature = model_v2.action.desiredCurvature
       scaled_target = target_curvature * path_factor
-      lane_changing = bool(
+      shm_abort_dir = str(atc_st.get("abort_guard_dir") or "none") if isinstance(atc_st, dict) else "none"
+      abort_guard_active, scaled_target = self.lc_abort_guard.update(
+        lat_active=CC.latActive,
+        lc_state=model_v2.meta.laneChangeState,
+        lc_dir=model_v2.meta.laneChangeDirection,
+        e2e_curv=float(scaled_target),
+        model_v2=model_v2,
+        shm_abort_dir=shm_abort_dir,
+      )
+      lane_changing = False if abort_guard_active else bool(
         CS.leftBlinker
         or CS.rightBlinker
         or atc_turn_active

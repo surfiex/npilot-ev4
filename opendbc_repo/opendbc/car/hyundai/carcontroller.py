@@ -69,6 +69,7 @@ LARGE_ERROR_CORNER_RATE_CAP = 2.4
 EV4_MDPS_MAX_STEER_ANGLE_DEG = 176.7
 LARGE_ANGLE_UNWIND_RATE = 2.4
 EV4_BLINKER_KICK_MAX_SEC = 12.0
+EV4_BLINKER_HOLD_MAX_SEC = 4.5
 EV4_BLINKER_KICK_ECHO_HOLD_SEC = 1.8
 EV4_BLINKER_KICK_OFF_TAIL_FRAMES = 5
 EV4_ATC_STATUS_MAX_AGE_SEC = 0.6
@@ -116,6 +117,7 @@ class Ev4BlinkerKickController:
     status = atc_status if atc_status is not None else spas.read_ev4_atc_status_shm(max_age_s=EV4_ATC_STATUS_MAX_AGE_SEC)
     req_dir = "none"
     req_id = 0
+    is_manual_hold = False
     if isinstance(status, dict):
       st_mono = float(status.get("mono", 0.0) or 0.0)
       if st_mono <= 0.0 or (0.0 <= (t - st_mono) <= EV4_ATC_STATUS_MAX_AGE_SEC):
@@ -123,6 +125,7 @@ class Ev4BlinkerKickController:
         if cand in ("left", "right"):
           req_dir = cand
           req_id = int(status.get("blinker_req_id", 0) or 0)
+          is_manual_hold = (str(status.get("action") or "") == "manual_hold")
 
     # Dual confirmation: CarControl blinker bit must match ATC SHM request
     cc_match = (
@@ -137,7 +140,14 @@ class Ev4BlinkerKickController:
     right_lamp = bool(getattr(CS.out, "rightBlinker", False))
     hazard = left_lamp and right_lamp
     opposite_lamp = (req_dir == "left" and right_lamp) or (req_dir == "right" and left_lamp)
-    driver_override = left_stalk or right_stalk or (driver_dir != "none") or hazard or opposite_lamp
+    if is_manual_hold:
+      # One-touch wait hold: permit holding same-direction blinker once driver releases stalk;
+      # any physical stalk press, opposite direction, or hazard still cancels immediately.
+      driver_override = left_stalk or right_stalk or (driver_dir not in ("none", req_dir)) or hazard or opposite_lamp
+      max_kick_sec = EV4_BLINKER_HOLD_MAX_SEC
+    else:
+      driver_override = left_stalk or right_stalk or (driver_dir != "none") or hazard or opposite_lamp
+      max_kick_sec = EV4_BLINKER_KICK_MAX_SEC
 
     want_dir = "none"
     if (
@@ -154,7 +164,7 @@ class Ev4BlinkerKickController:
       if self.active_dir != req_dir or (req_id != 0 and req_id != self.active_req_id):
         self.active_start_mono = t
         self.active_req_id = req_id
-      if (t - self.active_start_mono) <= EV4_BLINKER_KICK_MAX_SEC:
+      if (t - self.active_start_mono) <= max_kick_sec:
         want_dir = req_dir
       else:
         self.timed_out_req_id = req_id

@@ -77,6 +77,7 @@ class SpeedController:
     self.active_cam = False
 
     self.max_speed_clu = 0.
+    self.overtake_boost_kph = 0.0
     self.curve_speed_ms = 255.
     self.vision_curve_speed = VisionCurveSpeed()
     self._last_curve_model_time = None
@@ -132,6 +133,7 @@ class SpeedController:
     self.target_speed = 0.
 
     self.max_speed_clu = 0.
+    self.overtake_boost_kph = 0.0
     self.curve_speed_ms = 255.
     self.vision_curve_speed = VisionCurveSpeed()
     self._last_curve_model_time = None
@@ -181,8 +183,8 @@ class SpeedController:
       if isinstance(chassis, dict) and bool(chassis.get("slip_active", False)):
         eff_curve_ms = max(min_curve_ms, eff_curve_ms * 0.85)
     atc_decel_active = False
+    atc_shm = read_ev4_atc_status_shm(max_age_s=1.5)
     if self.slow_on_curves:
-      atc_shm = read_ev4_atc_status_shm(max_age_s=1.5)
       if isinstance(atc_shm, dict) and int(atc_shm.get("mode", 0) or 0) >= 2:
         atc_tgt_kph = float(atc_shm.get("target_speed_kph") or 0.0)
         if 15.0 <= atc_tgt_kph < 150.0:
@@ -226,7 +228,28 @@ class SpeedController:
     else:
       self.limited_lead = False
 
-    self._update_max_speed(int(round(max_speed_clu)), curv_limit != 0 and curv_limit == int(max_speed_clu))
+    # Smart Overtake v2 temporary passing boost (+autoOvertakeBoostKph, strictly 0 on cams/sections/curves/leads)
+    raw_boost_kph = float(atc_shm.get("overtake_boost_kph") or 0.0) if isinstance(atc_shm, dict) else 0.0
+    if (
+      0.5 <= raw_boost_kph <= 20.0
+      and not self.active_cam
+      and apply_limit_speed < self.kph_to_clu(10)
+      and curv_limit == 0
+      and not self.limited_lead
+      and v_cruise_kph < V_CRUISE_UNSET
+    ):
+      self.overtake_boost_kph = raw_boost_kph
+      boosted_clu = min(self.max_set_speed_clu, self.kph_to_clu(v_cruise_kph + raw_boost_kph))
+      if boosted_clu > max_speed_clu:
+        max_speed_clu = boosted_clu
+    else:
+      self.overtake_boost_kph = 0.0
+
+    self._update_max_speed(
+      int(round(max_speed_clu)),
+      curv_limit != 0 and curv_limit == int(max_speed_clu),
+      boost_active=(self.overtake_boost_kph > 0.0),
+    )
     return max_speed_clu
 
   def get_lead(self, sm):
@@ -307,12 +330,19 @@ class SpeedController:
 
     return override_speed
 
-  def _update_max_speed(self, max_speed, limited_curv):
+  def _update_max_speed(self, max_speed, limited_curv, boost_active=False):
     if not self.long_control or self.max_speed_clu <= 0:
       self.max_speed_clu = max_speed
     else:
       error = max_speed - self.max_speed_clu
-      kp = 0.05 if (limited_curv and error < 0) else (0.015 if limited_curv else 0.01)
+      if limited_curv and error < 0:
+        kp = 0.05
+      elif boost_active and error > 0:
+        kp = 0.03
+      elif limited_curv:
+        kp = 0.015
+      else:
+        kp = 0.01
       self.max_speed_clu = self.max_speed_clu + error * kp
 
   def _get_button(self, current_set_speed):
@@ -370,11 +400,15 @@ class SpeedController:
       clu_speed = v_clu_ms * self.speed_conv_to_clu
 
       self._cal_max_speed(CS, sm, clu_speed, v_cruise_kph)
-      self.cruise_speed_kph = float(clip(v_cruise_kph, V_CRUISE_MIN,
+      eff_cruise_kph = min(float(V_CRUISE_MAX), float(v_cruise_kph) + self.overtake_boost_kph)
+      self.cruise_speed_kph = float(clip(eff_cruise_kph, V_CRUISE_MIN,
                                          self.max_speed_clu * self.speed_conv_to_ms * CV.MS_TO_KPH))
 
       if CruiseStateManager.instance().cruise_state_control:
-        self.cruise_speed_kph = min(self.cruise_speed_kph, max(self.real_set_speed_kph, V_CRUISE_MIN_CRUISE_STATE))
+        self.cruise_speed_kph = min(
+          self.cruise_speed_kph,
+          max(self.real_set_speed_kph + self.overtake_boost_kph, V_CRUISE_MIN_CRUISE_STATE),
+        )
 
       override_speed = self._cal_target_speed(CS, clu_speed, self.real_set_speed_kph, self._is_cruise_btn_pressed())
       if override_speed > 0:

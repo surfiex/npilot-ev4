@@ -466,10 +466,10 @@ def main(demo=False):
       cs_now = sm['carState']
       vc_raw = float(cs_now.vCruise)
       vc_clu = float(cs_now.vCruiseCluster)
-      if 0.0 < vc_raw < 250.0:
-        v_cruise_kph = vc_raw
-      elif 0.0 < vc_clu < 250.0:
+      if 0.0 < vc_clu < 250.0:
         v_cruise_kph = vc_clu
+      elif 0.0 < vc_raw < 250.0:
+        v_cruise_kph = vc_raw
       else:
         v_cruise_kph = float(cs_now.cruiseState.speed) * 3.6
       cruise_on_live = bool(cs_now.cruiseState.enabled or sm['carControl'].longActive)

@@ -26,6 +26,12 @@ from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroa
 from openpilot.common.version import get_build_metadata
 from openpilot.common.hardware import HARDWARE
 
+try:
+  from opendbc.car.hyundai.spas import read_ev4_atc_status_shm
+except Exception:
+  def read_ev4_atc_status_shm(*_args, **_kwargs):
+    return None
+
 REPLAY = "REPLAY" in os.environ
 SIMULATION = "SIMULATION" in os.environ
 TESTING_CLOSET = "TESTING_CLOSET" in os.environ
@@ -340,8 +346,17 @@ class SelfdriveD:
     # Handle lane change
     if self.sm['modelV2'].meta.laneChangeState == LaneChangeState.preLaneChange:
       direction = self.sm['modelV2'].meta.laneChangeDirection
+      atc_side_blocked = False
+      try:
+        atc_st = read_ev4_atc_status_shm(max_age_s=0.6)
+        if isinstance(atc_st, dict):
+          blk_txt = str(atc_st.get("manual_blocked_reason") or atc_st.get("blocked_reason") or "")
+          atc_side_blocked = any(tok in blk_txt for tok in ("후측방", "측방차량", "후방접근", "멀티근접"))
+      except Exception:
+        atc_side_blocked = False
       if (CS.leftBlindspot and direction == LaneChangeDirection.left) or \
-         (CS.rightBlindspot and direction == LaneChangeDirection.right):
+         (CS.rightBlindspot and direction == LaneChangeDirection.right) or \
+         atc_side_blocked:
         self.events.add(EventName.laneChangeBlocked)
       else:
         if direction == LaneChangeDirection.left:

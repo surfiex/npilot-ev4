@@ -609,12 +609,46 @@ class HudRenderer(Widget):
       elif c_st == "pre_red":
         pill_txt = f"곧 적신호 {c_dist}m" if c_dist > 0 else "곧 적신호"
         pill_bg, pill_bd, pill_fg = rl.Color(74, 42, 10, 230), rl.Color(251, 191, 36, 240), rl.Color(254, 240, 138, 255)
+    elif atc_s and str(atc_s.get("overtake_stage") or "none") == "passing":
+      ot_boost = float(atc_s.get("overtake_boost_kph") or 0.0)
+      pill_txt = f"추월 +{int(round(ot_boost))}" if ot_boost >= 1.0 else "추월 통과중"
+      pill_bg, pill_bd, pill_fg = rl.Color(10, 50, 68, 235), rl.Color(56, 189, 248, 245), rl.Color(186, 230, 253, 255)
+    elif atc_s and str(atc_s.get("queued_dir") or "none") in ("left", "right"):
+      q_arrow = "←" if atc_s.get("queued_dir") == "left" else "→"
+      pill_txt = f"연속변경 {q_arrow}"
+      pill_bg, pill_bd, pill_fg = rl.Color(12, 54, 42, 235), rl.Color(52, 211, 153, 240), rl.Color(167, 243, 208, 255)
+    elif atc_s and str(atc_s.get("manual_blocked_reason") or ""):
+      mblk = str(atc_s.get("manual_blocked_reason") or "")
+      if "버스" in mblk:
+        pill_txt = "버스전용 대기"
+      elif "중앙선" in mblk:
+        pill_txt = "중앙선 대기"
+      elif "실선" in mblk:
+        pill_txt = "실선 대기"
+      elif "측방" in mblk:
+        pill_txt = "전측방 대기"
+      elif "고속접근" in mblk:
+        pill_txt = "후측방 고속"
+      elif "후측방" in mblk or "후방접근" in mblk:
+        pill_txt = "후측방 대기"
+      elif "터널" in mblk:
+        pill_txt = "터널 대기"
+      elif "교차로" in mblk:
+        pill_txt = "교차로 대기"
+      else:
+        pill_txt = mblk[:8]
+      pill_bg, pill_bd, pill_fg = rl.Color(74, 42, 10, 235), rl.Color(251, 191, 36, 240), rl.Color(254, 240, 138, 255)
     elif atc_s and bool(atc_s.get("active")):
       act = str(atc_s.get("action") or "")
       phase = str(atc_s.get("phase") or "")
+      blk_r = str(atc_s.get("blocked_reason") or "")
       if act == "overtake_left":
-        pill_txt = "추월 대기" if phase in ("blocked", "waiting") else "자동추월 ←"
-        pill_bg, pill_bd, pill_fg = rl.Color(10, 50, 68, 235), rl.Color(56, 189, 248, 240), rl.Color(186, 230, 253, 255)
+        if phase in ("blocked", "waiting"):
+          pill_txt = "버스전용" if "버스" in blk_r else ("실선 대기" if "실선" in blk_r else "추월 대기")
+          pill_bg, pill_bd, pill_fg = rl.Color(74, 42, 10, 235), rl.Color(251, 191, 36, 240), rl.Color(254, 240, 138, 255)
+        else:
+          pill_txt = "자동추월 ←"
+          pill_bg, pill_bd, pill_fg = rl.Color(10, 50, 68, 235), rl.Color(56, 189, 248, 240), rl.Color(186, 230, 253, 255)
       elif act == "overtake_return_right":
         pill_txt = "복귀 대기" if phase in ("blocked", "waiting") else "우측복귀 →"
         pill_bg, pill_bd, pill_fg = rl.Color(12, 54, 42, 235), rl.Color(52, 211, 153, 240), rl.Color(167, 243, 208, 255)

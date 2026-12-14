@@ -303,6 +303,63 @@ def _map_carrot_cam_type(sdi_type: int) -> int:
   return int(sdi_type)
 
 
+# Korean Road Traffic Act SDI hazard/enforcement zone codes (Tmap / Naver Map / CarrotLink)
+KOREA_LAW_SDI_ZONE_MAP: dict[int, str] = {
+  9: "bus_lane_zone",
+  10: "variable_lane_zone",
+  11: "shoulder_cam_zone",
+  12: "no_cutin_zone",
+  19: "railroad_zone",
+  20: "school_zone",
+  24: "tunnel_zone",
+  53: "underpass_zone",
+  58: "bridge_zone",
+  65: "tunnel_no_lc_zone",
+}
+KOREA_LAW_ZONE_MAX_DIST_M = 280.0
+
+
+def extract_korea_law_zones(road_limit: dict | None) -> dict[str, bool]:
+  """Extract active Korean Road Traffic Act lane-change restriction zones from NDA / CarrotLink road_limit."""
+  zones: dict[str, bool] = {
+    "bus_lane_zone": False,
+    "variable_lane_zone": False,
+    "shoulder_cam_zone": False,
+    "no_cutin_zone": False,
+    "railroad_zone": False,
+    "school_zone": False,
+    "tunnel_zone": False,
+    "underpass_zone": False,
+    "bridge_zone": False,
+    "tunnel_no_lc_zone": False,
+  }
+  if not isinstance(road_limit, dict):
+    return zones
+  raw_zones = road_limit.get("law_zones")
+  if isinstance(raw_zones, dict):
+    for k in zones:
+      if raw_zones.get(k):
+        zones[k] = True
+  # Also inspect primary NDA cam_type + distance directly (NDA passes Tmap sdiType in cam_type)
+  pairs: list[tuple[int, float]] = [
+    (_safe_int(road_limit.get("cam_type"), -1), _safe_float(road_limit.get("cam_limit_speed_left_dist"), 0.0)),
+    (_safe_int(road_limit.get("raw_sdi_type"), -1), _safe_float(road_limit.get("raw_sdi_dist"), 0.0)),
+    (_safe_int(road_limit.get("raw_sdi_plus_type"), -1), _safe_float(road_limit.get("raw_sdi_plus_dist"), 0.0)),
+    (_safe_int(road_limit.get("sdiType"), -1), _safe_float(road_limit.get("sdiDist"), 0.0)),
+  ]
+  for code, dist in pairs:
+    zkey = KOREA_LAW_SDI_ZONE_MAP.get(code)
+    if zkey is None:
+      continue
+    # Active inside zone (dist <= 0 when code is live) OR approaching within 280 m
+    if dist <= KOREA_LAW_ZONE_MAX_DIST_M:
+      zones[zkey] = True
+      if zkey == "tunnel_no_lc_zone":
+        zones["tunnel_zone"] = True
+        zones["no_cutin_zone"] = True
+  return zones
+
+
 def convert_carrotlink_to_nda(json_obj):
   """Convert a CarrotLink UDP 7706 JSON packet into (road_limit_dict, traffic_signal_dict, is_carrot_packet).
 
@@ -389,6 +446,10 @@ def convert_carrotlink_to_nda(json_obj):
     "cam_type": cam_type,
     "cam_limit_speed": cam_speed,
     "cam_limit_speed_left_dist": cam_dist,
+    "raw_sdi_type": sdi_type,
+    "raw_sdi_dist": sdi_dist,
+    "raw_sdi_plus_type": plus_type,
+    "raw_sdi_plus_dist": plus_dist,
     "section_limit_speed": sec_speed if (sec_speed > 0 and sec_dist > 0) else 0,
     "section_left_dist": sec_dist if (sec_speed > 0 and sec_dist > 0) else 0,
     "section_avg_speed": 0,
@@ -398,6 +459,7 @@ def convert_carrotlink_to_nda(json_obj):
     "current_road_name": road_name,
     "is_nda2": False,
   }
+  road_limit["law_zones"] = extract_korea_law_zones(road_limit)
   return road_limit, ts_dict, True
 
 
@@ -1787,6 +1849,7 @@ def publish_thread(server):
         "pub_cam_dist_m": int(navi.camLimitSpeedLeftDist),
         "pub_cam_type": int(navi.camType),
         "is_highway": bool(navi.isHighway),
+        "law_zones": extract_korea_law_zones(rl_diag),
         "tbt": carrot_tbt if isinstance(carrot_tbt, dict) else {"active": False, "dir": "none", "dist_m": 0, "label": ""},
       })
 
