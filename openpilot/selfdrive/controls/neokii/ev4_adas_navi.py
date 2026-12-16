@@ -2087,11 +2087,12 @@ class Ev4MultiRadarTracker:
   """
 
   def __init__(self) -> None:
-    # addr -> [d_rel, y_rel, v_rel, qual, v_lat, streak, ts_mono, src_tag, peak_abs_y]
+    # addr -> [d_rel, y_rel, v_rel, qual, v_lat, streak, ts_mono, src_tag, peak_abs_y, inward_streak]
     self._tracks: dict[int, list[Any]] = {}
     self._last_rx_mono: float = 0.0
     self._cutin_latch_until: float = 0.0
     self._cutin_latch_data: dict[str, Any] | None = None
+    self._cutin_latch_addr: int | None = None
 
   def feed_frame(self, src: int, addr: int, dat: bytes, now: float | None = None) -> bool:
     if src != 1 or len(dat) < 16:
@@ -2160,13 +2161,28 @@ class Ev4MultiRadarTracker:
         streak = prev[5] + 1
         if streak > 200:
           streak = 200
-        # Track max outward lateral position on the same side so we can verify real >=0.55m inward travel
+        # Track recent outward lateral peak & sustained inward streak (decay peak when cruising in-lane so old curves never linger)
         abs_y = -y_rel if y_rel < 0.0 else y_rel
-        peak_abs_y = max(prev[8], abs_y) if (y_rel * prev_y) >= 0.0 else abs_y
+        prev_inward_streak = int(prev[9]) if len(prev) > 9 else 0
+        if (y_rel * prev_y) >= 0.0:
+          v_in_raw = (-v_lat if y_rel > 0.0 else v_lat) if abs_y > 1e-3 else 0.0
+          if v_in_raw >= 0.35:
+            inward_streak = prev_inward_streak + 1
+            if inward_streak > 50:
+              inward_streak = 50
+            peak_abs_y = max(prev[8], abs_y)
+          else:
+            inward_streak = 0
+            decay = min(1.0, dt / 0.8)
+            peak_abs_y = max(abs_y, prev[8] + (abs_y - prev[8]) * decay)
+        else:
+          inward_streak = 0
+          peak_abs_y = abs_y
       else:
         v_lat = 0.0
         streak = 1
         peak_abs_y = -y_rel if y_rel < 0.0 else y_rel
+        inward_streak = 0
       prev[0] = d_rel
       prev[1] = y_rel
       prev[2] = v_rel
@@ -2176,8 +2192,12 @@ class Ev4MultiRadarTracker:
       prev[6] = t
       prev[7] = src_tag
       prev[8] = peak_abs_y
+      if len(prev) > 9:
+        prev[9] = inward_streak
+      else:
+        prev.append(inward_streak)
     else:
-      tracks[addr] = [d_rel, y_rel, v_rel, qual, 0.0, 1, t, src_tag, -y_rel if y_rel < 0.0 else y_rel]
+      tracks[addr] = [d_rel, y_rel, v_rel, qual, 0.0, 1, t, src_tag, -y_rel if y_rel < 0.0 else y_rel, 0]
     return True
 
   def evaluate(
@@ -2202,6 +2222,7 @@ class Ev4MultiRadarTracker:
     allow_cutin = bool(available and v_ego_ms >= 8.3 and straight_enough and not left_blinker and not right_blinker)
 
     best_cutin: dict[str, Any] | None = None
+    best_cutin_addr: int | None = None
     left_slow_d = 0.0
     left_slow_v_kph = 0.0
     left_slow_v_rel = 0.0
@@ -2232,56 +2253,55 @@ class Ev4MultiRadarTracker:
     else:
       ttc_lim = 3.0 + (3.5 - 3.0) * min(1.0, (v_ego_ms - 15.0) / 15.0)
 
-    for d_rel, y_rel, v_rel, qual, v_lat, streak, _ts, src_tag, peak_abs_y in self._tracks.values():
+    for addr, rec in self._tracks.items():
+      d_rel, y_rel, v_rel, qual, v_lat, streak, _ts, src_tag, peak_abs_y = rec[:9]
+      inward_streak = int(rec[9]) if len(rec) > 9 else streak
       v_abs = v_ego_ms + v_rel
       # Strictly ignore stationary clutter (guardrails, bridges, parked cars)
       if v_abs < 4.0:
         continue
-      y_lane = y_rel - (0.5 * curv * d_rel * d_rel if abs(curv) <= 0.0040 else 0.0)
+      curv_comp = curv if abs(curv) <= 0.0040 else 0.0
+      y_lane = y_rel - (0.5 * curv_comp * d_rel * d_rel)
+      # Curve-compensated lateral velocity (d/dt of y_lane removes gentle-curve pass-by geometric drift)
+      v_lat_lane = v_lat - (curv_comp * d_rel * v_rel)
       high_q = (qual >= 20) if src_tag == "front" else (qual >= 50)
 
-      # 1) Anticipatory Cut-in Detection:
-      #    (a) Standard zone (1.15..2.75m): inward speed >=0.60 m/s + >=0.55m inward travel
-      #    (b) Inner handover zone (<1.15m): keep tracking an already-cutting-in car (>=0.80m inward travel)
+      # 1) Anticipatory Cut-in Detection (strictly excludes adjacent-lane pass-by reflection artifacts):
+      #    (a) Standard zone (1.15..2.30m): sustained inward motion (>=3 frames, >=0.65 m/s curve-compensated,
+      #        >=0.55m recent inward travel) encroaching into our lane boundary; rejects close side-by-side
+      #        overtake passes (d < 9m & |y| >= 1.85m while ego is passing >=9 km/h faster)
+      #    (b) Inner handover zone (<1.15m): keep tracking an already-cutting-in car (>=0.70m recent inward travel)
       #        so it is never dropped in the gap before stock SCC_CONTROL locks onto it
-      #    (c) Fast aggressive dive zone (2.75..3.70m, front radar qual>=50, streak>=10): catch rapid merges
-      #        closing >=9 km/h with >=1.15 m/s lateral speed & >=1.20m inward travel 0.4~0.8s earlier
       inward_travel = peak_abs_y - abs(y_rel)
       abs_y_lane = abs(y_lane)
-      if allow_cutin and high_q and streak >= 6 and 2.5 <= d_rel <= 38.0 and abs_y_lane <= 3.70:
-        v_inward = -math.copysign(1.0, y_lane) * v_lat if abs_y_lane > 1e-3 else 0.0
+      if allow_cutin and high_q and streak >= 6 and 2.5 <= d_rel <= 38.0 and abs_y_lane <= 2.30:
+        v_inward = -math.copysign(1.0, y_lane) * v_lat_lane if abs_y_lane > 1e-3 else 0.0
         # Reject fast-overtaking vehicles pulling away at mid-range (e.g. d=20m, v_rel=+3.8 m/s) while keeping bumper-close merges guarded
         closing_or_close = (
           (v_rel <= -1.0)
           or (v_rel <= 1.5 and d_rel < max(12.0, v_ego_ms * 1.1))
           or (d_rel < 10.0 and v_rel <= 3.0)
         )
+        # Reject front-fender reflection-walk phantom cut-ins when ego overtakes an adjacent-lane car side-by-side
+        pass_by_adjacent = (abs_y_lane >= 1.85 and v_rel <= -2.5 and d_rel < 9.0)
         std_cutin = (
-          1.15 <= abs_y_lane <= 2.75
+          1.15 <= abs_y_lane <= 2.30
+          and not pass_by_adjacent
+          and inward_streak >= 3
           and inward_travel >= 0.55
-          and v_inward >= 0.60
+          and v_inward >= 0.65
           and (abs_y_lane - v_inward * 1.1) <= 1.15
           and closing_or_close
         )
         inner_cutin = (
           abs_y_lane < 1.15
-          and inward_travel >= 0.80
+          and inward_travel >= 0.70
           and (v_inward >= 0.30 or d_rel <= 15.0)
           and closing_or_close
         )
-        fast_dive_cutin = (
-          src_tag == "front"
-          and qual >= 50
-          and streak >= 10
-          and 2.5 <= d_rel <= 20.0
-          and 2.75 < abs_y_lane <= 3.70
-          and inward_travel >= 1.20
-          and v_inward >= 1.15
-          and v_rel <= -2.5
-          and (abs_y_lane - v_inward * 1.5) <= 1.50
-        )
-        if std_cutin or inner_cutin or fast_dive_cutin:
+        if std_cutin or inner_cutin:
           if best_cutin is None or d_rel < float(best_cutin["dist_m"]):
+            best_cutin_addr = addr
             best_cutin = {
               "active": True,
               "side": "left" if y_lane > 0.0 else "right",
@@ -2354,7 +2374,7 @@ class Ev4MultiRadarTracker:
 
       # 3) 2-Lane-Over Mutual Merge Collision Predictor (5.2..8.5m lateral moving sharply inward >= 0.60 m/s)
       if streak >= 4 and 5.0 <= d_rel <= 45.0 and 5.2 <= abs_y_lane <= 8.5:
-        v_inward_m = -math.copysign(1.0, y_lane) * v_lat if abs_y_lane > 1e-3 else 0.0
+        v_inward_m = -math.copysign(1.0, y_lane) * v_lat_lane if abs_y_lane > 1e-3 else 0.0
         if v_inward_m >= 0.60 and inward_travel >= 0.45:
           if y_lane > 0.0:
             left_mutual = True
@@ -2456,11 +2476,25 @@ class Ev4MultiRadarTracker:
 
     if best_cutin is not None:
       self._cutin_latch_data = best_cutin
-      self._cutin_latch_until = now + 0.45
+      self._cutin_latch_addr = best_cutin_addr
+      self._cutin_latch_until = now + 0.25
     elif allow_cutin and self._cutin_latch_data is not None and now <= self._cutin_latch_until:
-      best_cutin = dict(self._cutin_latch_data)
+      # Release latch immediately if the latched track disappeared, passed ego (<2.5m), or drifted back outside our lane
+      l_rec = self._tracks.get(self._cutin_latch_addr) if self._cutin_latch_addr is not None else None
+      l_still_valid = False
+      if l_rec is not None and float(l_rec[0]) >= 2.5:
+        l_curv = curv if abs(curv) <= 0.0040 else 0.0
+        l_y_lane = float(l_rec[1]) - (0.5 * l_curv * float(l_rec[0]) * float(l_rec[0]))
+        l_still_valid = abs(l_y_lane) <= 2.35
+      if l_still_valid:
+        best_cutin = dict(self._cutin_latch_data)
+      else:
+        self._cutin_latch_data = None
+        self._cutin_latch_addr = None
+        self._cutin_latch_until = 0.0
     else:
       self._cutin_latch_data = None
+      self._cutin_latch_addr = None
       self._cutin_latch_until = 0.0
 
     cutin_out = best_cutin if best_cutin is not None else {

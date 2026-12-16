@@ -867,6 +867,92 @@ class TestCanHotPathAndRelayBurstFixes:
                     bus01_rx_total=1200, started=False, can_valid=None, v_ego=0.0) is True
     assert not g.suppressed
 
+  def test_ev4_multi_radar_rejects_adjacent_passby_and_catches_genuine_cutin(self):
+    from openpilot.selfdrive.controls.neokii import ev4_adas_navi as ean
+
+    def _pack_front(d_rel: float, y_rel: float, v_rel: float, vcnt: int = 200) -> bytes:
+      d_raw = int(round(d_rel / 0.05)) & 0x1FFF
+      y_raw = int(round(y_rel / 0.05)) & 0xFFF
+      v_raw = int(round(v_rel / 0.01)) & 0x3FFF
+      raw_val = (d_raw << 63) | (y_raw << 76) | (v_raw << 88)
+      buf = bytearray(raw_val.to_bytes(16, "little"))
+      buf[5] = vcnt
+      return bytes(buf)
+
+    # 1) Reproduce 2026-12-16 Trip 2 seg 16: overtaking right-lane car on gentle right curve (-3.5 deg)
+    #    with sudden fender reflection walk at d=4.3m (y=-3.35 -> -2.60m -> -2.55m): must NEVER trigger cut-in!
+    tr16 = ean.Ev4MultiRadarTracker()
+    seg16_seq = [
+      (0.00, 15.6, -3.80, -4.5), (0.20, 14.7, -3.60, -4.6), (0.40, 13.5, -3.60, -4.9),
+      (0.60, 12.3, -3.50, -5.0), (0.80, 10.9, -3.60, -5.5), (1.00, 9.6, -3.60, -5.6),
+      (1.20, 8.2, -3.55, -5.7), (1.40, 6.7, -3.35, -5.7), (1.60, 5.6, -3.15, -5.6),
+      (1.80, 4.3, -2.60, -5.5), (2.00, 3.2, -2.55, -5.9), (2.20, 2.6, -2.30, -5.7),
+      (2.40, 1.8, -2.25, -6.1),
+    ]
+    for dt_s, d_m, y_m, vr_ms in seg16_seq:
+      tr16.feed_frame(1, 0x3A5, _pack_front(d_m, y_m, vr_ms), now=100.0 + dt_s)
+      ev = tr16.evaluate(100.0 + dt_s, v_ego_ms=24.2, steer_deg=-3.5, yaw_rate_dps=-1.2,
+                         left_blinker=False, right_blinker=False)
+      assert ev["cutin"]["active"] is False, f"seg16 false cut-in at t={dt_s}, d={d_m}, y={y_m}: {ev['cutin']}"
+
+    # 2) Reproduce 2026-12-16 Trip 2 seg 21: passing right-lane car at y=-4.3 -> -3.15m with stale peak_abs_y=10.25m
+    tr21 = ean.Ev4MultiRadarTracker()
+    tr21.feed_frame(1, 0x3A6, _pack_front(15.0, -4.4, -6.5), now=200.0)
+    tr21._tracks[0x3A6][8] = 10.25  # simulate stale peak from earlier curve
+    seg21_seq = [
+      (0.20, 13.7, -4.40, -6.5), (0.40, 12.4, -4.35, -6.5), (0.60, 11.1, -4.30, -6.6),
+      (0.80, 9.8, -4.25, -6.7), (1.00, 8.6, -4.10, -6.6), (1.20, 7.2, -3.85, -6.5),
+      (1.40, 5.8, -3.55, -6.2), (1.50, 5.1, -3.30, -6.0), (1.60, 4.4, -3.25, -5.8),
+      (1.75, 3.1, -3.15, -5.7),
+    ]
+    for dt_s, d_m, y_m, vr_ms in seg21_seq:
+      tr21.feed_frame(1, 0x3A6, _pack_front(d_m, y_m, vr_ms), now=200.0 + dt_s)
+      ev = tr21.evaluate(200.0 + dt_s, v_ego_ms=21.6, steer_deg=0.6, yaw_rate_dps=0.2,
+                         left_blinker=False, right_blinker=False)
+      assert ev["cutin"]["active"] is False, f"seg21 false cut-in at t={dt_s}, d={d_m}, y={y_m}: {ev['cutin']}"
+
+    # 3) Genuine aggressive cut-in (d=16m -> 11m, y=-3.2m -> -1.5m at 1.1 m/s inward) MUST still trigger early & release cleanly!
+    tr_ok = ean.Ev4MultiRadarTracker()
+    triggered = False
+    for step in range(18):
+      t = 300.0 + step * 0.1
+      d_m = 16.0 - step * 0.35
+      y_m = -3.2 + step * 0.11
+      tr_ok.feed_frame(1, 0x3A7, _pack_front(d_m, y_m, -3.5), now=t)
+      ev = tr_ok.evaluate(t, v_ego_ms=23.6, steer_deg=0.0, yaw_rate_dps=0.0,
+                          left_blinker=False, right_blinker=False)
+      if ev["cutin"]["active"]:
+        triggered = True
+        assert abs(ev["cutin"]["y_lat_m"]) <= 2.30
+        break
+    assert triggered, "genuine aggressive cut-in failed to trigger anticipatory braking"
+    # Once the latched track disappears, latch must clear immediately on next evaluate
+    tr_ok._tracks.clear()
+    ev_clr = tr_ok.evaluate(t + 0.05, v_ego_ms=23.6, steer_deg=0.0, yaw_rate_dps=0.0,
+                            left_blinker=False, right_blinker=False)
+    assert ev_clr["cutin"]["active"] is False
+
+  def test_can_silent_guard_default_invalid_offroad_is_45s_for_post_shutdown_bus1_silence(self):
+    g = CanSilentIgnitionGuard()
+    assert g.invalid_offroad_s == 45.0
+    rx01 = 1000
+    # Normal 15s EV4 cold start with canValid=False and bus 1 silent must stay onroad
+    for i in range(30):  # 0..14.5s
+      rx01 += 500
+      assert g.update(now=i * 0.5, raw_ignition=True, ignition_can=False, in_car=True,
+                      bus01_rx_total=rx01, bus1_rx_total=0, started=True, can_valid=False, v_ego=0.0) is True
+    assert not g.suppressed
+    # Continuing up to 44.5s stays armed, then suppresses cleanly at 45.5s (half the old 90s drain)
+    for i in range(30, 90):
+      rx01 += 500
+      assert g.update(now=i * 0.5, raw_ignition=True, ignition_can=False, in_car=True,
+                      bus01_rx_total=rx01, bus1_rx_total=0, started=True, can_valid=False, v_ego=0.0) is True
+    rx01 += 500
+    assert g.update(now=45.5, raw_ignition=True, ignition_can=False, in_car=True,
+                    bus01_rx_total=rx01, bus1_rx_total=0, started=True, can_valid=False, v_ego=0.0) is False
+    assert g.suppressed
+
+
 
 
 

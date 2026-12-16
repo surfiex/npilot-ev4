@@ -41,7 +41,7 @@ PANDA_STATES_TIMEOUT = round(1000 / SERVICE_LIST['pandaStates'].frequency * 1.5)
 ONROAD_CYCLE_TIME = 1  # seconds to wait offroad after requesting an onroad cycle
 
 CAN_SILENT_OFFROAD_S = 45.0
-CAN_INVALID_OFFROAD_S = 90.0
+CAN_INVALID_OFFROAD_S = 45.0
 CAN_WAKE_MIN_DELTA = 50
 CAN_WAKE_CONFIRM_TICKS = 2
 CAN_SUPPRESS_HOLD_S = 3.5
