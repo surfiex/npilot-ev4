@@ -1761,12 +1761,37 @@ header{position:sticky;top:0;z-index:30;background:rgba(255,255,255,.94);backdro
   .content{padding-top:0;}
   .grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;}
 }
-.card{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:15px 16px;box-shadow:var(--shadow);display:flex;flex-direction:column;}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:15px 16px;box-shadow:var(--shadow);display:flex;flex-direction:column;transition:opacity .15s ease;}
 .card.inactive-hint{opacity:.62;background:var(--surface2);}
+.card.dimmed{opacity:.46;pointer-events:none;background:var(--surface2);}
 .card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;}
-.card-title{font-weight:700;font-size:15px;color:var(--text);}
+.card-title{font-weight:700;font-size:15px;color:var(--text);line-height:1.35;}
+.rec-tag{display:inline-block;margin-left:6px;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:800;background:var(--ok-soft);color:var(--ok);border:1px solid var(--ok-border);vertical-align:middle;}
 .card-key{font-size:11px;color:var(--muted);font-family:ui-monospace,SFMono-Regular,Consolas,monospace;margin-top:2px;}
-.card-desc{font-size:12.5px;color:var(--text-sub);margin-top:4px;}
+body.hide-dev-keys .card-key{display:none;}
+.card-desc{font-size:12.5px;color:var(--text-sub);margin-top:5px;line-height:1.45;}
+.search-row{display:flex;align-items:center;gap:8px;margin-bottom:12px;}
+.search-row input[type=search]{flex:1;min-width:0;background:var(--surface);color:var(--text);border:1px solid var(--border-strong);border-radius:12px;padding:9px 13px;font-size:13.5px;font-family:inherit;box-shadow:var(--shadow);}
+.search-row input[type=search]:focus{outline:none;border-color:var(--accent);}
+.preset-box{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:14px 16px;box-shadow:var(--shadow);}
+.preset-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px;}
+.preset-grid{display:grid;grid-template-columns:1fr;gap:8px;}
+@media (min-width:640px){.preset-grid{grid-template-columns:repeat(3,minmax(0,1fr));}}
+.preset-card{text-align:left;padding:11px 13px;border-radius:12px;border:1px solid var(--border-strong);background:var(--surface2);cursor:pointer;transition:border-color .12s,background .12s,box-shadow .12s;color:var(--text);}
+.preset-card:hover{border-color:var(--accent);}
+.preset-card.active{border-color:var(--accent);background:var(--accent-soft);box-shadow:0 0 0 1px var(--accent);}
+.preset-top{display:flex;align-items:center;justify-content:space-between;gap:6px;}
+.preset-title{font-weight:800;font-size:14px;color:var(--text);}
+.preset-tag{font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:var(--surface);border:1px solid var(--border);color:var(--text-sub);}
+.preset-card.active .preset-tag{background:var(--accent);border-color:var(--accent);color:#fff;}
+.preset-sub{font-size:12px;color:var(--text-sub);margin-top:4px;line-height:1.35;}
+.sec-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:10px 2px 2px;border-top:1px dashed var(--border);margin-top:6px;}
+.sec-head.first{border-top:none;margin-top:0;padding-top:2px;}
+.sec-title{font-size:14.5px;font-weight:800;color:var(--text);letter-spacing:-.2px;}
+.sec-sub{font-size:12px;color:var(--muted);margin-top:2px;}
+.off-pill{font-size:11.5px;font-weight:800;padding:3px 9px;border-radius:999px;background:var(--warn-soft);color:#92400e;border:1px solid var(--warn-border);}
+.adv-btn{width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;border-radius:12px;border:1px dashed var(--border-strong);background:var(--surface2);color:var(--text-sub);font-size:12.5px;font-weight:700;cursor:pointer;transition:border-color .12s,color .12s;}
+.adv-btn:hover{border-color:var(--accent);color:var(--accent);}
 .val-badge{background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:4px 10px;font-weight:800;font-size:14px;font-variant-numeric:tabular-nums;min-width:74px;text-align:center;color:var(--text);white-space:nowrap;flex-shrink:0;}
 .val-badge.changed{border-color:var(--ok-border);background:var(--ok-soft);color:var(--ok);}
 .stepper-wrap{margin-top:auto;padding-top:12px;}
@@ -1796,7 +1821,7 @@ header{position:sticky;top:0;z-index:30;background:rgba(255,255,255,.94);backdro
 .toggle.on{background:var(--ok);border-color:var(--ok);}
 .toggle.on::after{transform:translateX(22px);}
 .toggle:disabled{opacity:.45;cursor:not-allowed;}
-.choices{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:8px;}
+.choices{display:grid;grid-template-columns:repeat(auto-fit,minmax(88px,1fr));gap:8px;margin-top:8px;}
 .choice-btn{padding:10px 6px;border-radius:10px;border:1px solid var(--border-strong);background:var(--surface2);color:var(--text);font-weight:700;font-size:13px;cursor:pointer;min-height:44px;touch-action:manipulation;}
 .choice-btn.active{background:var(--accent);border-color:var(--accent);color:#fff;}
 .choice-btn:disabled{opacity:.45;cursor:not-allowed;}
@@ -1846,7 +1871,7 @@ select{min-height:44px;font-weight:600;}
 #toast.ok{background:var(--ok);}
 </style>
 </head>
-<body>
+<body class="hide-dev-keys">
 <header>
   <div class="header-inner">
     <div class="top-row">
@@ -1855,8 +1880,9 @@ select{min-height:44px;font-weight:600;}
         <div class="title">nPilot 제어 센터</div>
       </div>
       <div style="display:flex;align-items:center;gap:6px">
+        <button class="btn" id="btn-dev-keys" type="button" onclick="toggleDevKeys()" style="padding:6px 10px;min-height:36px;font-size:12px">개발자 키: OFF</button>
         <button class="btn primary" id="btn-pwa-install" style="display:none" onclick="triggerPwaInstall()">앱 설치</button>
-        <button class="btn" onclick="loadState(true)">새로고침</button>
+        <button class="btn" onclick="loadState(true)" style="padding:6px 11px;min-height:36px;font-size:12.5px">새로고침</button>
       </div>
     </div>
     <div class="meta">
@@ -1869,13 +1895,19 @@ select{min-height:44px;font-weight:600;}
 </header>
 <div class="layout">
   <nav class="nav-wrap"><div class="nav-list" id="tabs"></div></nav>
-  <main class="content" id="app"><div class="card">불러오는 중...</div></main>
+  <main class="content">
+    <div class="search-row" id="search-row" style="display:none">
+      <input type="search" id="setting-search" placeholder="설정 빠르게 찾기 (예: 추월, 실선, 복귀, 볼륨, 정차, 커브...)" oninput="onSettingSearch(this.value)">
+    </div>
+    <div id="app"><div class="card">불러오는 중...</div></div>
+  </main>
 </div>
 <div id="toast"></div>
 <script>
 const TABS = [
-  {id:"scc_v3", label:"종방향 (SCC)"},
-  {id:"common", label:"공통·조향"},
+  {id:"lane_ot", label:"차선변경 · 추월 · ATC"},
+  {id:"scc_v3", label:"가감속 · 안전"},
+  {id:"steer_ui", label:"조향 · 화면 · 소리"},
   {id:"report", label:"주행 리포트"},
   {id:"battery", label:"EV4 배터리"},
   {id:"hud", label:"외부 HUD"},
@@ -1884,7 +1916,28 @@ const TABS = [
   {id:"lat_extra", label:"토크 조향"},
   {id:"backup", label:"백업/초기화"}
 ];
-let activeTab = "scc_v3";
+let activeTab = "lane_ot";
+let showDevKeys = (function(){ try{ return localStorage.getItem("npilot_dev_keys") === "1"; }catch(_e){ return false; } })();
+let settingQuery = "";
+const openAdvSections = {};
+if(showDevKeys){
+  document.body.classList.remove("hide-dev-keys");
+  const dkBtn = document.getElementById("btn-dev-keys");
+  if(dkBtn) dkBtn.textContent = "개발자 키: ON";
+}
+function toggleDevKeys(){
+  showDevKeys = !showDevKeys;
+  document.body.classList.toggle("hide-dev-keys", !showDevKeys);
+  const dkBtn = document.getElementById("btn-dev-keys");
+  if(dkBtn) dkBtn.textContent = "개발자 키: " + (showDevKeys ? "ON" : "OFF");
+  try{ localStorage.setItem("npilot_dev_keys", showDevKeys ? "1" : "0"); }catch(_e){}
+}
+function onSettingSearch(val){
+  settingQuery = String(val || "");
+  if(["lane_ot","scc_v3","steer_ui","lat_extra"].includes(activeTab) || settingQuery.trim()){
+    renderBody();
+  }
+}
 let state = null;
 let gitLog = "";
 let gitBehind = 0;
@@ -2194,7 +2247,7 @@ function renderTabs(){
   const isEv4 = Boolean(state && state.device && state.device.car_is_ev4);
   const visibleTabs = TABS.filter(t => !(t.id === "lat_extra" && isEv4));
   if(!visibleTabs.some(t => t.id === activeTab)){
-    activeTab = "scc_v3";
+    activeTab = "lane_ot";
   }
   visibleTabs.forEach(t => {
     const b = document.createElement("button");
@@ -2202,6 +2255,11 @@ function renderTabs(){
     b.textContent = t.label;
     b.onclick = () => {
       activeTab = t.id;
+      if(settingQuery){
+        settingQuery = "";
+        const inp = document.getElementById("setting-search");
+        if(inp) inp.value = "";
+      }
       if(activeTab !== "hud" && timers._hudAuto){
         clearInterval(timers._hudAuto);
         timers._hudAuto = null;
@@ -2246,16 +2304,18 @@ function scheduleSave(group, key, val){
   }, 120);
 }
 
-function makeFieldCard(group, spec){
+function makeFieldCard(group, spec, opts){
   const cur = Number(state.ntune[group][spec.key]);
   const def = Number(spec.default);
+  const dimmed = Boolean(opts && opts.dimmed);
   const card = document.createElement("div");
-  card.className = "card";
+  card.className = "card" + (dimmed ? " dimmed" : "");
+  const recBadge = spec.rec ? `<span class="rec-tag">${spec.rec}</span>` : "";
 
   if(spec.kind === "bool"){
     const on = cur >= 0.5;
     card.innerHTML = `<div class="switch-row">
-      <div><div class="card-title">${spec.label}</div><div class="card-key">${spec.key} · 기본 ${def >= 0.5 ? "ON" : "OFF"}</div><div class="card-desc">${spec.desc}</div></div>
+      <div><div class="card-title">${spec.label}${recBadge}</div><div class="card-key">${spec.key} · 기본 ${def >= 0.5 ? "ON" : "OFF"}</div><div class="card-desc">${spec.desc}</div></div>
       <button type="button" class="toggle ${on ? "on" : ""}" aria-label="${spec.label}"></button>
     </div>`;
     const btn = card.querySelector(".toggle");
@@ -2264,7 +2324,7 @@ function makeFieldCard(group, spec){
       state.ntune[group][spec.key] = nv;
       btn.classList.toggle("on", nv >= 0.5);
       scheduleSave(group, spec.key, nv);
-      if(group === "common" && spec.key === "useLiveSteerRatio"){
+      if(group === "common" && ["useLiveSteerRatio","autoOvertakeEnabled"].includes(spec.key)){
         renderBody();
       }
     };
@@ -2274,7 +2334,7 @@ function makeFieldCard(group, spec){
   if(spec.kind === "choice" && Array.isArray(spec.choices)){
     const defIdx = spec.choices.findIndex(c => Math.abs(Number(c) - def) < 1e-6);
     const defLabel = (spec.labels && defIdx >= 0 && spec.labels[defIdx]) ? spec.labels[defIdx] : String(def);
-    card.innerHTML = `<div class="card-title">${spec.label}</div><div class="card-key">${spec.key} · 기본 ${defLabel}</div><div class="card-desc">${spec.desc}</div><div class="choices"></div>`;
+    card.innerHTML = `<div class="card-title">${spec.label}${recBadge}</div><div class="card-key">${spec.key} · 기본 ${defLabel}</div><div class="card-desc">${spec.desc}</div><div class="choices"></div>`;
     const box = card.querySelector(".choices");
     const buttons = [];
     spec.choices.forEach((cval, idx) => {
@@ -2287,6 +2347,9 @@ function makeFieldCard(group, spec){
         state.ntune[group][spec.key] = nv;
         buttons.forEach((b, bIdx) => b.classList.toggle("active", bIdx === idx));
         scheduleSave(group, spec.key, nv);
+        if(group === "common" && ["atcMode","autoOvertakeProfile"].includes(spec.key)){
+          renderBody();
+        }
       };
       buttons.push(btn);
       box.appendChild(btn);
@@ -2308,7 +2371,7 @@ function makeFieldCard(group, spec){
   card.innerHTML = `
     <div class="card-head">
       <div>
-        <div class="card-title">${spec.label}${isManualSteerInactive ? ' <span style="font-size:11px;font-weight:700;color:var(--muted)">(자동 학습 ON · 미적용)</span>' : ""}</div>
+        <div class="card-title">${spec.label}${recBadge}${isManualSteerInactive ? ' <span style="font-size:11px;font-weight:700;color:var(--muted)">(자동 학습 ON · 미적용)</span>' : ""}</div>
         <div class="card-key">${spec.key}</div>
       </div>
       <span class="val-badge ${changed ? "changed" : ""}">${fmtBadge(cur, dispStep)}</span>
@@ -2323,7 +2386,7 @@ function makeFieldCard(group, spec){
     baseStep: spec.step,
     def: def,
     unit: spec.unit,
-    disabled: false,
+    disabled: dimmed,
     getValue: () => state.ntune[group][spec.key],
     onApply: (rounded, precStep) => {
       state.ntune[group][spec.key] = rounded;
@@ -2335,23 +2398,303 @@ function makeFieldCard(group, spec){
   return card;
 }
 
-const SCC_SUBGROUPS = [
-  {title: "C-ITS 실시간 신호등 자동 정지", keys: ["citsTrafficLightStop", "citsStopLineOffset"]},
-  {title: "가감속 · 차간거리 · 정차", keys: ["stopDistance", "stoppingDecelRate", "followDistanceFactor", "comportBrake", "accelTargetFactor", "decelTargetFactor", "longActuatorDelay"]},
-  {title: "커브 자동 감속", keys: ["curveSpeedFactor", "curveMinSpeedKph"]},
-  {title: "크루즈 버튼 단위 · 반응", keys: ["cruiseStepShort", "cruiseStepLong", "cruiseLongPressSec"]},
-  {title: "MAD · 오토회생제동", keys: ["stockAutoRegenPass", "madDecelAssist", "madAutoEngage", "madAutoGasTok"]},
-  {title: "EV4 순정 내비 · 멀티레이더 · 카메라 TSR · 슬립 가드", keys: ["ev4MultiRadarCutin", "ev4StockAdasisLimit", "ev4AdasisCurveDecel", "ev4CameraTsrLimit", "ev4SlipCurveGuard", "openRoadCruiseBoost"]},
+const LANE_OT_PRESETS = [
+  {
+    id: "calm",
+    title: "여유 · 시내 중심",
+    tag: "초보 추천",
+    sub: "자동 추월 끔 · 깜빡이/법규 안전 최우선",
+    values: {
+      autoOvertakeEnabled: 0.0, autoOvertakeProfile: 0.0, autoOvertakeBoostKph: 5.0,
+      autoOvertakeReturnRight: 1.0, autoOvertakeGapSeek: 1.0, autoKeepRightEnabled: 0.0,
+      autoMergeYieldEnabled: 1.0, ev4SolidLineBlock: 1.0, ev4BusLaneBlock: 1.0,
+      ev4KoreaLawGuard: 1.0, atcMode: 2.0,
+    },
+  },
+  {
+    id: "smart",
+    title: "스마트 표준",
+    tag: "권장",
+    sub: "고속도로 자동 추월·복귀·양보 균형 세팅",
+    values: {
+      autoOvertakeEnabled: 1.0, autoOvertakeProfile: 1.0, autoOvertakeBoostKph: 10.0,
+      autoOvertakeReturnRight: 1.0, autoOvertakeGapSeek: 1.0, autoKeepRightEnabled: 1.0,
+      autoMergeYieldEnabled: 1.0, autoOvertakeReturnRetryMax: 2.0, autoOvertakeSlowTime: 7.0,
+      autoOvertakeCooldown: 25.0, ev4SolidLineBlock: 1.0, ev4BusLaneBlock: 1.0,
+      ev4KoreaLawGuard: 1.0, atcMode: 2.0,
+    },
+  },
+  {
+    id: "hurry",
+    title: "민첩 추월",
+    tag: "고속도로",
+    sub: "빠른 선제 추월 + 추월 가속 +15 km/h",
+    values: {
+      autoOvertakeEnabled: 1.0, autoOvertakeProfile: 2.0, autoOvertakeBoostKph: 15.0,
+      autoOvertakeReturnRight: 1.0, autoOvertakeGapSeek: 1.0, autoKeepRightEnabled: 1.0,
+      autoMergeYieldEnabled: 1.0, autoOvertakeReturnRetryMax: 2.0, autoOvertakeSlowTime: 5.0,
+      autoOvertakeCooldown: 15.0, ev4SolidLineBlock: 1.0, ev4BusLaneBlock: 1.0,
+      ev4KoreaLawGuard: 1.0, atcMode: 3.0,
+    },
+  },
 ];
 
-const COMMON_SUBGROUPS = [
-  {title: "E2E 차선 중앙 · 카메라 보정", keys: ["e2eLaneCenterGain", "e2eStraightDeadzone", "cameraYawTrimDeg", "cameraOffset"]},
-  {title: "콤마4 사운드 · 화면 밝기", keys: ["soundVolume", "navSoundMode", "soundMuteNonCriticalOnly", "screenBrightness", "screenOffOnroad"]},
-  {title: "FSD v3 스마트 추월 · 갭 정렬 · 양보", keys: ["autoOvertakeEnabled", "autoOvertakeProfile", "autoOvertakeBoostKph", "autoOvertakeGapSeek", "autoKeepRightEnabled", "autoMergeYieldEnabled", "autoOvertakeReturnRight", "autoOvertakeReturnRetryMax", "autoOvertakeMinSpeed", "autoOvertakeSpeedDropPct", "autoOvertakeMaxDropPct", "autoOvertakeFastSpeedDiff", "autoOvertakeSlowTime", "autoOvertakeCooldown", "autoOvertakeFarBsdGuard", "autoOvertakeMultiRadar"]},
-  {title: "내비 연동 자동 차선변경 · IC 진출 (ATC)", keys: ["atcMode", "atcPreLaneChange", "ev4AutoBlinkerKick"]},
-  {title: "조향 · 각도제어", keys: ["useLiveSteerRatio", "steerRatio", "pathFactor", "angleRateScale", "angleMinTorque", "angleMaxTorque", "latSuspendAngleDeg"]},
-  {title: "차선변경 · 한국 법규 · FSD 횡방향 보조", keys: ["autoLaneChange", "autoLaneChangeDelay", "autoLaneChangeOneTouchHold", "manualLowSpeedTurn", "fsdLcEntryAssist", "fsdAdjacentShyness", "ev4SolidLineBlock", "ev4BusLaneBlock", "ev4KoreaLawGuard", "ev4FarBsdBlock", "ev4ClusterVisual"]},
-];
+const TAB_SECTIONS = {
+  lane_ot: [
+    {
+      id: "sec_overtake",
+      group: "common",
+      title: "스마트 자동 추월",
+      subtitle: "앞차가 느릴 때 좌측으로 추월하고 안전하게 우측 복귀합니다",
+      masterKey: "autoOvertakeEnabled",
+      basic: [
+        "autoOvertakeEnabled", "autoOvertakeProfile", "autoOvertakeBoostKph",
+        "autoOvertakeReturnRight", "autoOvertakeGapSeek", "autoKeepRightEnabled", "autoMergeYieldEnabled",
+      ],
+      advanced: [
+        "autoOvertakeReturnRetryMax", "autoOvertakeMinSpeed", "autoOvertakeFastSpeedDiff",
+        "autoOvertakeSpeedDropPct", "autoOvertakeMaxDropPct", "autoOvertakeSlowTime",
+        "autoOvertakeCooldown", "autoOvertakeFarBsdGuard", "autoOvertakeMultiRadar",
+      ],
+    },
+    {
+      id: "sec_atc",
+      group: "common",
+      title: "내비 연동 자동 차선변경 · IC 진출 (ATC)",
+      subtitle: "목적지 경로에 맞춰 고속도로 분기점 진출과 차로 이동을 돕습니다",
+      masterKey: "atcMode",
+      basic: ["atcMode", "atcPreLaneChange", "ev4AutoBlinkerKick"],
+      advanced: [],
+    },
+    {
+      id: "sec_lc_law",
+      group: "common",
+      title: "깜빡이 차선변경 · 도로교통법 안전",
+      subtitle: "수동 깜빡이 차선변경 동작과 실선·버스전용차로 보호 규칙입니다",
+      basic: ["autoLaneChange", "autoLaneChangeOneTouchHold", "ev4SolidLineBlock", "ev4BusLaneBlock", "ev4KoreaLawGuard"],
+      advanced: ["autoLaneChangeDelay", "manualLowSpeedTurn", "fsdLcEntryAssist", "fsdAdjacentShyness", "ev4FarBsdBlock"],
+    },
+  ],
+  scc_v3: [
+    {
+      id: "sec_long_core",
+      group: "scc_v3",
+      title: "차간거리 · 정차 · 감속 감각",
+      subtitle: "평소 주행감에 가장 직접적인 영향을 주는 가감속 핵심 설정입니다",
+      basic: ["stopDistance", "followDistanceFactor", "comportBrake", "curveSpeedFactor"],
+      advanced: ["stoppingDecelRate", "accelTargetFactor", "decelTargetFactor", "longActuatorDelay", "curveMinSpeedKph"],
+    },
+    {
+      id: "sec_long_safety",
+      group: "scc_v3",
+      title: "신호등 · 끼어들기 · 안전 보조",
+      subtitle: "실시간 신호등 정지와 끼어들기 조기 감속 등 주행 안전 기능입니다",
+      basic: ["citsTrafficLightStop", "ev4MultiRadarCutin", "openRoadCruiseBoost"],
+      advanced: ["citsStopLineOffset", "ev4StockAdasisLimit", "ev4AdasisCurveDecel", "ev4CameraTsrLimit", "ev4SlipCurveGuard"],
+    },
+    {
+      id: "sec_cruise_mad",
+      group: "scc_v3",
+      title: "크루즈 버튼 · 상시조향(MAD)",
+      subtitle: "핸들 버튼 증감 단위와 크루즈 OFF 상태의 회생제동 동작입니다",
+      basic: ["cruiseStepShort", "cruiseStepLong", "stockAutoRegenPass"],
+      advanced: ["cruiseLongPressSec", "madDecelAssist", "madAutoEngage", "madAutoGasTok"],
+    },
+  ],
+  steer_ui: [
+    {
+      id: "sec_e2e_center",
+      group: "common",
+      title: "E2E 차선 중앙 · 좌우 위치 보정",
+      subtitle: "차량이 한쪽으로 치우쳐 달릴 때 중앙 위치를 미세하게 맞춥니다",
+      basic: ["e2eLaneCenterGain", "cameraOffset"],
+      advanced: ["e2eStraightDeadzone", "cameraYawTrimDeg"],
+    },
+    {
+      id: "sec_sound_disp",
+      group: "common",
+      title: "콤마4 소리 · 화면 · 계기판",
+      subtitle: "안내음 종류, 볼륨, 화면 밝기 및 EV4 계기판 표시 설정입니다",
+      basic: ["soundVolume", "navSoundMode", "screenBrightness", "screenOffOnroad"],
+      advanced: ["soundMuteNonCriticalOnly", "ev4ClusterVisual"],
+    },
+    {
+      id: "sec_steer_adv",
+      group: "common",
+      title: "EV4 조향 감각 (전문가 튜닝)",
+      subtitle: "EV4 기본값이 이미 최적화되어 있어 보통 변경하지 않아도 됩니다",
+      basic: ["angleRateScale", "angleMinTorque"],
+      advanced: ["useLiveSteerRatio", "steerRatio", "pathFactor", "angleMaxTorque", "latSuspendAngleDeg"],
+    },
+  ],
+};
+
+function isCardDimmed(sec, key){
+  if(!sec.masterKey || key === sec.masterKey) return false;
+  const grpVals = state.ntune[sec.group] || {};
+  if(sec.masterKey === "atcMode" && key === "ev4AutoBlinkerKick"){
+    return Number(grpVals.atcMode) <= 0.001 && Number(grpVals.autoOvertakeEnabled) <= 0.001;
+  }
+  return Number(grpVals[sec.masterKey]) <= 0.001;
+}
+
+function renderSectionIntoGrid(grid, sec, specMaps, isFirst, isSearch){
+  const byKey = specMaps[sec.group] || {};
+  const q = settingQuery.trim().toLowerCase();
+  const match = (s) => !q || (s.label || "").toLowerCase().includes(q) || (s.desc || "").toLowerCase().includes(q) || (s.key || "").toLowerCase().includes(q);
+  const basicSpecs = sec.basic.map(k => byKey[k]).filter(Boolean).filter(match);
+  const advSpecs = sec.advanced.map(k => byKey[k]).filter(Boolean).filter(match);
+  if(!basicSpecs.length && !advSpecs.length) return false;
+
+  const masterOff = sec.masterKey && Number((state.ntune[sec.group] || {})[sec.masterKey]) <= 0.001;
+  const hd = document.createElement("div");
+  hd.className = "sec-head span-2" + (isFirst ? " first" : "");
+  hd.innerHTML = `<div><div class="sec-title">${sec.title}</div><div class="sec-sub">${sec.subtitle}</div></div>`
+    + (masterOff ? `<span class="off-pill">현재 OFF · 세부 항목 비활성</span>` : "");
+  grid.appendChild(hd);
+
+  basicSpecs.forEach(s => grid.appendChild(makeFieldCard(sec.group, s, {dimmed: isCardDimmed(sec, s.key)})));
+
+  if(advSpecs.length){
+    const isOpen = isSearch || Boolean(openAdvSections[sec.id]);
+    const ab = document.createElement("button");
+    ab.type = "button";
+    ab.className = "adv-btn span-2";
+    ab.innerHTML = `<span>⚙ 고급 세부 설정 ${isOpen ? "접기" : "펼치기"} (${advSpecs.length}개 · 기본값 권장)</span><span>${isOpen ? "▲" : "▼"}</span>`;
+    ab.onclick = () => {
+      openAdvSections[sec.id] = !openAdvSections[sec.id];
+      renderBody();
+    };
+    grid.appendChild(ab);
+    if(isOpen){
+      advSpecs.forEach(s => grid.appendChild(makeFieldCard(sec.group, s, {dimmed: isCardDimmed(sec, s.key)})));
+    }
+  }
+  return true;
+}
+
+function renderStructuredTab(root, tabId, title){
+  const specMaps = {};
+  Object.keys(state.schema || {}).forEach(g => {
+    specMaps[g] = {};
+    (state.schema[g] || []).forEach(s => { specMaps[g][s.key] = s; });
+  });
+
+  const sections = TAB_SECTIONS[tabId] || [];
+  const grid = document.createElement("div");
+  grid.className = "grid";
+
+  const bar = document.createElement("div");
+  bar.className = "group-bar span-2";
+  bar.innerHTML = `<div class="sec-label">${title}</div><button type="button" class="btn">이 탭 기본값 복원</button>`;
+  bar.querySelector("button").onclick = async () => {
+    try{
+      const byGroup = {};
+      sections.forEach(sec => {
+        const sm = specMaps[sec.group] || {};
+        sec.basic.concat(sec.advanced).forEach(k => {
+          if(sm[k]){
+            byGroup[sec.group] = byGroup[sec.group] || {};
+            byGroup[sec.group][k] = Number(sm[k].default);
+          }
+        });
+      });
+      for(const g of Object.keys(byGroup)){
+        const r = await api("/api/ntune", {group: g, values: byGroup[g]});
+        state.ntune[g] = r.values;
+      }
+      renderBody();
+      showToast("이 탭의 설정이 기본값으로 복원되었습니다", "ok");
+    }catch(e){
+      showToast("복원 실패: " + e.message, "err");
+    }
+  };
+  grid.appendChild(bar);
+
+  // One-click presets on Lane/Overtake/ATC tab
+  if(tabId === "lane_ot"){
+    const curCommon = state.ntune.common || {};
+    const pbox = document.createElement("div");
+    pbox.className = "preset-box span-2";
+    pbox.innerHTML = `<div class="preset-head"><div><div class="sec-title">원클릭 추천 프리셋</div><div class="sec-sub">주행 스타일에 맞춰 자동 추월·성향·복귀·법규를 한 번에 적용합니다</div></div></div><div class="preset-grid"></div>`;
+    const pgrid = pbox.querySelector(".preset-grid");
+    LANE_OT_PRESETS.forEach(pr => {
+      const isMatch = Object.keys(pr.values).every(k => Math.abs(Number(curCommon[k]) - Number(pr.values[k])) < 1e-4);
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = "preset-card" + (isMatch ? " active" : "");
+      card.innerHTML = `<div class="preset-top"><span class="preset-title">${pr.title}</span><span class="preset-tag">${pr.tag}</span></div><div class="preset-sub">${pr.sub}</div>`;
+      card.onclick = async () => {
+        try{
+          const r = await api("/api/ntune", {group: "common", values: pr.values});
+          state.ntune.common = r.values;
+          renderBody();
+          showToast(`'${pr.title}' 프리셋 실시간 반영됨`, "ok");
+        }catch(e){
+          showToast("프리셋 적용 실패: " + e.message, "err");
+        }
+      };
+      pgrid.appendChild(card);
+    });
+    grid.appendChild(pbox);
+  }
+
+  let first = true;
+  sections.forEach(sec => {
+    if(renderSectionIntoGrid(grid, sec, specMaps, first, false)) first = false;
+  });
+
+  // Safety fallback: show any unmapped keys in the group so nothing is ever hidden
+  if(tabId === "scc_v3" || tabId === "steer_ui"){
+    const g = tabId === "scc_v3" ? "scc_v3" : "common";
+    const mapped = new Set();
+    Object.values(TAB_SECTIONS).flat().filter(s => s.group === g).forEach(s => {
+      s.basic.forEach(k => mapped.add(k));
+      s.advanced.forEach(k => mapped.add(k));
+    });
+    const extras = (state.schema[g] || []).filter(s => !mapped.has(s.key));
+    extras.forEach(s => grid.appendChild(makeFieldCard(g, s)));
+  }
+
+  root.appendChild(grid);
+}
+
+function renderSearchResults(root){
+  const specMaps = {};
+  Object.keys(state.schema || {}).forEach(g => {
+    specMaps[g] = {};
+    (state.schema[g] || []).forEach(s => { specMaps[g][s.key] = s; });
+  });
+  const grid = document.createElement("div");
+  grid.className = "grid";
+  const bar = document.createElement("div");
+  bar.className = "group-bar span-2";
+  bar.innerHTML = `<div class="sec-label">"${escHtml(settingQuery.trim())}" 전체 설정 검색 결과</div><button type="button" class="btn">검색 지우기</button>`;
+  bar.querySelector("button").onclick = () => {
+    settingQuery = "";
+    const inp = document.getElementById("setting-search");
+    if(inp) inp.value = "";
+    renderBody();
+  };
+  grid.appendChild(bar);
+  let found = false;
+  let first = true;
+  Object.values(TAB_SECTIONS).flat().forEach(sec => {
+    if(renderSectionIntoGrid(grid, sec, specMaps, first, true)){
+      found = true;
+      first = false;
+    }
+  });
+  if(!found){
+    const emp = document.createElement("div");
+    emp.className = "card span-2";
+    emp.style.textAlign = "center";
+    emp.style.color = "var(--muted)";
+    emp.textContent = "일치하는 설정 항목이 없습니다.";
+    grid.appendChild(emp);
+  }
+  root.appendChild(grid);
+}
 
 function renderGroupGrid(root, groupId, title){
   const grid = document.createElement("div");
@@ -2370,25 +2713,7 @@ function renderGroupGrid(root, groupId, title){
     }
   };
   grid.appendChild(bar);
-  const specs = state.schema[groupId] || [];
-  const subList = groupId === "scc_v3" ? SCC_SUBGROUPS : (groupId === "common" ? COMMON_SUBGROUPS : null);
-  if(subList){
-    const byKey = {};
-    specs.forEach(s => { byKey[s.key] = s; });
-    const used = new Set();
-    subList.forEach((sg, idx) => {
-      const items = sg.keys.map(k => byKey[k]).filter(Boolean);
-      if(!items.length) return;
-      const sh = document.createElement("div");
-      sh.className = "sub-group-title span-2" + (idx === 0 ? " first" : "");
-      sh.textContent = sg.title;
-      grid.appendChild(sh);
-      items.forEach(s => { used.add(s.key); grid.appendChild(makeFieldCard(groupId, s)); });
-    });
-    specs.filter(s => !used.has(s.key)).forEach(s => grid.appendChild(makeFieldCard(groupId, s)));
-  }else{
-    specs.forEach(spec => grid.appendChild(makeFieldCard(groupId, spec)));
-  }
+  (state.schema[groupId] || []).forEach(spec => grid.appendChild(makeFieldCard(groupId, spec)));
   root.appendChild(grid);
 }
 
@@ -3507,10 +3832,19 @@ function renderBody(){
   const root = document.getElementById("app");
   root.innerHTML = "";
   if(!state) return;
-  if(activeTab === "scc_v3"){
-    renderGroupGrid(root, "scc_v3", "종방향 가감속 · 정차 거리 (EV4 적용)");
-  }else if(activeTab === "common"){
-    renderGroupGrid(root, "common", "공통 · 조향 설정 (EV4 적용)");
+  const sr = document.getElementById("search-row");
+  const isTuningTab = ["lane_ot","scc_v3","steer_ui","lat_extra"].includes(activeTab);
+  if(sr) sr.style.display = (isTuningTab || settingQuery.trim()) ? "flex" : "none";
+  if(settingQuery.trim()){
+    renderSearchResults(root);
+    return;
+  }
+  if(activeTab === "lane_ot"){
+    renderStructuredTab(root, "lane_ot", "차선변경 · 스마트 추월 · IC 진출 (EV4)");
+  }else if(activeTab === "scc_v3"){
+    renderStructuredTab(root, "scc_v3", "가감속 · 차간거리 · 신호등 안전 (EV4)");
+  }else if(activeTab === "steer_ui"){
+    renderStructuredTab(root, "steer_ui", "E2E 차선 중앙 · 소리 · 화면 · 조향");
   }else if(activeTab === "report"){
     renderReportTab(root);
   }else if(activeTab === "battery"){
