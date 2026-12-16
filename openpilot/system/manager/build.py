@@ -15,6 +15,39 @@ from openpilot.common.hardware import HARDWARE, AGNOS
 
 SCONS_CACHE_DIR = Path('/data/scons_cache')
 MAX_CACHE_SIZE = 2 * 1024 * 1024 * 1024
+LFS_POINTER_PREFIX = b"version https://git-lfs.github.com/spec/v1\n"
+
+
+def has_unmaterialized_lfs_models(root: Path) -> bool:
+  """Return True if any driving/DM model file under models/ is still a Git LFS pointer text file."""
+  models_dir = root / "openpilot" / "selfdrive" / "modeld" / "models"
+  if not models_dir.is_dir():
+    return False
+  for path in models_dir.iterdir():
+    if path.suffix not in {".onnx", ".pkl"} or not path.is_file():
+      continue
+    try:
+      if path.stat().st_size <= 1024 and path.read_bytes().startswith(LFS_POINTER_PREFIX):
+        return True
+    except OSError:
+      continue
+  return False
+
+
+def ensure_lfs_models_materialized(root: Path) -> bool:
+  """Automatically materialize Git LFS model pointers via built-in ./lfs.py before scons compiles ONNX."""
+  if not has_unmaterialized_lfs_models(root):
+    return True
+  lfs_py = root / "lfs.py"
+  if not lfs_py.is_file():
+    return False
+  print("Detected unmaterialized Git LFS model pointer(s); running ./lfs.py pull ...")
+  try:
+    res = subprocess.run([sys.executable, str(lfs_py), "pull", "--exclude", ""], cwd=str(root), check=False)
+    return res.returncode == 0 and not has_unmaterialized_lfs_models(root)
+  except OSError as exc:
+    print(f"LFS pull recovery failed: {exc}")
+    return False
 
 
 def remove_empty_build_outputs(root: Path, cache_dir: Path) -> int:
@@ -67,6 +100,8 @@ def build() -> None:
   HARDWARE.set_power_save(False)
   if AGNOS:
     os.sched_setaffinity(0, range(8))  # ensure we can use the isolcpus cores
+
+  ensure_lfs_models_materialized(Path(BASEDIR))
 
   # building with all cores can result in using too much memory, so retry serially
   compile_output: list[bytes] = []
