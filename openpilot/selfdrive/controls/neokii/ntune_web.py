@@ -23,6 +23,7 @@ from openpilot.common.realtime import set_core_affinity
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.controls.neokii.drive_summary import (
   DriveSummaryCollector,
+  build_tuning_advisor,
   delete_summary,
   get_summary_dir,
   list_summaries,
@@ -1853,6 +1854,40 @@ body.hide-dev-keys .card-key{display:none;}
 .diag-list{display:flex;flex-direction:column;gap:6px;margin-top:10px;}
 .diag-item{padding:8px 11px;border-radius:9px;background:var(--warn-soft);border:1px solid var(--warn-border);color:#92400e;font-size:12.5px;font-weight:600;}
 .diag-ok{padding:8px 11px;border-radius:9px;background:var(--ok-soft);border:1px solid var(--ok-border);color:var(--ok);font-size:12.5px;font-weight:600;}
+.advisor-card{border:1px solid var(--accent-border, rgba(37,99,235,.28));background:linear-gradient(155deg,var(--accent-soft, rgba(37,99,235,.06)) 0%,var(--surface) 58%);}
+.adv-scope-bar{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;}
+.adv-scope-btn{border:1px solid var(--border-strong);background:var(--surface2);color:var(--muted);border-radius:999px;padding:6px 12px;font-size:12px;font-weight:700;cursor:pointer;}
+.adv-scope-btn.active{background:var(--accent);border-color:var(--accent);color:#fff;}
+.adv-prog-wrap{margin-top:10px;padding:10px 12px;border-radius:11px;background:var(--surface2);border:1px solid var(--border);}
+.adv-prog-head{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;font-weight:700;}
+.adv-prog-track{height:7px;border-radius:999px;background:var(--border-strong);overflow:hidden;margin:7px 0 6px;}
+.adv-prog-fill{height:100%;border-radius:999px;background:var(--accent);transition:width .25s ease;}
+.adv-prog-fill.ready{background:var(--ok);}
+.adv-prog-fill.collecting{background:var(--warn, #d97706);}
+.adv-prog-meta{font-size:11.5px;color:var(--muted);display:flex;flex-wrap:wrap;gap:8px;}
+.adv-list{display:flex;flex-direction:column;gap:8px;margin-top:10px;}
+.adv-item{padding:11px 12px;border-radius:12px;background:var(--surface);border:1px solid var(--border-strong);display:flex;flex-direction:column;gap:7px;}
+.adv-item.sev-high{border-color:var(--danger, #dc2626);}
+.adv-item.sev-medium{border-color:var(--warn-border, #f59e0b);}
+.adv-item-top{display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;}
+.adv-badges{display:flex;gap:5px;flex-wrap:wrap;align-items:center;}
+.adv-badge{font-size:11px;font-weight:800;padding:2px 7px;border-radius:999px;background:var(--surface2);color:var(--muted);border:1px solid var(--border);}
+.adv-badge.cat{background:var(--accent-soft, rgba(37,99,235,.1));color:var(--accent);border-color:transparent;}
+.adv-badge.sev-high{background:#fef2f2;color:#b91c1c;border-color:#fecaca;}
+.adv-badge.sev-medium{background:var(--warn-soft);color:#92400e;border-color:var(--warn-border);}
+.adv-badge.sev-low{background:var(--surface2);color:var(--muted);}
+.adv-badge.conf-high{background:var(--ok-soft);color:var(--ok);border-color:var(--ok-border);}
+.adv-title{font-size:13.5px;font-weight:800;color:var(--text);}
+.adv-reason{font-size:12px;color:var(--muted);line-height:1.45;}
+.adv-val-row{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;}
+.adv-vals{display:inline-flex;align-items:center;gap:7px;font-variant-numeric:tabular-nums;font-size:13px;font-weight:800;padding:5px 10px;border-radius:9px;background:var(--surface2);border:1px solid var(--border);}
+.adv-vals .cur{color:var(--muted);font-weight:700;}
+.adv-vals .rec{color:var(--accent);}
+.adv-vals .dlt{font-size:11.5px;font-weight:700;color:var(--ok);}
+.adv-ok-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;}
+.adv-ok-chip{font-size:11.5px;font-weight:700;padding:4px 9px;border-radius:999px;background:var(--ok-soft);border:1px solid var(--ok-border);color:var(--ok);}
+.adv-mini-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;}
+.adv-mini-chip{font-size:12px;font-weight:700;padding:4px 9px;border-radius:9px;background:var(--surface);border:1px solid var(--border-strong);color:var(--text);}
 .hud-preview-box{margin-top:10px;background:#090c10;border-radius:12px;padding:8px;border:2px solid #334155;}
 .hud-preview-img{display:block;width:100%;aspect-ratio:1920/462;border-radius:8px;object-fit:contain;background:#0b101a;}
 .page-cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:10px;}
@@ -1947,6 +1982,12 @@ let reportData = null;
 let selectedReportName = "";
 let selectedReport = null;
 let reportLoading = false;
+let advisorData = null;
+let advisorScope = "multi";
+let advisorLoading = false;
+let advisorRollback = (function(){
+  try{ return JSON.parse(localStorage.getItem("npilot_advisor_rollback") || "null"); }catch(_e){ return null; }
+})();
 let hudData = null;
 let hudAutoPreview = false;
 let hudPreviewTs = Date.now();
@@ -2117,11 +2158,251 @@ async function loadState(notify){
       await loadHud();
     }else{
       renderBody();
+      loadAdvisor(advisorScope, true);
     }
     if(notify) showToast("최신 상태를 불러왔습니다", "ok");
   }catch(e){
     showToast("불러오기 실패: " + e.message, "err");
   }
+}
+
+async function loadAdvisor(scope, silent){
+  advisorScope = scope === "live" ? "live" : "multi";
+  advisorLoading = true;
+  if(!silent && activeTab === "report") renderBody();
+  try{
+    advisorData = await api("/api/tune_advisor?scope=" + encodeURIComponent(advisorScope) + "&max_trips=5");
+  }catch(e){
+    if(!silent) showToast("권장값 계산 실패: " + e.message, "err");
+  }finally{
+    advisorLoading = false;
+    if(activeTab === "report" || activeTab === "lane_ot") renderBody();
+    syncAdvisorLiveTimer();
+  }
+}
+
+function syncAdvisorLiveTimer(){
+  const needLivePoll = Boolean(
+    activeTab === "report" &&
+    advisorScope === "live" &&
+    state && state.device && state.device.onroad
+  );
+  if(needLivePoll && !timers._advAuto){
+    timers._advAuto = setInterval(() => {
+      if(activeTab !== "report" || advisorScope !== "live"){
+        clearInterval(timers._advAuto);
+        timers._advAuto = null;
+        return;
+      }
+      if(!advisorLoading) loadAdvisor("live", true);
+    }, 5000);
+  }else if(!needLivePoll && timers._advAuto){
+    clearInterval(timers._advAuto);
+    timers._advAuto = null;
+  }
+}
+
+function fmtAdvisorVal(item, val){
+  if(item.kind === "bool") return Number(val) >= 0.5 ? "ON" : "OFF";
+  return fmtNum(val, item.step || 0.05) + (item.unit ? item.unit : "");
+}
+
+function fmtAdvisorDelta(item){
+  if(item.kind === "bool") return Number(item.recommended) >= 0.5 ? "ON 전환" : "OFF 전환";
+  const d = Number(item.delta || 0);
+  return (d >= 0 ? "+" : "") + fmtNum(d, item.step || 0.05) + (item.unit ? item.unit : "");
+}
+
+function saveAdvisorRollback(prevByGroup, label){
+  advisorRollback = { ts: Date.now(), label: label || "권장값 적용 전", groups: prevByGroup };
+  try{ localStorage.setItem("npilot_advisor_rollback", JSON.stringify(advisorRollback)); }catch(_e){}
+}
+
+async function applyAdvisorItems(items, label){
+  if(!items || !items.length) return;
+  const byGroup = {};
+  const prevByGroup = {};
+  items.forEach(it => {
+    byGroup[it.group] = byGroup[it.group] || {};
+    prevByGroup[it.group] = prevByGroup[it.group] || {};
+    byGroup[it.group][it.key] = Number(it.recommended);
+    const curVal = state && state.ntune && state.ntune[it.group] && state.ntune[it.group][it.key] != null
+      ? Number(state.ntune[it.group][it.key])
+      : Number(it.current);
+    prevByGroup[it.group][it.key] = curVal;
+  });
+  try{
+    for(const g of Object.keys(byGroup)){
+      const r = await api("/api/ntune", {group: g, values: byGroup[g]});
+      if(state && state.ntune) state.ntune[g] = r.values;
+    }
+    saveAdvisorRollback(prevByGroup, label);
+    showToast((label || "권장값") + " 반영 완료 (언제든 되돌리기 가능)", "ok");
+    await loadAdvisor(advisorScope, true);
+  }catch(e){
+    showToast("권장값 적용 실패: " + e.message, "err");
+  }
+}
+
+async function rollbackAdvisor(){
+  if(!advisorRollback || !advisorRollback.groups) return;
+  try{
+    for(const g of Object.keys(advisorRollback.groups)){
+      const r = await api("/api/ntune", {group: g, values: advisorRollback.groups[g]});
+      if(state && state.ntune) state.ntune[g] = r.values;
+    }
+    advisorRollback = null;
+    try{ localStorage.removeItem("npilot_advisor_rollback"); }catch(_e){}
+    showToast("적용 전 설정으로 복원되었습니다", "ok");
+    await loadAdvisor(advisorScope, true);
+  }catch(e){
+    showToast("되돌리기 실패: " + e.message, "err");
+  }
+}
+
+function buildAdvisorHomeCard(){
+  if(!advisorData) return null;
+  const adv = advisorData;
+  const rd = adv.readiness || {};
+  const recs = adv.recommendations || [];
+  const card = document.createElement("div");
+  card.className = "card advisor-card span-2";
+  const scopeTxt = adv.scope === "live"
+    ? "실시간 주행"
+    : ("최근 " + (adv.trips_analyzed || 0) + "회" + (adv.live_included ? "+실시간" : ""));
+  const statusLine = recs.length
+    ? `권장 조정 ${recs.length}건 · ${scopeTxt} (${Number(rd.distance_km || 0).toFixed(1)} km · 신뢰도 ${rd.pct || 0}%)`
+    : (rd.level === "empty"
+      ? "주행 데이터가 쌓이면 EV4 맞춤 권장값을 자동으로 계산합니다"
+      : `현재 설정 최적 유지 중 ✓ · ${scopeTxt} (${Number(rd.distance_km || 0).toFixed(1)} km · 신뢰도 ${rd.pct || 0}%)`);
+
+  const previewHtml = recs.length
+    ? `<div class="adv-mini-chips">${recs.slice(0, 3).map(r =>
+        `<span class="adv-mini-chip">${escHtml(r.label)}: ${escHtml(fmtAdvisorVal(r, r.current))} → <b style="color:var(--accent)">${escHtml(fmtAdvisorVal(r, r.recommended))}</b></span>`
+      ).join("")}${recs.length > 3 ? `<span class="adv-mini-chip">+${recs.length - 3}건 더보기</span>` : ""}</div>`
+    : "";
+
+  card.innerHTML = `
+    <div class="card-head">
+      <div>
+        <div class="card-title">주행 데이터 맞춤 튜닝 추천</div>
+        <div class="card-desc">${escHtml(statusLine)}</div>
+      </div>
+      <div class="row-btns" style="margin-top:0">
+        ${recs.length ? `<button type="button" class="btn primary" id="btn-home-adv-all" style="min-height:36px;padding:6px 12px;font-size:12.5px;">권장값 일괄 적용 (${recs.length})</button>` : ""}
+        ${advisorRollback ? `<button type="button" class="btn" id="btn-home-adv-undo" style="min-height:36px;padding:6px 10px;font-size:12px;">되돌리기</button>` : ""}
+        <button type="button" class="btn" id="btn-home-adv-open" style="min-height:36px;padding:6px 11px;font-size:12.5px;">상세 보기 →</button>
+      </div>
+    </div>${previewHtml}`;
+
+  card.querySelector("#btn-home-adv-open").onclick = () => {
+    activeTab = "report";
+    renderTabs();
+    loadReports();
+  };
+  if(recs.length){
+    card.querySelector("#btn-home-adv-all").onclick = () => applyAdvisorItems(recs, `권장값 ${recs.length}건`);
+  }
+  if(advisorRollback){
+    card.querySelector("#btn-home-adv-undo").onclick = () => rollbackAdvisor();
+  }
+  return card;
+}
+
+function buildAdvisorReportCard(liveActive){
+  const card = document.createElement("div");
+  card.className = "card advisor-card span-2";
+  const adv = advisorData || {
+    scope: advisorScope,
+    trips_analyzed: 0,
+    readiness: {pct: 0, level: "empty", label: "불러오는 중...", distance_km: 0, target_distance_km: 5, engaged_s: 0, target_engaged_s: 300, stops: 0, target_stops: 3},
+    recommendations: [],
+    checks_ok: [],
+  };
+  const rd = adv.readiness || {};
+  const recs = adv.recommendations || [];
+  const oks = adv.checks_ok || [];
+  const sevMap = {high: "높음", medium: "권장", low: "참고"};
+  const confMap = {high: "신뢰도 높음", medium: "신뢰도 보통", low: "초기 데이터"};
+
+  card.innerHTML = `
+    <div class="card-head">
+      <div>
+        <div class="card-title">실시간 · 누적 주행 맞춤 튜닝 권장값</div>
+        <div class="card-desc">수집된 EV4 주행 데이터로 안전 범위 내(±1~2스텝) 권장값을 계산합니다. 자동 변경되지 않으며 버튼 클릭 시에만 반영됩니다.</div>
+      </div>
+      <div class="row-btns" style="margin-top:0">
+        ${recs.length ? `<button type="button" class="btn primary" id="btn-adv-apply-all">권장값 일괄 적용 (${recs.length})</button>` : ""}
+        ${advisorRollback ? `<button type="button" class="btn" id="btn-adv-rollback">적용 전으로 되돌리기</button>` : ""}
+        <button type="button" class="btn" id="btn-adv-refresh">${advisorLoading ? "계산 중..." : "다시 계산"}</button>
+      </div>
+    </div>
+    <div class="adv-scope-bar">
+      <button type="button" class="adv-scope-btn ${advisorScope === "multi" ? "active" : ""}" id="btn-adv-multi">최근 누적 (최대 5회${adv.live_included ? " + 실시간" : ""})</button>
+      <button type="button" class="adv-scope-btn ${advisorScope === "live" ? "active" : ""}" id="btn-adv-live">현재 실시간 주행${liveActive ? " ●" : ""}</button>
+    </div>
+    <div class="adv-prog-wrap">
+      <div class="adv-prog-head">
+        <span>데이터 수집 상태: ${escHtml(rd.label || "-")}</span>
+        <span>${rd.pct || 0}%</span>
+      </div>
+      <div class="adv-prog-track"><div class="adv-prog-fill ${escHtml(rd.level || "")}" style="width:${Math.min(100, Math.max(0, Number(rd.pct || 0)))}%"></div></div>
+      <div class="adv-prog-meta">
+        <span>분석 주행: ${adv.trips_analyzed || 0}회</span>
+        <span>거리: ${Number(rd.distance_km || 0).toFixed(2)} / ${rd.target_distance_km || 5} km</span>
+        <span>인게이지: ${escHtml(fmtDur(rd.engaged_s || 0))} / 5분</span>
+        <span>정차: ${rd.stops || 0} / ${rd.target_stops || 3}회</span>
+      </div>
+    </div>
+    <div class="adv-list" id="adv-rec-list"></div>
+    ${oks.length ? `<div class="adv-ok-chips">${oks.map(t => `<span class="adv-ok-chip">✓ ${escHtml(t)}</span>`).join("")}</div>` : ""}`;
+
+  card.querySelector("#btn-adv-multi").onclick = () => loadAdvisor("multi", false);
+  card.querySelector("#btn-adv-live").onclick = () => loadAdvisor("live", false);
+  card.querySelector("#btn-adv-refresh").onclick = () => loadAdvisor(advisorScope, false);
+  if(recs.length){
+    card.querySelector("#btn-adv-apply-all").onclick = () => applyAdvisorItems(recs, `권장값 ${recs.length}건`);
+  }
+  if(advisorRollback){
+    card.querySelector("#btn-adv-rollback").onclick = () => rollbackAdvisor();
+  }
+
+  const listEl = card.querySelector("#adv-rec-list");
+  if(!recs.length){
+    listEl.innerHTML = rd.level === "empty"
+      ? `<div class="banner">${advisorScope === "live" ? "현재 진행 중인 실시간 주행 세션이 없습니다. 시동을 켜고 주행을 시작하거나 '최근 누적'을 선택해 주세요." : "아직 분석할 주행 요약이 없습니다. 15초 이상 주행하면 자동으로 누적됩니다."}</div>`
+      : `<div class="diag-ok">분석된 주행 데이터 기준으로 추가 튜닝이 필요한 항목이 없습니다. 현재 EV4 설정이 매우 안정적입니다.</div>`;
+  }else{
+    recs.forEach(item => {
+      const el = document.createElement("div");
+      el.className = "adv-item sev-" + (item.severity || "low");
+      el.innerHTML = `
+        <div class="adv-item-top">
+          <div>
+            <div class="adv-badges">
+              <span class="adv-badge cat">${escHtml(item.category || "튜닝")}</span>
+              <span class="adv-badge sev-${escHtml(item.severity || "low")}">${escHtml(sevMap[item.severity] || "권장")}</span>
+              <span class="adv-badge conf-${escHtml(item.confidence || "low")}">${escHtml(confMap[item.confidence] || "초기 데이터")}</span>
+            </div>
+            <div class="adv-title" style="margin-top:5px">${escHtml(item.title)} <span style="font-weight:600;color:var(--muted);font-size:12px;">(${escHtml(item.label)})</span></div>
+          </div>
+          <button type="button" class="btn primary" style="min-height:36px;padding:6px 13px;font-size:12.5px;">적용</button>
+        </div>
+        <div class="adv-val-row">
+          <div class="adv-vals">
+            <span class="cur">현재 ${escHtml(fmtAdvisorVal(item, item.current))}</span>
+            <span>→</span>
+            <span class="rec">권장 ${escHtml(fmtAdvisorVal(item, item.recommended))}</span>
+            <span class="dlt">(${escHtml(fmtAdvisorDelta(item))})</span>
+          </div>
+          <span class="dev-key" style="font-size:11px;color:var(--muted);font-family:monospace;">${escHtml(item.group)}.${escHtml(item.key)}</span>
+        </div>
+        <div class="adv-reason">${escHtml(item.reason)}</div>`;
+      el.querySelector("button").onclick = () => applyAdvisorItems([item], item.label);
+      listEl.appendChild(el);
+    });
+  }
+  return card;
 }
 
 async function loadHud(){
@@ -2149,7 +2430,12 @@ async function loadReports(preferName){
   reportLoading = true;
   renderBody();
   try{
-    reportData = await api("/api/drive_summary");
+    const [repRes, advRes] = await Promise.all([
+      api("/api/drive_summary"),
+      api("/api/tune_advisor?scope=" + encodeURIComponent(advisorScope) + "&max_trips=5").catch(() => null),
+    ]);
+    reportData = repRes;
+    if(advRes) advisorData = advRes;
     const list = reportData.summaries || [];
     const targetName = preferName || selectedReportName;
     if(targetName === "__live__" && reportData.live){
@@ -2173,6 +2459,7 @@ async function loadReports(preferName){
   }finally{
     reportLoading = false;
     renderBody();
+    syncAdvisorLiveTimer();
   }
 }
 
@@ -2267,6 +2554,10 @@ function renderTabs(){
       if(activeTab !== "device" && timers._devAuto){
         clearInterval(timers._devAuto);
         timers._devAuto = null;
+      }
+      if(activeTab !== "report" && timers._advAuto){
+        clearInterval(timers._advAuto);
+        timers._advAuto = null;
       }
       renderTabs();
       if(t.id === "report"){
@@ -2611,8 +2902,10 @@ function renderStructuredTab(root, tabId, title){
   };
   grid.appendChild(bar);
 
-  // One-click presets on Lane/Overtake/ATC tab
+  // One-click presets & smart tuning advisor banner on Lane/Overtake/ATC tab
   if(tabId === "lane_ot"){
+    const advHome = buildAdvisorHomeCard();
+    if(advHome) grid.appendChild(advHome);
     const curCommon = state.ntune.common || {};
     const pbox = document.createElement("div");
     pbox.className = "preset-box span-2";
@@ -3199,10 +3492,12 @@ function renderReportTab(root){
   const grid = document.createElement("div");
   grid.className = "grid";
 
-  const topCard = document.createElement("div");
-  topCard.className = "card span-2";
   const liveActive = Boolean(reportData && reportData.live_active && reportData.live);
   const summaries = (reportData && reportData.summaries) || [];
+  grid.appendChild(buildAdvisorReportCard(liveActive));
+
+  const topCard = document.createElement("div");
+  topCard.className = "card span-2";
   topCard.innerHTML = `
     <div class="card-head">
       <div>
@@ -4100,6 +4395,9 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       name = (query.get("name") or [""])[0]
       self._handle_drive_summary_item(name)
       return
+    if path == "/api/tune_advisor":
+      self._handle_tune_advisor(query)
+      return
     if path == "/api/hud":
       self._send_json(
         200,
@@ -4423,6 +4721,32 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       self._send_json(404, {"ok": False, "error": "Summary not found"})
       return
     self._send_json(200, {"ok": True, "deleted": valid})
+
+  def _handle_tune_advisor(self, query: dict[str, list[str]]) -> None:
+    scope = (query.get("scope") or ["multi"])[0].strip().lower()
+    if scope not in ("multi", "live"):
+      scope = "multi"
+    try:
+      max_trips = max(1, min(20, int((query.get("max_trips") or ["5"])[0])))
+    except (TypeError, ValueError):
+      max_trips = 5
+    live = self.server.summary_collector.get_live_summary()
+    loaded: list[dict[str, Any]] = []
+    if scope == "multi":
+      for item in list_summaries(self.server.summary_dir)[: max_trips + 2]:
+        try:
+          loaded.append(read_summary(self.server.summary_dir, item["name"]))
+        except Exception:
+          continue
+    current_ntune = _read_all_ntune(self.server.conf_path)
+    advisor = build_tuning_advisor(
+      loaded,
+      current_ntune,
+      live_summary=live,
+      scope=scope,
+      max_trips=max_trips,
+    )
+    self._send_json(200, {"ok": True, **advisor})
 
   def _handle_hud_update(self, body: dict[str, Any]) -> None:
     try:

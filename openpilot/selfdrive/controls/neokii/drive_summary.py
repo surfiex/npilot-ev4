@@ -13,7 +13,7 @@ from typing import Any
 
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
-from openpilot.selfdrive.controls.ntune import CONF_PATH, NTUNE_GROUPS, ntune_read_group
+from openpilot.selfdrive.controls.ntune import CONF_PATH, NTUNE_GROUPS, NTUNE_SCHEMA, ntune_read_group
 
 try:
   from openpilot.selfdrive.controls.neokii.ev4_battery import read_ev4_battery_shm
@@ -1639,3 +1639,591 @@ class DriveSummaryCollector:
       except Exception:
         cloudlog.exception("drive_summary collector error")
         self._stop_event.wait(1.0)
+
+
+# ---------------------------------------------------------------------------
+# Real-time & Multi-drive Auto-Tune Advisor
+# ---------------------------------------------------------------------------
+
+_ADVISOR_SCHEMA_MAP: dict[tuple[str, str], dict[str, Any]] = {
+  (gid, item["key"]): item
+  for gid, items in NTUNE_SCHEMA.items()
+  for item in items
+}
+
+
+def _snap_ntune(group: str, key: str, value: float, *, hard_min: float | None = None, hard_max: float | None = None) -> float:
+  spec = _ADVISOR_SCHEMA_MAP.get((group, key), {})
+  lo = float(spec.get("min", value))
+  hi = float(spec.get("max", value))
+  if hard_min is not None:
+    lo = max(lo, hard_min)
+  if hard_max is not None:
+    hi = min(hi, hard_max)
+  step = float(spec.get("step", 0.05))
+  clamped = max(lo, min(hi, float(value)))
+  if step > 0.0:
+    snapped = round(round(clamped / step) * step, 4)
+    clamped = max(lo, min(hi, snapped))
+  return round(clamped, 4)
+
+
+def _cur_ntune(current_ntune: dict[str, dict[str, Any]], group: str, key: str) -> float:
+  grp = current_ntune.get(group) if isinstance(current_ntune, dict) else None
+  if isinstance(grp, dict) and key in grp and grp[key] is not None:
+    return _finite(grp[key], 0.0)
+  spec = _ADVISOR_SCHEMA_MAP.get((group, key), {})
+  return _finite(spec.get("default", 0.0), 0.0)
+
+
+def _confidence_label(score: float) -> str:
+  if score >= 0.75:
+    return "high"
+  if score >= 0.40:
+    return "medium"
+  return "low"
+
+
+def build_tuning_advisor(
+  summaries: list[dict[str, Any]],
+  current_ntune: dict[str, dict[str, Any]],
+  *,
+  live_summary: dict[str, Any] | None = None,
+  scope: str = "multi",
+  max_trips: int = 5,
+) -> dict[str, Any]:
+  """Compute conservative, evidence-backed nTune recommendations from live and/or recent drive summaries."""
+  scope_norm = "live" if str(scope).strip().lower() == "live" else "multi"
+  max_n = max(1, min(20, int(max_trips)))
+
+  selected: list[dict[str, Any]] = []
+  live_included = False
+  live_filename = ""
+
+  if isinstance(live_summary, dict) and _finite((live_summary.get("meta") or {}).get("duration_s"), 0.0) > 0.0:
+    if scope_norm == "live" or _finite((live_summary.get("meta") or {}).get("duration_s"), 0.0) >= 15.0:
+      selected.append(live_summary)
+      live_included = True
+      live_filename = str(live_summary.get("filename") or "")
+
+  if scope_norm == "multi":
+    for rep in summaries:
+      if len(selected) >= max_n + (1 if live_included else 0):
+        break
+      if not isinstance(rep, dict):
+        continue
+      fname = str(rep.get("filename") or "")
+      if live_filename and fname == live_filename:
+        continue
+      if _finite((rep.get("meta") or {}).get("duration_s"), 0.0) < 15.0:
+        continue
+      selected.append(rep)
+    if len(selected) > max_n:
+      selected = selected[:max_n]
+
+  total_duration_s = 0.0
+  total_distance_km = 0.0
+  total_engaged_s = 0.0
+  total_lat_s = 0.0
+  total_long_s = 0.0
+
+  band_keys = ("low_0_30", "mid_30_60", "high_60_plus")
+  band_time = {k: 0.0 for k in band_keys}
+  band_rms_sq = {k: 0.0 for k in band_keys}
+  band_mean_sum = {k: 0.0 for k in band_keys}
+  band_osc_sum = {k: 0.0 for k in band_keys}
+  band_sat_sum = {k: 0.0 for k in band_keys}
+
+  straight_bias_wsum = 0.0
+  straight_bias_w = 0.0
+  driver_steer_overrides = 0
+  override_tq_wsum = 0.0
+  override_tq_w = 0
+  live_steer_ratio: float | None = None
+
+  stop_total_count = 0
+  lead_stop_count = 0
+  stop_dist_wsum = 0.0
+  stop_dist_min: float | None = None
+  pre_stop_jerk_wsum = 0.0
+  pre_stop_jerk_max = 0.0
+
+  hard_brake_count = 0
+  jerk_spike_count = 0
+  driver_brake_interventions = 0
+  driver_gas_interventions = 0
+  accel_err_sq_w = 0.0
+  decel_err_sq_w = 0.0
+  long_err_w = 0.0
+
+  peak_lat_g = 0.0
+  chassis_slip_events = 0
+  max_slip_pct = 0.0
+  fault_count = 0
+
+  for rep in selected:
+    meta = rep.get("meta") or {}
+    lat = rep.get("lateral") or {}
+    lon = rep.get("longitudinal") or {}
+    stops = lon.get("stops") or {}
+    chassis = rep.get("chassis") or {}
+
+    dur = max(0.0, _finite(meta.get("duration_s"), 0.0))
+    dist = max(0.0, _finite(meta.get("distance_km"), 0.0))
+    eng = max(0.0, _finite(meta.get("engaged_s"), 0.0))
+    lat_s = max(0.0, _finite(meta.get("lat_active_s"), 0.0))
+    lon_s = max(0.0, _finite(meta.get("long_active_s"), 0.0))
+
+    total_duration_s += dur
+    total_distance_km += dist
+    total_engaged_s += eng
+    total_lat_s += lat_s
+    total_long_s += lon_s
+    fault_count += int(_finite(meta.get("fault_count"), 0))
+
+    bands = lat.get("bands") or {}
+    for bk in band_keys:
+      b = bands.get(bk) or {}
+      bt = max(0.0, _finite(b.get("time_s"), 0.0))
+      if bt > 0.0:
+        band_time[bk] += bt
+        rms = _finite(b.get("angle_err_rms_deg"), 0.0)
+        band_rms_sq[bk] += (rms * rms) * bt
+        band_mean_sum[bk] += _finite(b.get("angle_err_mean_deg"), 0.0) * bt
+        band_osc_sum[bk] += _finite(b.get("osc_per_min"), 0.0) * bt
+        band_sat_sum[bk] += _finite(b.get("saturated_pct"), 0.0) * bt
+
+    sb = _finite(lat.get("straight_bias_deg"), 0.0)
+    high_t = max(0.0, _finite((bands.get("high_60_plus") or {}).get("time_s"), 0.0))
+    mid_t = max(0.0, _finite((bands.get("mid_30_60") or {}).get("time_s"), 0.0))
+    bias_w = high_t + 0.5 * mid_t
+    if bias_w > 0.0 and (abs(sb) > 1e-4 or bias_w >= 15.0):
+      straight_bias_wsum += sb * bias_w
+      straight_bias_w += bias_w
+
+    ovr = int(_finite(lat.get("driver_steer_overrides"), 0))
+    driver_steer_overrides += ovr
+    if ovr > 0:
+      avg_tq = _finite(lat.get("override_avg_torque"), 0.0)
+      if avg_tq > 0.0:
+        override_tq_wsum += avg_tq * ovr
+        override_tq_w += ovr
+
+    if live_steer_ratio is None:
+      sr = _finite_or_none(lat.get("live_steer_ratio"))
+      if sr is not None and sr > 0.0:
+        live_steer_ratio = sr
+
+    st_cnt = int(_finite(stops.get("count"), 0))
+    ld_cnt = int(_finite(stops.get("lead_stops"), 0))
+    stop_total_count += st_cnt
+    lead_stop_count += ld_cnt
+    if ld_cnt > 0:
+      avg_sd = _finite_or_none(stops.get("avg_stop_dist_m"))
+      if avg_sd is not None:
+        stop_dist_wsum += avg_sd * ld_cnt
+      min_sd = _finite_or_none(stops.get("min_stop_dist_m"))
+      if min_sd is not None:
+        stop_dist_min = min_sd if stop_dist_min is None else min(stop_dist_min, min_sd)
+    if st_cnt > 0:
+      pre_stop_jerk_wsum += _finite(stops.get("avg_pre_stop_jerk"), 0.0) * st_cnt
+      pre_stop_jerk_max = max(pre_stop_jerk_max, _finite(stops.get("max_pre_stop_jerk"), 0.0))
+
+    hard_brake_count += int(_finite(lon.get("hard_brake_count"), 0))
+    jerk_spike_count += int(_finite(lon.get("jerk_spike_count"), 0))
+    driver_brake_interventions += int(_finite(lon.get("driver_brake_interventions"), 0))
+    driver_gas_interventions += int(_finite(lon.get("driver_gas_interventions"), 0))
+    if lon_s > 0.0:
+      a_rms = _finite(lon.get("accel_err_rms"), 0.0)
+      d_rms = _finite(lon.get("decel_err_rms"), 0.0)
+      accel_err_sq_w += (a_rms * a_rms) * lon_s
+      decel_err_sq_w += (d_rms * d_rms) * lon_s
+      long_err_w += lon_s
+
+    peak_lat_g = max(peak_lat_g, _finite(chassis.get("peak_lat_g"), 0.0))
+    chassis_slip_events += int(_finite(chassis.get("slip_events"), 0))
+    max_slip_pct = max(max_slip_pct, _finite(chassis.get("max_slip_pct"), 0.0))
+
+  # Derived aggregate metrics
+  bands_agg: dict[str, dict[str, float]] = {}
+  for bk in band_keys:
+    t = band_time[bk]
+    bands_agg[bk] = {
+      "time_s": _r(t, 1),
+      "angle_err_rms_deg": _r(math.sqrt(band_rms_sq[bk] / t), 2) if t > 0.0 else 0.0,
+      "angle_err_mean_deg": _r(band_mean_sum[bk] / t, 2) if t > 0.0 else 0.0,
+      "osc_per_min": _r(band_osc_sum[bk] / t, 1) if t > 0.0 else 0.0,
+      "saturated_pct": _r(band_sat_sum[bk] / t, 1) if t > 0.0 else 0.0,
+    }
+
+  straight_bias_deg = (straight_bias_wsum / straight_bias_w) if straight_bias_w > 0.0 else 0.0
+  override_avg_tq = (override_tq_wsum / override_tq_w) if override_tq_w > 0 else 0.0
+  avg_stop_dist_m = (stop_dist_wsum / lead_stop_count) if (lead_stop_count > 0 and stop_dist_wsum > 0.0) else None
+  avg_pre_stop_jerk = (pre_stop_jerk_wsum / stop_total_count) if stop_total_count > 0 else 0.0
+  accel_err_rms = math.sqrt(accel_err_sq_w / long_err_w) if long_err_w > 0.0 else 0.0
+  decel_err_rms = math.sqrt(decel_err_sq_w / long_err_w) if long_err_w > 0.0 else 0.0
+
+  dist_norm = max(total_distance_km, 0.1)
+  steer_overrides_per_10km = (driver_steer_overrides / dist_norm) * 10.0 if total_distance_km >= 0.5 else 0.0
+  hard_brakes_per_10km = (hard_brake_count / dist_norm) * 10.0 if total_distance_km >= 0.5 else 0.0
+  brake_int_per_10km = (driver_brake_interventions / dist_norm) * 10.0 if total_distance_km >= 0.5 else 0.0
+
+  # Readiness model (5 km, 300s engaged, 3 stops)
+  dist_prog = min(1.0, total_distance_km / 5.0)
+  eng_prog = min(1.0, total_engaged_s / 300.0)
+  stop_prog = min(1.0, stop_total_count / 3.0)
+  if not selected:
+    readiness_pct = 0
+    readiness_level = "empty"
+    readiness_label = "수집된 주행 데이터 없음"
+  else:
+    readiness_pct = int(round((0.45 * dist_prog + 0.40 * eng_prog + 0.15 * stop_prog) * 100.0))
+    if readiness_pct >= 80:
+      readiness_level = "ready"
+      readiness_label = "충분한 데이터 확보 · 적용 권장"
+    elif readiness_pct >= 40:
+      readiness_level = "partial"
+      readiness_label = "부분 수집 완료 · 수치 검토 후 적용"
+    else:
+      readiness_level = "collecting"
+      readiness_label = "초기 수집 중 · 주행 누적 필요"
+
+  recommendations: list[dict[str, Any]] = []
+  checks_ok: list[str] = []
+  emitted_keys: set[tuple[str, str]] = set()
+
+  def add_rec(
+    group: str,
+    key: str,
+    target_val: float,
+    *,
+    category: str,
+    severity: str,
+    confidence_score: float,
+    title: str,
+    reason: str,
+    hard_min: float | None = None,
+    hard_max: float | None = None,
+  ) -> None:
+    if (group, key) in emitted_keys:
+      return
+    spec = _ADVISOR_SCHEMA_MAP.get((group, key))
+    if not spec:
+      return
+    cur = _cur_ntune(current_ntune, group, key)
+    rec = _snap_ntune(group, key, target_val, hard_min=hard_min, hard_max=hard_max)
+    step = float(spec.get("step", 0.05))
+    if abs(rec - cur) < max(step * 0.4, 1e-6):
+      return
+    emitted_keys.add((group, key))
+    recommendations.append({
+      "id": f"{group}:{key}",
+      "group": group,
+      "key": key,
+      "label": spec.get("label", key),
+      "unit": spec.get("unit", ""),
+      "kind": spec.get("kind", "float"),
+      "step": step,
+      "current": round(cur, 4),
+      "recommended": round(rec, 4),
+      "delta": round(rec - cur, 4),
+      "category": category,
+      "severity": severity,
+      "confidence": _confidence_label(confidence_score),
+      "title": title,
+      "reason": reason,
+    })
+
+  low_b = bands_agg["low_0_30"]
+  mid_b = bands_agg["mid_30_60"]
+  high_b = bands_agg["high_60_plus"]
+  lm_time = low_b["time_s"] + mid_b["time_s"]
+
+  # 1. Low/Mid-speed steering oscillation -> angleRateScale down
+  osc_worst = 0.0
+  if low_b["time_s"] >= 15.0:
+    osc_worst = max(osc_worst, low_b["osc_per_min"])
+  if mid_b["time_s"] >= 15.0:
+    osc_worst = max(osc_worst, mid_b["osc_per_min"])
+  if lm_time >= 20.0:
+    if osc_worst >= 18.0:
+      cur_ars = _cur_ntune(current_ntune, "common", "angleRateScale")
+      drop = 0.10 if osc_worst >= 26.0 else 0.05
+      add_rec(
+        "common",
+        "angleRateScale",
+        cur_ars - drop,
+        category="조향",
+        severity="high" if osc_worst >= 26.0 else "medium",
+        confidence_score=min(1.0, lm_time / 120.0),
+        title="저·중속 핸들 진동 완화",
+        reason=f"저·중속 조향 진동 최대 {osc_worst:.1f}회/분(기준 18 미만) 감지 → 핸들 반응 속도를 {drop:.2f} 낮춰 직진·완커브 흔들림을 줄입니다.",
+        hard_min=0.70,
+      )
+    elif high_b["time_s"] >= 30.0 and high_b["angle_err_rms_deg"] >= 1.8 and high_b["osc_per_min"] < 12.0:
+      cur_ars = _cur_ntune(current_ntune, "common", "angleRateScale")
+      if cur_ars < 0.99:
+        add_rec(
+          "common",
+          "angleRateScale",
+          cur_ars + 0.05,
+          category="조향",
+          severity="low",
+          confidence_score=min(1.0, high_b["time_s"] / 120.0),
+          title="고속 조향 추종 응답 복원",
+          reason=f"고속 각도 오차 RMS {high_b['angle_err_rms_deg']:.2f}°(진동 {high_b['osc_per_min']:.1f}회/분) → 핸들 반응 속도를 0.05 올려 커브 추종을 또렷하게 맞춥니다.",
+          hard_max=1.05,
+        )
+    else:
+      checks_ok.append(f"저·중속 조향 안정 (진동 최대 {osc_worst:.1f}회/분)")
+
+  # 2. Straight steering bias -> cameraYawTrimDeg conservative trim
+  if straight_bias_w >= 30.0 or high_b["time_s"] >= 30.0:
+    high_mean = high_b["angle_err_mean_deg"]
+    if abs(straight_bias_deg) >= 1.2 or (high_b["time_s"] >= 30.0 and abs(high_mean) >= 0.8):
+      cur_yaw = _cur_ntune(current_ntune, "common", "cameraYawTrimDeg")
+      ref_bias = straight_bias_deg if abs(straight_bias_deg) >= 1.2 else high_mean
+      step_yaw = 0.10 if abs(ref_bias) >= 2.2 else 0.05
+      direction = 1.0 if ref_bias > 0.0 else -1.0
+      side_txt = "좌측" if ref_bias > 0.0 else "우측"
+      adj_txt = "우측(+)" if direction > 0.0 else "좌측(-)"
+      add_rec(
+        "common",
+        "cameraYawTrimDeg",
+        cur_yaw + direction * step_yaw,
+        category="조향",
+        severity="medium",
+        confidence_score=min(1.0, max(straight_bias_w, high_b["time_s"]) / 180.0),
+        title=f"직진 {side_txt} 편향 미세 보정",
+        reason=f"직진 평균 편향 {straight_bias_deg:+.2f}°(고속 평균오차 {high_mean:+.2f}°) → 장착 각도 보정을 {adj_txt} {step_yaw:.2f}° 미세 조정합니다.",
+        hard_min=-0.50,
+        hard_max=0.50,
+      )
+    else:
+      checks_ok.append(f"직진 조향 편향 양호 ({straight_bias_deg:+.2f}°)")
+
+  # 3. Steering saturation / high curve lateral G -> curveSpeedFactor & angleMaxTorque
+  sat_worst = max(
+    (b["saturated_pct"] for b in bands_agg.values() if b["time_s"] >= 15.0),
+    default=0.0,
+  )
+  if sat_worst >= 15.0 or peak_lat_g >= 0.32:
+    cur_csf = _cur_ntune(current_ntune, "scc_v3", "curveSpeedFactor")
+    inc = 0.15 if (sat_worst >= 25.0 or peak_lat_g >= 0.38) else 0.10
+    detail = f"조향 포화율 최대 {sat_worst:.1f}%" if sat_worst >= 15.0 else f"최대 횡가속 {peak_lat_g:.2f}G"
+    add_rec(
+      "scc_v3",
+      "curveSpeedFactor",
+      cur_csf + inc,
+      category="안전",
+      severity="high" if sat_worst >= 25.0 else "medium",
+      confidence_score=min(1.0, total_lat_s / 180.0),
+      title="커브 진입 감속 여유 확대",
+      reason=f"{detail} 감지 → 커브 자동 감속 민감도를 +{inc:.2f} 높여 급커브에서 조향 여유를 확보합니다.",
+      hard_max=1.50,
+    )
+    cur_max_tq = _cur_ntune(current_ntune, "common", "angleMaxTorque")
+    if sat_worst >= 15.0 and cur_max_tq < 245.0:
+      add_rec(
+        "common",
+        "angleMaxTorque",
+        cur_max_tq + 10.0,
+        category="조향",
+        severity="medium",
+        confidence_score=min(1.0, total_lat_s / 180.0),
+        title="곡선 최대 조향 힘 보강",
+        reason=f"조향 포화율 {sat_worst:.1f}% 발생 중 현재 상한({cur_max_tq:.0f})이 기본치(250)보다 낮습니다 → +10 상향 권장.",
+        hard_max=250.0,
+      )
+
+  # 4. Frequent driver steering overrides -> lower angleMinTorque
+  if total_distance_km >= 2.0 and driver_steer_overrides >= 3 and steer_overrides_per_10km >= 4.0:
+    cur_min_tq = _cur_ntune(current_ntune, "common", "angleMinTorque")
+    if cur_min_tq > 15.0:
+      drop_tq = 10.0 if override_avg_tq >= 150.0 else 5.0
+      add_rec(
+        "common",
+        "angleMinTorque",
+        cur_min_tq - drop_tq,
+        category="조향",
+        severity="low",
+        confidence_score=min(1.0, total_distance_km / 10.0),
+        title="수동 핸들 개입 감각 가볍게",
+        reason=f"10km당 핸들 개입 {steer_overrides_per_10km:.1f}회(총 {driver_steer_overrides}회, 평균 토크 {override_avg_tq:.0f}) → 개입 저항을 -{drop_tq:.0f} 낮춰 부드럽게 수정할 수 있게 합니다.",
+        hard_min=15.0,
+      )
+
+  # 5. Pre-stop jerk -> stoppingDecelRate
+  if stop_total_count >= 2:
+    if avg_pre_stop_jerk >= 2.2 or pre_stop_jerk_max >= 3.2:
+      cur_sdr = _cur_ntune(current_ntune, "scc_v3", "stoppingDecelRate")
+      drop_sdr = 0.15 if (avg_pre_stop_jerk >= 2.8 or pre_stop_jerk_max >= 4.2) else 0.10
+      add_rec(
+        "scc_v3",
+        "stoppingDecelRate",
+        cur_sdr - drop_sdr,
+        category="정차",
+        severity="high" if avg_pre_stop_jerk >= 2.8 else "medium",
+        confidence_score=min(1.0, stop_total_count / 5.0),
+        title="정차 직전 울컥거림(저크) 완화",
+        reason=f"정차 {stop_total_count}회 평균 저크 {avg_pre_stop_jerk:.2f} m/s³(최대 {pre_stop_jerk_max:.2f}) → 정차 직전 감속 기울기를 -{drop_sdr:.2f} 낮춰 부드럽게 정지합니다.",
+        hard_min=0.40,
+      )
+    elif stop_total_count >= 3 and avg_pre_stop_jerk <= 0.9 and pre_stop_jerk_max <= 1.5:
+      cur_sdr = _cur_ntune(current_ntune, "scc_v3", "stoppingDecelRate")
+      if cur_sdr < 0.70:
+        add_rec(
+          "scc_v3",
+          "stoppingDecelRate",
+          cur_sdr + 0.05,
+          category="정차",
+          severity="low",
+          confidence_score=min(1.0, stop_total_count / 5.0),
+          title="정차 마무리 응답 소폭 개선",
+          reason=f"정차 저크가 매우 안정적(평균 {avg_pre_stop_jerk:.2f} m/s³) → stoppingDecelRate를 +0.05 복원해 정지선 밀림을 줄입니다.",
+          hard_max=0.80,
+        )
+      else:
+        checks_ok.append(f"정차 저크 부드러움 (평균 {avg_pre_stop_jerk:.2f} m/s³)")
+    else:
+      checks_ok.append(f"정차 저크 양호 (평균 {avg_pre_stop_jerk:.2f} m/s³)")
+
+  # 6. Lead stop distance -> stopDistance
+  if lead_stop_count >= 2 and avg_stop_dist_m is not None:
+    if (stop_dist_min is not None and stop_dist_min < 3.9) or avg_stop_dist_m < 4.3:
+      cur_sd = _cur_ntune(current_ntune, "scc_v3", "stopDistance")
+      inc_sd = 0.5 if (stop_dist_min is not None and stop_dist_min < 3.4) else 0.3
+      min_txt = f", 최소 {stop_dist_min:.1f}m" if stop_dist_min is not None else ""
+      add_rec(
+        "scc_v3",
+        "stopDistance",
+        cur_sd + inc_sd,
+        category="정차",
+        severity="high" if (stop_dist_min is not None and stop_dist_min < 3.4) else "medium",
+        confidence_score=min(1.0, lead_stop_count / 4.0),
+        title="선행차 정차 거리 여유 확보",
+        reason=f"선행차 정차 {lead_stop_count}회 평균 {avg_stop_dist_m:.1f}m{min_txt}로 가까움 → 앞차 정차 거리를 +{inc_sd:.1f}m 늘립니다.",
+        hard_max=6.0,
+      )
+    elif lead_stop_count >= 3 and avg_stop_dist_m > 6.2 and (stop_dist_min is None or stop_dist_min > 5.0):
+      cur_sd = _cur_ntune(current_ntune, "scc_v3", "stopDistance")
+      if cur_sd > 5.05:
+        add_rec(
+          "scc_v3",
+          "stopDistance",
+          cur_sd - 0.3,
+          category="정차",
+          severity="low",
+          confidence_score=min(1.0, lead_stop_count / 4.0),
+          title="선행차 정차 거리 적정화",
+          reason=f"선행차 정차 평균 {avg_stop_dist_m:.1f}m로 다소 멂 → 앞차 정차 거리를 -0.3m 줄여 끼어들기를 방지합니다.",
+          hard_min=4.8,
+        )
+      else:
+        checks_ok.append(f"선행차 정차 거리 적정 (평균 {avg_stop_dist_m:.1f}m)")
+    else:
+      checks_ok.append(f"선행차 정차 거리 적정 (평균 {avg_stop_dist_m:.1f}m)")
+
+  # 7. Hard braking / brake interventions -> comportBrake & followDistanceFactor & decelTargetFactor
+  total_brk_ev = hard_brake_count + driver_brake_interventions
+  if total_distance_km >= 2.0 and total_brk_ev >= 3 and (hard_brakes_per_10km >= 3.0 or brake_int_per_10km >= 3.0):
+    cur_cb = _cur_ntune(current_ntune, "scc_v3", "comportBrake")
+    if cur_cb < 2.68:
+      add_rec(
+        "scc_v3",
+        "comportBrake",
+        cur_cb + 0.05,
+        category="가감속",
+        severity="medium",
+        confidence_score=min(1.0, total_distance_km / 10.0),
+        title="감속 시작 시점 여유롭게 조정",
+        reason=f"급감속 {hard_brake_count}회 · 브레이크 개입 {driver_brake_interventions}회 (10km당 {max(hard_brakes_per_10km, brake_int_per_10km):.1f}회) → 감속 부드러움을 +0.05 높여 미리 감속합니다.",
+        hard_max=2.70,
+      )
+    if (hard_brakes_per_10km + brake_int_per_10km) >= 5.0:
+      cur_fdf = _cur_ntune(current_ntune, "scc_v3", "followDistanceFactor")
+      if cur_fdf < 1.18:
+        add_rec(
+          "scc_v3",
+          "followDistanceFactor",
+          cur_fdf + 0.05,
+          category="가감속",
+          severity="medium",
+          confidence_score=min(1.0, total_distance_km / 10.0),
+          title="주행 차간거리 여유 확대",
+          reason=f"빈번한 급감속/브레이크 개입 감지(총 {total_brk_ev}회) → 차간거리 배율을 +0.05 늘려 제동 여유를 확보합니다.",
+          hard_max=1.20,
+        )
+  elif total_distance_km >= 2.0:
+    checks_ok.append(f"감속·브레이크 안정 (10km당 급감속 {hard_brakes_per_10km:.1f}회, 개입 {brake_int_per_10km:.1f}회)")
+
+  if total_long_s >= 60.0 and decel_err_rms >= 0.45 and hard_brake_count >= 2:
+    cur_dtf = _cur_ntune(current_ntune, "scc_v3", "decelTargetFactor")
+    if cur_dtf > 0.90:
+      add_rec(
+        "scc_v3",
+        "decelTargetFactor",
+        cur_dtf - 0.04,
+        category="가감속",
+        severity="low",
+        confidence_score=min(1.0, total_long_s / 180.0),
+        title="감속 반응 과민도 완화",
+        reason=f"감속 추종 오차 RMS {decel_err_rms:.2f} m/s² + 급감속 {hard_brake_count}회 → 감속 반응 배율을 -0.04 낮춰 부드럽게 추종합니다.",
+        hard_min=0.86,
+      )
+
+  # 8. Road slip detected while slip guard OFF -> enable ev4SlipCurveGuard
+  if chassis_slip_events >= 1 and _cur_ntune(current_ntune, "scc_v3", "ev4SlipCurveGuard") < 0.5:
+    add_rec(
+      "scc_v3",
+      "ev4SlipCurveGuard",
+      1.0,
+      category="안전",
+      severity="high",
+      confidence_score=0.9,
+      title="미끄러운 노면 커브 안전 감속 활성화",
+      reason=f"4륜 슬립 {chassis_slip_events}회(최대 편차 {max_slip_pct:.1f}%)가 감지되었습니다 → 노면 슬립 시 커브 감속 보호를 켜는 것을 강력 권장합니다.",
+    )
+
+  sev_rank = {"high": 0, "medium": 1, "low": 2}
+  recommendations.sort(key=lambda r: (sev_rank.get(r["severity"], 3), r["category"], r["key"]))
+
+  return {
+    "scope": scope_norm,
+    "live_included": live_included,
+    "trips_analyzed": len(selected),
+    "max_trips": max_n,
+    "readiness": {
+      "pct": readiness_pct,
+      "level": readiness_level,
+      "label": readiness_label,
+      "distance_km": _r(total_distance_km, 2),
+      "target_distance_km": 5.0,
+      "engaged_s": _r(total_engaged_s, 1),
+      "target_engaged_s": 300.0,
+      "stops": int(stop_total_count),
+      "target_stops": 3,
+      "duration_s": _r(total_duration_s, 1),
+    },
+    "metrics": {
+      "straight_bias_deg": _r(straight_bias_deg, 2),
+      "low_mid_osc_max": _r(osc_worst, 1),
+      "saturated_pct_max": _r(sat_worst, 1),
+      "steer_overrides": int(driver_steer_overrides),
+      "steer_overrides_per_10km": _r(steer_overrides_per_10km, 1),
+      "avg_pre_stop_jerk": _r(avg_pre_stop_jerk, 2),
+      "max_pre_stop_jerk": _r(pre_stop_jerk_max, 2),
+      "avg_stop_dist_m": _r(avg_stop_dist_m, 2) if avg_stop_dist_m is not None else None,
+      "min_stop_dist_m": _r(stop_dist_min, 2) if stop_dist_min is not None else None,
+      "hard_brake_count": int(hard_brake_count),
+      "driver_brake_interventions": int(driver_brake_interventions),
+      "accel_err_rms": _r(accel_err_rms, 3),
+      "decel_err_rms": _r(decel_err_rms, 3),
+      "peak_lat_g": _r(peak_lat_g, 2),
+      "chassis_slip_events": int(chassis_slip_events),
+      "live_steer_ratio": _r(live_steer_ratio, 2) if live_steer_ratio is not None else None,
+      "fault_count": int(fault_count),
+    },
+    "recommendations": recommendations,
+    "checks_ok": checks_ok,
+  }
