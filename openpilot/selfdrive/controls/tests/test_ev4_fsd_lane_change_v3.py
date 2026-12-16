@@ -1,4 +1,5 @@
 import os
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -7,7 +8,7 @@ import wave
 from openpilot.cereal import log
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.realtime import DT_MDL
-from openpilot.selfdrive.controls.controlsd import apply_overtake_pid_accel_ceiling
+from openpilot.selfdrive.controls.controlsd import LaneChangeEntryAssist, apply_overtake_pid_accel_ceiling
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.selfdrive.controls.lib.longitudinal_planner import compute_overtake_accel_ceiling
 from openpilot.selfdrive.controls.neokii.atc_controller import (
@@ -20,6 +21,9 @@ from openpilot.selfdrive.controls.neokii.atc_controller import (
   compute_adaptive_safety_envelope,
 )
 from openpilot.selfdrive.controls.neokii.ev4_adas_navi import Ev4LaneCamDecoder, Ev4MultiRadarTracker
+from openpilot.selfdrive.controls.neokii.fsd_telemetry import FsdTelemetryLogger, summarize_telemetry
+from openpilot.selfdrive.controls.neokii.lane_planner import CornerLaneCenterGuard
+from openpilot.selfdrive.controls.neokii.turzx_hud import HudTelemetryState, TurzxHudRenderer
 from openpilot.selfdrive.controls.ntune import GroupType, ntune_defaults
 from openpilot.selfdrive.ui.soundd import Soundd
 
@@ -526,6 +530,140 @@ class TestEv4FsdLaneChangeV3Wave1(unittest.TestCase):
     )
     self.assertAlmostEqual(b_kph, 11.0, places=1)
     self.assertAlmostEqual(a_cap, 1.15, places=2)
+
+  def test_phase3_entry_assist_sign_imu_governor_and_adjacent_shyness(self):
+    # 1) LaneChangeEntryAssist: LEFT = negative curv, RIGHT = positive curv, bounded <= 0.00035
+    ea = LaneChangeEntryAssist(dt=0.01)
+    md_open = _model_geom(left_y0=-1.8, right_y0=1.8)
+    out_l = 0.0
+    for _ in range(60):  # 0.60s (past 0.15s start + 0.30s ramp)
+      out_l = ea.update(
+        enabled=True, lat_active=True, lc_state=LaneChangeState.laneChangeStarting,
+        lc_dir=LaneChangeDirection.left, v_ego=27.8, e2e_curv=0.0, model_v2=md_open,
+        abort_guard_active=False, steering_pressed=False, lat_g=0.03, yaw_rate_dps=0.5,
+      )
+    self.assertLess(out_l, -0.00020)
+    self.assertGreaterEqual(out_l, -0.00036)
+
+    # IMU 0x04A lateral-G fade: at 0.14G -> fades to 0.0!
+    for _ in range(50):
+      out_g = ea.update(
+        enabled=True, lat_active=True, lc_state=LaneChangeState.laneChangeStarting,
+        lc_dir=LaneChangeDirection.left, v_ego=27.8, e2e_curv=0.0, model_v2=md_open,
+        abort_guard_active=False, steering_pressed=False, lat_g=0.14, yaw_rate_dps=0.5,
+      )
+    self.assertAlmostEqual(out_g, 0.0, places=4)
+
+    # RIGHT = positive curv, and immediately resets to 0.0 on abort guard!
+    ea.reset()
+    out_r = 0.0
+    for _ in range(60):
+      out_r = ea.update(
+        enabled=True, lat_active=True, lc_state=LaneChangeState.laneChangeStarting,
+        lc_dir=LaneChangeDirection.right, v_ego=27.8, e2e_curv=0.0, model_v2=md_open,
+        abort_guard_active=False, steering_pressed=False, lat_g=0.02, yaw_rate_dps=0.2,
+      )
+    self.assertGreater(out_r, 0.00020)
+    self.assertLessEqual(out_r, 0.00036)
+    out_ab = ea.update(
+      enabled=True, lat_active=True, lc_state=LaneChangeState.laneChangeStarting,
+      lc_dir=LaneChangeDirection.right, v_ego=27.8, e2e_curv=0.0, model_v2=md_open,
+      abort_guard_active=True, steering_pressed=False, lat_g=0.02, yaw_rate_dps=0.2,
+    )
+    self.assertEqual(out_ab, 0.0)
+
+    # 2) CornerLaneCenterGuard + Adjacent Vehicle Lateral Shyness (-0.22m -> steers LEFT < 0,
+    #    while raw left-line barrier STILL pushes RIGHT > 0!)
+    def _clg_md(l_y0, r_y0):
+      return SimpleNamespace(
+        laneLines=[
+          SimpleNamespace(y=[l_y0 - 3.6] * 33),
+          SimpleNamespace(y=[l_y0] * 33, x=[float(i) for i in range(33)]),
+          SimpleNamespace(y=[r_y0] * 33, x=[float(i) for i in range(33)]),
+          SimpleNamespace(y=[r_y0 + 3.6] * 33),
+        ],
+        laneLineProbs=[0.8, 0.95, 0.95, 0.8],
+        laneLineStds=[0.2, 0.1, 0.1, 0.2],
+        roadEdges=[SimpleNamespace(y=[l_y0 - 3.0] * 33), SimpleNamespace(y=[r_y0 + 3.0] * 33)],
+        roadEdgeStds=[0.2, 0.2],
+        position=None,
+      )
+
+    g = CornerLaneCenterGuard(dt=0.01)
+    md_ctr = _clg_md(-1.8, 1.8)
+    delta_shy = 0.0
+    for _ in range(120):
+      delta_shy = g.update(
+        active=True, v_ego=27.8, e2e_curv=0.0, model_v2=md_ctr,
+        lane_changing=False, camera_offset=0.0, center_gain=1.0, straight_deadzone=0.12,
+        shyness_offset_m=-0.22,
+      )
+    self.assertLess(delta_shy, -1e-5)  # Gently shifts LEFT away from close right truck!
+
+    # If car approaches left line closely (raw_l_y0 = -0.95m < LINE_BARRIER_M=1.25m), barrier overrides shyness & steers RIGHT (>0)!
+    g_bar = CornerLaneCenterGuard(dt=0.01)
+    md_left_close = _clg_md(-0.95, 2.65)
+    delta_bar = 0.0
+    for _ in range(120):
+      delta_bar = g_bar.update(
+        active=True, v_ego=27.8, e2e_curv=0.0, model_v2=md_left_close,
+        lane_changing=False, camera_offset=0.0, center_gain=1.0, straight_deadzone=0.12,
+        shyness_offset_m=-0.22,
+      )
+    self.assertGreater(delta_bar, 0.0)
+
+  def test_phase4_fsd_telemetry_turzx_v3_badges_and_web_subgroups(self):
+    # 1) FsdTelemetryLogger + summarize_telemetry
+    with tempfile.TemporaryDirectory() as td:
+      p = os.path.join(td, "fsd_lc_events.jsonl")
+      lg = FsdTelemetryLogger(path=p, max_bytes=8192)
+      self.assertTrue(lg.log_event("lc_start", action="overtake_left", side="left", v_kph=98.0, pass_through=True))
+      self.assertTrue(lg.log_event("lc_complete", action="overtake_left", side="left", v_kph=105.0, duration_s=3.4))
+      self.assertTrue(lg.log_event("lc_abort", action="overtake_return_right", side="right", v_kph=108.0, duration_s=0.8, reason="dynamic_bsd_threat", retry_count=1))
+      self.assertTrue(lg.log_event("manual_return_handover", action="overtake_return_right", side="right", v_kph=108.0, reason="retry_exhausted", retry_count=3))
+      rep = summarize_telemetry(p)
+      self.assertEqual(rep["starts"], 1)
+      self.assertEqual(rep["completions"], 1)
+      self.assertEqual(rep["aborts"], 1)
+      self.assertEqual(rep["right_return_aborts"], 1)
+      self.assertEqual(rep["manual_handovers"], 1)
+      self.assertAlmostEqual(rep["avg_duration_s"], 3.4, places=1)
+
+    # 2) TURZX HUD renders v3 orange manual-return handover & new tactical badges in Dark & Light themes
+    r = TurzxHudRenderer()
+    for payload in (
+      {"active": False, "mode": 2, "phase": "manual_return", "overtake_stage": "manual_return", "manual_return_alert": True, "hud_badge": "우측 직접 복귀"},
+      {"active": True, "mode": 2, "phase": "lane_change", "action": "keep_right_return", "blinker_req": "right", "hud_badge": "1차로 양보 →"},
+      {"active": True, "mode": 2, "phase": "lane_change", "action": "merge_yield_left", "blinker_req": "left", "hud_badge": "합류차 양보 ←"},
+      {"active": False, "mode": 2, "phase": "waiting", "overtake_stage": "returning_backoff", "return_retry_count": 1, "return_retry_max": 2, "hud_badge": "우측 복귀 재시도 (1/2)"},
+      {"active": True, "mode": 2, "phase": "waiting", "gap_seek_mode": "yield", "hud_badge": "갭 정렬 감속"},
+    ):
+      st = HudTelemetryState("KIA EV4")
+      st.onroad = True
+      st.enabled = True
+      st.lat_active = True
+      st.long_active = True
+      st.v_kph = 104.0
+      st.set_kph = 100.0
+      st.gear = "D"
+      st.lane_current = 1
+      st.lane_count = 3
+      st.apply_ev4_atc_status(payload)
+      for theme in ("dark", "light"):
+        im = r.render(st, {"page": 1, "theme": theme})
+        self.assertEqual(im.size, (1920, 462))
+
+    # 3) Verify ntune_web COMMON_SUBGROUPS exposes all v2 + v3 keys
+    web_path = os.path.join(BASEDIR, "openpilot/selfdrive/controls/neokii/ntune_web.py")
+    with open(web_path, "r", encoding="utf-8") as wf:
+      web_src = wf.read()
+    for key in (
+      "autoOvertakeProfile", "autoOvertakeBoostKph", "autoOvertakeGapSeek",
+      "autoKeepRightEnabled", "autoMergeYieldEnabled", "autoOvertakeReturnRetryMax",
+      "ev4BusLaneBlock", "ev4KoreaLawGuard", "autoLaneChangeOneTouchHold",
+      "manualLowSpeedTurn", "fsdLcEntryAssist", "fsdAdjacentShyness",
+    ):
+      self.assertIn(f'"{key}"', web_src, f"missing {key} in ntune_web.py")
 
 
 if __name__ == "__main__":

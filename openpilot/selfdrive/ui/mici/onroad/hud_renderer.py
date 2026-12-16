@@ -609,17 +609,38 @@ class HudRenderer(Widget):
       elif c_st == "pre_red":
         pill_txt = f"곧 적신호 {c_dist}m" if c_dist > 0 else "곧 적신호"
         pill_bg, pill_bd, pill_fg = rl.Color(74, 42, 10, 230), rl.Color(251, 191, 36, 240), rl.Color(254, 240, 138, 255)
+    elif atc_s and (bool(atc_s.get("manual_return_alert")) or str(atc_s.get("overtake_stage") or "") == "manual_return"):
+      pill_txt = "우측 직접 복귀"
+      pill_bg, pill_bd, pill_fg = rl.Color(110, 44, 8, 240), rl.Color(251, 146, 60, 250), rl.Color(255, 237, 213, 255)
+    elif atc_s and str(atc_s.get("overtake_stage") or "") == "returning_backoff":
+      rc = int(atc_s.get("return_retry_count") or 1)
+      rm = int(atc_s.get("return_retry_max") or 2)
+      pill_txt = f"복귀재시도 {rc}/{rm}"
+      pill_bg, pill_bd, pill_fg = rl.Color(74, 42, 10, 235), rl.Color(251, 191, 36, 240), rl.Color(254, 240, 138, 255)
+    elif atc_s and str(atc_s.get("gap_seek_mode") or "none") in ("yield", "advance"):
+      pill_txt = "갭 정렬 감속" if atc_s.get("gap_seek_mode") == "yield" else "갭 정렬 가속"
+      pill_bg, pill_bd, pill_fg = rl.Color(12, 48, 72, 235), rl.Color(56, 189, 248, 240), rl.Color(186, 230, 253, 255)
     elif atc_s and str(atc_s.get("overtake_stage") or "none") == "passing":
       ot_boost = float(atc_s.get("overtake_boost_kph") or 0.0)
-      pill_txt = f"추월 +{int(round(ot_boost))}" if ot_boost >= 1.0 else "추월 통과중"
+      hb = str(atc_s.get("hud_badge") or "")
+      if "연속" in hb:
+        pill_txt = "연속 추월"
+      else:
+        pill_txt = f"추월 +{int(round(ot_boost))}" if ot_boost >= 1.0 else "추월 통과중"
       pill_bg, pill_bd, pill_fg = rl.Color(10, 50, 68, 235), rl.Color(56, 189, 248, 245), rl.Color(186, 230, 253, 255)
+    elif atc_s and str(atc_s.get("odd_degraded_reason") or "") and not bool(atc_s.get("active")):
+      odd_r = str(atc_s.get("odd_degraded_reason") or "")
+      pill_txt = odd_r[:8]
+      pill_bg, pill_bd, pill_fg = rl.Color(92, 34, 12, 235), rl.Color(251, 146, 60, 240), rl.Color(255, 228, 196, 255)
     elif atc_s and str(atc_s.get("queued_dir") or "none") in ("left", "right"):
       q_arrow = "←" if atc_s.get("queued_dir") == "left" else "→"
       pill_txt = f"연속변경 {q_arrow}"
       pill_bg, pill_bd, pill_fg = rl.Color(12, 54, 42, 235), rl.Color(52, 211, 153, 240), rl.Color(167, 243, 208, 255)
     elif atc_s and str(atc_s.get("manual_blocked_reason") or ""):
       mblk = str(atc_s.get("manual_blocked_reason") or "")
-      if "버스" in mblk:
+      if "동시변경" in mblk:
+        pill_txt = "동시변경 차단"
+      elif "버스" in mblk:
         pill_txt = "버스전용 대기"
       elif "중앙선" in mblk:
         pill_txt = "중앙선 대기"
@@ -644,14 +665,20 @@ class HudRenderer(Widget):
       blk_r = str(atc_s.get("blocked_reason") or "")
       if act == "overtake_left":
         if phase in ("blocked", "waiting"):
-          pill_txt = "버스전용" if "버스" in blk_r else ("실선 대기" if "실선" in blk_r else "추월 대기")
+          pill_txt = "동시변경" if "동시변경" in blk_r else ("버스전용" if "버스" in blk_r else ("실선 대기" if "실선" in blk_r else "추월 대기"))
           pill_bg, pill_bd, pill_fg = rl.Color(74, 42, 10, 235), rl.Color(251, 191, 36, 240), rl.Color(254, 240, 138, 255)
         else:
-          pill_txt = "자동추월 ←"
+          pill_txt = "통과 진입←" if bool(atc_s.get("pass_through_active")) else "자동추월 ←"
           pill_bg, pill_bd, pill_fg = rl.Color(10, 50, 68, 235), rl.Color(56, 189, 248, 240), rl.Color(186, 230, 253, 255)
       elif act == "overtake_return_right":
-        pill_txt = "복귀 대기" if phase in ("blocked", "waiting") else "우측복귀 →"
+        pill_txt = "복귀 대기" if phase in ("blocked", "waiting") else ("통과 진입→" if bool(atc_s.get("pass_through_active")) else "우측복귀 →")
         pill_bg, pill_bd, pill_fg = rl.Color(12, 54, 42, 235), rl.Color(52, 211, 153, 240), rl.Color(167, 243, 208, 255)
+      elif act == "keep_right_return":
+        pill_txt = "1차로 양보→"
+        pill_bg, pill_bd, pill_fg = rl.Color(12, 54, 42, 235), rl.Color(52, 211, 153, 240), rl.Color(167, 243, 208, 255)
+      elif act == "merge_yield_left":
+        pill_txt = "합류 양보←"
+        pill_bg, pill_bd, pill_fg = rl.Color(10, 50, 68, 235), rl.Color(56, 189, 248, 240), rl.Color(186, 230, 253, 255)
       elif act in ("pre_lane_left", "fork_left", "turn_left", "uturn"):
         pill_txt = "ATC 대기←" if phase in ("blocked", "waiting") else ("유턴 감속" if act == "uturn" else "ATC ←")
         pill_bg, pill_bd, pill_fg = rl.Color(14, 52, 40, 230), rl.Color(74, 222, 128, 235), rl.Color(187, 247, 208, 255)

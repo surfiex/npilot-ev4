@@ -210,6 +210,7 @@ class CornerLaneCenterGuard:
     self._prev_err = 0.0
     self._prev_out = 0.0
     self._lc_ramp = 1.0
+    self._shyness_eff = 0.0
     self._md_obj = None
     self._md_frame = None
     self._md_inputs = None
@@ -280,18 +281,21 @@ class CornerLaneCenterGuard:
     self._prev_err = 0.0
     self._prev_out = 0.0
     self._lc_ramp = 1.0
+    self._shyness_eff = 0.0
 
   def _decay(self) -> float:
     self.err_filter.update(0.0)
     self.derr_filter.update(0.0)
     self._prev_err = float(self.err_filter.x)
+    self._shyness_eff = 0.0
     out = float(self.out_filter.update(0.0))
     self._prev_out = out
     return out
 
   def update(self, active: bool, v_ego: float, e2e_curv: float, model_v2,
              lane_changing: bool = False, camera_offset: float | None = None,
-             center_gain: float | None = None, straight_deadzone: float | None = None) -> float:
+             center_gain: float | None = None, straight_deadzone: float | None = None,
+             shyness_offset_m: float = 0.0) -> float:
     if lane_changing:
       self._lc_ramp = 0.0
       return self._decay()
@@ -337,8 +341,18 @@ class CornerLaneCenterGuard:
     if not math.isfinite(cam_off):
       cam_off = 0.0
     cam_off = float(clip(cam_off, -0.25, 0.25))
-    l_y0 = raw_l_y0 + cam_off
-    r_y0 = raw_r_y0 + cam_off
+    # Smooth Adjacent Vehicle Lateral Shyness (-0.25..+0.25m, raw barrier/edge guard below stays unshifted!)
+    raw_shy = float(shyness_offset_m) if math.isfinite(float(shyness_offset_m)) else 0.0
+    raw_shy = float(clip(raw_shy, -0.25, 0.25))
+    if not hasattr(self, '_shyness_eff'):
+      self._shyness_eff = 0.0
+    shy_alpha = self.dt / (0.40 + self.dt)
+    self._shyness_eff += shy_alpha * (raw_shy - self._shyness_eff)
+    if abs(self._shyness_eff) < 1e-4 and abs(raw_shy) < 1e-4:
+      self._shyness_eff = 0.0
+    eff_off = float(clip(cam_off + self._shyness_eff, -0.35, 0.35))
+    l_y0 = raw_l_y0 + eff_off
+    r_y0 = raw_r_y0 + eff_off
 
     w_l = float(interp(l_p, self.LINE_PROB_BP, [0.0, 1.0]) * interp(l_std, self.LINE_STD_BP, [1.0, 0.0]))
     w_r = float(interp(r_p, self.LINE_PROB_BP, [0.0, 1.0]) * interp(r_std, self.LINE_STD_BP, [1.0, 0.0]))
@@ -405,6 +419,8 @@ class CornerLaneCenterGuard:
           edge_err += (raw_re_r0 - self.EDGE_MARGIN_M) * 0.85
 
     deadzone = dz_straight + curve_blend * (self.CURVE_DEADZONE_M - dz_straight)
+    if abs(self._shyness_eff) > 0.02:
+      deadzone = max(0.05, deadzone - min(0.08, 0.45 * abs(self._shyness_eff)))
     raw_center = lane_err * lane_conf
     excess = abs(raw_center) - deadzone
     if excess <= 0.0:

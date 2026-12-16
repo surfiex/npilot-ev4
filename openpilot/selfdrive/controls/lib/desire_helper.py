@@ -31,6 +31,12 @@ except Exception:
   Ev4AtcController = None
   classify_blinker_inputs = None
 
+try:
+  from openpilot.selfdrive.controls.neokii.fsd_telemetry import log_fsd_lc_event
+except Exception:
+  def log_fsd_lc_event(*_args, **_kwargs):
+    return False
+
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
 
@@ -674,6 +680,15 @@ class DesireHelper:
                 self.lane_change_state = LaneChangeState.laneChangeStarting
                 self.lane_change_timer = 0.0
                 self.lane_change_delay_timer = 0.0
+                log_fsd_lc_event(
+                  "lc_start",
+                  action=self.atc_action,
+                  side=cur_side,
+                  source="auto",
+                  v_kph=v_ego * CV.MS_TO_KPH,
+                  profile=int(atc_dec.profile) if atc_dec is not None else 1,
+                  pass_through=bool(atc_dec.pass_through_active) if atc_dec is not None else False,
+                )
         else:
           if not one_blinker or below_lane_change_speed or self.blinker_ignore:
             self._reset_to_off(now=t, mask_hold_tail=self._manual_hold_active)
@@ -821,8 +836,19 @@ class DesireHelper:
           self.queued_dir = LaneChangeDirection.none
           self.lane_crossing.reset()
           if was_atc_lc:
+            aborted_dur = float(self.lane_change_timer)
             if self.atc is not None:
               self.atc.notify_lane_change_aborted(aborted_act, "dynamic_bsd_threat", t)
+              log_fsd_lc_event(
+                "lc_abort",
+                action=aborted_act,
+                side="left" if aborted_dir == LaneChangeDirection.left else "right",
+                source="auto",
+                v_kph=v_ego * CV.MS_TO_KPH,
+                duration_s=aborted_dur,
+                reason="dynamic_bsd_threat",
+                retry_count=int(self.atc._ot_return_retry_count),
+              )
               if atc_dec is not None and aborted_act == "overtake_return_right":
                 atc_dec.active = False
                 atc_dec.return_retry_count = self.atc._ot_return_retry_count
@@ -831,6 +857,15 @@ class DesireHelper:
                   atc_dec.overtake_stage = "manual_return"
                   atc_dec.manual_return_alert = True
                   atc_dec.hud_badge = "우측 직접 복귀"
+                  log_fsd_lc_event(
+                    "manual_return_handover",
+                    action=aborted_act,
+                    side="right",
+                    source="auto",
+                    v_kph=v_ego * CV.MS_TO_KPH,
+                    reason="retry_exhausted",
+                    retry_count=int(self.atc._ot_return_retry_count),
+                  )
                 else:
                   atc_dec.overtake_stage = "returning_backoff"
                   atc_dec.hud_badge = f"우측 복귀 재시도 ({self.atc._ot_return_retry_count}/{self.atc._ot_return_retry_max})"
@@ -866,11 +901,20 @@ class DesireHelper:
         else:
           self.lane_change_timer += DT_MDL
           if self.lane_change_ll_prob >= 0.99:
+            completed_dur = float(self.lane_change_timer)
             self.lane_change_timer = 0.0
             self.lane_change_delay_timer = 0.0
             if self.atc_active_lc:
               if self.atc is not None:
                 self.atc.notify_lane_change_completed(self.atc_action, t)
+              log_fsd_lc_event(
+                "lc_complete",
+                action=self.atc_action,
+                side="left" if self.lane_change_direction == LaneChangeDirection.left else "right",
+                source="auto",
+                v_kph=v_ego * CV.MS_TO_KPH,
+                duration_s=completed_dur,
+              )
               self._local_kick_until = max(self._local_kick_until, t + 1.8)
               self._reset_to_off()
             elif self.queued_dir == self.lane_change_direction and not below_lane_change_speed and not self.blinker_ignore:

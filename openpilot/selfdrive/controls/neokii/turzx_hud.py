@@ -893,6 +893,11 @@ class HudTelemetryState:
     self.atc_overtake_boost_kph: float = 0.0
     self.atc_manual_blocked_reason: str = ""
     self.atc_queued_dir: str = "none"
+    self.atc_manual_return_alert: bool = False
+    self.atc_gap_seek_mode: str = "none"
+    self.atc_odd_degraded_reason: str = ""
+    self.atc_return_retry_count: int = 0
+    self.atc_return_retry_max: int = 2
     self.gps_valid: bool = False
     self.gps_lat: float = 0.0
     self.gps_lon: float = 0.0
@@ -1177,6 +1182,11 @@ class HudTelemetryState:
       self.atc_overtake_boost_kph = 0.0
       self.atc_manual_blocked_reason = ""
       self.atc_queued_dir = "none"
+      self.atc_manual_return_alert = False
+      self.atc_gap_seek_mode = "none"
+      self.atc_odd_degraded_reason = ""
+      self.atc_return_retry_count = 0
+      self.atc_return_retry_max = 2
       return
     self.atc_active = bool(atc.get("active", False))
     self.atc_mode = max(0, int(_finite(atc.get("mode", 0), 0)))
@@ -1190,8 +1200,22 @@ class HudTelemetryState:
     self.atc_overtake_boost_kph = max(0.0, _finite(atc.get("overtake_boost_kph", 0.0), 0.0))
     self.atc_manual_blocked_reason = str(atc.get("manual_blocked_reason") or "")
     self.atc_queued_dir = str(atc.get("queued_dir") or "none")
+    self.atc_manual_return_alert = bool(atc.get("manual_return_alert", False)) or self.atc_phase == "manual_return"
+    self.atc_gap_seek_mode = str(atc.get("gap_seek_mode") or "none")
+    self.atc_odd_degraded_reason = str(atc.get("odd_degraded_reason") or "")
+    self.atc_return_retry_count = max(0, int(_finite(atc.get("return_retry_count", 0), 0)))
+    self.atc_return_retry_max = max(0, int(_finite(atc.get("return_retry_max", 2), 2)))
     if not self.atc_hud_badge:
-      if self.atc_queued_dir in ("left", "right"):
+      if self.atc_manual_return_alert:
+        self.atc_hud_badge = "우측 직접 복귀"
+        self.atc_phase = "manual_return"
+      elif self.atc_overtake_stage == "returning_backoff":
+        self.atc_hud_badge = f"우측 복귀 재시도 ({self.atc_return_retry_count}/{self.atc_return_retry_max})"
+        self.atc_phase = "waiting"
+      elif self.atc_gap_seek_mode in ("yield", "advance"):
+        self.atc_hud_badge = "갭 정렬 감속" if self.atc_gap_seek_mode == "yield" else "갭 정렬 가속"
+        self.atc_phase = "waiting"
+      elif self.atc_queued_dir in ("left", "right"):
         arrow = "←" if self.atc_queued_dir == "left" else "→"
         self.atc_hud_badge = f"연속 2차선 변경 {arrow} 예약"
         self.atc_phase = "ready"
@@ -1204,6 +1228,9 @@ class HudTelemetryState:
           if self.atc_overtake_boost_kph >= 1.0 else "추월 통과중"
         )
         self.atc_phase = "passing"
+      elif self.atc_odd_degraded_reason and not self.atc_active:
+        self.atc_hud_badge = self.atc_odd_degraded_reason
+        self.atc_phase = "waiting"
 
   def notify_param_change(self, group: str, key: str, old_val: float, new_val: float) -> None:
     if abs(float(old_val) - float(new_val)) < 1e-6:
@@ -7597,13 +7624,19 @@ class TurzxHudRenderer:
         self._p1_tbt_cache = (tbt_key, (bx0, by0), tbt_spr)
       im.paste(tbt_spr, (bx0, by0), tbt_spr)
       if st.atc_hud_badge:
+        atc_alert = bool(st.atc_manual_return_alert or st.atc_phase == "manual_return" or "동시변경" in st.atc_hud_badge or "추월제한" in st.atc_hud_badge)
         atc_exec = st.atc_phase in ("pre_blink", "lane_change", "turn", "passing")
         atc_wait = st.atc_phase in ("waiting", "manual_hold")
-        atc_b_key = (theme, st.atc_phase, st.atc_hud_badge, True)
+        atc_b_key = (theme, st.atc_phase, st.atc_hud_badge, True, atc_alert)
         if self._p1_atc_badge_cache is not None and self._p1_atc_badge_cache[0] == atc_b_key:
           atc_spr = self._p1_atc_badge_cache[1]
         else:
-          if atc_exec:
+          if atc_alert:
+            atc_bg = "#431407" if theme == "dark" else "#FFEDD5"
+            atc_fg = "#FB923C" if theme == "dark" else "#C2410C"
+            atc_bd = "#F97316" if theme == "dark" else "#EA580C"
+            badge_txt = f"▲ {st.atc_hud_badge}"
+          elif atc_exec:
             atc_bg = "#0A3A2C" if theme == "dark" else "#DCFCE7"
             atc_fg = "#34D399" if theme == "dark" else "#047857"
             atc_bd = "#10B981" if theme == "dark" else "#4ADE80"
@@ -7628,16 +7661,23 @@ class TurzxHudRenderer:
         ax_p = int(round((bx0 + (bx0 + tbt_spr.width)) / 2.0 - atc_spr.width / 2.0))
         im.paste(atc_spr, (ax_p, by0 + tbt_spr.height + 4), atc_spr)
     elif st.atc_hud_badge:
+      atc_alert = bool(st.atc_manual_return_alert or st.atc_phase == "manual_return" or "동시변경" in st.atc_hud_badge or "추월제한" in st.atc_hud_badge)
       atc_exec = st.atc_phase in ("pre_blink", "lane_change", "turn", "passing")
       atc_wait = st.atc_phase in ("waiting", "manual_hold")
-      atc_b_key = (theme, st.atc_phase, st.atc_hud_badge, False)
+      atc_b_key = (theme, st.atc_phase, st.atc_hud_badge, False, atc_alert)
       if self._p1_atc_badge_cache is not None and self._p1_atc_badge_cache[0] == atc_b_key:
         atc_spr = self._p1_atc_badge_cache[1]
       else:
-        atc_bg = ("#0A3A2C" if atc_exec else ("#352108" if atc_wait else "#12263A")) if theme == "dark" else ("#DCFCE7" if atc_exec else ("#FEF3C7" if atc_wait else "#E0F2FE"))
-        atc_fg = ("#34D399" if atc_exec else ("#FBBF24" if atc_wait else "#38E8FF")) if theme == "dark" else ("#047857" if atc_exec else ("#B45309" if atc_wait else "#0369A1"))
-        atc_bd = "#10B981" if atc_exec else ("#F59E0B" if atc_wait else "#38BDF8")
-        badge_txt = ("● " if atc_exec else ("◆ " if atc_wait else "● ")) + st.atc_hud_badge
+        if atc_alert:
+          atc_bg = "#431407" if theme == "dark" else "#FFEDD5"
+          atc_fg = "#FB923C" if theme == "dark" else "#C2410C"
+          atc_bd = "#F97316" if theme == "dark" else "#EA580C"
+          badge_txt = f"▲ {st.atc_hud_badge}"
+        else:
+          atc_bg = ("#0A3A2C" if atc_exec else ("#352108" if atc_wait else "#12263A")) if theme == "dark" else ("#DCFCE7" if atc_exec else ("#FEF3C7" if atc_wait else "#E0F2FE"))
+          atc_fg = ("#34D399" if atc_exec else ("#FBBF24" if atc_wait else "#38E8FF")) if theme == "dark" else ("#047857" if atc_exec else ("#B45309" if atc_wait else "#0369A1"))
+          atc_bd = "#10B981" if atc_exec else ("#F59E0B" if atc_wait else "#38BDF8")
+          badge_txt = ("● " if atc_exec else ("◆ " if atc_wait else "● ")) + st.atc_hud_badge
         fo_a, _ = self._smart_font(badge_txt, 18, bold=True)
         tw_a = d.textbbox((0, 0), badge_txt, font=fo_a)[2] + 32
         atc_spr = Image.new("RGBA", (tw_a, 36), (0, 0, 0, 0))

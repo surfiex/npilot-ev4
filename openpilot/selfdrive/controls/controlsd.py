@@ -30,6 +30,12 @@ except Exception:
   def read_ev4_atc_status_shm(*_args, **_kwargs):
     return None
 
+try:
+  from openpilot.selfdrive.controls.neokii.ev4_adas_navi import read_ev4_adas_navi_shm
+except Exception:
+  def read_ev4_adas_navi_shm(*_args, **_kwargs):
+    return None
+
 State = log.SelfdriveState.OpenpilotState
 Desire = log.Desire
 LaneChangeState = log.LaneChangeState
@@ -41,6 +47,119 @@ ABORT_GUARD_MIN_SEC = 0.6
 ABORT_GUARD_PROB_RELEASE = 0.08
 ABORT_GUARD_CURV_MARGIN = 0.0004
 ABORT_GUARD_REF_TAU = 0.35
+
+ENTRY_ASSIST_START_S = 0.15
+ENTRY_ASSIST_END_S = 1.30
+ENTRY_ASSIST_RAMP_S = 0.30
+ENTRY_ASSIST_MIN_SPEED_MS = 50.0 * CV.KPH_TO_MS
+ENTRY_ASSIST_MAX_E2E_CURV = 0.0018
+ENTRY_ASSIST_TARGET_MIN_CURV = 0.00045
+ENTRY_ASSIST_MAX_DELTA_CURV = 0.00035
+ENTRY_ASSIST_IMU_FADE_START_G = 0.10
+ENTRY_ASSIST_IMU_FADE_END_G = 0.14
+ENTRY_ASSIST_YAW_MAX_DPS = 8.0
+
+
+class LaneChangeEntryAssist:
+  """Subtle, IMU-governed initial curvature nudge to cure E2E lane-change entry hesitation.
+
+  Sign convention: LEFT = negative curvature, RIGHT = positive curvature.
+  Only injects up to 0.00035 1/m when E2E has not yet reached 0.00045 1/m in the target
+  direction, linearly fades to 0 from 0.10G -> 0.14G via EV4 100Hz 0x04A IMU lateral G,
+  and resets immediately on lane crossing, driver torque, or abort guard activation.
+  """
+
+  def __init__(self, dt: float = DT_CTRL):
+    self.dt = float(dt)
+    self.timer: float = 0.0
+    self.crossed: bool = False
+    self.near_line: bool = False
+    self.prev_y: float | None = None
+    self.out_curv: float = 0.0
+
+  def reset(self) -> None:
+    self.timer = 0.0
+    self.crossed = False
+    self.near_line = False
+    self.prev_y = None
+    self.out_curv = 0.0
+
+  def _update_crossing(self, model_v2, lc_dir) -> bool:
+    lane_lines = getattr(model_v2, "laneLines", None)
+    if not lane_lines or len(lane_lines) < 3:
+      return self.crossed
+    line = lane_lines[1] if lc_dir == LaneChangeDirection.left else lane_lines[2]
+    ys = getattr(line, "y", None)
+    if ys is None or len(ys) < 1:
+      return self.crossed
+    raw_y = float(ys[0])
+    if not math.isfinite(raw_y):
+      return self.crossed
+    y_side = -raw_y if lc_dir == LaneChangeDirection.left else raw_y
+    if self.prev_y is not None:
+      if abs(y_side - self.prev_y) >= 1.5 or (self.near_line and y_side <= 0.35):
+        self.crossed = True
+    if 0.0 <= y_side <= 1.0:
+      self.near_line = True
+    self.prev_y = y_side
+    return self.crossed
+
+  def update(
+    self,
+    *,
+    enabled: bool,
+    lat_active: bool,
+    lc_state,
+    lc_dir,
+    v_ego: float,
+    e2e_curv: float,
+    model_v2,
+    abort_guard_active: bool,
+    steering_pressed: bool,
+    lat_g: float = 0.0,
+    yaw_rate_dps: float = 0.0,
+  ) -> float:
+    if (
+      not enabled
+      or not lat_active
+      or abort_guard_active
+      or steering_pressed
+      or lc_state != LaneChangeState.laneChangeStarting
+      or lc_dir not in (LaneChangeDirection.left, LaneChangeDirection.right)
+      or v_ego < ENTRY_ASSIST_MIN_SPEED_MS
+      or not math.isfinite(float(e2e_curv))
+      or abs(float(e2e_curv)) > ENTRY_ASSIST_MAX_E2E_CURV
+    ):
+      self.reset()
+      return 0.0
+
+    self._update_crossing(model_v2, lc_dir)
+    self.timer += self.dt
+    if self.crossed or self.timer > ENTRY_ASSIST_END_S:
+      self.out_curv = 0.0
+      return 0.0
+    if self.timer < ENTRY_ASSIST_START_S:
+      self.out_curv = 0.0
+      return 0.0
+
+    abs_g = abs(float(lat_g)) if math.isfinite(float(lat_g)) else 0.0
+    abs_yaw = abs(float(yaw_rate_dps)) if math.isfinite(float(yaw_rate_dps)) else 0.0
+    if abs_g >= ENTRY_ASSIST_IMU_FADE_END_G or abs_yaw >= ENTRY_ASSIST_YAW_MAX_DPS:
+      imu_gain = 0.0
+    elif abs_g <= ENTRY_ASSIST_IMU_FADE_START_G:
+      imu_gain = 1.0
+    else:
+      imu_gain = (ENTRY_ASSIST_IMU_FADE_END_G - abs_g) / (ENTRY_ASSIST_IMU_FADE_END_G - ENTRY_ASSIST_IMU_FADE_START_G)
+
+    sign = -1.0 if lc_dir == LaneChangeDirection.left else 1.0
+    e2e_toward = sign * float(e2e_curv)
+    deficit = max(0.0, ENTRY_ASSIST_TARGET_MIN_CURV - max(0.0, e2e_toward))
+    mag = min(ENTRY_ASSIST_MAX_DELTA_CURV, deficit)
+    ramp_in = min(1.0, (self.timer - ENTRY_ASSIST_START_S) / ENTRY_ASSIST_RAMP_S)
+    ramp_out = min(1.0, max(0.0, (ENTRY_ASSIST_END_S - self.timer) / 0.25))
+    target_delta = sign * mag * ramp_in * ramp_out * imu_gain
+    self.out_curv = smooth_value(target_delta, self.out_curv, 0.08, dt=self.dt)
+    return float(self.out_curv)
 
 
 class LaneChangeAbortCurvatureGuard:
@@ -297,6 +416,7 @@ class Controls:
     self.VM = VehicleModel(self.CP)
     self.corner_lane_guard = CornerLaneCenterGuard(DT_CTRL)
     self.lc_abort_guard = LaneChangeAbortCurvatureGuard(DT_CTRL)
+    self.lc_entry_assist = LaneChangeEntryAssist(DT_CTRL)
     self.LaC: LatControl
     if self.CP.steerControlType == car.CarParams.SteerControlType.angle:
       self.LaC = LatControlAngle(self.CP, self.CI, DT_CTRL)
@@ -403,8 +523,10 @@ class Controls:
     # Poll ATC / EV4 ADAS SHM at 20 Hz (every 5th 100 Hz tick) to protect Core 4 CPU headroom
     if (self._shm_tick_div % 5) == 0:
       self._atc_shm_cache = read_ev4_atc_status_shm(max_age_s=0.6)
+      self._ev4_shm_cache = read_ev4_adas_navi_shm(max_age_s=1.0)
     self._shm_tick_div += 1
     atc_st = self._atc_shm_cache
+    ev4_st = self._ev4_shm_cache
     atc_turn_active = False
     if model_v2.meta.laneChangeState != LaneChangeState.off:
       CC.leftBlinker = model_v2.meta.laneChangeDirection == LaneChangeDirection.left
@@ -477,10 +599,12 @@ class Controls:
       # Reset desired curvature to current to avoid violating limits on engage
       self.corner_lane_guard.reset()
       self.lc_abort_guard.reset()
+      self.lc_entry_assist.reset()
       new_desired_curvature = self.curvature
     elif lat_plan.useLaneLines and len(lat_plan.curvatures) > 0:
       self.corner_lane_guard.update(False, CS.vEgo, 0.0, model_v2, lane_changing=True)
       self.lc_abort_guard.reset()
+      self.lc_entry_assist.reset()
       scaled_target, _ = LanePlanner.get_lag_adjusted_curvature(
         CS.vEgo, lat_plan.psis, lat_plan.curvatures, lat_plan.distances, lp.roll,
         self.sm["lateralDelay"].lateralDelay, prev_curvature=self.desired_curvature, apply_path_factor=True,
@@ -512,6 +636,28 @@ class Controls:
         model_v2=model_v2,
         shm_abort_dir=shm_abort_dir,
       )
+      chassis_st = ev4_st.get("chassis") if isinstance(ev4_st, dict) and isinstance(ev4_st.get("chassis"), dict) else {}
+      imu_lat_g = float(chassis_st.get("lat_g", 0.0) or 0.0)
+      imu_yaw_dps = float(chassis_st.get("yaw_rate_dps", 0.0) or 0.0)
+      entry_delta_curv = self.lc_entry_assist.update(
+        enabled=bool(ntune_common_enabled('fsdLcEntryAssist')),
+        lat_active=CC.latActive,
+        lc_state=model_v2.meta.laneChangeState,
+        lc_dir=model_v2.meta.laneChangeDirection,
+        v_ego=float(CS.vEgo),
+        e2e_curv=float(scaled_target),
+        model_v2=model_v2,
+        abort_guard_active=abort_guard_active,
+        steering_pressed=bool(CS.steeringPressed),
+        lat_g=imu_lat_g,
+        yaw_rate_dps=imu_yaw_dps,
+      )
+      scaled_target = float(scaled_target) + entry_delta_curv
+      shyness_m = (
+        float(atc_st.get("shyness_offset_m") or 0.0)
+        if (isinstance(atc_st, dict) and ntune_common_enabled('fsdAdjacentShyness'))
+        else 0.0
+      )
       lane_changing = False if abort_guard_active else bool(
         CS.leftBlinker
         or CS.rightBlinker
@@ -525,6 +671,7 @@ class Controls:
         e2e_curv=float(scaled_target),
         model_v2=model_v2,
         lane_changing=lane_changing,
+        shyness_offset_m=shyness_m,
       )
       scaled_target = float(scaled_target) + guard_delta_curv
       laneless_tau = laneless_curvature_smooth_tau(CS.vEgo, scaled_target, self.desired_curvature)

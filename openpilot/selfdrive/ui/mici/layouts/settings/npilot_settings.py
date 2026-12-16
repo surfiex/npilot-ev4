@@ -39,6 +39,11 @@ ATC_MODE_OPTIONS: list[tuple[str, int]] = [
   ("고속도로 IC", 2),
   ("전체 (IC+교차로)", 3),
 ]
+OVERTAKE_PROFILE_OPTIONS: list[tuple[str, int]] = [
+  ("안정 (Chill)", 0),
+  ("표준 (Standard)", 1),
+  ("신속 (Hurry)", 2),
+]
 OFFROAD_POWER_OPTIONS: list[tuple[str, int]] = [
   ("30분", 30),
   ("1시간", 60),
@@ -261,6 +266,35 @@ class AtcModeToggleMici(BigMultiToggle):
     self.set_value(nearest_label)
 
 
+class OvertakeProfileToggleMici(BigMultiToggle):
+  """Multi-state toggle bound to ntune common.autoOvertakeProfile (0=Chill, 1=Standard, 2=Hurry)."""
+
+  def __init__(self):
+    super().__init__(
+      "자동 추월 성향",
+      [label for label, _ in OVERTAKE_PROFILE_OPTIONS],
+      select_callback=self._on_select,
+      description="FSD v3 스마트 추월의 반응 속도·가속력·복귀 간격을 안정(Chill) / 표준(Standard) / 신속(Hurry) 3단계로 선택합니다.",
+    )
+    self._label_to_val = dict(OVERTAKE_PROFILE_OPTIONS)
+    self.refresh()
+
+  def _on_select(self, value: str):
+    val = self._label_to_val.get(value, 1)
+    try:
+      ntune_write_group(GroupType.COMMON, {"autoOvertakeProfile": float(val)})
+    except Exception:
+      pass
+
+  def refresh(self):
+    try:
+      cur = int(round(float(ntune_common_get("autoOvertakeProfile"))))
+    except Exception:
+      cur = 1
+    nearest_label = min(OVERTAKE_PROFILE_OPTIONS, key=lambda item: abs(item[1] - cur))[0]
+    self.set_value(nearest_label)
+
+
 class NtCommonBoolToggleMici(BigToggle):
   """Boolean toggle bound to an ntune key (live synced with ntune_web)."""
 
@@ -442,6 +476,25 @@ class NPilotLayoutMici(NavScroller):
       group=GroupType.COMMON,
       description="크루즈 주행 중 앞차로 감속이 지속되거나 고속도로 선제 추월 조건 충족 시 좌측 차로 안전 확인 후 자동 추월 및 우측 복귀합니다.",
     )
+    self._overtake_profile_toggle = OvertakeProfileToggleMici()
+    self._overtake_gap_seek_toggle = NtCommonBoolToggleMici(
+      "자동 갭 정렬 (가감속)",
+      "autoOvertakeGapSeek",
+      group=GroupType.COMMON,
+      description="차선변경 대기 중 옆 차로 차량 흐름에 맞춰 ±4~8 km/h 미세 가감속으로 안전 공간을 만들어 진입합니다.",
+    )
+    self._keep_right_toggle = NtCommonBoolToggleMici(
+      "1차로 양보 복귀",
+      "autoKeepRightEnabled",
+      group=GroupType.COMMON,
+      description="3차로 이상 고속도로 1차로에서 전방이 빈 상태로 12초 이상 주행 시 2차로로 자동 복귀합니다.",
+    )
+    self._merge_yield_toggle = NtCommonBoolToggleMici(
+      "합류차 좌측 양보",
+      "autoMergeYieldEnabled",
+      group=GroupType.COMMON,
+      description="고속도로 최우측 차로 주행 중 우측 합류 차량 감지 시 좌측 차로가 비어 있으면 자동으로 한 차로 양보합니다.",
+    )
 
     self._haptic_cam_toggle = BigParamControl(
       "카메라 감속 진동알림",
@@ -512,6 +565,10 @@ class NPilotLayoutMici(NavScroller):
       self._cits_tl_toggle,
       self._atc_mode_toggle,
       self._auto_overtake_toggle,
+      self._overtake_profile_toggle,
+      self._overtake_gap_seek_toggle,
+      self._keep_right_toggle,
+      self._merge_yield_toggle,
       self._haptic_cam_toggle,
       self._sync_gas_toggle,
       self._cruise_ctrl_toggle,
@@ -558,6 +615,10 @@ class NPilotLayoutMici(NavScroller):
     self._cits_tl_toggle.refresh()
     self._atc_mode_toggle.refresh()
     self._auto_overtake_toggle.refresh()
+    self._overtake_profile_toggle.refresh()
+    self._overtake_gap_seek_toggle.refresh()
+    self._keep_right_toggle.refresh()
+    self._merge_yield_toggle.refresh()
     self._lane_mode_toggle.refresh()
     self._e2e_center_gain_toggle.refresh()
     self._offroad_power_toggle.refresh()

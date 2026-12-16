@@ -2347,10 +2347,10 @@ const SCC_SUBGROUPS = [
 const COMMON_SUBGROUPS = [
   {title: "E2E 차선 중앙 · 카메라 보정", keys: ["e2eLaneCenterGain", "e2eStraightDeadzone", "cameraYawTrimDeg", "cameraOffset"]},
   {title: "콤마4 사운드 · 화면 밝기", keys: ["soundVolume", "navSoundMode", "soundMuteNonCriticalOnly", "screenBrightness", "screenOffOnroad"]},
-  {title: "자동 추월 · 선제 추월 (Auto Overtake)", keys: ["autoOvertakeEnabled", "autoOvertakeMinSpeed", "autoOvertakeSpeedDropPct", "autoOvertakeMaxDropPct", "autoOvertakeFastSpeedDiff", "autoOvertakeSlowTime", "autoOvertakeCooldown", "autoOvertakeReturnRight", "autoOvertakeFarBsdGuard", "autoOvertakeMultiRadar"]},
+  {title: "FSD v3 스마트 추월 · 갭 정렬 · 양보", keys: ["autoOvertakeEnabled", "autoOvertakeProfile", "autoOvertakeBoostKph", "autoOvertakeGapSeek", "autoKeepRightEnabled", "autoMergeYieldEnabled", "autoOvertakeReturnRight", "autoOvertakeReturnRetryMax", "autoOvertakeMinSpeed", "autoOvertakeSpeedDropPct", "autoOvertakeMaxDropPct", "autoOvertakeFastSpeedDiff", "autoOvertakeSlowTime", "autoOvertakeCooldown", "autoOvertakeFarBsdGuard", "autoOvertakeMultiRadar"]},
   {title: "내비 연동 자동 차선변경 · IC 진출 (ATC)", keys: ["atcMode", "atcPreLaneChange", "ev4AutoBlinkerKick"]},
   {title: "조향 · 각도제어", keys: ["useLiveSteerRatio", "steerRatio", "pathFactor", "angleRateScale", "angleMinTorque", "angleMaxTorque", "latSuspendAngleDeg"]},
-  {title: "차선변경 · EV4 계기판", keys: ["autoLaneChange", "autoLaneChangeDelay", "ev4SolidLineBlock", "ev4FarBsdBlock", "ev4ClusterVisual"]},
+  {title: "차선변경 · 한국 법규 · FSD 횡방향 보조", keys: ["autoLaneChange", "autoLaneChangeDelay", "autoLaneChangeOneTouchHold", "manualLowSpeedTurn", "fsdLcEntryAssist", "fsdAdjacentShyness", "ev4SolidLineBlock", "ev4BusLaneBlock", "ev4KoreaLawGuard", "ev4FarBsdBlock", "ev4ClusterVisual"]},
 ];
 
 function renderGroupGrid(root, groupId, title){
