@@ -44,8 +44,33 @@ MAX_SAVED_SUMMARIES = 20
 MIN_SAVE_DURATION_S = 15.0
 CHECKPOINT_INTERVAL_S = 300.0
 MAX_STOP_EVENTS = 25
-MAX_INTERVENTIONS = 15
+MAX_INTERVENTIONS = 25
 MAX_EVENTS = 25
+
+INTERVENTION_CAUSE_LABELS: dict[str, str] = {
+  # Brake
+  "lead_late_decel": "앞차 감속 지연",
+  "curve_fast": "커브 진입 속도 과다",
+  "cits_or_cam": "신호·단속 감속 보완",
+  "routine_stop": "일상 제동 (신호·보행자·주차)",
+  # Gas
+  "slow_accel": "가속 답답함 보완",
+  "start_assist": "정차 출발 보조",
+  "pass_or_overtake": "가속 통과·추월",
+  # Steer
+  "lane_correct": "직진 차선 교정",
+  "curve_assist": "커브 조향 보정",
+  "light_rest": "단순 손 얹힘",
+  "blinker_or_turn": "깜빡이·저속 회전",
+}
+
+_TUNING_RELEVANT_CAUSES = frozenset({
+  "lead_late_decel",
+  "curve_fast",
+  "slow_accel",
+  "lane_correct",
+  "curve_assist",
+})
 
 SUMMARY_FILENAME_RE = re.compile(r"^drive_[0-9]{8}_[0-9]{6}(?:_[0-9]{2})?\.json$")
 
@@ -436,6 +461,8 @@ class DriveSessionAccumulator:
     self.straight_angle_sum = 0.0
     self.driver_steer_overrides = 0
     self.override_torque_sum = 0.0
+    self.steer_meaningful_overrides = 0
+    self.steer_meaningful_torque_sum = 0.0
     self.steer_fault_temp = 0
     self.steer_fault_perm = 0
     self.max_torque_output_can = 0.0
@@ -494,7 +521,18 @@ class DriveSessionAccumulator:
     # Interventions & stops
     self.driver_brake_interventions = 0
     self.driver_gas_interventions = 0
+    self.intervention_causes: dict[str, int] = {}
     self.interventions: list[dict[str, Any]] = []
+
+    # Active steer-override episode tracker (filters light hand rests & turns)
+    self._steer_ovr_active = False
+    self._steer_ovr_start_t = 0.0
+    self._steer_ovr_dur_s = 0.0
+    self._steer_ovr_peak_tq = 0.0
+    self._steer_ovr_blinker = False
+    self._steer_ovr_v_kph = 0.0
+    self._steer_ovr_max_curv = 0.0
+    self._steer_ovr_max_err = 0.0
 
     self.stop_total_count = 0
     self.lead_stop_count = 0
@@ -502,12 +540,21 @@ class DriveSessionAccumulator:
     self.stop_dist_min: float | None = None
     self.pre_stop_jerk_sum = 0.0
     self.pre_stop_jerk_max = 0.0
+    # Pure comma 4 auto-stop stats (excludes driver-braked stops)
+    self.auto_stop_count = 0
+    self.auto_lead_stop_count = 0
+    self.driver_brake_stop_count = 0
+    self.auto_stop_dist_sum = 0.0
+    self.auto_stop_dist_min: float | None = None
+    self.auto_pre_stop_jerk_sum = 0.0
+    self.auto_pre_stop_jerk_max = 0.0
     self.stops: list[dict[str, Any]] = []
 
     # Rolling pre-stop state
     self._was_moving = False
     self._pre_stop_max_jerk = 0.0
     self._pre_stop_min_accel = 0.0
+    self._pre_stop_brake_pressed = False
 
     # Events
     self.event_counts: dict[str, int] = {}
@@ -560,6 +607,36 @@ class DriveSessionAccumulator:
     self.chassis_max_slip_pct = 0.0
     self.chassis_slip_events = 0
     self._prev_chassis_slip = False
+
+  def _classify_steer_episode(self) -> tuple[str, bool]:
+    if self._steer_ovr_blinker or self._steer_ovr_v_kph < 20.0:
+      return "blinker_or_turn", False
+    if self._steer_ovr_dur_s < 0.5 and self._steer_ovr_peak_tq < 160.0:
+      return "light_rest", False
+    if self._steer_ovr_max_curv >= 0.0025:
+      return "curve_assist", True
+    return "lane_correct", True
+
+  def _finalize_steer_override(self) -> None:
+    if not self._steer_ovr_active:
+      return
+    cause, relevant = self._classify_steer_episode()
+    self.intervention_causes[cause] = self.intervention_causes.get(cause, 0) + 1
+    if relevant:
+      self.steer_meaningful_overrides += 1
+      self.steer_meaningful_torque_sum += self._steer_ovr_peak_tq
+      if len(self.interventions) < MAX_INTERVENTIONS:
+        self.interventions.append({
+          "t_s": _r(self._steer_ovr_start_t, 1),
+          "kind": "steer",
+          "cause": cause,
+          "cause_label": INTERVENTION_CAUSE_LABELS[cause],
+          "tuning_relevant": True,
+          "v_kph": _r(self._steer_ovr_v_kph, 1),
+          "dur_s": _r(self._steer_ovr_dur_s, 1),
+          "peak_tq": _r(self._steer_ovr_peak_tq, 0),
+        })
+    self._steer_ovr_active = False
 
   def feed(
     self,
@@ -656,16 +733,23 @@ class DriveSessionAccumulator:
     steer_pressed = bool(getattr(car_state, "steeringPressed", False))
     brake_pressed = bool(getattr(car_state, "brakePressed", False))
     gas_pressed = bool(getattr(car_state, "gasPressed", False))
+    left_blinker = bool(getattr(car_state, "leftBlinker", False))
+    right_blinker = bool(getattr(car_state, "rightBlinker", False))
+    blinker_on = left_blinker or right_blinker
     standstill = bool(getattr(car_state, "standstill", False))
     brake_hold_active = bool(getattr(car_state, "brakeHoldActive", False))
     fault_temp = bool(getattr(car_state, "steerFaultTemporary", False))
     fault_perm = bool(getattr(car_state, "steerFaultPermanent", False))
 
     cruise_state = getattr(car_state, "cruiseState", None)
+    set_speed_kph: float | None = None
     if cruise_state is not None:
       bars = int(_finite(getattr(cruise_state, "leadDistanceBars", 0), 0))
       if bars > 0:
         self.lead_distance_bars_last = bars
+      spd_raw = _finite_or_none(getattr(cruise_state, "speed", None))
+      if spd_raw is not None and 1.0 < spd_raw < 80.0:
+        set_speed_kph = spd_raw * 3.6
 
     ex_state = getattr(car_state, "exState", None)
     auto_hold = int(_finite(getattr(ex_state, "autoHold", 0), 0)) > 0 if ex_state is not None else False
@@ -826,9 +910,29 @@ class DriveSessionAccumulator:
         self.straight_samples += 1
         self.straight_angle_sum += steering_angle - offset_ref
 
-    if steer_pressed and not self._prev_steer_pressed and lat_active:
-      self.driver_steer_overrides += 1
-      self.override_torque_sum += abs(steer_torque)
+    if steer_pressed and lat_active:
+      if not self._prev_steer_pressed or not self._steer_ovr_active:
+        self.driver_steer_overrides += 1
+        self.override_torque_sum += abs(steer_torque)
+        self._steer_ovr_active = True
+        self._steer_ovr_start_t = self.duration_s
+        self._steer_ovr_dur_s = dt
+        self._steer_ovr_peak_tq = abs(steer_torque)
+        self._steer_ovr_blinker = blinker_on
+        self._steer_ovr_v_kph = v_kph
+        self._steer_ovr_max_curv = abs(curv) if curv is not None else 0.0
+        self._steer_ovr_max_err = abs(angle_err_deg) if angle_err_deg is not None else 0.0
+      else:
+        self._steer_ovr_dur_s += dt
+        self._steer_ovr_peak_tq = max(self._steer_ovr_peak_tq, abs(steer_torque))
+        if blinker_on:
+          self._steer_ovr_blinker = True
+        if curv is not None:
+          self._steer_ovr_max_curv = max(self._steer_ovr_max_curv, abs(curv))
+        if angle_err_deg is not None:
+          self._steer_ovr_max_err = max(self._steer_ovr_max_err, abs(angle_err_deg))
+    elif self._steer_ovr_active:
+      self._finalize_steer_override()
 
     if fault_temp and not self._prev_steer_fault_temp:
       self.steer_fault_temp += 1
@@ -859,12 +963,15 @@ class DriveSessionAccumulator:
       self._was_moving = True
       self._pre_stop_max_jerk = 0.0
       self._pre_stop_min_accel = 0.0
+      self._pre_stop_brake_pressed = False
     elif v_ego > 2.0:
       self._was_moving = True
 
     if 0.1 < v_ego <= 3.5 and (long_active or self._prev_long_active):
       self._pre_stop_max_jerk = max(self._pre_stop_max_jerk, abs(da_dt))
       self._pre_stop_min_accel = min(self._pre_stop_min_accel, a_ego)
+      if brake_pressed:
+        self._pre_stop_brake_pressed = True
 
     a_target: float | None = None
     if long_plan is not None:
@@ -925,6 +1032,7 @@ class DriveSessionAccumulator:
     lead_one = getattr(radar_state, "leadOne", None) if radar_state is not None else None
     lead_present = bool(getattr(lead_one, "present", False)) if lead_one is not None else False
     lead_d_rel = _finite_or_none(getattr(lead_one, "dRel", None)) if lead_present else None
+    lead_v_rel = _finite_or_none(getattr(lead_one, "vRel", None)) if lead_present else None
     if lead_present:
       self.lead_present_s += dt
       if bool(getattr(lead_one, "radar", False)):
@@ -936,32 +1044,65 @@ class DriveSessionAccumulator:
         if self.lead_gap_min_s is None or t_gap < self.lead_gap_min_s:
           self.lead_gap_min_s = t_gap
 
-    # --- Driver longitudinal interventions ---
+    # --- Driver longitudinal interventions (context-classified) ---
     long_context = long_active or self._prev_long_active
     if long_context and brake_pressed and not self._prev_brake_pressed:
       self.driver_brake_interventions += 1
+      t_gap_now = (lead_d_rel / v_ego) if (lead_present and lead_d_rel is not None and v_ego > 3.0) else None
+      lead_close = bool(lead_present and lead_d_rel is not None and (lead_d_rel < 25.0 or (t_gap_now is not None and t_gap_now < 1.6)))
+      decel_weak = bool(a_target is None or a_target > -1.2 or (lead_v_rel is not None and lead_v_rel < -2.0))
+      lat_acc_now = (v_ego * v_ego * abs(curv)) if curv is not None else 0.0
+      if lead_close and decel_weak:
+        b_cause, b_rel = "lead_late_decel", True
+      elif self._cits_last_active or self._cits_prev_state in ("stop", "pre_red", "dilemma") or navi_cam_active:
+        b_cause, b_rel = "cits_or_cam", False
+      elif not lead_present and lat_acc_now >= 1.8 and v_kph >= 30.0:
+        b_cause, b_rel = "curve_fast", True
+      else:
+        b_cause, b_rel = "routine_stop", False
+      self.intervention_causes[b_cause] = self.intervention_causes.get(b_cause, 0) + 1
       if len(self.interventions) < MAX_INTERVENTIONS:
         self.interventions.append({
           "t_s": _r(self.duration_s, 1),
           "kind": "brake",
+          "cause": b_cause,
+          "cause_label": INTERVENTION_CAUSE_LABELS[b_cause],
+          "tuning_relevant": b_rel,
           "v_kph": _r(v_kph, 1),
           "lead_m": _r(lead_d_rel, 1) if lead_d_rel is not None else None,
+          "lead_v_rel": _r(lead_v_rel, 1) if lead_v_rel is not None else None,
           "a_target": _r(a_target, 2) if a_target is not None else None,
         })
     if long_context and gas_pressed and not self._prev_gas_pressed:
       self.driver_gas_interventions += 1
+      lead_clear = bool(not lead_present or (lead_d_rel is not None and lead_d_rel > 22.0))
+      below_set = bool(set_speed_kph is None or v_kph < set_speed_kph - 4.0)
+      if v_kph < 10.0:
+        g_cause, g_rel = "start_assist", False
+      elif blinker_on or self._cits_prev_state == "dilemma" or (set_speed_kph is not None and v_kph >= set_speed_kph - 2.0):
+        g_cause, g_rel = "pass_or_overtake", False
+      elif lead_clear and below_set and (a_target is not None and a_target < 0.35):
+        g_cause, g_rel = "slow_accel", True
+      else:
+        g_cause, g_rel = "pass_or_overtake", False
+      self.intervention_causes[g_cause] = self.intervention_causes.get(g_cause, 0) + 1
       if len(self.interventions) < MAX_INTERVENTIONS:
         self.interventions.append({
           "t_s": _r(self.duration_s, 1),
           "kind": "gas",
+          "cause": g_cause,
+          "cause_label": INTERVENTION_CAUSE_LABELS[g_cause],
+          "tuning_relevant": g_rel,
           "v_kph": _r(v_kph, 1),
+          "set_kph": _r(set_speed_kph, 0) if set_speed_kph is not None else None,
           "lead_m": _r(lead_d_rel, 1) if lead_d_rel is not None else None,
           "a_target": _r(a_target, 2) if a_target is not None else None,
         })
 
-    # --- Stop events ---
+    # --- Stop events (split pure comma 4 auto-stop vs driver-braked stop) ---
     if standstill and not self._prev_standstill and self._was_moving:
       if long_context or brake_hold_active or auto_hold:
+        driver_braked_stop = bool(brake_pressed or self._pre_stop_brake_pressed)
         self.stop_total_count += 1
         stop_dist = _r(lead_d_rel, 2) if (lead_present and lead_d_rel is not None) else None
         if stop_dist is not None:
@@ -972,6 +1113,20 @@ class DriveSessionAccumulator:
         self.pre_stop_jerk_sum += self._pre_stop_max_jerk
         if self._pre_stop_max_jerk > self.pre_stop_jerk_max:
           self.pre_stop_jerk_max = self._pre_stop_max_jerk
+
+        if driver_braked_stop:
+          self.driver_brake_stop_count += 1
+        else:
+          self.auto_stop_count += 1
+          if stop_dist is not None:
+            self.auto_lead_stop_count += 1
+            self.auto_stop_dist_sum += stop_dist
+            if self.auto_stop_dist_min is None or stop_dist < self.auto_stop_dist_min:
+              self.auto_stop_dist_min = stop_dist
+          self.auto_pre_stop_jerk_sum += self._pre_stop_max_jerk
+          if self._pre_stop_max_jerk > self.auto_pre_stop_jerk_max:
+            self.auto_pre_stop_jerk_max = self._pre_stop_max_jerk
+
         if len(self.stops) < MAX_STOP_EVENTS:
           self.stops.append({
             "t_s": _r(self.duration_s, 1),
@@ -981,8 +1136,10 @@ class DriveSessionAccumulator:
             "pre_stop_min_accel": _r(self._pre_stop_min_accel, 2),
             "auto_hold": auto_hold or brake_hold_active,
             "brake_pressed": brake_pressed,
+            "driver_braked": driver_braked_stop,
           })
       self._was_moving = False
+      self._pre_stop_brake_pressed = False
 
     # --- Onroad events ---
     if onroad_events is not None:
@@ -1189,8 +1346,29 @@ class DriveSessionAccumulator:
     gap_avg = (self.lead_gap_sum_s / self.lead_gap_samples) if self.lead_gap_samples > 0 else None
     straight_bias = (self.straight_angle_sum / self.straight_samples) if self.straight_samples > 0 else 0.0
     override_avg_tq = (self.override_torque_sum / self.driver_steer_overrides) if self.driver_steer_overrides > 0 else 0.0
+    meaningful_ovr = int(self.steer_meaningful_overrides)
+    meaningful_tq_sum = float(self.steer_meaningful_torque_sum)
+    causes_out = dict(self.intervention_causes)
+    interventions_out = list(self.interventions)
+    if self._steer_ovr_active:
+      if not live:
+        self._finalize_steer_override()
+        meaningful_ovr = int(self.steer_meaningful_overrides)
+        meaningful_tq_sum = float(self.steer_meaningful_torque_sum)
+        causes_out = dict(self.intervention_causes)
+        interventions_out = list(self.interventions)
+      else:
+        c_now, rel_now = self._classify_steer_episode()
+        causes_out[c_now] = causes_out.get(c_now, 0) + 1
+        if rel_now:
+          meaningful_ovr += 1
+          meaningful_tq_sum += self._steer_ovr_peak_tq
+    meaningful_avg_tq = (meaningful_tq_sum / meaningful_ovr) if meaningful_ovr > 0 else 0.0
+
     avg_stop_dist = (self.stop_dist_sum / self.lead_stop_count) if self.lead_stop_count > 0 else None
     avg_stop_jerk = (self.pre_stop_jerk_sum / self.stop_total_count) if self.stop_total_count > 0 else 0.0
+    auto_avg_stop_dist = (self.auto_stop_dist_sum / self.auto_lead_stop_count) if self.auto_lead_stop_count > 0 else None
+    auto_avg_stop_jerk = (self.auto_pre_stop_jerk_sum / self.auto_stop_count) if self.auto_stop_count > 0 else 0.0
     avg_cpu = (self._cpu_sum / self._cpu_samples) if self._cpu_samples > 0 else 0.0
     batt_used_soc = (
       _r(self.batt_start_soc_pct - self.batt_end_soc_pct, 1)
@@ -1247,6 +1425,8 @@ class DriveSessionAccumulator:
         "straight_bias_deg": _r(straight_bias, 2),
         "driver_steer_overrides": int(self.driver_steer_overrides),
         "override_avg_torque": _r(override_avg_tq, 1),
+        "steer_meaningful_overrides": meaningful_ovr,
+        "steer_meaningful_avg_torque": _r(meaningful_avg_tq, 1),
         "steer_fault_temp": int(self.steer_fault_temp),
         "steer_fault_perm": int(self.steer_fault_perm),
         "max_torque_output_can": _r(self.max_torque_output_can, 1),
@@ -1290,10 +1470,18 @@ class DriveSessionAccumulator:
           "min_stop_dist_m": _r(self.stop_dist_min, 2) if self.stop_dist_min is not None else None,
           "avg_pre_stop_jerk": _r(avg_stop_jerk, 2),
           "max_pre_stop_jerk": _r(self.pre_stop_jerk_max, 2),
+          "auto_count": int(self.auto_stop_count),
+          "auto_lead_stops": int(self.auto_lead_stop_count),
+          "driver_brake_stops": int(self.driver_brake_stop_count),
+          "auto_avg_stop_dist_m": _r(auto_avg_stop_dist, 2) if auto_avg_stop_dist is not None else None,
+          "auto_min_stop_dist_m": _r(self.auto_stop_dist_min, 2) if self.auto_stop_dist_min is not None else None,
+          "auto_avg_pre_stop_jerk": _r(auto_avg_stop_jerk, 2),
+          "auto_max_pre_stop_jerk": _r(self.auto_pre_stop_jerk_max, 2),
         },
       },
       "stops": list(self.stops),
-      "interventions": list(self.interventions),
+      "interventions": interventions_out,
+      "intervention_causes": causes_out,
       "events": list(self.events),
       "event_counts": dict(self.event_counts),
       "hardware": {
@@ -1739,10 +1927,17 @@ def build_tuning_advisor(
   driver_steer_overrides = 0
   override_tq_wsum = 0.0
   override_tq_w = 0
+  steer_meaningful_overrides = 0
+  steer_meaningful_tq_wsum = 0.0
+  steer_meaningful_tq_w = 0
+  has_classified_steer = False
   live_steer_ratio: float | None = None
 
   stop_total_count = 0
   lead_stop_count = 0
+  auto_stop_count = 0
+  auto_lead_stop_count = 0
+  driver_brake_stop_count = 0
   stop_dist_wsum = 0.0
   stop_dist_min: float | None = None
   pre_stop_jerk_wsum = 0.0
@@ -1752,6 +1947,8 @@ def build_tuning_advisor(
   jerk_spike_count = 0
   driver_brake_interventions = 0
   driver_gas_interventions = 0
+  has_classified_long_int = False
+  causes_agg: dict[str, int] = {}
   accel_err_sq_w = 0.0
   decel_err_sq_w = 0.0
   long_err_w = 0.0
@@ -1808,31 +2005,112 @@ def build_tuning_advisor(
       if avg_tq > 0.0:
         override_tq_wsum += avg_tq * ovr
         override_tq_w += ovr
+    if "steer_meaningful_overrides" in lat:
+      has_classified_steer = True
+      m_ovr = int(_finite(lat.get("steer_meaningful_overrides"), 0))
+      steer_meaningful_overrides += m_ovr
+      if m_ovr > 0:
+        m_tq = _finite(lat.get("steer_meaningful_avg_torque"), 0.0)
+        if m_tq > 0.0:
+          steer_meaningful_tq_wsum += m_tq * m_ovr
+          steer_meaningful_tq_w += m_ovr
 
     if live_steer_ratio is None:
       sr = _finite_or_none(lat.get("live_steer_ratio"))
       if sr is not None and sr > 0.0:
         live_steer_ratio = sr
 
+    # Pure comma 4 auto-stop stats (prefer explicit auto_* fields; else filter rep["stops"] for non-braked stops)
     st_cnt = int(_finite(stops.get("count"), 0))
     ld_cnt = int(_finite(stops.get("lead_stops"), 0))
     stop_total_count += st_cnt
     lead_stop_count += ld_cnt
-    if ld_cnt > 0:
-      avg_sd = _finite_or_none(stops.get("avg_stop_dist_m"))
-      if avg_sd is not None:
-        stop_dist_wsum += avg_sd * ld_cnt
-      min_sd = _finite_or_none(stops.get("min_stop_dist_m"))
-      if min_sd is not None:
-        stop_dist_min = min_sd if stop_dist_min is None else min(stop_dist_min, min_sd)
-    if st_cnt > 0:
-      pre_stop_jerk_wsum += _finite(stops.get("avg_pre_stop_jerk"), 0.0) * st_cnt
-      pre_stop_jerk_max = max(pre_stop_jerk_max, _finite(stops.get("max_pre_stop_jerk"), 0.0))
+
+    if "auto_count" in stops:
+      a_cnt = int(_finite(stops.get("auto_count"), 0))
+      a_ld = int(_finite(stops.get("auto_lead_stops"), 0))
+      d_brk = int(_finite(stops.get("driver_brake_stops"), 0))
+      auto_stop_count += a_cnt
+      auto_lead_stop_count += a_ld
+      driver_brake_stop_count += d_brk
+      if a_ld > 0:
+        avg_sd = _finite_or_none(stops.get("auto_avg_stop_dist_m"))
+        if avg_sd is not None:
+          stop_dist_wsum += avg_sd * a_ld
+        min_sd = _finite_or_none(stops.get("auto_min_stop_dist_m"))
+        if min_sd is not None:
+          stop_dist_min = min_sd if stop_dist_min is None else min(stop_dist_min, min_sd)
+      if a_cnt > 0:
+        pre_stop_jerk_wsum += _finite(stops.get("auto_avg_pre_stop_jerk"), 0.0) * a_cnt
+        pre_stop_jerk_max = max(pre_stop_jerk_max, _finite(stops.get("auto_max_pre_stop_jerk"), 0.0))
+    elif isinstance(rep.get("stops"), list) and rep["stops"]:
+      for s_ev in rep["stops"]:
+        if not isinstance(s_ev, dict):
+          continue
+        if bool(s_ev.get("driver_braked") or s_ev.get("brake_pressed")):
+          driver_brake_stop_count += 1
+          continue
+        auto_stop_count += 1
+        sd = _finite_or_none(s_ev.get("stop_dist_m"))
+        if sd is not None:
+          auto_lead_stop_count += 1
+          stop_dist_wsum += sd
+          stop_dist_min = sd if stop_dist_min is None else min(stop_dist_min, sd)
+        pj = _finite(s_ev.get("pre_stop_max_jerk"), 0.0)
+        pre_stop_jerk_wsum += pj
+        pre_stop_jerk_max = max(pre_stop_jerk_max, pj)
+    else:
+      # Legacy fallback when individual stop events are absent
+      auto_stop_count += st_cnt
+      auto_lead_stop_count += ld_cnt
+      if ld_cnt > 0:
+        avg_sd = _finite_or_none(stops.get("avg_stop_dist_m"))
+        if avg_sd is not None:
+          stop_dist_wsum += avg_sd * ld_cnt
+        min_sd = _finite_or_none(stops.get("min_stop_dist_m"))
+        if min_sd is not None:
+          stop_dist_min = min_sd if stop_dist_min is None else min(stop_dist_min, min_sd)
+      if st_cnt > 0:
+        pre_stop_jerk_wsum += _finite(stops.get("avg_pre_stop_jerk"), 0.0) * st_cnt
+        pre_stop_jerk_max = max(pre_stop_jerk_max, _finite(stops.get("max_pre_stop_jerk"), 0.0))
 
     hard_brake_count += int(_finite(lon.get("hard_brake_count"), 0))
     jerk_spike_count += int(_finite(lon.get("jerk_spike_count"), 0))
     driver_brake_interventions += int(_finite(lon.get("driver_brake_interventions"), 0))
     driver_gas_interventions += int(_finite(lon.get("driver_gas_interventions"), 0))
+
+    # Aggregate intervention causes (or infer from legacy interventions list)
+    rep_causes = rep.get("intervention_causes")
+    if isinstance(rep_causes, dict) and rep_causes:
+      has_classified_long_int = True
+      for ck, cv in rep_causes.items():
+        causes_agg[str(ck)] = causes_agg.get(str(ck), 0) + int(_finite(cv, 0))
+    elif isinstance(rep.get("interventions"), list) and rep["interventions"]:
+      has_classified_long_int = True
+      for iv in rep["interventions"]:
+        if not isinstance(iv, dict):
+          continue
+        c_key = str(iv.get("cause") or "")
+        if not c_key:
+          k = str(iv.get("kind") or "")
+          lm = _finite_or_none(iv.get("lead_m"))
+          vk = _finite(iv.get("v_kph"), 0.0)
+          at = _finite_or_none(iv.get("a_target"))
+          if k == "brake":
+            if lm is not None and lm < 25.0 and (at is None or at > -1.2):
+              c_key = "lead_late_decel"
+            else:
+              c_key = "routine_stop"
+          elif k == "gas":
+            if vk < 10.0:
+              c_key = "start_assist"
+            elif (lm is None or lm > 22.0) and at is not None and at < 0.35:
+              c_key = "slow_accel"
+            else:
+              c_key = "pass_or_overtake"
+        if c_key:
+          causes_agg[c_key] = causes_agg.get(c_key, 0) + 1
+
     if lon_s > 0.0:
       a_rms = _finite(lon.get("accel_err_rms"), 0.0)
       d_rms = _finite(lon.get("decel_err_rms"), 0.0)
@@ -1857,21 +2135,35 @@ def build_tuning_advisor(
     }
 
   straight_bias_deg = (straight_bias_wsum / straight_bias_w) if straight_bias_w > 0.0 else 0.0
-  override_avg_tq = (override_tq_wsum / override_tq_w) if override_tq_w > 0 else 0.0
-  avg_stop_dist_m = (stop_dist_wsum / lead_stop_count) if (lead_stop_count > 0 and stop_dist_wsum > 0.0) else None
-  avg_pre_stop_jerk = (pre_stop_jerk_wsum / stop_total_count) if stop_total_count > 0 else 0.0
+  override_avg_tq = (
+    (steer_meaningful_tq_wsum / steer_meaningful_tq_w)
+    if steer_meaningful_tq_w > 0
+    else ((override_tq_wsum / override_tq_w) if override_tq_w > 0 else 0.0)
+  )
+  avg_stop_dist_m = (stop_dist_wsum / auto_lead_stop_count) if (auto_lead_stop_count > 0 and stop_dist_wsum > 0.0) else None
+  avg_pre_stop_jerk = (pre_stop_jerk_wsum / auto_stop_count) if auto_stop_count > 0 else 0.0
   accel_err_rms = math.sqrt(accel_err_sq_w / long_err_w) if long_err_w > 0.0 else 0.0
   decel_err_rms = math.sqrt(decel_err_sq_w / long_err_w) if long_err_w > 0.0 else 0.0
 
-  dist_norm = max(total_distance_km, 0.1)
-  steer_overrides_per_10km = (driver_steer_overrides / dist_norm) * 10.0 if total_distance_km >= 0.5 else 0.0
-  hard_brakes_per_10km = (hard_brake_count / dist_norm) * 10.0 if total_distance_km >= 0.5 else 0.0
-  brake_int_per_10km = (driver_brake_interventions / dist_norm) * 10.0 if total_distance_km >= 0.5 else 0.0
+  brake_lead_late = causes_agg.get("lead_late_decel", 0)
+  brake_curve_fast = causes_agg.get("curve_fast", 0)
+  gas_slow_accel = causes_agg.get("slow_accel", 0)
+  effective_brake_int = (brake_lead_late + brake_curve_fast) if has_classified_long_int else driver_brake_interventions
+  effective_steer_ovr = steer_meaningful_overrides if has_classified_steer else driver_steer_overrides
 
-  # Readiness model (5 km, 300s engaged, 3 stops)
+  tuning_relevant_total = sum(v for k, v in causes_agg.items() if k in _TUNING_RELEVANT_CAUSES)
+  routine_excluded_total = sum(v for k, v in causes_agg.items() if k not in _TUNING_RELEVANT_CAUSES) + driver_brake_stop_count
+
+  dist_norm = max(total_distance_km, 0.1)
+  steer_overrides_per_10km = (effective_steer_ovr / dist_norm) * 10.0 if total_distance_km >= 0.5 else 0.0
+  hard_brakes_per_10km = (hard_brake_count / dist_norm) * 10.0 if total_distance_km >= 0.5 else 0.0
+  brake_int_per_10km = (effective_brake_int / dist_norm) * 10.0 if total_distance_km >= 0.5 else 0.0
+  gas_slow_per_10km = (gas_slow_accel / dist_norm) * 10.0 if total_distance_km >= 0.5 else 0.0
+
+  # Readiness model (5 km, 300s engaged, 3 pure auto stops)
   dist_prog = min(1.0, total_distance_km / 5.0)
   eng_prog = min(1.0, total_engaged_s / 300.0)
-  stop_prog = min(1.0, stop_total_count / 3.0)
+  stop_prog = min(1.0, auto_stop_count / 3.0)
   if not selected:
     readiness_pct = 0
     readiness_level = "empty"
@@ -2002,22 +2294,27 @@ def build_tuning_advisor(
     else:
       checks_ok.append(f"직진 조향 편향 양호 ({straight_bias_deg:+.2f}°)")
 
-  # 3. Steering saturation / high curve lateral G -> curveSpeedFactor & angleMaxTorque
+  # 3. Steering saturation / high curve lateral G / curve brake interventions -> curveSpeedFactor & angleMaxTorque
   sat_worst = max(
     (b["saturated_pct"] for b in bands_agg.values() if b["time_s"] >= 15.0),
     default=0.0,
   )
-  if sat_worst >= 15.0 or peak_lat_g >= 0.32:
+  if sat_worst >= 15.0 or peak_lat_g >= 0.32 or brake_curve_fast >= 2:
     cur_csf = _cur_ntune(current_ntune, "scc_v3", "curveSpeedFactor")
-    inc = 0.15 if (sat_worst >= 25.0 or peak_lat_g >= 0.38) else 0.10
-    detail = f"조향 포화율 최대 {sat_worst:.1f}%" if sat_worst >= 15.0 else f"최대 횡가속 {peak_lat_g:.2f}G"
+    inc = 0.15 if (sat_worst >= 25.0 or peak_lat_g >= 0.38 or brake_curve_fast >= 3) else 0.10
+    if sat_worst >= 15.0:
+      detail = f"조향 포화율 최대 {sat_worst:.1f}%"
+    elif brake_curve_fast >= 2:
+      detail = f"커브 진입 중 운전자 감속 개입 {brake_curve_fast}회"
+    else:
+      detail = f"최대 횡가속 {peak_lat_g:.2f}G"
     add_rec(
       "scc_v3",
       "curveSpeedFactor",
       cur_csf + inc,
       category="안전",
       severity="high" if sat_worst >= 25.0 else "medium",
-      confidence_score=min(1.0, total_lat_s / 180.0),
+      confidence_score=min(1.0, max(total_lat_s / 180.0, brake_curve_fast / 3.0)),
       title="커브 진입 감속 여유 확대",
       reason=f"{detail} 감지 → 커브 자동 감속 민감도를 +{inc:.2f} 높여 급커브에서 조향 여유를 확보합니다.",
       hard_max=1.50,
@@ -2036,11 +2333,12 @@ def build_tuning_advisor(
         hard_max=250.0,
       )
 
-  # 4. Frequent driver steering overrides -> lower angleMinTorque
-  if total_distance_km >= 2.0 and driver_steer_overrides >= 3 and steer_overrides_per_10km >= 4.0:
+  # 4. Frequent meaningful driver steering corrections (excludes light hand rests & blinker turns)
+  if total_distance_km >= 2.0 and effective_steer_ovr >= 3 and steer_overrides_per_10km >= 4.0:
     cur_min_tq = _cur_ntune(current_ntune, "common", "angleMinTorque")
     if cur_min_tq > 15.0:
       drop_tq = 10.0 if override_avg_tq >= 150.0 else 5.0
+      ovr_tag = "실제 조향 교정 개입(손 얹힘·깜빡이 제외)" if has_classified_steer else "핸들 개입"
       add_rec(
         "common",
         "angleMinTorque",
@@ -2049,12 +2347,12 @@ def build_tuning_advisor(
         severity="low",
         confidence_score=min(1.0, total_distance_km / 10.0),
         title="수동 핸들 개입 감각 가볍게",
-        reason=f"10km당 핸들 개입 {steer_overrides_per_10km:.1f}회(총 {driver_steer_overrides}회, 평균 토크 {override_avg_tq:.0f}) → 개입 저항을 -{drop_tq:.0f} 낮춰 부드럽게 수정할 수 있게 합니다.",
+        reason=f"10km당 {ovr_tag} {steer_overrides_per_10km:.1f}회(총 {effective_steer_ovr}회, 평균 토크 {override_avg_tq:.0f}) → 개입 저항을 -{drop_tq:.0f} 낮춰 부드럽게 수정할 수 있게 합니다.",
         hard_min=15.0,
       )
 
-  # 5. Pre-stop jerk -> stoppingDecelRate
-  if stop_total_count >= 2:
+  # 5. Pre-stop jerk -> stoppingDecelRate (pure comma 4 auto-stops only)
+  if auto_stop_count >= 2:
     if avg_pre_stop_jerk >= 2.2 or pre_stop_jerk_max >= 3.2:
       cur_sdr = _cur_ntune(current_ntune, "scc_v3", "stoppingDecelRate")
       drop_sdr = 0.15 if (avg_pre_stop_jerk >= 2.8 or pre_stop_jerk_max >= 4.2) else 0.10
@@ -2064,12 +2362,12 @@ def build_tuning_advisor(
         cur_sdr - drop_sdr,
         category="정차",
         severity="high" if avg_pre_stop_jerk >= 2.8 else "medium",
-        confidence_score=min(1.0, stop_total_count / 5.0),
+        confidence_score=min(1.0, auto_stop_count / 5.0),
         title="정차 직전 울컥거림(저크) 완화",
-        reason=f"정차 {stop_total_count}회 평균 저크 {avg_pre_stop_jerk:.2f} m/s³(최대 {pre_stop_jerk_max:.2f}) → 정차 직전 감속 기울기를 -{drop_sdr:.2f} 낮춰 부드럽게 정지합니다.",
+        reason=f"순수 자동정차 {auto_stop_count}회 평균 저크 {avg_pre_stop_jerk:.2f} m/s³(최대 {pre_stop_jerk_max:.2f}) → 정차 직전 감속 기울기를 -{drop_sdr:.2f} 낮춰 부드럽게 정지합니다.",
         hard_min=0.40,
       )
-    elif stop_total_count >= 3 and avg_pre_stop_jerk <= 0.9 and pre_stop_jerk_max <= 1.5:
+    elif auto_stop_count >= 3 and avg_pre_stop_jerk <= 0.9 and pre_stop_jerk_max <= 1.5:
       cur_sdr = _cur_ntune(current_ntune, "scc_v3", "stoppingDecelRate")
       if cur_sdr < 0.70:
         add_rec(
@@ -2078,18 +2376,18 @@ def build_tuning_advisor(
           cur_sdr + 0.05,
           category="정차",
           severity="low",
-          confidence_score=min(1.0, stop_total_count / 5.0),
+          confidence_score=min(1.0, auto_stop_count / 5.0),
           title="정차 마무리 응답 소폭 개선",
-          reason=f"정차 저크가 매우 안정적(평균 {avg_pre_stop_jerk:.2f} m/s³) → stoppingDecelRate를 +0.05 복원해 정지선 밀림을 줄입니다.",
+          reason=f"순수 자동정차 저크가 매우 안정적(평균 {avg_pre_stop_jerk:.2f} m/s³) → stoppingDecelRate를 +0.05 복원해 정지선 밀림을 줄입니다.",
           hard_max=0.80,
         )
       else:
-        checks_ok.append(f"정차 저크 부드러움 (평균 {avg_pre_stop_jerk:.2f} m/s³)")
+        checks_ok.append(f"자동정차 저크 부드러움 (평균 {avg_pre_stop_jerk:.2f} m/s³)")
     else:
-      checks_ok.append(f"정차 저크 양호 (평균 {avg_pre_stop_jerk:.2f} m/s³)")
+      checks_ok.append(f"자동정차 저크 양호 (평균 {avg_pre_stop_jerk:.2f} m/s³)")
 
-  # 6. Lead stop distance -> stopDistance
-  if lead_stop_count >= 2 and avg_stop_dist_m is not None:
+  # 6. Lead stop distance -> stopDistance (pure comma 4 auto-stops only)
+  if auto_lead_stop_count >= 2 and avg_stop_dist_m is not None:
     if (stop_dist_min is not None and stop_dist_min < 3.9) or avg_stop_dist_m < 4.3:
       cur_sd = _cur_ntune(current_ntune, "scc_v3", "stopDistance")
       inc_sd = 0.5 if (stop_dist_min is not None and stop_dist_min < 3.4) else 0.3
@@ -2100,12 +2398,12 @@ def build_tuning_advisor(
         cur_sd + inc_sd,
         category="정차",
         severity="high" if (stop_dist_min is not None and stop_dist_min < 3.4) else "medium",
-        confidence_score=min(1.0, lead_stop_count / 4.0),
+        confidence_score=min(1.0, auto_lead_stop_count / 4.0),
         title="선행차 정차 거리 여유 확보",
-        reason=f"선행차 정차 {lead_stop_count}회 평균 {avg_stop_dist_m:.1f}m{min_txt}로 가까움 → 앞차 정차 거리를 +{inc_sd:.1f}m 늘립니다.",
+        reason=f"순수 자동정차 {auto_lead_stop_count}회 평균 {avg_stop_dist_m:.1f}m{min_txt}로 가까움 → 앞차 정차 거리를 +{inc_sd:.1f}m 늘립니다.",
         hard_max=6.0,
       )
-    elif lead_stop_count >= 3 and avg_stop_dist_m > 6.2 and (stop_dist_min is None or stop_dist_min > 5.0):
+    elif auto_lead_stop_count >= 3 and avg_stop_dist_m > 6.2 and (stop_dist_min is None or stop_dist_min > 5.0):
       cur_sd = _cur_ntune(current_ntune, "scc_v3", "stopDistance")
       if cur_sd > 5.05:
         add_rec(
@@ -2114,21 +2412,22 @@ def build_tuning_advisor(
           cur_sd - 0.3,
           category="정차",
           severity="low",
-          confidence_score=min(1.0, lead_stop_count / 4.0),
+          confidence_score=min(1.0, auto_lead_stop_count / 4.0),
           title="선행차 정차 거리 적정화",
-          reason=f"선행차 정차 평균 {avg_stop_dist_m:.1f}m로 다소 멂 → 앞차 정차 거리를 -0.3m 줄여 끼어들기를 방지합니다.",
+          reason=f"순수 자동정차 평균 {avg_stop_dist_m:.1f}m로 다소 멂 → 앞차 정차 거리를 -0.3m 줄여 끼어들기를 방지합니다.",
           hard_min=4.8,
         )
       else:
-        checks_ok.append(f"선행차 정차 거리 적정 (평균 {avg_stop_dist_m:.1f}m)")
+        checks_ok.append(f"자동정차 거리 적정 (평균 {avg_stop_dist_m:.1f}m)")
     else:
-      checks_ok.append(f"선행차 정차 거리 적정 (평균 {avg_stop_dist_m:.1f}m)")
+      checks_ok.append(f"자동정차 거리 적정 (평균 {avg_stop_dist_m:.1f}m)")
 
-  # 7. Hard braking / brake interventions -> comportBrake & followDistanceFactor & decelTargetFactor
-  total_brk_ev = hard_brake_count + driver_brake_interventions
+  # 7. Hard braking / context-filtered brake interventions -> comportBrake & followDistanceFactor & decelTargetFactor
+  total_brk_ev = hard_brake_count + effective_brake_int
   if total_distance_km >= 2.0 and total_brk_ev >= 3 and (hard_brakes_per_10km >= 3.0 or brake_int_per_10km >= 3.0):
     cur_cb = _cur_ntune(current_ntune, "scc_v3", "comportBrake")
     if cur_cb < 2.68:
+      brk_lbl = "앞차 감속지연 개입" if has_classified_long_int else "브레이크 개입"
       add_rec(
         "scc_v3",
         "comportBrake",
@@ -2137,7 +2436,7 @@ def build_tuning_advisor(
         severity="medium",
         confidence_score=min(1.0, total_distance_km / 10.0),
         title="감속 시작 시점 여유롭게 조정",
-        reason=f"급감속 {hard_brake_count}회 · 브레이크 개입 {driver_brake_interventions}회 (10km당 {max(hard_brakes_per_10km, brake_int_per_10km):.1f}회) → 감속 부드러움을 +0.05 높여 미리 감속합니다.",
+        reason=f"급감속 {hard_brake_count}회 · {brk_lbl} {effective_brake_int}회 (10km당 {max(hard_brakes_per_10km, brake_int_per_10km):.1f}회) → 감속 부드러움을 +0.05 높여 미리 감속합니다.",
         hard_max=2.70,
       )
     if (hard_brakes_per_10km + brake_int_per_10km) >= 5.0:
@@ -2151,11 +2450,11 @@ def build_tuning_advisor(
           severity="medium",
           confidence_score=min(1.0, total_distance_km / 10.0),
           title="주행 차간거리 여유 확대",
-          reason=f"빈번한 급감속/브레이크 개입 감지(총 {total_brk_ev}회) → 차간거리 배율을 +0.05 늘려 제동 여유를 확보합니다.",
+          reason=f"빈번한 급감속/감속지연 개입 감지(총 {total_brk_ev}회) → 차간거리 배율을 +0.05 늘려 제동 여유를 확보합니다.",
           hard_max=1.20,
         )
   elif total_distance_km >= 2.0:
-    checks_ok.append(f"감속·브레이크 안정 (10km당 급감속 {hard_brakes_per_10km:.1f}회, 개입 {brake_int_per_10km:.1f}회)")
+    checks_ok.append(f"감속·브레이크 안정 (10km당 급감속 {hard_brakes_per_10km:.1f}회, 감속개입 {brake_int_per_10km:.1f}회)")
 
   if total_long_s >= 60.0 and decel_err_rms >= 0.45 and hard_brake_count >= 2:
     cur_dtf = _cur_ntune(current_ntune, "scc_v3", "decelTargetFactor")
@@ -2172,7 +2471,23 @@ def build_tuning_advisor(
         hard_min=0.86,
       )
 
-  # 8. Road slip detected while slip guard OFF -> enable ev4SlipCurveGuard
+  # 8. Repeated slow-accel gas interventions -> accelTargetFactor
+  if total_distance_km >= 2.0 and gas_slow_accel >= 3 and gas_slow_per_10km >= 3.0:
+    cur_atf = _cur_ntune(current_ntune, "scc_v3", "accelTargetFactor")
+    if cur_atf < 1.14:
+      add_rec(
+        "scc_v3",
+        "accelTargetFactor",
+        cur_atf + 0.04,
+        category="가감속",
+        severity="low",
+        confidence_score=min(1.0, total_distance_km / 10.0),
+        title="가속 답답함 해소 (반응 소폭 상향)",
+        reason=f"앞차 여유 구간에서 가속 보완 개입 {gas_slow_accel}회(10km당 {gas_slow_per_10km:.1f}회) 감지 → 가속 반응 배율을 +0.04 올려 경쾌하게 추종합니다.",
+        hard_max=1.16,
+      )
+
+  # 9. Road slip detected while slip guard OFF -> enable ev4SlipCurveGuard
   if chassis_slip_events >= 1 and _cur_ntune(current_ntune, "scc_v3", "ev4SlipCurveGuard") < 0.5:
     add_rec(
       "scc_v3",
@@ -2201,15 +2516,26 @@ def build_tuning_advisor(
       "target_distance_km": 5.0,
       "engaged_s": _r(total_engaged_s, 1),
       "target_engaged_s": 300.0,
-      "stops": int(stop_total_count),
+      "stops": int(auto_stop_count),
+      "total_stops": int(stop_total_count),
+      "driver_brake_stops": int(driver_brake_stop_count),
       "target_stops": 3,
       "duration_s": _r(total_duration_s, 1),
+    },
+    "intervention_summary": {
+      "tuning_relevant_total": int(tuning_relevant_total),
+      "routine_excluded_total": int(routine_excluded_total),
+      "auto_stops": int(auto_stop_count),
+      "driver_brake_stops": int(driver_brake_stop_count),
+      "causes": causes_agg,
+      "cause_labels": INTERVENTION_CAUSE_LABELS,
     },
     "metrics": {
       "straight_bias_deg": _r(straight_bias_deg, 2),
       "low_mid_osc_max": _r(osc_worst, 1),
       "saturated_pct_max": _r(sat_worst, 1),
       "steer_overrides": int(driver_steer_overrides),
+      "steer_meaningful_overrides": int(effective_steer_ovr),
       "steer_overrides_per_10km": _r(steer_overrides_per_10km, 1),
       "avg_pre_stop_jerk": _r(avg_pre_stop_jerk, 2),
       "max_pre_stop_jerk": _r(pre_stop_jerk_max, 2),
@@ -2217,6 +2543,8 @@ def build_tuning_advisor(
       "min_stop_dist_m": _r(stop_dist_min, 2) if stop_dist_min is not None else None,
       "hard_brake_count": int(hard_brake_count),
       "driver_brake_interventions": int(driver_brake_interventions),
+      "effective_brake_interventions": int(effective_brake_int),
+      "gas_slow_accel_interventions": int(gas_slow_accel),
       "accel_err_rms": _r(accel_err_rms, 3),
       "decel_err_rms": _r(decel_err_rms, 3),
       "peak_lat_g": _r(peak_lat_g, 2),

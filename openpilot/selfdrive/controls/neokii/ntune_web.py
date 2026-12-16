@@ -2320,10 +2320,32 @@ function buildAdvisorReportCard(liveActive){
     checks_ok: [],
   };
   const rd = adv.readiness || {};
+  const isum = adv.intervention_summary || {};
   const recs = adv.recommendations || [];
   const oks = adv.checks_ok || [];
   const sevMap = {high: "높음", medium: "권장", low: "참고"};
   const confMap = {high: "신뢰도 높음", medium: "신뢰도 보통", low: "초기 데이터"};
+  const causeLabels = isum.cause_labels || {};
+  const causesObj = isum.causes || {};
+  const causeEntries = Object.entries(causesObj).filter(([, v]) => Number(v) > 0).sort((a, b) => Number(b[1]) - Number(a[1]));
+  const relSet = new Set(["lead_late_decel", "curve_fast", "slow_accel", "lane_correct", "curve_assist"]);
+  const intStripHtml = (causeEntries.length || Number(isum.driver_brake_stops || 0) > 0 || Number(isum.auto_stops || 0) > 0)
+    ? `<div class="adv-prog-wrap" style="margin-top:8px;">
+        <div class="adv-prog-head">
+          <span>운전자 개입 분류 · 순수 자동정차 분리</span>
+          <span style="font-size:11.5px;color:var(--muted);">자동정차 ${isum.auto_stops || 0}회${Number(isum.driver_brake_stops || 0) > 0 ? " (브레이크정차 " + isum.driver_brake_stops + "회 제외)" : ""}</span>
+        </div>
+        <div class="adv-prog-meta" style="margin-top:5px;">
+          <span>튜닝 반영 개입: <b>${isum.tuning_relevant_total || 0}건</b></span>
+          <span>일상 개입 자동 제외: <b>${isum.routine_excluded_total || 0}건</b></span>
+        </div>
+        ${causeEntries.length ? `<div class="adv-mini-chips">${causeEntries.map(([ck, cnt]) => {
+          const isRel = relSet.has(ck);
+          const lbl = causeLabels[ck] || ck;
+          return `<span class="adv-badge ${isRel ? "sev-medium" : "sev-low"}">${escHtml(lbl)} ${cnt}</span>`;
+        }).join("")}</div>` : ""}
+      </div>`
+    : "";
 
   card.innerHTML = `
     <div class="card-head">
@@ -2351,9 +2373,9 @@ function buildAdvisorReportCard(liveActive){
         <span>분석 주행: ${adv.trips_analyzed || 0}회</span>
         <span>거리: ${Number(rd.distance_km || 0).toFixed(2)} / ${rd.target_distance_km || 5} km</span>
         <span>인게이지: ${escHtml(fmtDur(rd.engaged_s || 0))} / 5분</span>
-        <span>정차: ${rd.stops || 0} / ${rd.target_stops || 3}회</span>
+        <span>자동정차: ${rd.stops || 0} / ${rd.target_stops || 3}회</span>
       </div>
-    </div>
+    </div>${intStripHtml}
     <div class="adv-list" id="adv-rec-list"></div>
     ${oks.length ? `<div class="adv-ok-chips">${oks.map(t => `<span class="adv-ok-chip">✓ ${escHtml(t)}</span>`).join("")}</div>` : ""}`;
 
@@ -3570,8 +3592,8 @@ function renderReportTab(root){
       <div class="kpi-grid">
         <div class="stat-box"><div class="stat-k">주행 시간 / 거리</div><div class="stat-v">${escHtml(fmtDur(m.duration_s))} · ${Number(m.distance_km || 0).toFixed(2)} km</div><div class="stat-sub">최고속도 ${Number(m.max_speed_kph || 0).toFixed(0)} km/h</div></div>
         <div class="stat-box"><div class="stat-k">인게이지 비율</div><div class="stat-v">${Math.round((m.engaged_ratio || 0) * 100)}%</div><div class="stat-sub">조향 ${Math.round((m.lat_active_ratio || 0) * 100)}% · 가감속 ${Math.round((m.long_active_ratio || 0) * 100)}%</div></div>
-        <div class="stat-box"><div class="stat-k">정차 횟수 / 거리</div><div class="stat-v">${stopsInfo.count || 0}회 (선행차 ${stopsInfo.lead_stops || 0}회)</div><div class="stat-sub">평균 정차거리 ${stopsInfo.avg_stop_dist_m != null ? stopsInfo.avg_stop_dist_m + " m" : "-"} · 최대저크 ${stopsInfo.max_pre_stop_jerk || 0}</div></div>
-        <div class="stat-box"><div class="stat-k">운전자 개입</div><div class="stat-v">핸들 ${lat.driver_steer_overrides || 0} · 브레이크 ${lon.driver_brake_interventions || 0}</div><div class="stat-sub">가속페달 개입 ${lon.driver_gas_interventions || 0}회</div></div>
+        <div class="stat-box"><div class="stat-k">정차 횟수 / 거리</div><div class="stat-v">${stopsInfo.auto_count != null ? ("자동 " + stopsInfo.auto_count + " · 브레이크 " + (stopsInfo.driver_brake_stops || 0)) : ((stopsInfo.count || 0) + "회 (선행차 " + (stopsInfo.lead_stops || 0) + "회)")}</div><div class="stat-sub">자동정차 거리 ${stopsInfo.auto_avg_stop_dist_m != null ? stopsInfo.auto_avg_stop_dist_m + " m" : (stopsInfo.avg_stop_dist_m != null ? stopsInfo.avg_stop_dist_m + " m" : "-")} · 최대저크 ${stopsInfo.auto_max_pre_stop_jerk != null ? stopsInfo.auto_max_pre_stop_jerk : (stopsInfo.max_pre_stop_jerk || 0)}</div></div>
+        <div class="stat-box"><div class="stat-k">운전자 개입</div><div class="stat-v">핸들 ${lat.steer_meaningful_overrides != null ? (lat.steer_meaningful_overrides + "/" + (lat.driver_steer_overrides || 0)) : (lat.driver_steer_overrides || 0)} · 브레이크 ${lon.driver_brake_interventions || 0}</div><div class="stat-sub">가속페달 개입 ${lon.driver_gas_interventions || 0}회${lat.steer_meaningful_overrides != null ? " (핸들=실교정/전체)" : ""}</div></div>
         <div class="stat-box"><div class="stat-k">경고 · 조향 오류</div><div class="stat-v">${m.fault_count || 0}건</div><div class="stat-sub">일시 ${(lat.steer_fault_temp || 0)} · 영구 ${(lat.steer_fault_perm || 0)}</div></div>
         <div class="stat-box"><div class="stat-k">하드웨어 상태</div><div class="stat-v">최고 ${hw.max_temp_c || 0}°C</div><div class="stat-sub">평균 CPU ${hw.avg_cpu_pct || 0}% · 메모리 ${hw.max_mem_pct || 0}%</div></div>
       </div>`;
@@ -3635,16 +3657,39 @@ function renderReportTab(root){
 
     const evList = rep.events || [];
     const stList = rep.stops || [];
-    if(evList.length || stList.length){
+    const intList = rep.interventions || [];
+    if(evList.length || stList.length || intList.length){
       const tlCard = document.createElement("div");
       tlCard.className = "card span-2";
-      const stopHtml = stList.length ? `<div class="card-desc" style="font-weight:700;margin-top:6px;">정차 기록 (${stList.length}건)</div><div class="tbl-wrap"><table class="tbl"><thead><tr><th>시각(s)</th><th>선행차</th><th>정차거리</th><th>직전저크</th><th>최대감속</th><th>오토홀드</th></tr></thead><tbody>${
-        stList.slice(0, 10).map(s => "<tr><td>" + s.t_s + "s</td><td>" + (s.lead ? "있음" : "없음") + "</td><td>" + (s.stop_dist_m != null ? s.stop_dist_m + " m" : "-") + "</td><td>" + s.pre_stop_max_jerk + "</td><td>" + s.pre_stop_min_accel + "</td><td>" + (s.auto_hold ? "ON" : "OFF") + "</td></tr>").join("")
+      const stopHtml = stList.length ? `<div class="card-desc" style="font-weight:700;margin-top:6px;">정차 기록 (${stList.length}건)</div><div class="tbl-wrap"><table class="tbl"><thead><tr><th>시각(s)</th><th>정차 방식</th><th>선행차</th><th>정차거리</th><th>직전저크</th><th>최대감속</th><th>오토홀드</th></tr></thead><tbody>${
+        stList.slice(0, 12).map(s => {
+          const isDriverBrk = Boolean(s.driver_braked || s.brake_pressed);
+          const modeBadge = isDriverBrk
+            ? '<span class="adv-badge sev-medium">운전자 브레이크</span>'
+            : '<span class="adv-badge conf-high">콤마4 자동</span>';
+          return "<tr><td>" + s.t_s + "s</td><td>" + modeBadge + "</td><td>" + (s.lead ? "있음" : "없음") + "</td><td>" + (s.stop_dist_m != null ? s.stop_dist_m + " m" : "-") + "</td><td>" + s.pre_stop_max_jerk + "</td><td>" + s.pre_stop_min_accel + "</td><td>" + (s.auto_hold ? "ON" : "OFF") + "</td></tr>";
+        }).join("")
       }</tbody></table></div>` : "";
-      const evHtml = evList.length ? `<div class="card-desc" style="font-weight:700;margin-top:10px;">경고 · 해제 · 개입 이벤트 (${evList.length}건)</div><div class="tbl-wrap"><table class="tbl"><thead><tr><th>시각(s)</th><th>이벤트</th><th>속도</th><th>브레이크</th><th>오토홀드</th></tr></thead><tbody>${
+      const kindMap = {brake: "브레이크", gas: "엑셀", steer: "핸들"};
+      const intHtml = intList.length ? `<div class="card-desc" style="font-weight:700;margin-top:10px;">운전자 개입 원인 타임라인 (${intList.length}건)</div><div class="tbl-wrap"><table class="tbl"><thead><tr><th>시각(s)</th><th>종류</th><th>분류 원인</th><th>속도</th><th>상황 수치</th><th>튜닝 반영</th></tr></thead><tbody>${
+        intList.slice(0, 15).map(iv => {
+          const kLbl = kindMap[iv.kind] || iv.kind || "-";
+          const cLbl = iv.cause_label || iv.cause || (iv.kind === "brake" ? "브레이크 개입" : (iv.kind === "gas" ? "엑셀 개입" : "핸들 개입"));
+          const detParts = [];
+          if(iv.lead_m != null) detParts.push("앞차 " + iv.lead_m + "m");
+          if(iv.a_target != null) detParts.push("목표 " + iv.a_target + "m/s²");
+          if(iv.dur_s != null) detParts.push(iv.dur_s + "s");
+          if(iv.peak_tq != null) detParts.push("토크 " + iv.peak_tq);
+          const relBadge = iv.tuning_relevant
+            ? '<span class="adv-badge sev-medium">반영</span>'
+            : '<span class="adv-badge sev-low">일상 제외</span>';
+          return "<tr><td>" + iv.t_s + "s</td><td>" + escHtml(kLbl) + "</td><td>" + escHtml(cLbl) + "</td><td>" + (iv.v_kph != null ? iv.v_kph + " km/h" : "-") + "</td><td>" + escHtml(detParts.join(" · ") || "-") + "</td><td>" + relBadge + "</td></tr>";
+        }).join("")
+      }</tbody></table></div>` : "";
+      const evHtml = evList.length ? `<div class="card-desc" style="font-weight:700;margin-top:10px;">경고 · 해제 · 이벤트 (${evList.length}건)</div><div class="tbl-wrap"><table class="tbl"><thead><tr><th>시각(s)</th><th>이벤트</th><th>속도</th><th>브레이크</th><th>오토홀드</th></tr></thead><tbody>${
         evList.slice(0, 12).map(ev => "<tr><td>" + ev.t_s + "s</td><td>" + escHtml(ev.event) + "</td><td>" + ev.v_kph + " km/h</td><td>" + (ev.brake ? "ON" : "-") + "</td><td>" + (ev.auto_hold ? "ON" : "-") + "</td></tr>").join("")
       }</tbody></table></div>` : "";
-      tlCard.innerHTML = `<div class="card-title">정차 및 주요 이벤트 타임라인</div>` + stopHtml + evHtml;
+      tlCard.innerHTML = `<div class="card-title">정차 · 운전자 개입 · 이벤트 타임라인</div>` + stopHtml + intHtml + evHtml;
       grid.appendChild(tlCard);
     }
 

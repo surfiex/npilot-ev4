@@ -24,6 +24,7 @@ except OSError:
   sys.modules["openpilot.common.params"] = _stub
 
 from openpilot.selfdrive.controls.neokii.drive_summary import (
+  DriveSessionAccumulator,
   DriveSummaryCollector,
   build_tuning_advisor,
 )
@@ -279,3 +280,148 @@ def test_ntune_web_tune_advisor_endpoint(tmp_path: Path) -> None:
   finally:
     server.shutdown()
     server.server_close()
+
+
+def test_accumulator_classifies_brake_gas_steer_interventions_and_auto_stops() -> None:
+  acc = DriveSessionAccumulator(started_ts=1700000000.0, car="Kia EV4 2025")
+
+  def _step(
+    dt: float = 0.1,
+    *,
+    v_ego: float = 15.0,
+    a_ego: float = 0.0,
+    brake: bool = False,
+    gas: bool = False,
+    steer_pressed: bool = False,
+    steer_tq: float = 0.0,
+    left_blinker: bool = False,
+    standstill: bool = False,
+    set_speed_ms: float = 22.2,
+    lead_present: bool = False,
+    lead_d_rel: float = 50.0,
+    lead_v_rel: float = 0.0,
+    a_target: float = 0.0,
+    curv: float = 0.0,
+  ) -> None:
+    cs = types.SimpleNamespace(
+      vEgo=v_ego,
+      aEgo=a_ego,
+      canValid=True,
+      steeringAngleDeg=0.0,
+      steeringRateDeg=0.0,
+      steeringTorque=steer_tq,
+      steeringPressed=steer_pressed,
+      brakePressed=brake,
+      gasPressed=gas,
+      leftBlinker=left_blinker,
+      rightBlinker=False,
+      standstill=standstill,
+      brakeHoldActive=standstill,
+      steerFaultTemporary=False,
+      steerFaultPermanent=False,
+      cruiseState=types.SimpleNamespace(leadDistanceBars=2, speed=set_speed_ms),
+      exState=types.SimpleNamespace(autoHold=1 if standstill else 0, navSpeedLimit=0, slowingDownAlert=False, cruiseMaxSpeed=80.0, applyMaxSpeed=80.0),
+    )
+    cc = types.SimpleNamespace(enabled=True, latActive=True, longActive=True, actuators=types.SimpleNamespace(accel=a_target))
+    lp = types.SimpleNamespace(aTarget=a_target)
+    rs = types.SimpleNamespace(leadOne=types.SimpleNamespace(present=lead_present, dRel=lead_d_rel, vRel=lead_v_rel, radar=True))
+    ctrl = types.SimpleNamespace(curvature=curv, desiredCurvature=curv, lateralControlState=None)
+    acc.feed(dt, car_state=cs, controls_state=ctrl, long_plan=lp, radar_state=rs, car_control=cc)
+
+  # 1. Baseline cruising
+  for _ in range(5):
+    _step(v_ego=15.0)
+
+  # 2. Light hand rest (0.2s, torque 80) -> light_rest (NOT meaningful)
+  _step(steer_pressed=True, steer_tq=80.0)
+  _step(steer_pressed=True, steer_tq=90.0)
+  _step(steer_pressed=False)
+
+  # 3. Blinker lane change steer (0.8s, blinker ON) -> blinker_or_turn (NOT meaningful)
+  for _ in range(8):
+    _step(steer_pressed=True, steer_tq=180.0, left_blinker=True)
+  _step(steer_pressed=False, left_blinker=False)
+
+  # 4. Real straight lane correction (0.8s, torque 190, no blinker) -> lane_correct (meaningful!)
+  for _ in range(8):
+    _step(steer_pressed=True, steer_tq=190.0, curv=0.0002)
+  _step(steer_pressed=False)
+
+  # 5. Routine brake (no lead) -> routine_stop (excluded) + driver-braked stop
+  _step(v_ego=2.5, brake=True, lead_present=False)
+  _step(v_ego=0.0, brake=True, standstill=True, lead_present=False)
+  _step(v_ego=15.0, brake=False, standstill=False)
+
+  # 6. Lead late-decel brake (lead 14m, weak a_target=-0.3) -> lead_late_decel (relevant!)
+  _step(v_ego=14.0, brake=True, lead_present=True, lead_d_rel=14.0, lead_v_rel=-3.0, a_target=-0.3)
+  _step(v_ego=12.0, brake=False)
+
+  # 7. Slow accel gas press (v=45kph < set=80kph, no lead, a_target=0.1) -> slow_accel (relevant!)
+  _step(v_ego=12.5, gas=True, lead_present=False, set_speed_ms=22.2, a_target=0.1)
+  _step(v_ego=14.0, gas=False)
+
+  # 8. Pure comma 4 auto-stop behind lead at 4.8m (no driver brake!)
+  _step(v_ego=2.5, brake=False, lead_present=True, lead_d_rel=6.0)
+  _step(v_ego=0.0, brake=False, standstill=True, lead_present=True, lead_d_rel=4.8)
+
+  rep = acc.to_dict(live=False)
+  causes = rep["intervention_causes"]
+  assert causes.get("light_rest") == 1
+  assert causes.get("blinker_or_turn") == 1
+  assert causes.get("lane_correct") == 1
+  assert causes.get("routine_stop") == 1
+  assert causes.get("lead_late_decel") == 1
+  assert causes.get("slow_accel") == 1
+
+  assert rep["lateral"]["driver_steer_overrides"] == 3
+  assert rep["lateral"]["steer_meaningful_overrides"] == 1
+
+  st = rep["longitudinal"]["stops"]
+  assert st["count"] == 2
+  assert st["auto_count"] == 1
+  assert st["driver_brake_stops"] == 1
+  assert st["auto_lead_stops"] == 1
+  assert st["auto_avg_stop_dist_m"] == 4.8
+
+
+def test_advisor_excludes_routine_interventions_and_driver_braked_stops() -> None:
+  ntune = _default_ntune()
+  ntune["scc_v3"]["comportBrake"] = 2.50
+  rep = _make_summary(
+    distance_km=5.0,
+    steer_overrides=25,  # raw hand rests
+    driver_brake_interventions=6,  # all routine stops
+    hard_brake_count=0,
+    stop_count=4,
+    lead_stops=4,
+    avg_stop_dist_m=3.2,
+    min_stop_dist_m=2.9,
+    avg_pre_stop_jerk=3.5,
+    max_pre_stop_jerk=4.2,
+  )
+  # Mark all steer overrides as light rests, all brakes as routine stops, and all stops as driver-braked
+  rep["lateral"]["steer_meaningful_overrides"] = 0
+  rep["lateral"]["steer_meaningful_avg_torque"] = 0.0
+  rep["longitudinal"]["stops"]["auto_count"] = 0
+  rep["longitudinal"]["stops"]["auto_lead_stops"] = 0
+  rep["longitudinal"]["stops"]["driver_brake_stops"] = 4
+  rep["intervention_causes"] = {"light_rest": 25, "routine_stop": 6}
+
+  res = build_tuning_advisor([rep], ntune)
+  ids = {r["id"] for r in res["recommendations"]}
+  assert "common:angleMinTorque" not in ids
+  assert "scc_v3:comportBrake" not in ids
+  assert "scc_v3:stopDistance" not in ids
+  assert "scc_v3:stoppingDecelRate" not in ids
+  assert res["intervention_summary"]["tuning_relevant_total"] == 0
+  assert res["intervention_summary"]["routine_excluded_total"] == 35  # 25 + 6 + 4 driver-braked stops
+
+
+def test_advisor_recommends_accel_target_on_slow_accel_gas() -> None:
+  ntune = _default_ntune()
+  rep = _make_summary(distance_km=5.0)
+  rep["intervention_causes"] = {"slow_accel": 4}
+  res = build_tuning_advisor([rep], ntune)
+  by_id = {r["id"]: r for r in res["recommendations"]}
+  assert by_id["scc_v3:accelTargetFactor"]["recommended"] == 1.04
+
