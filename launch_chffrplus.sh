@@ -98,9 +98,13 @@ function launch {
     agnos_init
   fi
 
-  # optional persistent Tailscale VPN (/data/tailscale survives reboots & AGNOS updates)
-  if [ -x /data/tailscale/start_tailscale.sh ]; then
-    /data/tailscale/start_tailscale.sh >/dev/null 2>&1 &
+  # persistent Tailscale VPN (/data/tailscale + /data/etc/tailscale backup survives AGNOS updates & reinstalls)
+  if [ -f /AGNOS ]; then
+    if [ -x "$DIR/tools/tailscale/ensure_tailscale.sh" ]; then
+      "$DIR/tools/tailscale/ensure_tailscale.sh" start >/dev/null 2>&1 &
+    elif [ -x /data/tailscale/start_tailscale.sh ]; then
+      /data/tailscale/start_tailscale.sh >/dev/null 2>&1 &
+    fi
   fi
 
   # write tmux scrollback to a file
