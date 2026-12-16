@@ -1779,6 +1779,7 @@ class Ev4LaneCamDecoder:
       "hba_icon": self.hba_icon if fresh_161 else 0,
       "left_qual": self.left_qual if fresh_1b5 else 0,
       "right_qual": self.right_qual if fresh_1b5 else 0,
+      "fresh_1b5": fresh_1b5,
       "left_depart": self.left_depart if fresh_1b5 else 0,
       "right_depart": self.right_depart if fresh_1b5 else 0,
       "current_lane": cur_lane,
@@ -2208,6 +2209,11 @@ class Ev4MultiRadarTracker:
     left_closest_v_kph = 0.0
     left_close = False
     left_ttc_unsafe = False
+    left_tracks: list[tuple[float, float, float, float]] = []
+    left_mutual = False
+    left_mutual_d = 0.0
+    left_mutual_vin = 0.0
+    left_pass_through = False
     right_slow_d = 0.0
     right_slow_v_kph = 0.0
     right_slow_v_rel = 0.0
@@ -2215,6 +2221,11 @@ class Ev4MultiRadarTracker:
     right_closest_v_kph = 0.0
     right_close = False
     right_ttc_unsafe = False
+    right_tracks: list[tuple[float, float, float, float]] = []
+    right_mutual = False
+    right_mutual_d = 0.0
+    right_mutual_vin = 0.0
+    right_pass_through = False
     min_side_gap = max(6.0, min(12.0, v_ego_ms * 0.30))
     if v_ego_ms <= 15.0:
       ttc_lim = 2.2 + (3.0 - 2.2) * (max(0.0, v_ego_ms) / 15.0)
@@ -2283,12 +2294,19 @@ class Ev4MultiRadarTracker:
               "source": src_tag,
             }
 
-      # 2) Adjacent Left / Right Lane Monitoring for 4-Zone Side Shield, Overtake Pass Verification & Target-Lane TTC
-      if streak >= 3 and 1.65 <= abs(y_lane) <= 5.2:
+      # 2) Adjacent Left / Right Lane Monitoring for 4-Zone Side Shield, 3-Lane Tactical Map & Target-Lane TTC
+      if streak >= 3 and 1.65 <= abs_y_lane <= 5.2:
         is_left = y_lane > 0.0
         vk = max(0.0, v_abs * 3.6)
+        if 0.5 <= d_rel <= 95.0:
+          if is_left:
+            left_tracks.append((d_rel, vk, v_rel, abs_y_lane))
+          else:
+            right_tracks.append((d_rel, vk, v_rel, abs_y_lane))
         # Velocity-aware close-blocking (0.5..7m always blocks; 7..16m blocks unless target is rapidly pulling away >= +2.5 m/s)
         is_close_blk = (0.5 <= d_rel <= 7.0) or (7.0 < d_rel <= 16.0 and v_rel < 2.5)
+        # Pass-Through Launch detector: fast vehicle that just passed ego and is rapidly pulling away ahead (+3.5 m/s)
+        is_fast_pullaway = bool(3.0 <= d_rel <= 32.0 and v_rel >= 3.5)
         # Carrot-aligned target-lane front TTC safety check (prevents diving into a slower target-lane vehicle)
         closing = max(0.0, -v_rel)
         is_ttc_bad = bool(
@@ -2305,6 +2323,8 @@ class Ev4MultiRadarTracker:
         if is_left:
           if is_close_blk:
             left_close = True
+          if is_fast_pullaway:
+            left_pass_through = True
           if is_ttc_bad:
             left_ttc_unsafe = True
           if 0.5 <= d_rel <= 85.0 and (left_closest_d <= 0.0 or d_rel < left_closest_d):
@@ -2313,6 +2333,8 @@ class Ev4MultiRadarTracker:
         else:
           if is_close_blk:
             right_close = True
+          if is_fast_pullaway:
+            right_pass_through = True
           if is_ttc_bad:
             right_ttc_unsafe = True
           if 0.5 <= d_rel <= 85.0 and (right_closest_d <= 0.0 or d_rel < right_closest_d):
@@ -2330,6 +2352,108 @@ class Ev4MultiRadarTracker:
               right_slow_v_kph = round(vk, 1)
               right_slow_v_rel = round(v_rel, 2)
 
+      # 3) 2-Lane-Over Mutual Merge Collision Predictor (5.2..8.5m lateral moving sharply inward >= 0.60 m/s)
+      if streak >= 4 and 5.0 <= d_rel <= 45.0 and 5.2 <= abs_y_lane <= 8.5:
+        v_inward_m = -math.copysign(1.0, y_lane) * v_lat if abs_y_lane > 1e-3 else 0.0
+        if v_inward_m >= 0.60 and inward_travel >= 0.45:
+          if y_lane > 0.0:
+            left_mutual = True
+            if left_mutual_d <= 0.0 or d_rel < left_mutual_d:
+              left_mutual_d = round(d_rel, 1)
+              left_mutual_vin = round(v_inward_m, 2)
+          else:
+            right_mutual = True
+            if right_mutual_d <= 0.0 or d_rel < right_mutual_d:
+              right_mutual_d = round(d_rel, 1)
+              right_mutual_vin = round(v_inward_m, 2)
+
+    def _analyze_side_lane(tracks: list[tuple[float, float, float, float]]) -> dict[str, Any]:
+      if not tracks:
+        return {
+          "flow_kph": 0.0,
+          "density": 0,
+          "convoy_active": False,
+          "convoy_count": 0,
+          "min_abs_y_near": 0.0,
+          "best_slot": {"available": True, "slot_start_m": 0.0, "slot_end_m": 95.0, "slot_mid_m": 47.5, "slot_len_m": 95.0, "slot_v_kph": 0.0},
+        }
+      s_tr = sorted(tracks, key=lambda item: item[0])
+      # Deduplicate radar multi-returns within 4.5m longitudinal distance
+      merged: list[tuple[float, float, float, float]] = []
+      for item in s_tr:
+        if not merged or (item[0] - merged[-1][0]) >= 4.5:
+          merged.append(item)
+      # Weighted flow speed & density within 0..85m
+      w_sum = 0.0
+      v_sum = 0.0
+      dens = 0
+      min_y_near = 0.0
+      for d_i, vk_i, _vr_i, ay_i in merged:
+        if d_i <= 85.0:
+          w_i = 1.0 / (15.0 + d_i)
+          w_sum += w_i
+          v_sum += w_i * vk_i
+          dens += 1
+        if 0.5 <= d_i <= 22.0 and (min_y_near <= 0.0 or ay_i < min_y_near):
+          min_y_near = ay_i
+      flow_kph = round(v_sum / w_sum, 1) if w_sum > 0.0 else 0.0
+
+      # Convoy detection: >=2 distinct vehicles within 5..95m spaced <= 55m moving slower than ego-4kph
+      ego_kph = v_ego_ms * 3.6
+      slow_cars = [item for item in merged if 5.0 <= item[0] <= 95.0 and (item[2] <= -1.0 or item[1] < max(55.0, ego_kph - 4.0))]
+      convoy_cnt = 0
+      convoy_act = False
+      if len(slow_cars) >= 2:
+        run_cnt = 1
+        for i in range(1, len(slow_cars)):
+          if (slow_cars[i][0] - slow_cars[i - 1][0]) <= 55.0:
+            run_cnt += 1
+            convoy_cnt = max(convoy_cnt, run_cnt)
+            convoy_act = True
+          else:
+            run_cnt = 1
+
+      # Best open slot detection (>= min_slot_len)
+      min_slot_len = max(18.0, v_ego_ms * 0.85)
+      best_slot = {"available": False, "slot_start_m": 0.0, "slot_end_m": 0.0, "slot_mid_m": 0.0, "slot_len_m": 0.0, "slot_v_kph": 0.0}
+      prev_end = 0.0
+      for d_i, vk_i, _vr_i, _ay_i in merged:
+        gap_start = prev_end
+        gap_end = max(prev_end, d_i - 2.5)
+        gap_len = gap_end - gap_start
+        if gap_len >= min_slot_len:
+          best_slot = {
+            "available": True,
+            "slot_start_m": round(gap_start, 1),
+            "slot_end_m": round(gap_end, 1),
+            "slot_mid_m": round(0.5 * (gap_start + gap_end), 1),
+            "slot_len_m": round(gap_len, 1),
+            "slot_v_kph": round(vk_i, 1),
+          }
+          break
+        prev_end = max(prev_end, d_i + 2.5)
+      if not best_slot["available"] and (95.0 - prev_end) >= min_slot_len:
+        gap_len = 95.0 - prev_end
+        best_slot = {
+          "available": True,
+          "slot_start_m": round(prev_end, 1),
+          "slot_end_m": 95.0,
+          "slot_mid_m": round(0.5 * (prev_end + 95.0), 1),
+          "slot_len_m": round(gap_len, 1),
+          "slot_v_kph": 0.0,
+        }
+      return {
+        "flow_kph": flow_kph,
+        "density": dens,
+        "convoy_active": convoy_act,
+        "convoy_count": convoy_cnt,
+        "min_abs_y_near": round(min_y_near, 2),
+        "best_slot": best_slot,
+      }
+
+    left_meta = _analyze_side_lane(left_tracks)
+    right_meta = _analyze_side_lane(right_tracks)
+
     if best_cutin is not None:
       self._cutin_latch_data = best_cutin
       self._cutin_latch_until = now + 0.45
@@ -2346,6 +2470,14 @@ class Ev4MultiRadarTracker:
       "available": available,
       "track_count": len(self._tracks),
       "cutin": cutin_out,
+      "mutual_merge": {
+        "left": left_mutual,
+        "right": right_mutual,
+        "left_dist_m": left_mutual_d,
+        "right_dist_m": right_mutual_d,
+        "left_v_inward": left_mutual_vin,
+        "right_v_inward": right_mutual_vin,
+      },
       "left_lane": {
         "close_blocking": left_close,
         "front_ttc_unsafe": left_ttc_unsafe,
@@ -2354,6 +2486,9 @@ class Ev4MultiRadarTracker:
         "front_slow_dist_m": left_slow_d,
         "front_slow_v_kph": left_slow_v_kph,
         "front_slow_v_rel_ms": left_slow_v_rel,
+        "mutual_merge": left_mutual,
+        "pass_through_ready": bool(left_pass_through and not left_close and not left_mutual),
+        **left_meta,
       },
       "right_lane": {
         "close_blocking": right_close,
@@ -2363,6 +2498,9 @@ class Ev4MultiRadarTracker:
         "front_slow_dist_m": right_slow_d,
         "front_slow_v_kph": right_slow_v_kph,
         "front_slow_v_rel_ms": right_slow_v_rel,
+        "mutual_merge": right_mutual,
+        "pass_through_ready": bool(right_pass_through and not right_close and not right_mutual),
+        **right_meta,
       },
     }
 

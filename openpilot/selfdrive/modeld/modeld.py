@@ -474,6 +474,14 @@ def main(demo=False):
         v_cruise_kph = float(cs_now.cruiseState.speed) * 3.6
       cruise_on_live = bool(cs_now.cruiseState.enabled or sm['carControl'].longActive)
       curv_live = float(sm['controlsState'].curvature) if sm.alive['controlsState'] else 0.0
+      dm_alert = False
+      if sm.alive['driverMonitoringState']:
+        dm_st = sm['driverMonitoringState']
+        dm_alert = bool(
+          dm_st.alertLevel != log.DriverMonitoringState.AlertLevel.none
+          or dm_st.lockout
+          or dm_st.noResponseForceDecel
+        )
       DH.update(
         cs_now, sm['carControl'].latActive, lane_change_prob,
         modeldata=modelv2_send.modelV2,
@@ -481,6 +489,7 @@ def main(demo=False):
         v_cruise_kph=v_cruise_kph,
         cruise_enabled=cruise_on_live,
         curvature=curv_live,
+        dm_alert=dm_alert,
       )
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction

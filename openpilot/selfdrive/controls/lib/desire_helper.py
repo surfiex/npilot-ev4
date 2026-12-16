@@ -39,6 +39,7 @@ LANE_CHANGE_SPEED_MIN = 30.0 * CV.KPH_TO_MS
 LANE_CHANGE_TIME_MAX = 10.0
 LANE_CHANGE_START_TIME = 0.5
 BSD_HOLD_SEC = 1.0
+PASS_THROUGH_BSD_HOLD_SEC = 0.35
 BSD_ABORT_WINDOW_SEC = 0.5
 DYNAMIC_ABORT_MAX_TIME_S = 3.0
 DYNAMIC_ABORT_MIN_LINE_Y_M = 0.75
@@ -239,7 +240,7 @@ class DesireHelper:
         return ctx_ev4
     return read_ev4_adas_navi_shm(max_age_s=1.5)
 
-  def _extract_dynamic_side_threat(self, direction, ev4_shm=None) -> bool:
+  def _extract_dynamic_side_threat(self, direction, ev4_shm=None, *, unforgiving_rear: bool = False) -> bool:
     """Immediate mid-lane-change collision threat on target side (front corner, close multi-radar, fast closing rear)."""
     if direction not in (LaneChangeDirection.left, LaneChangeDirection.right):
       return False
@@ -259,12 +260,15 @@ class DesireHelper:
         rr_d = float(sd.get("dist_m", 0.0) or 0.0)
         rr_close = float(sd.get("closing_ms", 0.0) or 0.0)
         rr_ttc = float(sd.get("rear_ttc_s", 99.0) or 99.0)
-        if 0.1 <= rr_d < 24.9 and (rr_close >= 2.5 or rr_ttc < 3.0):
+        if unforgiving_rear:
+          if (0.1 <= rr_d < 24.9) or bool(sd.get("far_approach", False)):
+            return True
+        elif 0.1 <= rr_d < 24.9 and (rr_close >= 2.5 or rr_ttc < 3.0):
           return True
     mr = shm.get("multi_radar")
     if isinstance(mr, dict):
       ms = mr.get(f"{side}_lane")
-      if isinstance(ms, dict) and bool(ms.get("close_blocking", False)):
+      if isinstance(ms, dict) and (bool(ms.get("close_blocking", False)) or bool(ms.get("mutual_merge", False))):
         return True
     return False
 
@@ -359,6 +363,7 @@ class DesireHelper:
     pre_lane_enabled: bool | None = None,
     blinker_kick_enabled: bool | None = None,
     overtake_cfg=None,
+    dm_alert: bool = False,
     publish_atc_shm: bool = True,
   ):
     t = time.monotonic() if now is None else float(now)
@@ -415,6 +420,7 @@ class DesireHelper:
     left_bsd = bool(getattr(carstate, 'leftBlindspot', False))
     right_bsd = bool(getattr(carstate, 'rightBlindspot', False))
     bsd_hold_frames = int(round(BSD_HOLD_SEC / DT_MDL))
+    pass_through_frames = int(round(PASS_THROUGH_BSD_HOLD_SEC / DT_MDL))
     if left_bsd:
       self.left_bsd_hold = bsd_hold_frames
     else:
@@ -423,6 +429,32 @@ class DesireHelper:
       self.right_bsd_hold = bsd_hold_frames
     else:
       self.right_bsd_hold = max(0, self.right_bsd_hold - 1)
+
+    # Pass-Through Launch: shorten post-BSD clear hold (1.0s -> 0.35s) once adjacent vehicle
+    # has clearly pulled ahead (v_rel >= +3.5 m/s) AND rear corner radar is completely empty.
+    if (not left_bsd and self.left_bsd_hold > pass_through_frames) or (not right_bsd and self.right_bsd_hold > pass_through_frames):
+      ev4_pt = self._get_ev4_data(ev4_shm)
+      if isinstance(ev4_pt, dict):
+        mr_pt = ev4_pt.get("multi_radar") if isinstance(ev4_pt.get("multi_radar"), dict) else {}
+        rr_pt = ev4_pt.get("rear_radar") if isinstance(ev4_pt.get("rear_radar"), dict) else {}
+        for side_pt, bsd_now, attr in (("left", left_bsd, "left_bsd_hold"), ("right", right_bsd, "right_bsd_hold")):
+          if bsd_now or getattr(self, attr) <= pass_through_frames:
+            continue
+          ms_pt = mr_pt.get(f"{side_pt}_lane")
+          rs_pt = rr_pt.get(side_pt)
+          fc_pt = rr_pt.get(f"front_{side_pt}")
+          rr_d_pt = float(rs_pt.get("dist_m", 0.0) or 0.0) if isinstance(rs_pt, dict) else 0.0
+          rr_safe = (
+            (not isinstance(rs_pt, dict))
+            or (not bool(rs_pt.get("oem_bsd", False)) and not bool(rs_pt.get("far_approach", False)) and not (0.1 <= rr_d_pt < 24.9))
+          )
+          fc_safe = (not isinstance(fc_pt, dict)) or (not bool(fc_pt.get("blocking", False)))
+          if isinstance(ms_pt, dict) and bool(ms_pt.get("pass_through_ready", False)) and rr_safe and fc_safe:
+            setattr(self, attr, pass_through_frames)
+
+    # Driver right blinker immediately acknowledges & clears manual right-return handover alert
+    if (right_blinker or stalk_pressed_dir == "right") and self.atc is not None:
+      self.atc.clear_manual_return_alert()
 
     if not one_blinker or blinker_direction != self.prev_blinker_direction:
       self.blinker_ignore = False
@@ -463,6 +495,7 @@ class DesireHelper:
         pre_lane_enabled=pre_lane_enabled,
         blinker_kick_enabled=blinker_kick_enabled,
         overtake_cfg=overtake_cfg,
+        dm_alert=dm_alert,
         publish_shm=False,
       )
       self.last_atc_decision = atc_dec
@@ -623,6 +656,10 @@ class DesireHelper:
             and atc_dec.side == cur_side
           )
           if not still_valid or self.atc_pre_blink_wait >= ATC_PRE_BLINK_MAX_WAIT_S:
+            aborted_act = self.atc_action
+            already_handled = (atc_dec is not None and atc_dec.overtake_stage in ("returning_backoff", "manual_return"))
+            if self.atc is not None and not already_handled and aborted_act in ("overtake_left", "overtake_return_right", "keep_right_return", "merge_yield_left"):
+              self.atc.notify_lane_change_aborted(aborted_act, "pre_blink_abort", t)
             self._local_kick_until = max(self._local_kick_until, t + 1.8)
             self._reset_to_off()
           else:
@@ -751,7 +788,10 @@ class DesireHelper:
           can_abort_safely = (not crossed) and (y_side > DYNAMIC_ABORT_MIN_LINE_Y_M) and (self.lane_change_timer < DYNAMIC_ABORT_MAX_TIME_S)
         else:
           can_abort_safely = self.lane_change_timer < BSD_ABORT_WINDOW_SEC
-        dynamic_threat = blindspot_detected or self._extract_dynamic_side_threat(self.lane_change_direction, ev4_shm=ev4_shm)
+        unforgiving_right = bool(self.atc_active_lc and self.atc_action in ("overtake_return_right", "keep_right_return"))
+        dynamic_threat = blindspot_detected or self._extract_dynamic_side_threat(
+          self.lane_change_direction, ev4_shm=ev4_shm, unforgiving_rear=unforgiving_right,
+        )
 
         if self.atc_active_lc:
           cur_side = "left" if self.lane_change_direction == LaneChangeDirection.left else "right"
@@ -773,12 +813,27 @@ class DesireHelper:
         # Side threat appeared while vehicle has NOT crossed into target lane -> dynamic abort + zombie-E2E guard!
         elif dynamic_threat and can_abort_safely:
           aborted_dir = self.lane_change_direction
+          aborted_act = self.atc_action
+          was_atc_lc = self.atc_active_lc
           self._trigger_abort_guard(aborted_dir)
           self.lane_change_timer = 0.0
           self.lane_change_delay_timer = 0.0
           self.queued_dir = LaneChangeDirection.none
           self.lane_crossing.reset()
-          if self.atc_active_lc:
+          if was_atc_lc:
+            if self.atc is not None:
+              self.atc.notify_lane_change_aborted(aborted_act, "dynamic_bsd_threat", t)
+              if atc_dec is not None and aborted_act == "overtake_return_right":
+                atc_dec.active = False
+                atc_dec.return_retry_count = self.atc._ot_return_retry_count
+                atc_dec.return_retry_max = self.atc._ot_return_retry_max
+                if t < self.atc._ot_manual_return_until:
+                  atc_dec.overtake_stage = "manual_return"
+                  atc_dec.manual_return_alert = True
+                  atc_dec.hud_badge = "우측 직접 복귀"
+                else:
+                  atc_dec.overtake_stage = "returning_backoff"
+                  atc_dec.hud_badge = f"우측 복귀 재시도 ({self.atc._ot_return_retry_count}/{self.atc._ot_return_retry_max})"
             self._local_kick_until = max(self._local_kick_until, t + 1.8)
             self._reset_to_off()
           elif one_blinker:
@@ -889,9 +944,19 @@ class DesireHelper:
         if self.atc_action == "overtake_left":
           is_fast_ot = "선제" in str(atc_dec.hud_badge or "")
           ot_lbl = "선제 추월" if is_fast_ot else "자동 추월"
-          atc_dec.hud_badge = f"{ot_lbl} 깜빡이" if phase == "pre_blink" else f"{ot_lbl} 좌측"
+          if phase == "lane_change" and atc_dec.pass_through_active:
+            atc_dec.hud_badge = "통과 직후 진입"
+          else:
+            atc_dec.hud_badge = f"{ot_lbl} 깜빡이" if phase == "pre_blink" else f"{ot_lbl} 좌측"
         elif self.atc_action == "overtake_return_right":
-          atc_dec.hud_badge = "우측 복귀 깜빡이" if phase == "pre_blink" else "추월 후 우측 복귀"
+          if phase == "lane_change" and atc_dec.pass_through_active:
+            atc_dec.hud_badge = "통과 직후 진입"
+          else:
+            atc_dec.hud_badge = "우측 복귀 깜빡이" if phase == "pre_blink" else "추월 후 우측 복귀"
+        elif self.atc_action == "keep_right_return":
+          atc_dec.hud_badge = "1차로 양보 깜빡이" if phase == "pre_blink" else "1차로 양보 →"
+        elif self.atc_action == "merge_yield_left":
+          atc_dec.hud_badge = "합류차 양보 깜빡이" if phase == "pre_blink" else "합류차 양보 ←"
         else:
           act_kr = "진출" if self.atc_action.startswith("fork_") else "차로이동"
           atc_dec.hud_badge = f"ATC {side_kr} 깜빡이" if phase == "pre_blink" else f"ATC {side_kr} {act_kr}"
@@ -904,8 +969,24 @@ class DesireHelper:
         atc_dec.side = self._manual_hold_dir
         atc_dec.blinker_req = self._manual_hold_dir
         atc_dec.blinker_req_id = self._manual_hold_req_id
-        atc_dec.hud_badge = f"차선변경 대기 · {self.manual_blocked_reason}" if self.manual_blocked_reason else "차선변경 대기"
+        # Yield-only gap seeking during manual one-touch hold when blocked by adjacent/rear traffic
+        traffic_hold = self.manual_blocked_reason in ("후측방 대기", "측방차량 대기", "후측방 고속접근", "후측방 근접", "후방접근 대기")
+        if (
+          traffic_hold
+          and v_ego >= 50.0 * CV.KPH_TO_MS
+          and (t - self._manual_hold_start_t) <= 3.5
+          and _safe_ntune_enabled("autoOvertakeGapSeek", default=True)
+        ):
+          atc_dec.gap_seek_mode = "yield"
+          atc_dec.gap_seek_offset_kph = -5.0
+          atc_dec.hud_badge = "갭 정렬 감속"
+        else:
+          atc_dec.hud_badge = f"차선변경 대기 · {self.manual_blocked_reason}" if self.manual_blocked_reason else "차선변경 대기"
         phase = "manual_hold"
+      elif atc_dec.manual_return_alert or atc_dec.overtake_stage == "manual_return":
+        atc_dec.blinker_req = "none"
+        atc_dec.blinker_req_id = 0
+        phase = "manual_return"
       elif self.atc_turn_dir != LaneChangeDirection.none:
         phase = "turn"
       elif atc_dec.desire_type == "turn" and atc_dec.blinker_req in ("left", "right"):

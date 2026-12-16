@@ -275,6 +275,45 @@ class StandstillLeadLaunchGuard:
     return self.active
 
 
+def compute_overtake_accel_ceiling(
+  a_max_car: float,
+  atc_shm: dict | None,
+  *,
+  v_cruise_initialized: bool,
+  force_decel: bool,
+  cutin_obs: object,
+  target_lane_obs: object,
+  desired_curv: float,
+  curve_offset: float,
+  lead_one: object,
+) -> tuple[float, bool]:
+  """Temporarily lift highway cruise accel ceiling (e.g. 0.325 -> 0.90~1.35 m/s^2) during safe overtake."""
+  if (
+    not v_cruise_initialized
+    or force_decel
+    or cutin_obs is not None
+    or target_lane_obs is not None
+    or not isinstance(atc_shm, dict)
+  ):
+    return float(a_max_car), False
+  stage = str(atc_shm.get("overtake_stage") or "none")
+  if stage not in ("changing_left", "passing"):
+    return float(a_max_car), False
+  cap = float(atc_shm.get("overtake_accel_cap") or 0.0)
+  if not (math.isfinite(cap) and 0.5 <= cap <= 1.5):
+    return float(a_max_car), False
+  if not math.isfinite(desired_curv) or abs(desired_curv) > 0.0018:
+    return float(a_max_car), False
+  if curve_offset < OPEN_ROAD_CURVE_OFFSET_GUARD:
+    return float(a_max_car), False
+  min_lead_clear_m = 30.0 if stage == "changing_left" else 55.0
+  if getattr(lead_one, 'present', False):
+    d_rel = float(getattr(lead_one, 'dRel', 0.0) or 0.0)
+    if math.isfinite(d_rel) and d_rel < min_lead_clear_m:
+      return float(a_max_car), False
+  return min(1.5, max(float(a_max_car), cap)), True
+
+
 def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, a_min=A_CRUISE_MIN, a_max=ACCEL_MAX):
   raw_accel = float(np.clip(v_cruise - v_ego, a_min, a_max))
   target_accel = smooth_value(raw_accel, a_cruise_prev, tau=A_CRUISE_SMOOTH_TAU, dt=dt)
@@ -507,6 +546,22 @@ class LongitudinalPlanner:
     curve_offset = self.curve_speed.update(sm['modelV2'], sm['vehicleParameters'].roll)
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration + curve_offset
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
+    desired_curv = float(sm['modelV2'].action.desiredCurvature)
+
+    # FSD v3 Overtake Punch Acceleration: unlock highway accel ceiling (0.325 -> 0.90..1.35 m/s^2)
+    # when actively overtaking on a straight clear road (strictly bounded <= 1.5 m/s^2, below Panda +2.0 limit).
+    atc_pass = self._atc_shm_cache
+    a_max_car, overtake_punch_active = compute_overtake_accel_ceiling(
+      a_max_car,
+      atc_pass,
+      v_cruise_initialized=(v_cruise_initialized and not reset_state),
+      force_decel=bool(sm['controlsState'].forceDecel),
+      cutin_obs=cutin_obs,
+      target_lane_obs=target_lane_obs,
+      desired_curv=desired_curv,
+      curve_offset=curve_offset,
+      lead_one=lead_one_now,
+    )
 
     if v_cruise_initialized or sm['controlsState'].forceDecel:
       self.a_cruise = get_cruise_accel(
@@ -542,7 +597,6 @@ class LongitudinalPlanner:
 
     pos = sm['modelV2'].position
     plan_ahead = (float(pos.x[-1]) / float(pos.t[-1]) - max(v_ego, 1.0)) if (len(pos.x) and len(pos.t) and pos.t[-1] > 0.1) else 0.0
-    desired_curv = float(sm['modelV2'].action.desiredCurvature)
     try:
       open_road_enabled = float(ntune_scc_get('openRoadCruiseBoost')) >= 0.5
     except Exception:
@@ -569,9 +623,8 @@ class LongitudinalPlanner:
       dt=self.dt,
     )
 
-    # Smart Overtake v2 passing acceleration release: prevent E2E from holding back during clean left-lane passing
-    atc_pass = self._atc_shm_cache
-    if (
+    # Smart Overtake v2/v3 passing acceleration release: prevent E2E from holding back during clean passing
+    if overtake_punch_active or (
       not reset_state
       and v_cruise_initialized
       and not sm['controlsState'].forceDecel
@@ -584,7 +637,7 @@ class LongitudinalPlanner:
       and curve_offset >= OPEN_ROAD_CURVE_OFFSET_GUARD
       and not (getattr(lead_one_now, 'present', False) and math.isfinite(lead_one_now.dRel) and lead_one_now.dRel < 45.0)
     ):
-      open_road_alpha = max(open_road_alpha, 0.90)
+      open_road_alpha = max(open_road_alpha, 0.92 if overtake_punch_active else 0.90)
 
     if lead_launch_override:
       candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),

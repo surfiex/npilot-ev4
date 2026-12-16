@@ -93,6 +93,7 @@ NAV_CUE_KEYS = (
   "atc_right",
   "overtake_start",
   "overtake_return",
+  "overtake_return_manual",
   "cits_red",
   "speed_bump",
 )
@@ -101,6 +102,7 @@ NAV_CUE_COOLDOWN_S: dict[str, float] = {
   "atc_right": 8.0,
   "overtake_start": 10.0,
   "overtake_return": 10.0,
+  "overtake_return_manual": 8.0,
   "cits_red": 15.0,
   "speed_bump": 15.0,
 }
@@ -141,6 +143,7 @@ class Soundd:
     self._last_cue_poll: float = 0.0
     self._cue_last_played: dict[str, float] = {}
     self._prev_atc_sig: tuple[str, str] = ("", "")
+    self._prev_manual_return_alert: bool = False
     self._prev_cits_active_state: str = ""
     self._prev_bump_near: bool = False
 
@@ -238,6 +241,15 @@ class Soundd:
       atc = read_ev4_atc_status_shm()
     except Exception:
       atc = None
+    manual_ret_now = bool(
+      engaged
+      and isinstance(atc, dict)
+      and (bool(atc.get("manual_return_alert", False)) or str(atc.get("phase") or "") == "manual_return")
+    )
+    if manual_ret_now and not self._prev_manual_return_alert:
+      self.trigger_nav_cue("overtake_return_manual", t_now)
+    self._prev_manual_return_alert = manual_ret_now
+
     if engaged and isinstance(atc, dict) and bool(atc.get("active")):
       act = str(atc.get("action") or "")
       phase = str(atc.get("phase") or "")
@@ -247,9 +259,9 @@ class Soundd:
         if not (self._prev_atc_sig[0] == act and self._prev_atc_sig[1] in ("pre_blink", "lane_change", "turn")):
           if act == "overtake_left":
             self.trigger_nav_cue("overtake_start", t_now)
-          elif act == "overtake_return_right":
+          elif act in ("overtake_return_right", "keep_right_return"):
             self.trigger_nav_cue("overtake_return", t_now)
-          elif act in ("pre_lane_left", "fork_left", "turn_left"):
+          elif act in ("pre_lane_left", "fork_left", "turn_left", "merge_yield_left"):
             self.trigger_nav_cue("atc_left", t_now)
           elif act in ("pre_lane_right", "fork_right", "turn_right"):
             self.trigger_nav_cue("atc_right", t_now)

@@ -234,6 +234,34 @@ class MadDecelAssistGuard:
     return self.active, plan_lead_stop
 
 
+def apply_overtake_pid_accel_ceiling(
+  pid_accel_limits: tuple[float, float],
+  atc_st: dict | None,
+  *,
+  long_active: bool,
+  lead_one: object,
+  desired_curv: float,
+) -> tuple[float, float]:
+  """Lift LongControl upper accel limit (stock Hyundai 0.325@100kph -> 0.90..1.35 m/s^2) during safe overtake."""
+  lo, hi = float(pid_accel_limits[0]), float(pid_accel_limits[1])
+  if not long_active or not isinstance(atc_st, dict):
+    return (lo, hi)
+  stage = str(atc_st.get("overtake_stage") or "none")
+  if stage not in ("changing_left", "passing"):
+    return (lo, hi)
+  cap = float(atc_st.get("overtake_accel_cap") or 0.0)
+  if not (math.isfinite(cap) and 0.5 <= cap <= 1.5):
+    return (lo, hi)
+  if not math.isfinite(desired_curv) or abs(desired_curv) > 0.0018:
+    return (lo, hi)
+  min_clear_m = 30.0 if stage == "changing_left" else 55.0
+  if getattr(lead_one, 'present', False):
+    d_rel = float(getattr(lead_one, 'dRel', 0.0) or 0.0)
+    if math.isfinite(d_rel) and d_rel < min_clear_m:
+      return (lo, hi)
+  return (lo, min(1.5, max(hi, cap)))
+
+
 class Controls:
   def __init__(self) -> None:
     self.params = Params()
@@ -258,6 +286,9 @@ class Controls:
     self.lat_suspend_hold_t = 0.0
     self.angle_env_suspend = False
     self.angle_env_resume_t = 0.0
+    self._shm_tick_div = 0
+    self._atc_shm_cache = None
+    self._ev4_shm_cache = None
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
@@ -369,8 +400,11 @@ class Controls:
 
     actuators = CC.actuators
 
-    # Enable blinkers while lane changing (or during ATC city turn / roundabout exit / U-turn / one-touch hold)
-    atc_st = read_ev4_atc_status_shm(max_age_s=0.6)
+    # Poll ATC / EV4 ADAS SHM at 20 Hz (every 5th 100 Hz tick) to protect Core 4 CPU headroom
+    if (self._shm_tick_div % 5) == 0:
+      self._atc_shm_cache = read_ev4_atc_status_shm(max_age_s=0.6)
+    self._shm_tick_div += 1
+    atc_st = self._atc_shm_cache
     atc_turn_active = False
     if model_v2.meta.laneChangeState != LaneChangeState.off:
       CC.leftBlinker = model_v2.meta.laneChangeDirection == LaneChangeDirection.left
@@ -419,8 +453,15 @@ class Controls:
     if not (CC.longActive or self.mad_decel_active):
       self.LoC.reset()
 
-    # accel PID loop
+    # accel PID loop (temporarily lift Hyundai highway accel cap during safe active overtake)
     pid_accel_limits = self.CI.get_pid_accel_limits(self.CP, CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
+    pid_accel_limits = apply_overtake_pid_accel_ceiling(
+      pid_accel_limits,
+      atc_st,
+      long_active=CC.longActive,
+      lead_one=self.sm['radarState'].leadOne,
+      desired_curv=float(model_v2.action.desiredCurvature),
+    )
     if self.mad_decel_active and not CC.longActive:
       decel_limits = (max(float(pid_accel_limits[0]), -3.0), 0.0)
       actuators.accel = float(self.LoC.update(True, CS, min(0.0, plan_a_target), plan_lead_stop, decel_limits))
