@@ -4,7 +4,7 @@
 
 **Kia EV4 (HKG CAN-FD 각도조향) · comma four (`mici`) 전용 커스텀 openpilot 매뉴얼**
 
-[![Base: openpilot 0.11.3](https://img.shields.io/badge/openpilot-0.11.3%20(AGNOS%2020.8)-0EA5E9?style=flat-square)](https://github.com/commaai/openpilot)
+[![Base: openpilot 1.0](https://img.shields.io/badge/openpilot-1.0%20(AGNOS%2020.8)-0EA5E9?style=flat-square)](https://github.com/commaai/openpilot)
 [![Target Car: Kia EV4](https://img.shields.io/badge/Target%20Car-Kia%20EV4%20(CAN--FD)-10B981?style=flat-square)](#1-적용-대상-및-지원-환경)
 [![Branch: hkg_mici](https://img.shields.io/badge/Branch-hkg__mici-6366F1?style=flat-square)](https://github.com/surfiex/npilot-ev4/tree/hkg_mici)
 [![EV4 CAN-FD Map](https://img.shields.io/badge/Docs-EV4%20CAN--FD%20데이터%20맵-8B5CF6?style=flat-square)](docs/EV4_CAN_MAP.md)
@@ -20,7 +20,7 @@
 
 ---
 
-이 저장소는 순정 **openpilot 0.11.3 (AGNOS 20.8)** 기반 위에 **기아 EV4 실차 주행 데이터와 CAN-FD 신호 분석**을 바탕으로 조향·가감속 안정화, 순정/외부 내비 3중 통합, C-ITS 실시간 신호등 자동 정지, 내비 연동 자동 차선변경·IC 진출(ATC), TURZX 9.2" 3D 외장 HUD, 모바일 실시간 튜닝 웹(PWA)을 통합 구축한 전용 포크입니다.
+이 저장소는 순정 **openpilot 1.0 (AGNOS 20.8)** 기반 위에 **기아 EV4 실차 주행 데이터와 CAN-FD 신호 분석**을 바탕으로 조향·가감속 안정화, 순정/외부 내비 3중 통합, C-ITS 실시간 신호등 자동 정지, 내비 연동 자동 차선변경·IC 진출(ATC), TURZX 9.2" 3D 외장 HUD, 모바일 실시간 튜닝 웹(PWA)을 통합 구축한 전용 포크입니다.
 
 ---
 
@@ -48,7 +48,7 @@
 | 구분 | 지원 사양 | 비고 |
 | :--- | :--- | :--- |
 | **대상 차량** | **Kia EV4 (HKG CAN-FD, LFA 각도조향)** | 순정 HDA2 / SCC2 / ADASIS / A-CAN·E-CAN 기반 검증 |
-| **디바이스** | **comma four (`mici`)** | 순정 openpilot `0.11.3` (`8201ea417`) · AGNOS `20.8` 병합 완료 |
+| **디바이스** | **comma four (`mici`)** | 순정 openpilot `1.0` (`5df3948e3`) · AGNOS `20.8` 병합 완료 |
 | **대표 브랜치** | `hkg_mici` (기본 브랜치) | 단일 유지보수 브랜치 |
 | **외장 HUD** | **TURZX 9.2" V2 USB 디스플레이** (`0x1CBE:0x0092`, `1920×462`) | 8.8" (`0x0088`) · 12.3" (`0x0123`) 해상도 호환 |
 | **연동 내비** | ① **nPilot NDA** (티맵·네이버지도) / **CarrotLink**<br>② **EV4 순정 내비 · CarPlay · Android Auto (CAN-FD)**<br>③ **전방카메라 표지판 인식(TSR)** | 1 → 2 → 3순위 자동 폴백 |
