@@ -8016,7 +8016,7 @@ class TurzxHudRenderer:
     min_tq = float(common.get("angleMinTorque", 50.0))
     max_tq = max(100.0, float(common.get("angleMaxTorque", 250.0)))
     rate_scale = float(common.get("angleRateScale", 1.0))
-    path_factor = float(common.get("pathFactor", 0.95))
+    path_factor = float(common.get("pathFactor", 1.0))
     yaw_trim = float(common.get("cameraYawTrimDeg", 0.0))
     live_sr = st.live_steer_ratio if st.live_steer_ratio is not None else float(common.get("steerRatio", 14.1))
 

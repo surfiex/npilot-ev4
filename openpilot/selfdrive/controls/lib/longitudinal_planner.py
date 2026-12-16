@@ -15,7 +15,7 @@ from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource, get_stopped_equivalence_factor
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
-from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_from_plan, should_stop, smooth_value
+from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_from_plan, should_stop
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.selfdrive.controls.ntune import ntune_scc_get
 from openpilot.selfdrive.controls.neokii.cits_traffic_light import CitsTrafficLightController
@@ -82,7 +82,6 @@ J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
 A_CRUISE_MIN = -0.5
 A_FORCE_DECEL_MIN = -1.2  # unresponsive driver, soft disable
-A_CRUISE_SMOOTH_TAU = 0.5
 V_CLU_RATIO_FILTER_TAU = 10.0
 V_CLU_RATIO_MIN_V_EGO = 6.0
 V_CLU_RATIO_RANGE = (0.85, 1.05)
@@ -315,9 +314,7 @@ def compute_overtake_accel_ceiling(
 
 
 def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, a_min=A_CRUISE_MIN, a_max=ACCEL_MAX):
-  raw_accel = float(np.clip(v_cruise - v_ego, a_min, a_max))
-  target_accel = smooth_value(raw_accel, a_cruise_prev, tau=A_CRUISE_SMOOTH_TAU, dt=dt)
-  target_accel = float(np.clip(target_accel, a_min, a_max))
+  target_accel = float(np.clip(v_cruise - v_ego, a_min, a_max))
   j_cruise = np.interp(v_ego, J_CRUISE_BP, J_CRUISE_VALS)
   target_accel = float(np.clip(target_accel, min(a_cruise_prev, a_target_prev) - j_cruise * dt, a_cruise_prev + j_cruise * dt))
 
