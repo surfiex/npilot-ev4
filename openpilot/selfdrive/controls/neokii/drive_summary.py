@@ -89,6 +89,14 @@ COLLECTOR_SERVICES = [
   "naviData",
 ]
 
+_BOOT_SHUTDOWN_TRANSIENT_EVENTS = frozenset({
+  "canError",
+  "controlsMismatch",
+  "locationdTemporaryError",
+  "commIssue",
+  "steerTempUnavailableSilent",
+})
+
 _NON_FAULT_EVENTS = frozenset({
   "steerOverride",
   "gasPressedOverride",
@@ -601,6 +609,7 @@ class DriveSessionAccumulator:
     self._chassis_poll_accum_s = 0.0
     self.chassis_available = False
     self.chassis_peak_lat_g = 0.0
+    self.chassis_engaged_peak_lat_g = 0.0
     self.chassis_peak_brake_g = 0.0
     self.chassis_peak_accel_g = 0.0
     self.chassis_peak_brake_bar = 0.0
@@ -1159,7 +1168,12 @@ class DriveSessionAccumulator:
         current_events.add(ev_name)
         if ev_name not in self._prev_event_names:
           self.event_counts[ev_name] = self.event_counts.get(ev_name, 0) + 1
-          if ev_name not in _NON_FAULT_EVENTS:
+          is_parked_transient = (
+            (not enabled)
+            and (v_kph < 1.0)
+            and (ev_name in _BOOT_SHUTDOWN_TRANSIENT_EVENTS)
+          )
+          if ev_name not in _NON_FAULT_EVENTS and not is_parked_transient:
             self.fault_count += 1
           if len(self.events) < MAX_EVENTS:
             self.events.append({
@@ -1280,6 +1294,8 @@ class DriveSessionAccumulator:
         slip_now = bool(ch.get("slip_active", False))
         if lat_g > self.chassis_peak_lat_g:
           self.chassis_peak_lat_g = lat_g
+        if lat_active and v_kph >= 25.0 and lat_g > self.chassis_engaged_peak_lat_g:
+          self.chassis_engaged_peak_lat_g = lat_g
         if long_g < 0.0 and (-long_g) > self.chassis_peak_brake_g:
           self.chassis_peak_brake_g = -long_g
         if long_g > self.chassis_peak_accel_g:
@@ -1493,6 +1509,7 @@ class DriveSessionAccumulator:
       "chassis": {
         "available": bool(self.chassis_available),
         "peak_lat_g": _r(self.chassis_peak_lat_g, 2),
+        "engaged_peak_lat_g": _r(self.chassis_engaged_peak_lat_g, 2),
         "peak_brake_g": _r(self.chassis_peak_brake_g, 2),
         "peak_accel_g": _r(self.chassis_peak_accel_g, 2),
         "peak_brake_bar": _r(self.chassis_peak_brake_bar, 1),
@@ -1954,9 +1971,16 @@ def build_tuning_advisor(
   long_err_w = 0.0
 
   peak_lat_g = 0.0
+  engaged_peak_lat_g = 0.0
+  has_engaged_lat_g = False
   chassis_slip_events = 0
   max_slip_pct = 0.0
   fault_count = 0
+  latest_snap_ntune: dict[str, Any] = {}
+  if selected and isinstance(selected[0], dict):
+    cfg0 = selected[0].get("config_snapshot")
+    if isinstance(cfg0, dict) and isinstance(cfg0.get("ntune"), dict):
+      latest_snap_ntune = cfg0["ntune"]
 
   for rep in selected:
     meta = rep.get("meta") or {}
@@ -2119,6 +2143,9 @@ def build_tuning_advisor(
       long_err_w += lon_s
 
     peak_lat_g = max(peak_lat_g, _finite(chassis.get("peak_lat_g"), 0.0))
+    if "engaged_peak_lat_g" in chassis:
+      has_engaged_lat_g = True
+      engaged_peak_lat_g = max(engaged_peak_lat_g, _finite(chassis.get("engaged_peak_lat_g"), 0.0))
     chassis_slip_events += int(_finite(chassis.get("slip_events"), 0))
     max_slip_pct = max(max_slip_pct, _finite(chassis.get("max_slip_pct"), 0.0))
 
@@ -2205,8 +2232,18 @@ def build_tuning_advisor(
     cur = _cur_ntune(current_ntune, group, key)
     rec = _snap_ntune(group, key, target_val, hard_min=hard_min, hard_max=hard_max)
     step = float(spec.get("step", 0.05))
-    if abs(rec - cur) < max(step * 0.4, 1e-6):
+    delta = rec - cur
+    if abs(delta) < max(step * 0.4, 1e-6):
       return
+    # Prevent duplicate stacking when user already applied an adjustment in the same direction
+    # relative to the newest analyzed trip's config snapshot (must drive with new setting first).
+    snap_grp = latest_snap_ntune.get(group) if isinstance(latest_snap_ntune, dict) else None
+    if isinstance(snap_grp, dict) and key in snap_grp:
+      snap_val = _finite_or_none(snap_grp.get(key))
+      if snap_val is not None:
+        already_moved = cur - snap_val
+        if (delta > 0.0 and already_moved >= step * 0.5) or (delta < 0.0 and already_moved <= -step * 0.5):
+          return
     emitted_keys.add((group, key))
     recommendations.append({
       "id": f"{group}:{key}",
@@ -2231,41 +2268,43 @@ def build_tuning_advisor(
   high_b = bands_agg["high_60_plus"]
   lm_time = low_b["time_s"] + mid_b["time_s"]
 
-  # 1. Low/Mid-speed steering oscillation -> angleRateScale down
+  # 1. Mid-speed steering oscillation -> angleRateScale down (never below 0.90; low-speed <30kph turns are naturally noisy)
   osc_worst = 0.0
-  if low_b["time_s"] >= 15.0:
-    osc_worst = max(osc_worst, low_b["osc_per_min"])
   if mid_b["time_s"] >= 15.0:
     osc_worst = max(osc_worst, mid_b["osc_per_min"])
+  if low_b["time_s"] >= 60.0 and low_b["osc_per_min"] >= 38.0:
+    osc_worst = max(osc_worst, low_b["osc_per_min"])
   if lm_time >= 20.0:
+    cur_ars = _cur_ntune(current_ntune, "common", "angleRateScale")
     if osc_worst >= 18.0:
-      cur_ars = _cur_ntune(current_ntune, "common", "angleRateScale")
-      drop = 0.10 if osc_worst >= 26.0 else 0.05
-      add_rec(
-        "common",
-        "angleRateScale",
-        cur_ars - drop,
-        category="조향",
-        severity="high" if osc_worst >= 26.0 else "medium",
-        confidence_score=min(1.0, lm_time / 120.0),
-        title="저·중속 핸들 진동 완화",
-        reason=f"저·중속 조향 진동 최대 {osc_worst:.1f}회/분(기준 18 미만) 감지 → 핸들 반응 속도를 {drop:.2f} 낮춰 직진·완커브 흔들림을 줄입니다.",
-        hard_min=0.70,
-      )
-    elif high_b["time_s"] >= 30.0 and high_b["angle_err_rms_deg"] >= 1.8 and high_b["osc_per_min"] < 12.0:
-      cur_ars = _cur_ntune(current_ntune, "common", "angleRateScale")
-      if cur_ars < 0.99:
+      if cur_ars > 0.90 + 1e-6:
+        drop = 0.10 if osc_worst >= 26.0 else 0.05
         add_rec(
           "common",
           "angleRateScale",
-          cur_ars + 0.05,
+          cur_ars - drop,
           category="조향",
-          severity="low",
-          confidence_score=min(1.0, high_b["time_s"] / 120.0),
-          title="고속 조향 추종 응답 복원",
-          reason=f"고속 각도 오차 RMS {high_b['angle_err_rms_deg']:.2f}°(진동 {high_b['osc_per_min']:.1f}회/분) → 핸들 반응 속도를 0.05 올려 커브 추종을 또렷하게 맞춥니다.",
-          hard_max=1.05,
+          severity="high" if osc_worst >= 26.0 else "medium",
+          confidence_score=min(1.0, lm_time / 120.0),
+          title="중속 핸들 진동 완화",
+          reason=f"중속 조향 진동 최대 {osc_worst:.1f}회/분(기준 18 미만) 감지 → 핸들 반응 속도를 {drop:.2f} 낮춰 흔들림을 줄입니다 (안전 하한 0.90).",
+          hard_min=0.90,
         )
+    elif high_b["time_s"] >= 30.0 and cur_ars < 0.99 and (
+      (high_b["angle_err_rms_deg"] >= 1.8 and high_b["osc_per_min"] < 12.0)
+      or (cur_ars <= 0.85 + 1e-6 and high_b["angle_err_rms_deg"] >= 0.35)
+    ):
+      add_rec(
+        "common",
+        "angleRateScale",
+        max(0.95, cur_ars + 0.05) if cur_ars < 0.85 else cur_ars + 0.05,
+        category="조향",
+        severity="medium" if cur_ars < 0.85 else "low",
+        confidence_score=min(1.0, high_b["time_s"] / 120.0),
+        title="고속 조향 추종 응답 복원",
+        reason=f"고속 각도 오차 RMS {high_b['angle_err_rms_deg']:.2f}°(현재 배율 {cur_ars:.2f}x) → 핸들 반응 속도를 올려 고속 추종 지연을 해소합니다.",
+        hard_max=1.05,
+      )
     else:
       checks_ok.append(f"저·중속 조향 안정 (진동 최대 {osc_worst:.1f}회/분)")
 
@@ -2294,31 +2333,35 @@ def build_tuning_advisor(
     else:
       checks_ok.append(f"직진 조향 편향 양호 ({straight_bias_deg:+.2f}°)")
 
-  # 3. Steering saturation / high curve lateral G / curve brake interventions -> curveSpeedFactor & angleMaxTorque
+  # 3. Steering saturation / high engaged curve lateral G / curve brake interventions -> curveSpeedFactor & angleMaxTorque
   sat_worst = max(
     (b["saturated_pct"] for b in bands_agg.values() if b["time_s"] >= 15.0),
     default=0.0,
   )
-  if sat_worst >= 15.0 or peak_lat_g >= 0.32 or brake_curve_fast >= 2:
+  eff_lat_g = engaged_peak_lat_g if has_engaged_lat_g else peak_lat_g
+  lat_g_thresh = 0.34 if has_engaged_lat_g else 0.42
+  over_slowing = gas_slow_per_10km >= 0.4
+  if (sat_worst >= 15.0 or eff_lat_g >= lat_g_thresh or brake_curve_fast >= 2) and not over_slowing:
     cur_csf = _cur_ntune(current_ntune, "scc_v3", "curveSpeedFactor")
-    inc = 0.15 if (sat_worst >= 25.0 or peak_lat_g >= 0.38 or brake_curve_fast >= 3) else 0.10
+    inc = 0.15 if (sat_worst >= 25.0 or eff_lat_g >= (lat_g_thresh + 0.06) or brake_curve_fast >= 3) else 0.10
     if sat_worst >= 15.0:
       detail = f"조향 포화율 최대 {sat_worst:.1f}%"
     elif brake_curve_fast >= 2:
       detail = f"커브 진입 중 운전자 감속 개입 {brake_curve_fast}회"
     else:
-      detail = f"최대 횡가속 {peak_lat_g:.2f}G"
-    add_rec(
-      "scc_v3",
-      "curveSpeedFactor",
-      cur_csf + inc,
-      category="안전",
-      severity="high" if sat_worst >= 25.0 else "medium",
-      confidence_score=min(1.0, max(total_lat_s / 180.0, brake_curve_fast / 3.0)),
-      title="커브 진입 감속 여유 확대",
-      reason=f"{detail} 감지 → 커브 자동 감속 민감도를 +{inc:.2f} 높여 급커브에서 조향 여유를 확보합니다.",
-      hard_max=1.50,
-    )
+      detail = f"인게이지 최대 횡가속 {eff_lat_g:.2f}G"
+    if cur_csf < 1.15 - 1e-6:
+      add_rec(
+        "scc_v3",
+        "curveSpeedFactor",
+        cur_csf + inc,
+        category="안전",
+        severity="high" if sat_worst >= 25.0 else "medium",
+        confidence_score=min(1.0, max(total_lat_s / 180.0, brake_curve_fast / 3.0)),
+        title="커브 진입 감속 여유 확대",
+        reason=f"{detail} 감지 → 커브 자동 감속 민감도를 +{inc:.2f} 높여 급커브에서 조향 여유를 확보합니다 (상한 1.15).",
+        hard_max=1.15,
+      )
     cur_max_tq = _cur_ntune(current_ntune, "common", "angleMaxTorque")
     if sat_worst >= 15.0 and cur_max_tq < 245.0:
       add_rec(

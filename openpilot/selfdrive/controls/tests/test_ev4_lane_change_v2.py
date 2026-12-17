@@ -523,6 +523,73 @@ class TestEv4LaneChangeAndSmartOvertakeV2(unittest.TestCase):
       s.poll_nav_cues(_FakeSM(), now=100.0)
     self.assertEqual(s._cue_sound_key, "voice_overtake_start")
 
+  def test_lc_abort_no_auto_relaunch_post_cross_finish_and_center_guard_filter(self):
+    with patch("openpilot.selfdrive.controls.lib.desire_helper.ntune_common_enabled", return_value=True), \
+         patch("openpilot.selfdrive.controls.lib.desire_helper.ntune_common_get", return_value=0.0):
+      # Regression 1: Mid-LC dynamic_threat abort must NEVER silently auto-relaunch laneChangeStarting when threat clears!
+      dh = DesireHelper(enable_atc=True)
+      md_in = _model_geom(left_y0=-1.8, right_y0=1.5, left_open=True, right_open=True)
+      ev_clr = _ev4_shm(left_style="dashed", right_style="dashed", current_lane=2, lane_count=4)
+      t = 500.0
+      dh.update(_cs(v_ego=25.0), True, 0.0, modeldata=md_in, now=t, ev4_shm=ev_clr, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      t += DT_MDL
+      dh.update(_cs(v_ego=25.0, right_blinker=True), True, 0.0, modeldata=md_in, now=t, ev4_shm=ev_clr, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      t += DT_MDL
+      dh.update(_cs(v_ego=25.0, right_blinker=True), True, 0.0, modeldata=md_in, now=t, ev4_shm=ev_clr, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      self.assertEqual(dh.lane_change_state, LaneChangeState.laneChangeStarting)
+      # Advance 0.5s then trigger right BSD -> aborts to preLaneChange with next_lane_change=True
+      for _ in range(10):
+        t += DT_MDL
+        dh.update(_cs(v_ego=25.0, right_blinker=True), True, 0.8, modeldata=md_in, now=t, ev4_shm=ev_clr, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      t += DT_MDL
+      dh.update(_cs(v_ego=25.0, right_blinker=True, right_bsd=True), True, 0.8, modeldata=md_in, now=t, ev4_shm=ev_clr, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      self.assertEqual(dh.lane_change_state, LaneChangeState.preLaneChange)
+      self.assertTrue(dh.next_lane_change)
+      # Even after BSD clears for 2.0s with blinker still on, it must NOT silently auto-relaunch a 2nd lane change!
+      for _ in range(40):
+        t += DT_MDL
+        dh.update(_cs(v_ego=25.0, right_blinker=True, right_bsd=False), True, 0.0, modeldata=md_in, now=t, ev4_shm=ev_clr, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+        self.assertEqual(dh.lane_change_state, LaneChangeState.preLaneChange)
+
+      # Regression 2: Physical lane crossing finishes laneChangeStarting cleanly without hanging 6s
+      dh2 = DesireHelper(enable_atc=True)
+      t = 600.0
+      dh2.update(_cs(v_ego=25.0), True, 0.0, modeldata=md_in, now=t, ev4_shm=ev_clr, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      t += DT_MDL
+      dh2.update(_cs(v_ego=25.0, right_blinker=True), True, 0.0, modeldata=md_in, now=t, ev4_shm=ev_clr, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      t += DT_MDL
+      dh2.update(_cs(v_ego=25.0, right_blinker=True), True, 0.0, modeldata=md_in, now=t, ev4_shm=ev_clr, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      # Approach line then cross into new lane (right_y0 jumps 0.3 -> 3.1)
+      md_near = _model_geom(left_y0=-3.0, right_y0=0.3, left_open=True, right_open=True)
+      md_crossed = _model_geom(left_y0=-0.2, right_y0=3.1, left_open=True, right_open=True)
+      for _ in range(20):
+        t += DT_MDL
+        dh2.update(_cs(v_ego=25.0, right_blinker=True), True, 0.25, modeldata=md_near, now=t, ev4_shm=ev_clr, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      # Now cross and settle 0.5s with lc_prob=0.20 (previously hung until lc_prob < 0.02!)
+      for _ in range(12):
+        t += DT_MDL
+        dh2.update(_cs(v_ego=25.0, right_blinker=True), True, 0.20, modeldata=md_crossed, now=t, ev4_shm=ev_clr, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      self.assertEqual(dh2.lane_change_state, LaneChangeState.laneChangeFinishing)
+
+    # Regression 3: Abort guard blocks CornerLaneCenterGuard from slamming into aborted direction,
+    # and releases cleanly (crossed_after_abort=True) if vehicle already crossed the lane line!
+    guard = LaneChangeAbortCurvatureGuard(dt=0.01)
+    ds_z = [0.0] * 10
+    ds_z[int(log.Desire.laneChangeLeft)] = 0.95
+    md_before = SimpleNamespace(meta=SimpleNamespace(desireState=ds_z), laneLines=[SimpleNamespace(y=[-5.0]), SimpleNamespace(y=[-0.9]), SimpleNamespace(y=[2.5])])
+    md_after_cross = SimpleNamespace(meta=SimpleNamespace(desireState=ds_z), laneLines=[SimpleNamespace(y=[-6.5]), SimpleNamespace(y=[-3.1]), SimpleNamespace(y=[0.4])])
+    guard.update(lat_active=True, lc_state=LaneChangeState.laneChangeStarting, lc_dir=LaneChangeDirection.left, e2e_curv=-0.001, model_v2=md_before)
+    active, _ = guard.update(lat_active=True, lc_state=LaneChangeState.preLaneChange, lc_dir=LaneChangeDirection.left, e2e_curv=-0.001, model_v2=md_before, shm_abort_dir="left")
+    self.assertTrue(active)
+    # Center guard trying to slam -0.0012 LEFT while left abort is active MUST be blocked to 0.0!
+    self.assertEqual(guard.filter_center_guard_delta(-0.0012), 0.0)
+    # Center guard nudging RIGHT (+0.0010) is capped to gentle +0.0005!
+    self.assertAlmostEqual(guard.filter_center_guard_delta(0.0010), 0.0005, places=6)
+    # Once vehicle physically crosses into new left lane (y jumps 0.9 -> 3.1), abort guard releases!
+    active_post, _ = guard.update(lat_active=True, lc_state=LaneChangeState.off, lc_dir=LaneChangeDirection.none, e2e_curv=0.0003, model_v2=md_after_cross, shm_abort_dir="left")
+    self.assertFalse(active_post)
+    self.assertTrue(guard.crossed_after_abort)
+
 
 if __name__ == "__main__":
   unittest.main()

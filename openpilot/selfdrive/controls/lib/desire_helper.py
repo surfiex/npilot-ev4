@@ -47,8 +47,14 @@ LANE_CHANGE_START_TIME = 0.5
 BSD_HOLD_SEC = 1.0
 PASS_THROUGH_BSD_HOLD_SEC = 0.35
 BSD_ABORT_WINDOW_SEC = 0.5
-DYNAMIC_ABORT_MAX_TIME_S = 3.0
-DYNAMIC_ABORT_MIN_LINE_Y_M = 0.75
+DYNAMIC_ABORT_MAX_TIME_S = 1.8
+DYNAMIC_ABORT_MIN_LINE_Y_M = 1.05
+POST_CROSS_FINISH_MIN_TIME_S = 1.2
+POST_CROSS_FINISH_SETTLE_S = 0.45
+POST_CROSS_FINISH_MAX_LC_PROB = 0.35
+POST_CROSS_FINISH_FORCE_S = 1.0
+NEXT_LC_MANUAL_TORQUE_SETTLE_S = 0.4
+LOCAL_KICK_ECHO_TAIL_S = 2.8
 OPP_TORQUE_INSTANT_ABS = 350.0
 OPP_TORQUE_DEBOUNCE_S = 0.15
 ABORT_GUARD_MIN_S = 0.6
@@ -165,6 +171,7 @@ class DesireHelper:
     # Lane crossing, zombie E2E abort guard, opposite-torque debounce, 2-lane queueing,
     # one-touch blinker wait hold & low-speed manual intersection turn
     self.lane_crossing = LaneCrossingDetector()
+    self._post_cross_timer: float = 0.0
     self.abort_guard_dir: str = "none"
     self.abort_guard_timer: float = 0.0
     self._abort_pulse_desire = log.Desire.none
@@ -323,7 +330,7 @@ class DesireHelper:
   def _stop_manual_hold(self, now: float | None = None, *, mask_tail: bool = False) -> None:
     if self._manual_hold_active and mask_tail and now is not None:
       self._local_kick_dir = self._manual_hold_dir if self._manual_hold_dir in ("left", "right") else "none"
-      self._local_kick_until = max(self._local_kick_until, float(now) + 1.8)
+      self._local_kick_until = max(self._local_kick_until, float(now) + LOCAL_KICK_ECHO_TAIL_S)
     self._manual_hold_armed = False
     self._manual_hold_active = False
     self._manual_hold_dir = "none"
@@ -345,8 +352,10 @@ class DesireHelper:
     self.manual_blocked_reason = ""
     self.queued_dir = LaneChangeDirection.none
     self._opp_torque_timer = 0.0
+    self._post_cross_timer = 0.0
     self.lane_crossing.reset()
-    if not mask_hold_tail:
+    keep_echo_mask = bool(mask_hold_tail or (now is not None and float(now) < self._local_kick_until))
+    if not keep_echo_mask:
       self._local_kick_dir = "none"
 
   def update(
@@ -666,17 +675,18 @@ class DesireHelper:
             already_handled = (atc_dec is not None and atc_dec.overtake_stage in ("returning_backoff", "manual_return"))
             if self.atc is not None and not already_handled and aborted_act in ("overtake_left", "overtake_return_right", "keep_right_return", "merge_yield_left"):
               self.atc.notify_lane_change_aborted(aborted_act, "pre_blink_abort", t)
-            self._local_kick_until = max(self._local_kick_until, t + 1.8)
-            self._reset_to_off()
+            self._local_kick_until = max(self._local_kick_until, t + LOCAL_KICK_ECHO_TAIL_S)
+            self._reset_to_off(now=t)
           else:
             self._local_kick_dir = cur_side
-            self._local_kick_until = t + 1.8
+            self._local_kick_until = t + LOCAL_KICK_ECHO_TAIL_S
             self.atc_pre_blink_wait += DT_MDL
             if atc_dec.gates_clear:
               self.lane_change_delay_timer += DT_MDL
               if self.lane_change_delay_timer + 1e-6 >= self.atc_pre_blink_target:
                 self._clear_abort_guard()
                 self.lane_crossing.reset()
+                self._post_cross_timer = 0.0
                 self.lane_change_state = LaneChangeState.laneChangeStarting
                 self.lane_change_timer = 0.0
                 self.lane_change_delay_timer = 0.0
@@ -739,7 +749,8 @@ class DesireHelper:
                 and shield_clear
                 and (self.lane_change_delay_timer + 1e-6 >= auto_delay)
               )
-              manual_ready = torque_applied and not blindspot_detected and not hard_safety_block
+              manual_torque_ok = (not self.next_lane_change) or (self.lane_change_delay_timer + 1e-6 >= NEXT_LC_MANUAL_TORQUE_SETTLE_S)
+              manual_ready = torque_applied and manual_torque_ok and not blindspot_detected and not hard_safety_block
             else:
               ev4_blocked = self._ev4_auto_lc_blocked(self.lane_change_direction, ev4_shm=ev4_shm) if auto_lane_change else False
               hard_safety_block = blindspot_detected or self._extract_dynamic_side_threat(self.lane_change_direction, ev4_shm=ev4_shm)
@@ -758,12 +769,14 @@ class DesireHelper:
                 and not ev4_blocked
                 and (self.lane_change_delay_timer + 1e-6 >= auto_delay)
               )
-              manual_ready = torque_applied and not hard_safety_block
+              manual_torque_ok = (not self.next_lane_change) or (self.lane_change_delay_timer + 1e-6 >= NEXT_LC_MANUAL_TORQUE_SETTLE_S)
+              manual_ready = torque_applied and manual_torque_ok and not hard_safety_block
 
             if auto_ready or manual_ready:
               self._stop_manual_hold(t, mask_tail=True)
               self._clear_abort_guard()
               self.lane_crossing.reset()
+              self._post_cross_timer = 0.0
               self.manual_blocked_reason = ""
               self.lane_change_state = LaneChangeState.laneChangeStarting
               self.lane_change_timer = 0.0
@@ -869,24 +882,47 @@ class DesireHelper:
                 else:
                   atc_dec.overtake_stage = "returning_backoff"
                   atc_dec.hud_badge = f"우측 복귀 재시도 ({self.atc._ot_return_retry_count}/{self.atc._ot_return_retry_max})"
-            self._local_kick_until = max(self._local_kick_until, t + 1.8)
-            self._reset_to_off()
+            self._local_kick_until = max(self._local_kick_until, t + LOCAL_KICK_ECHO_TAIL_S)
+            self._reset_to_off(now=t)
           elif one_blinker:
+            # Block silent auto-relaunch after mid-LC dynamic threat abort (prevents ping-pong & double-lane crossing)
+            self._stop_manual_hold(t, mask_tail=True)
             self.lane_change_state = LaneChangeState.preLaneChange
+            self.next_lane_change = True
+            self.steering_pressed = False
+            self._post_cross_timer = 0.0
           else:
-            self._reset_to_off()
+            self._reset_to_off(now=t)
         else:
           self.lane_change_timer += DT_MDL
+          if crossed:
+            self._post_cross_timer += DT_MDL
+          else:
+            self._post_cross_timer = 0.0
 
-          if lc_prob < 0.02 and self.lane_change_timer >= LANE_CHANGE_START_TIME and self.lane_change_ll_prob < 0.05:
+          prob_done = (
+            lc_prob < 0.02
+            and self.lane_change_timer >= LANE_CHANGE_START_TIME
+            and self.lane_change_ll_prob < 0.05
+          )
+          cross_done = (
+            crossed
+            and self.lane_change_timer >= POST_CROSS_FINISH_MIN_TIME_S
+            and self.lane_change_ll_prob < 0.05
+            and (
+              (self._post_cross_timer + 1e-6 >= POST_CROSS_FINISH_SETTLE_S and lc_prob < POST_CROSS_FINISH_MAX_LC_PROB)
+              or (self._post_cross_timer + 1e-6 >= POST_CROSS_FINISH_FORCE_S)
+            )
+          )
+          if prob_done or cross_done:
             # Enter smooth 1.0s finishing phase so E2E centers the car in the new lane
             # before UseLanelines or CornerLaneCenterGuard re-engages (prevents post-LC ping-pong).
             self.lane_change_state = LaneChangeState.laneChangeFinishing
             self.lane_change_delay_timer = 0.0
+            self._post_cross_timer = 0.0
             if self.atc_active_lc:
-              # Stop 0x16A kick as car crosses into new lane, keep 1.8s echo mask for remaining OEM flash tail
-              self._local_kick_dir = "none"
-              self._local_kick_until = max(self._local_kick_until, t + 1.8)
+              # Stop 0x16A kick as car crosses into new lane, keep 2.8s echo mask for remaining OEM flash tail
+              self._local_kick_until = max(self._local_kick_until, t + LOCAL_KICK_ECHO_TAIL_S)
 
       elif self.lane_change_state == LaneChangeState.laneChangeFinishing:
         if not self.atc_active_lc and fresh_stalk:
@@ -915,13 +951,14 @@ class DesireHelper:
                 v_kph=v_ego * CV.MS_TO_KPH,
                 duration_s=completed_dur,
               )
-              self._local_kick_until = max(self._local_kick_until, t + 1.8)
-              self._reset_to_off()
+              self._local_kick_until = max(self._local_kick_until, t + LOCAL_KICK_ECHO_TAIL_S)
+              self._reset_to_off(now=t)
             elif self.queued_dir == self.lane_change_direction and not below_lane_change_speed and not self.blinker_ignore:
               # Continuous 2-lane queued shift: start lane #2 automatically without torque!
               next_dir = self.queued_dir
               self.queued_dir = LaneChangeDirection.none
               self.lane_crossing.reset()
+              self._post_cross_timer = 0.0
               self.lane_change_state = LaneChangeState.preLaneChange
               self.lane_change_direction = next_dir
               self.next_lane_change = False
@@ -932,16 +969,18 @@ class DesireHelper:
               if self.atc is not None:
                 self.atc.notify_manual_lane_change(t)
             elif one_blinker:
-              # Latched blinker after completing 1 lane change: require torque or fresh blinker for 2nd lane
+              # Latched blinker after completing 1 lane change: require fresh torque or fresh blinker for 2nd lane
               if self.atc is not None:
                 self.atc.notify_manual_lane_change(t)
               self.lane_change_state = LaneChangeState.preLaneChange
               self.lane_change_direction = blinker_direction
               self.next_lane_change = True
+              self.steering_pressed = False
+              self.lane_change_delay_timer = 0.0
             else:
               if self.atc is not None:
                 self.atc.notify_manual_lane_change(t)
-              self._reset_to_off()
+              self._reset_to_off(now=t)
 
     self.prev_one_blinker = one_blinker
     self.prev_blinker_direction = blinker_direction

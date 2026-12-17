@@ -48,16 +48,18 @@ ABORT_GUARD_PROB_RELEASE = 0.08
 ABORT_GUARD_CURV_MARGIN = 0.0004
 ABORT_GUARD_REF_TAU = 0.35
 
-ENTRY_ASSIST_START_S = 0.15
-ENTRY_ASSIST_END_S = 1.30
+ENTRY_ASSIST_START_S = 0.20
+ENTRY_ASSIST_END_S = 1.05
 ENTRY_ASSIST_RAMP_S = 0.30
 ENTRY_ASSIST_MIN_SPEED_MS = 50.0 * CV.KPH_TO_MS
 ENTRY_ASSIST_MAX_E2E_CURV = 0.0018
-ENTRY_ASSIST_TARGET_MIN_CURV = 0.00045
-ENTRY_ASSIST_MAX_DELTA_CURV = 0.00035
+ENTRY_ASSIST_TARGET_MIN_CURV = 0.00040
+ENTRY_ASSIST_MAX_DELTA_CURV = 0.00028
 ENTRY_ASSIST_IMU_FADE_START_G = 0.10
 ENTRY_ASSIST_IMU_FADE_END_G = 0.14
 ENTRY_ASSIST_YAW_MAX_DPS = 8.0
+ABORT_GUARD_POST_CROSS_JUMP_M = 1.5
+ABORT_GUARD_MAX_CENTER_DELTA = 0.0005
 
 
 class LaneChangeEntryAssist:
@@ -97,8 +99,10 @@ class LaneChangeEntryAssist:
       return self.crossed
     y_side = -raw_y if lc_dir == LaneChangeDirection.left else raw_y
     if self.prev_y is not None:
-      if abs(y_side - self.prev_y) >= 1.5 or (self.near_line and y_side <= 0.35):
+      if abs(y_side - self.prev_y) >= 1.5 or (self.near_line and y_side <= 0.70):
         self.crossed = True
+    elif y_side <= 0.70:
+      self.crossed = True
     if 0.0 <= y_side <= 1.0:
       self.near_line = True
     self.prev_y = y_side
@@ -179,6 +183,8 @@ class LaneChangeAbortCurvatureGuard:
     self.ref_curv: float = 0.0
     self._prev_lc_state = LaneChangeState.off
     self._prev_lc_dir = LaneChangeDirection.none
+    self._abort_prev_y: float | None = None
+    self.crossed_after_abort: bool = False
 
   def reset(self) -> None:
     self.active_dir = "none"
@@ -186,6 +192,22 @@ class LaneChangeAbortCurvatureGuard:
     self.ref_curv = 0.0
     self._prev_lc_state = LaneChangeState.off
     self._prev_lc_dir = LaneChangeDirection.none
+    self._abort_prev_y = None
+    self.crossed_after_abort = False
+
+  @staticmethod
+  def _side_line_y(model_v2, direction: str) -> float | None:
+    lane_lines = getattr(model_v2, "laneLines", None)
+    if not lane_lines or len(lane_lines) < 3 or direction not in ("left", "right"):
+      return None
+    line = lane_lines[1] if direction == "left" else lane_lines[2]
+    ys = getattr(line, "y", None)
+    if ys is None or len(ys) < 1:
+      return None
+    raw_y = float(ys[0])
+    if not math.isfinite(raw_y):
+      return None
+    return -raw_y if direction == "left" else raw_y
 
   @staticmethod
   def _aborted_desire_prob(model_v2, direction: str) -> float:
@@ -214,6 +236,7 @@ class LaneChangeAbortCurvatureGuard:
       return False, curv
 
     # Trigger 1: Local edge detection (laneChangeStarting -> off/preLaneChange without finishing)
+    self.crossed_after_abort = False
     aborted_locally = (
       self._prev_lc_state == LaneChangeState.laneChangeStarting
       and lc_state in (LaneChangeState.off, LaneChangeState.preLaneChange)
@@ -222,17 +245,21 @@ class LaneChangeAbortCurvatureGuard:
       if self._prev_lc_dir == LaneChangeDirection.left:
         self.active_dir = "left"
         self.timer = 0.0
+        self._abort_prev_y = self._side_line_y(model_v2, "left")
       elif self._prev_lc_dir == LaneChangeDirection.right:
         self.active_dir = "right"
         self.timer = 0.0
+        self._abort_prev_y = self._side_line_y(model_v2, "right")
 
     # Trigger 2: Authoritative SHM abort_guard_dir from DesireHelper (only when not actively starting LC)
     if lc_state == LaneChangeState.laneChangeStarting:
       self.active_dir = "none"
       self.timer = 0.0
+      self._abort_prev_y = None
     elif shm_abort_dir in ("left", "right") and self.active_dir != shm_abort_dir:
       self.active_dir = shm_abort_dir
       self.timer = 0.0
+      self._abort_prev_y = self._side_line_y(model_v2, shm_abort_dir)
 
     # Track road curvature smoothly ONLY while genuinely not lane-changing and not abort-guarded
     if self.active_dir == "none" and not aborted_locally and lc_state in (LaneChangeState.off, LaneChangeState.preLaneChange):
@@ -245,6 +272,17 @@ class LaneChangeAbortCurvatureGuard:
     if self.active_dir == "none":
       return False, curv
 
+    # If vehicle physically crossed into the new lane despite the abort, release immediately so we never fight the new lane!
+    y_now = self._side_line_y(model_v2, self.active_dir)
+    if y_now is not None:
+      if self._abort_prev_y is not None and abs(y_now - self._abort_prev_y) >= ABORT_GUARD_POST_CROSS_JUMP_M:
+        self.active_dir = "none"
+        self.timer = 0.0
+        self._abort_prev_y = None
+        self.crossed_after_abort = True
+        return False, curv
+      self._abort_prev_y = y_now
+
     self.timer += self.dt
     prob = self._aborted_desire_prob(model_v2, self.active_dir)
     if self.timer >= ABORT_GUARD_MAX_SEC or (
@@ -254,6 +292,7 @@ class LaneChangeAbortCurvatureGuard:
     ):
       self.active_dir = "none"
       self.timer = 0.0
+      self._abort_prev_y = None
       return False, curv
 
     # Openpilot curvature sign: negative = LEFT steer, positive = RIGHT steer.
@@ -262,6 +301,15 @@ class LaneChangeAbortCurvatureGuard:
     else:
       clamped = min(curv, self.ref_curv + ABORT_GUARD_CURV_MARGIN)
     return True, clamped
+
+  def filter_center_guard_delta(self, guard_delta_curv: float) -> float:
+    """Prevent CornerLaneCenterGuard from pushing into the aborted direction or slamming on abort recovery."""
+    d = float(guard_delta_curv) if math.isfinite(float(guard_delta_curv)) else 0.0
+    if self.active_dir == "left":
+      return max(0.0, min(ABORT_GUARD_MAX_CENTER_DELTA, d))
+    if self.active_dir == "right":
+      return min(0.0, max(-ABORT_GUARD_MAX_CENTER_DELTA, d))
+    return d
 
 ACTUATOR_FIELDS = tuple(car.CarControl.Actuators.schema.fields.keys())
 
@@ -658,6 +706,9 @@ class Controls:
         if (isinstance(atc_st, dict) and ntune_common_enabled('fsdAdjacentShyness'))
         else 0.0
       )
+      if self.lc_abort_guard.crossed_after_abort:
+        # Smoothly re-ramp lane centering in the new lane instead of slamming full-authority barrier repulsion
+        self.corner_lane_guard._lc_ramp = 0.0
       lane_changing = False if abort_guard_active else bool(
         CS.leftBlinker
         or CS.rightBlinker
@@ -673,6 +724,8 @@ class Controls:
         lane_changing=lane_changing,
         shyness_offset_m=shyness_m,
       )
+      if abort_guard_active:
+        guard_delta_curv = self.lc_abort_guard.filter_center_guard_delta(guard_delta_curv)
       scaled_target = float(scaled_target) + guard_delta_curv
       laneless_tau = laneless_curvature_smooth_tau(CS.vEgo, scaled_target, self.desired_curvature)
       new_desired_curvature = smooth_value(scaled_target, self.desired_curvature, laneless_tau, dt=DT_CTRL)

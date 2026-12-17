@@ -425,3 +425,52 @@ def test_advisor_recommends_accel_target_on_slow_accel_gas() -> None:
   by_id = {r["id"]: r for r in res["recommendations"]}
   assert by_id["scc_v3:accelTargetFactor"]["recommended"] == 1.04
 
+
+def test_advisor_prevents_duplicate_stacking_and_enforces_safe_bounds() -> None:
+  # 1) Snapshot had curveSpeedFactor=0.95 & angleRateScale=1.05; user already moved to 1.05 & 0.95 -> no duplicate stacking!
+  rep = _make_summary(distance_km=10.0, mid_osc=28.0, sat_pct=20.0)
+  rep["config_snapshot"] = {
+    "ntune": {
+      "common": {"angleRateScale": 1.05},
+      "scc_v3": {"curveSpeedFactor": 0.95},
+    }
+  }
+  ntune_moved = _default_ntune()
+  ntune_moved["common"]["angleRateScale"] = 0.95
+  ntune_moved["scc_v3"]["curveSpeedFactor"] = 1.05
+  res = build_tuning_advisor([rep], ntune_moved)
+  ids = {r["id"] for r in res["recommendations"]}
+  assert "common:angleRateScale" not in ids
+  assert "scc_v3:curveSpeedFactor" not in ids
+
+  # 2) angleRateScale never drops below 0.90; engaged_peak_lat_g ignores manual-only peak_lat_g
+  rep2 = _make_summary(distance_km=10.0, mid_osc=28.0, sat_pct=0.0, peak_lat_g=0.41)
+  rep2["chassis"]["engaged_peak_lat_g"] = 0.25
+  ntune_floor = _default_ntune()
+  ntune_floor["common"]["angleRateScale"] = 0.90
+  res2 = build_tuning_advisor([rep2], ntune_floor)
+  ids2 = {r["id"] for r in res2["recommendations"]}
+  assert "common:angleRateScale" not in ids2
+  assert "scc_v3:curveSpeedFactor" not in ids2
+
+  # 3) Parked 0 kph non-engaged boot/shutdown transient events do NOT increment fault_count
+  from types import SimpleNamespace
+  acc = DriveSessionAccumulator(started_ts=1700000000.0, car="Kia EV4 2025")
+  cs_parked = SimpleNamespace(
+    vEgo=0.0, aEgo=0.0, steeringAngleDeg=0.0, steeringTorque=0.0,
+    steeringPressed=False, brakePressed=False, gasPressed=False,
+    standstill=True, leftBlinker=False, rightBlinker=False,
+    cruiseState=SimpleNamespace(enabled=False, speed=0.0, leadDistanceBars=2),
+    exState=SimpleNamespace(autoHold=0, navSpeedLimit=0, slowingDownAlert=False, cruiseMaxSpeed=0.0, applyMaxSpeed=0.0),
+  )
+  ev_boot = [SimpleNamespace(name="controlsMismatch", noEntry=True, warning=False, softDisable=False, immediateDisable=False, userDisable=False),
+             SimpleNamespace(name="locationdTemporaryError", noEntry=True, warning=False, softDisable=False, immediateDisable=False, userDisable=False)]
+  acc.feed(0.1, car_state=cs_parked, car_control=SimpleNamespace(enabled=False, latActive=False, longActive=False), onroad_events=ev_boot)
+  assert acc.fault_count == 0
+  # Moving engaged fault DOES increment fault_count
+  cs_moving = SimpleNamespace(**{**cs_parked.__dict__, "vEgo": 20.0, "standstill": False})
+  acc.feed(0.1, car_state=cs_moving, car_control=SimpleNamespace(enabled=True, latActive=True, longActive=True),
+           onroad_events=[SimpleNamespace(name="canError", noEntry=False, warning=True, softDisable=False, immediateDisable=True, userDisable=False)])
+  assert acc.fault_count == 1
+
+
