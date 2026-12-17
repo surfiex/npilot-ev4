@@ -3,7 +3,7 @@
 > **적용 차량**: Kia EV4 2025+ (`carFingerprint = KIA_EV4` · `flags = 0x18002A0B` = `EV | CANFD_CAMERA_SCC | ANGLE_CONTROL | CANFD`)  
 > **하네스 / 제어 규격**: `Hyundai Q` 하네스 · `sccBus = 2` · `wheelbase = 2.82 m` · `steerRatio = 14.1` · `ANGLE_LIMITS = 176.7°` · `STEER_THRESHOLD = 300` · `ANGLE_MAX_TORQUE = 250`  
 > **최종 업데이트**: `2026-12-16` · **실주행 검증 기준**: `comma-cd1d2e5e` **39개 루트 / 529개 세그먼트** (`Bus 0` 263종 · `Bus 1` 73종 · `Bus 2` 249종 = 총 **585개 `(bus, addr)` 쌍** 실측)  
-> **기준 브랜치**: `hkg_mici` · **관련 문서**: [README.md](../README.md) · [EV4_FSD_V3_LANE_CHANGE_PLAN.md](EV4_FSD_V3_LANE_CHANGE_PLAN.md)
+> **기준 브랜치**: `hkg_mici` · **관련 문서**: [README.md](../README.md) · [EV4_CAN_FULL_REPORT.md](EV4_CAN_FULL_REPORT.md) · [EV4_FSD_V3_LANE_CHANGE_PLAN.md](EV4_FSD_V3_LANE_CHANGE_PLAN.md)
 
 이 문서는 실제 기아 EV4 주행 로그(529개 세그먼트)와 현재 `npilot-ev4` 디코더·컨트롤러 소스를 1:1 대조하여, **실제로 송신(TX) 및 수신(RX)하는 모든 CAN-FD 메시지의 버스·길이·실측 주기(Hz)·비트 수식·활용처**를 정리한 최종 레퍼런스입니다.
 

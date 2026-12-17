@@ -30,6 +30,7 @@ from openpilot.selfdrive.controls.neokii.drive_summary import (
   read_summary,
   validate_summary_name,
 )
+from openpilot.selfdrive.controls.neokii.ev4_can_catalog import Ev4CanLabController
 from openpilot.selfdrive.controls.neokii.turzx_hud import TurzxHudController
 from openpilot.selfdrive.controls.ntune import (
   CONF_PATH,
@@ -1946,6 +1947,7 @@ const TABS = [
   {id:"report", label:"주행 리포트"},
   {id:"battery", label:"EV4 배터리"},
   {id:"hud", label:"외부 HUD"},
+  {id:"can_lab", label:"CAN 분석"},
   {id:"settings", label:"주행·nPilot 설정"},
   {id:"device", label:"장치·업데이트"},
   {id:"lat_extra", label:"토크 조향"},
@@ -2581,11 +2583,17 @@ function renderTabs(){
         clearInterval(timers._advAuto);
         timers._advAuto = null;
       }
+      if(activeTab !== "can_lab" && timers._canPoll){
+        clearInterval(timers._canPoll);
+        timers._canPoll = null;
+      }
       renderTabs();
       if(t.id === "report"){
         loadReports();
       }else if(t.id === "hud"){
         loadHud();
+      }else if(t.id === "can_lab"){
+        loadCanLab();
       }else if(t.id === "device"){
         loadState(false);
         if(!timers._devAuto){
@@ -4168,6 +4176,562 @@ function renderHudTab(root){
   root.appendChild(grid);
 }
 
+let canLabCatalog = null;
+let canLabStatus = null;
+let canLabSubTab = "diff"; // diff | catalog | snapshot
+let canLabPreset = "driver_door";
+let canLabCustomLabel = "";
+let canLabIgnoreCrc = true;
+let canLabCatFilter = "all";
+let canLabBusFilter = "all";
+let canLabStatusFilter = "all";
+let canLabQuery = "";
+
+function stopCanLabPoll(){
+  if(timers._canPoll){
+    clearInterval(timers._canPoll);
+    timers._canPoll = null;
+  }
+}
+
+function startCanLabPoll(){
+  stopCanLabPoll();
+  timers._canPoll = setInterval(async () => {
+    if(activeTab !== "can_lab"){
+      stopCanLabPoll();
+      return;
+    }
+    try{
+      const prevMode = canLabStatus ? canLabStatus.mode : "idle";
+      const prevRunning = Boolean(canLabStatus && canLabStatus.running);
+      const st = await api("/api/can_lab/status");
+      canLabStatus = st;
+      if(prevRunning && !st.running){
+        stopCanLabPoll();
+        if(st.error){
+          showToast(st.error, "err");
+        }else if(prevMode === "baseline"){
+          showToast(st.status_msg || "기준선 캡처 완료", st.baseline_frames > 0 ? "ok" : "err");
+        }else if(prevMode === "action"){
+          showToast(st.status_msg || "Bit-Diff 완료", (st.diff_total_hits || 0) > 0 ? "ok" : "");
+        }else if(prevMode === "snapshot"){
+          showToast(st.status_msg || "실시간 버스 스냅샷 완료", "ok");
+        }
+      }
+      if(activeTab === "can_lab") renderBody();
+    }catch(_e){
+      stopCanLabPoll();
+    }
+  }, 350);
+}
+
+async function loadCanLab(silent){
+  try{
+    const [cat, st] = await Promise.all([
+      api("/api/can_lab/catalog"),
+      api("/api/can_lab/status"),
+    ]);
+    canLabCatalog = cat;
+    canLabStatus = st;
+    if(st && st.running) startCanLabPoll();
+    if(activeTab === "can_lab") renderBody();
+  }catch(e){
+    if(!silent) showToast("CAN 분석 데이터 로드 실패: " + e.message, "err");
+  }
+}
+
+async function canLabStartBaseline(){
+  const presets = (canLabCatalog && canLabCatalog.presets) || [];
+  const p = presets.find(x => x.id === canLabPreset);
+  const label = (canLabPreset === "custom" ? canLabCustomLabel.trim() : "") || (p ? p.label : "자유 실험");
+  try{
+    canLabStatus = await api("/api/can_lab/diff/baseline", {
+      preset_id: canLabPreset,
+      label,
+      duration_s: 2.0,
+      ignore_crc_cnt: canLabIgnoreCrc,
+    });
+    startCanLabPoll();
+    renderBody();
+  }catch(e){
+    showToast("기준선 캡처 시작 실패: " + e.message, "err");
+  }
+}
+
+async function canLabStartAction(){
+  try{
+    canLabStatus = await api("/api/can_lab/diff/action", {
+      duration_s: 3.5,
+      ignore_crc_cnt: canLabIgnoreCrc,
+    });
+    startCanLabPoll();
+    renderBody();
+  }catch(e){
+    showToast("조작 캡처 시작 실패: " + e.message, "err");
+  }
+}
+
+async function canLabStartSnapshot(){
+  try{
+    canLabStatus = await api("/api/can_lab/snapshot", {duration_s: 2.0});
+    startCanLabPoll();
+    renderBody();
+  }catch(e){
+    showToast("스냅샷 시작 실패: " + e.message, "err");
+  }
+}
+
+async function canLabCancel(){
+  try{
+    canLabStatus = await api("/api/can_lab/cancel", {});
+    stopCanLabPoll();
+    renderBody();
+  }catch(e){
+    showToast("취소 실패: " + e.message, "err");
+  }
+}
+
+async function canLabSaveDiscovery(hit, ch){
+  const presets = (canLabCatalog && canLabCatalog.presets) || [];
+  const p = presets.find(x => x.id === canLabPreset);
+  const defLabel = (canLabStatus && canLabStatus.experiment_label) || (p ? p.label : "발견 신호");
+  const label = prompt("확정 저장할 신호 이름을 입력하세요:", defLabel);
+  if(!label || !label.trim()) return;
+  const notes = prompt("메모 (선택, 예: 열림=0x04 / 닫힘=0x00):", `${ch.before_hex} -> ${ch.after_hex} (${ch.returned ? "순간버튼" : "상태유지"})`) || "";
+  try{
+    await api("/api/can_lab/discovery", {
+      bus: hit.bus,
+      addr: hit.addr,
+      label: label.trim(),
+      category: (p && p.category) || hit.category || "body",
+      preset: canLabPreset,
+      byte: ch.byte,
+      bits: ch.bits || [],
+      mask_hex: ch.mask_hex || "",
+      before_hex: ch.before_hex || "",
+      after_hex: ch.after_hex || "",
+      notes: notes.trim(),
+    });
+    showToast("확정 신호 저장 완료 (/data/ev4_can_discoveries.json)", "ok");
+    await loadCanLab(true);
+  }catch(e){
+    showToast("저장 실패: " + e.message, "err");
+  }
+}
+
+async function canLabDeleteDiscovery(id){
+  if(!confirm("이 저장된 발견 신호를 삭제할까요?")) return;
+  try{
+    await api("/api/can_lab/discovery/delete", {id});
+    showToast("삭제되었습니다", "ok");
+    await loadCanLab(true);
+  }catch(e){
+    showToast("삭제 실패: " + e.message, "err");
+  }
+}
+
+function canLabExportJson(){
+  if(!canLabCatalog) return;
+  const blob = new Blob([JSON.stringify({
+    exported_at: new Date().toISOString(),
+    summary: canLabCatalog.summary,
+    discoveries: canLabCatalog.discoveries || [],
+    top_correlations: canLabCatalog.top_correlations || [],
+    entries: canLabCatalog.entries || [],
+  }, null, 2)], {type: "application/json"});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "ev4_can_catalog_discoveries.json";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function _canStatusBadge(st){
+  const map = {
+    decoded: ["해독완료", "var(--ok-soft)", "var(--ok)", "var(--ok-border)"],
+    correlated: ["자동상관", "#ede9fe", "#6d28d9", "#c4b5fd"],
+    partial: ["부분/DBC", "var(--accent-soft)", "var(--accent)", "var(--accent-border)"],
+    candidate: ["확장후보", "var(--warn-soft)", "#92400e", "var(--warn-border)"],
+    undecoded: ["미해독", "var(--surface2)", "var(--text-sub)", "var(--border-strong)"],
+    static: ["고정패딩", "var(--surface2)", "var(--muted)", "var(--border)"],
+  };
+  const m = map[st] || map.undecoded;
+  return `<span style="display:inline-block;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:800;background:${m[1]};color:${m[2]};border:1px solid ${m[3]};white-space:nowrap;">${m[0]}</span>`;
+}
+
+function _renderCanCatalogRows(box){
+  if(!box || !canLabCatalog) return;
+  const entries = canLabCatalog.entries || [];
+  const cats = canLabCatalog.categories || [];
+  const catMap = {};
+  cats.forEach(c => { catMap[c.id] = c; });
+  const q = canLabQuery.trim().toLowerCase();
+  const filtered = entries.filter(e => {
+    if(canLabCatFilter !== "all" && e.category !== canLabCatFilter) return false;
+    if(canLabBusFilter !== "all" && String(e.bus) !== canLabBusFilter) return false;
+    if(canLabStatusFilter === "user_disc"){
+      if(!e.user_discoveries || !e.user_discoveries.length) return false;
+    }else if(canLabStatusFilter !== "all" && e.status !== canLabStatusFilter){
+      return false;
+    }
+    if(q){
+      const hay = [
+        "b" + e.bus,
+        e.addr_hex || "",
+        e.name || "",
+        e.dbc_name || "",
+        e.desc || "",
+        e.collision_note || "",
+        ...(e.correlations || []).map(c => (c.gt_label || "") + " " + (c.gt || "")),
+        ...(e.user_discoveries || []).map(d => (d.label || "") + " " + (d.notes || "")),
+      ].join(" ").toLowerCase();
+      if(!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if(!filtered.length){
+    box.innerHTML = `<div class="card-desc" style="padding:14px 4px;">조건에 맞는 CAN ID가 없습니다.</div>`;
+    return;
+  }
+
+  const shown = filtered.slice(0, 140);
+  const rows = shown.map(e => {
+    const cm = catMap[e.category] || {short: e.category, color: "#64748b"};
+    const crcTxt = e.has_crc16 ? `<span style="font-family:ui-monospace,monospace;font-size:11px;color:var(--ok);font-weight:700;">CRC ${escHtml(e.crc16_xor)}</span>` : "";
+    const cntTxt = e.counter ? `<span style="font-family:ui-monospace,monospace;font-size:11px;color:var(--muted);">CNT[${e.counter.byte}]+${e.counter.stride}</span>` : "";
+    const colHtml = e.collision_note ? `<div style="font-size:11px;color:#b45309;margin-top:3px;font-weight:700;">⚠ 충돌주의: ${escHtml(e.collision_note)}</div>` : "";
+    const corrHtml = (e.correlations && e.correlations.length)
+      ? `<div style="font-size:11.5px;color:#6d28d9;margin-top:3px;font-weight:700;">★ 상관: ${e.correlations.slice(0, 2).map(c => `dat[${c.byte}](${escHtml(c.dtype)}) ↔ ${escHtml(c.gt_label)} r=${c.r > 0 ? "+" : ""}${c.r}`).join(" · ")}</div>`
+      : "";
+    const udHtml = (e.user_discoveries && e.user_discoveries.length)
+      ? `<div style="font-size:11.5px;color:var(--ok);margin-top:3px;font-weight:800;">✓ 내 확정: ${e.user_discoveries.map(d => `${escHtml(d.label)} (dat[${d.byte}] ${escHtml(d.mask_hex)})`).join(", ")}</div>`
+      : "";
+    return `<div style="padding:10px 12px;border-radius:11px;border:1px solid var(--border);background:var(--surface2);margin-bottom:8px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <span style="padding:2px 7px;border-radius:6px;font-size:11px;font-weight:800;background:#0f172a;color:#fff;font-family:ui-monospace,monospace;">B${e.bus}</span>
+          <span style="font-family:ui-monospace,monospace;font-weight:800;font-size:14px;color:var(--text);">${escHtml(e.addr_hex)}</span>
+          <span style="font-weight:700;font-size:13px;color:var(--text);">${escHtml(e.name)}</span>
+          <span style="padding:2px 7px;border-radius:999px;font-size:10.5px;font-weight:800;background:${cm.color}18;color:${cm.color};">${escHtml(cm.short)}</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          ${_canStatusBadge(e.status)}
+          <span style="font-size:11.5px;font-weight:700;color:var(--text-sub);font-variant-numeric:tabular-nums;">${e.length}B · ${Number(e.hz || 0).toFixed(1)}Hz · 변동 ${e.changing_bytes}/${e.length}</span>
+        </div>
+      </div>
+      <div class="card-desc" style="margin-top:4px;">${escHtml(e.desc || "")} ${crcTxt} ${cntTxt}</div>
+      ${colHtml}${corrHtml}${udHtml}
+    </div>`;
+  }).join("");
+
+  box.innerHTML = `<div style="font-size:12px;color:var(--muted);font-weight:700;margin-bottom:8px;">검색 결과 ${filtered.length}종${filtered.length > shown.length ? ` (상위 ${shown.length}종 표시 — 검색어로 좁혀보세요)` : ""}</div>${rows}`;
+}
+
+function renderCanLabTab(root){
+  if(!canLabCatalog){
+    loadCanLab(true);
+    const c = document.createElement("div");
+    c.className = "card";
+    c.textContent = "EV4 CAN 카탈로그 및 실시간 탐지기를 불러오는 중...";
+    root.appendChild(c);
+    return;
+  }
+  const grid = document.createElement("div");
+  grid.className = "grid";
+  const cat = canLabCatalog;
+  const st = canLabStatus || {};
+  const sum = cat.summary || {};
+  const stU = sum.status_unique || {};
+  const discList = cat.discoveries || [];
+
+  // Top Sub-tab Switcher & Summary Card
+  const topCard = document.createElement("div");
+  topCard.className = "card span-2";
+  topCard.innerHTML = `<div class="card-head">
+      <div>
+        <div class="card-title">Kia EV4 하네스 전체 CAN-FD 분석 · 실시간 Bit-Diff 탐지기</div>
+        <div class="card-desc">Bus 0(ECAN ${sum.bus0_count || 0}) · Bus 1(ACAN ${sum.bus1_count || 0}) · Bus 2(카메라원천 ${sum.bus2_camera_origin_count || 0}) — 평상시 CPU 부하 0% (실험 중에만 소켓 열림)</div>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <button class="btn" id="can-btn-refresh">새로고침</button>
+        <button class="btn" id="can-btn-export">JSON 내보내기</button>
+      </div>
+    </div>
+    <div class="kpi-grid">
+      <div class="stat-box"><div class="stat-k">고유 원천 CAN 스트림</div><div class="stat-v">${sum.unique_source_streams || (cat.entries || []).length}종</div><div class="stat-sub">전체 쌍 ${sum.total_bus_addr_pairs || "-"}개</div></div>
+      <div class="stat-box"><div class="stat-k">해독완료 · 자동상관</div><div class="stat-v" style="color:var(--ok);">${stU.decoded || 0} / <span style="color:#6d28d9;">+${stU.correlated || 0}</span></div><div class="stat-sub">CRC-16 증명 ${sum.crc16_proven_count || 0}종</div></div>
+      <div class="stat-box"><div class="stat-k">내 확정 발견 라벨</div><div class="stat-v" style="color:var(--accent);">${discList.length}건</div><div class="stat-sub">/data 영구 보존</div></div>
+    </div>
+    <div class="choices" style="margin-top:12px;">
+      <button class="choice-btn ${canLabSubTab === "diff" ? "active" : ""}" data-sub="diff">실시간 Bit-Diff 찾기</button>
+      <button class="choice-btn ${canLabSubTab === "catalog" ? "active" : ""}" data-sub="catalog">전체 카탈로그 (${sum.unique_source_streams || (cat.entries || []).length}종)</button>
+      <button class="choice-btn ${canLabSubTab === "snapshot" ? "active" : ""}" data-sub="snapshot">실시간 버스 스냅샷</button>
+    </div>`;
+  topCard.querySelector("#can-btn-refresh").onclick = () => loadCanLab(false);
+  topCard.querySelector("#can-btn-export").onclick = canLabExportJson;
+  topCard.querySelectorAll("[data-sub]").forEach(btn => {
+    btn.onclick = () => {
+      canLabSubTab = btn.getAttribute("data-sub");
+      renderBody();
+    };
+  });
+  grid.appendChild(topCard);
+
+  // === SUB-TAB 1: Guided 2-Phase Real-Time Bit-Diff Finder ===
+  if(canLabSubTab === "diff"){
+    const presets = cat.presets || [];
+    const curPreset = presets.find(p => p.id === canLabPreset) || presets[0] || {id: "custom", label: "자유 실험", hint: ""};
+    const running = Boolean(st.running);
+    const pct = (running && st.duration_s > 0) ? Math.min(100, Math.round((st.elapsed_s / st.duration_s) * 100)) : 0;
+
+    const ctrlCard = document.createElement("div");
+    ctrlCard.className = "card span-2";
+    ctrlCard.innerHTML = `<div class="card-head">
+        <div>
+          <div class="card-title">정차 5분 "눌러서 찾기" — 2단계 Bit-Diff 탐지</div>
+          <div class="card-desc">1단계(기준선 2초)에서 움직이는 시계·노이즈 비트를 자동 마스킹 제거한 뒤, 2단계(조작 3.5초)에서 새로 바뀐 순수 스위치 비트만 찾아냅니다.</div>
+        </div>
+        <span class="val-badge ${running ? "changed" : ""}">${running ? (st.mode === "baseline" ? "1단계 녹화중" : "2단계 조작감지") : (st.baseline_ready ? "기준선 준비됨" : "대기중")}</span>
+      </div>
+      <div class="mini-lbl">1) 찾을 기능 선택</div>
+      <div class="unit-chips" id="can-preset-chips">
+        ${presets.map(p => `<button class="unit-chip ${p.id === canLabPreset ? "active" : ""}" data-pid="${escHtml(p.id)}" ${running ? "disabled" : ""}>${escHtml(p.label)}</button>`).join("")}
+      </div>
+      ${canLabPreset === "custom" ? `<div style="margin-top:8px;"><input type="text" id="can-custom-lbl" value="${escHtml(canLabCustomLabel)}" placeholder="찾을 조작 이름 입력 (예: 충전구 열기, 통풍시트)" style="width:100%;padding:9px 12px;border-radius:10px;border:1px solid var(--border-strong);background:var(--surface2);color:var(--text);font-size:13px;"></div>` : ""}
+      <div class="banner" style="margin-top:10px;">${escHtml(curPreset.hint || "")}</div>
+      <div class="switch-row" style="margin-top:10px;">
+        <div><div style="font-size:13px;font-weight:700;">CRC-16 · 롤링 카운터 자동 제외</div><div class="card-desc">체크섬·카운터 바이트를 걸러내 순수 스위치 비트만 깔끔하게 표시합니다</div></div>
+        <button class="toggle ${canLabIgnoreCrc ? "on" : ""}" id="can-crc-toggle" ${running ? "disabled" : ""}></button>
+      </div>
+      <div class="row-btns">
+        <button class="btn primary" id="can-start-base" ${running ? "disabled" : ""}>1단계 · 기준선 캡처 (2초)</button>
+        <button class="btn ${st.baseline_ready && !running ? "ok" : ""}" id="can-start-act" ${(running || !st.baseline_ready) ? "disabled" : ""}>2단계 · 조작 캡처 (3.5초)</button>
+        ${running ? `<button class="btn danger" id="can-cancel-btn">취소</button>` : ""}
+      </div>
+      <div style="margin-top:10px;padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:var(--surface2);">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12.5px;font-weight:700;">
+          <span>${escHtml(st.status_msg || "차량 IG-ON 정차 상태에서 1단계 기준선 캡처를 누르세요.")}</span>
+          ${running ? `<span style="color:var(--accent);font-variant-numeric:tabular-nums;">${Number(st.remaining_s || 0).toFixed(1)}s 남음</span>` : ""}
+        </div>
+        ${running ? `<div style="height:8px;background:var(--surface);border-radius:999px;overflow:hidden;margin-top:8px;border:1px solid var(--border);"><div style="height:100%;width:${pct}%;background:var(--accent);transition:width .25s linear;"></div></div>` : ""}
+        ${st.error ? `<div style="color:var(--danger);font-size:12px;font-weight:700;margin-top:6px;">${escHtml(st.error)}</div>` : ""}
+        ${st.baseline_ready ? `<div class="card-desc" style="margin-top:4px;">기준선 스냅샷: ${st.baseline_ids}개 ID · ${st.baseline_frames}프레임 (${st.baseline_age_s != null ? st.baseline_age_s + "초 전" : ""})</div>` : ""}
+      </div>`;
+    ctrlCard.querySelectorAll("[data-pid]").forEach(btn => {
+      btn.onclick = () => {
+        canLabPreset = btn.getAttribute("data-pid");
+        renderBody();
+      };
+    });
+    const cinp = ctrlCard.querySelector("#can-custom-lbl");
+    if(cinp) cinp.oninput = (ev) => { canLabCustomLabel = ev.target.value; };
+    ctrlCard.querySelector("#can-crc-toggle").onclick = () => {
+      canLabIgnoreCrc = !canLabIgnoreCrc;
+      renderBody();
+    };
+    ctrlCard.querySelector("#can-start-base").onclick = canLabStartBaseline;
+    ctrlCard.querySelector("#can-start-act").onclick = canLabStartAction;
+    const cbtn = ctrlCard.querySelector("#can-cancel-btn");
+    if(cbtn) cbtn.onclick = canLabCancel;
+    grid.appendChild(ctrlCard);
+
+    // Diff results card
+    const hits = st.diff_hits || [];
+    const resCard = document.createElement("div");
+    resCard.className = "card span-2";
+    resCard.innerHTML = `<div class="card-head">
+        <div>
+          <div class="card-title">Bit-Diff 분석 결과 (${hits.length}개 후보 ID)</div>
+          <div class="card-desc">신규 이벤트 ID와 1~4비트 깔끔한 스위치 변화가 최상단에 자동 정렬됩니다.</div>
+        </div>
+      </div>
+      <div id="can-diff-results" style="margin-top:10px;"></div>`;
+    const rbox = resCard.querySelector("#can-diff-results");
+    if(!hits.length){
+      rbox.innerHTML = `<div class="card-desc">아직 Bit-Diff 결과가 없습니다. 위에서 1단계 기준선 → 2단계 조작 캡처를 실행해보세요.</div>`;
+    }else{
+      hits.forEach((hit, hIdx) => {
+        const card = document.createElement("div");
+        card.style.cssText = "padding:11px 12px;border-radius:11px;border:1px solid var(--border-strong);background:var(--surface2);margin-bottom:9px;";
+        const badge = hit.is_new_event_id
+          ? `<span style="padding:2px 8px;border-radius:999px;font-size:11px;font-weight:800;background:#ede9fe;color:#6d28d9;border:1px solid #c4b5fd;">신규 이벤트 ID</span>`
+          : (hit.total_changed_bits <= 4
+            ? `<span style="padding:2px 8px;border-radius:999px;font-size:11px;font-weight:800;background:var(--ok-soft);color:var(--ok);border:1px solid var(--ok-border);">핵심 스위치 후보 (${hit.total_changed_bits}bit)</span>`
+            : `<span style="padding:2px 8px;border-radius:999px;font-size:11px;font-weight:800;background:var(--warn-soft);color:#92400e;border:1px solid var(--warn-border);">다중 변화 (${hit.total_changed_bits}bit)</span>`);
+        card.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span style="padding:2px 7px;border-radius:6px;font-size:11px;font-weight:800;background:#0f172a;color:#fff;font-family:ui-monospace,monospace;">B${hit.bus}</span>
+              <span style="font-family:ui-monospace,monospace;font-weight:800;font-size:15px;">${escHtml(hit.addr_hex)}</span>
+              <span style="font-weight:700;font-size:13px;">${escHtml(hit.name)}</span>
+              ${badge}
+            </div>
+            <span style="font-size:11.5px;color:var(--muted);">${hit.length}B · 기준 ${hit.baseline_frames}f / 조작 ${hit.action_frames}f</span>
+          </div>
+          ${hit.desc ? `<div class="card-desc" style="margin-top:4px;">${escHtml(hit.desc)}</div>` : ""}
+          <div class="can-chg-list" style="margin-top:8px;display:flex;flex-direction:column;gap:6px;"></div>`;
+        const clist = card.querySelector(".can-chg-list");
+        (hit.changes || []).slice(0, 6).forEach((ch, cIdx) => {
+          const row = document.createElement("div");
+          row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:7px 9px;border-radius:8px;background:var(--surface);border:1px solid var(--border);font-size:12px;";
+          const bitTxt = ch.bits && ch.bits.length ? `bit ${ch.bits.join(",")}` : "전체 프레임";
+          const retTxt = hit.is_new_event_id ? "이벤트 송출" : (ch.returned ? "순간버튼(복귀)" : "상태유지(토글)");
+          row.innerHTML = `<div style="font-family:ui-monospace,monospace;">
+              <strong>dat[${ch.byte}]</strong> (${escHtml(bitTxt)}, mask ${escHtml(ch.mask_hex)}) :
+              <span style="color:var(--muted);">${escHtml(ch.before_hex)}</span> → <strong style="color:var(--accent);">${escHtml(ch.after_hex)}</strong>
+              <span style="font-family:inherit;font-size:11px;color:var(--text-sub);margin-left:6px;">[${retTxt}]</span>
+            </div>
+            <button class="btn primary" style="min-height:32px;padding:4px 10px;font-size:12px;" data-save="${hIdx}-${cIdx}">확정 저장</button>`;
+          row.querySelector("[data-save]").onclick = () => canLabSaveDiscovery(hit, ch);
+          clist.appendChild(row);
+        });
+        rbox.appendChild(card);
+      });
+    }
+    grid.appendChild(resCard);
+  }
+
+  // === SUB-TAB 2: Full 359+ EV4 CAN Catalog & Auto-Correlation Explorer ===
+  if(canLabSubTab === "catalog"){
+    const corrs = cat.top_correlations || [];
+    if(corrs.length){
+      const corCard = document.createElement("div");
+      corCard.className = "card span-2";
+      corCard.innerHTML = `<div class="card-head">
+          <div>
+            <div class="card-title">자동 상관분석(|r| ≥ 0.85) 신규 발굴 후보 Top ${Math.min(12, corrs.length)}</div>
+            <div class="card-desc">실주행 로그에서 미해독 바이트를 14개 기준 신호(차속·토크·유압·배터리 kW 등)와 자동 매칭한 결과입니다.</div>
+          </div>
+        </div>
+        <div class="tbl-wrap"><table class="tbl"><thead><tr><th>Bus/ID</th><th>바이트·타입</th><th>매칭 기준 신호</th><th>상관계수 r</th><th>범위</th></tr></thead><tbody>
+          ${corrs.slice(0, 12).map(c => `<tr>
+            <td style="font-family:ui-monospace,monospace;font-weight:800;">B${c.bus} ${escHtml(c.addr_hex)}</td>
+            <td style="font-family:ui-monospace,monospace;">dat[${c.byte}] ${escHtml(c.dtype)}</td>
+            <td>${escHtml(c.gt_label)}</td>
+            <td style="font-weight:800;color:#6d28d9;">${c.r > 0 ? "+" : ""}${c.r}</td>
+            <td style="font-family:ui-monospace,monospace;font-size:11.5px;">${c.min}..${c.max}</td>
+          </tr>`).join("")}
+        </tbody></table></div>`;
+      grid.appendChild(corCard);
+    }
+
+    const catCard = document.createElement("div");
+    catCard.className = "card span-2";
+    const cats = cat.categories || [];
+    catCard.innerHTML = `<div class="card-head">
+        <div>
+          <div class="card-title">EV4 전체 CAN-FD 7대 카테고리 탐색기</div>
+          <div class="card-desc">스캔 기준: ${escHtml(cat.generated_at || "-")} · ${(cat.corpus && cat.corpus.scanned_segments) || 0}개 세그먼트 (${(cat.corpus && cat.corpus.scanned_duration_s) || 0}초)</div>
+        </div>
+      </div>
+      <div class="search-row" style="margin-top:10px;margin-bottom:8px;">
+        <input type="search" id="can-cat-search" value="${escHtml(canLabQuery)}" placeholder="CAN ID(0x362), 이름, 신호명, 충돌, 상관신호 검색...">
+      </div>
+      <div class="unit-chips" id="can-cat-chips" style="margin-bottom:8px;">
+        <button class="unit-chip ${canLabCatFilter === "all" ? "active" : ""}" data-cat="all">전체</button>
+        ${cats.map(c => `<button class="unit-chip ${canLabCatFilter === c.id ? "active" : ""}" data-cat="${escHtml(c.id)}">${escHtml(c.short)} (${(sum.categories_unique && sum.categories_unique[c.id]) || 0})</button>`).join("")}
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+        <div class="unit-chips">
+          <span class="unit-lbl">버스</span>
+          ${[["all","전체"],["0","Bus 0"],["1","Bus 1"],["2","Bus 2"]].map(([v, l]) => `<button class="unit-chip ${canLabBusFilter === v ? "active" : ""}" data-bus="${v}">${l}</button>`).join("")}
+        </div>
+        <div class="unit-chips">
+          <span class="unit-lbl">상태</span>
+          ${[["all","전체"],["decoded","해독완료"],["correlated","자동상관"],["undecoded","미해독"],["user_disc","내 확정"]].map(([v, l]) => `<button class="unit-chip ${canLabStatusFilter === v ? "active" : ""}" data-st="${v}">${l}</button>`).join("")}
+        </div>
+      </div>
+      <div id="can-cat-list"></div>`;
+    const listBox = catCard.querySelector("#can-cat-list");
+    _renderCanCatalogRows(listBox);
+    catCard.querySelector("#can-cat-search").oninput = (ev) => {
+      canLabQuery = ev.target.value;
+      _renderCanCatalogRows(listBox);
+    };
+    catCard.querySelectorAll("[data-cat]").forEach(btn => {
+      btn.onclick = () => {
+        canLabCatFilter = btn.getAttribute("data-cat");
+        renderBody();
+      };
+    });
+    catCard.querySelectorAll("[data-bus]").forEach(btn => {
+      btn.onclick = () => {
+        canLabBusFilter = btn.getAttribute("data-bus");
+        renderBody();
+      };
+    });
+    catCard.querySelectorAll("[data-st]").forEach(btn => {
+      btn.onclick = () => {
+        canLabStatusFilter = btn.getAttribute("data-st");
+        renderBody();
+      };
+    });
+    grid.appendChild(catCard);
+  }
+
+  // === SUB-TAB 3: Real-Time Bus Snapshot & Saved Discoveries ===
+  if(canLabSubTab === "snapshot"){
+    const running = Boolean(st.running);
+    const snap = st.snapshot;
+    const snapCard = document.createElement("div");
+    snapCard.className = "card span-2";
+    snapCard.innerHTML = `<div class="card-head">
+        <div>
+          <div class="card-title">실시간 EV4 CAN 버스 스냅샷 (IG-ON / Bus 1 생존 진단)</div>
+          <div class="card-desc">지금 내 EV4 하네스로 들어오는 모든 Bus 0/1/2 CAN ID와 실시간 주기(Hz)·최신 바이트를 2초간 측정합니다.</div>
+        </div>
+        <button class="btn primary" id="can-snap-btn" ${running ? "disabled" : ""}>${running ? "수집 중..." : "2초 실시간 스냅샷"}</button>
+      </div>
+      ${snap ? `<div class="banner ${snap.bus1_alive ? "" : "warn"}" style="margin-top:10px;">
+        <strong>${escHtml(snap.ig_state)}</strong> · 시각 ${escHtml(snap.captured_at)} · 총 ${snap.total_frames}프레임 / 고유 ${snap.unique_ids}종 (Bus0: ${snap.bus0_ids} · Bus1: ${snap.bus1_ids} · Bus2 CAM: ${snap.bus2_cam_ids})
+      </div>
+      <div class="tbl-wrap" style="max-height:380px;overflow:auto;"><table class="tbl"><thead><tr><th>Bus/ID</th><th>길이·Hz</th><th>변동</th><th>이름</th><th>최신 HEX</th></tr></thead><tbody>
+        ${(snap.items || []).slice(0, 180).map(it => `<tr>
+          <td style="font-family:ui-monospace,monospace;font-weight:800;white-space:nowrap;">B${it.bus} ${escHtml(it.addr_hex)}</td>
+          <td style="white-space:nowrap;">${it.length}B · ${it.hz}Hz</td>
+          <td>${it.changing_bytes}/${it.length}</td>
+          <td>${escHtml(it.name)}</td>
+          <td style="font-family:ui-monospace,monospace;font-size:11px;color:var(--text-sub);">${escHtml((it.last_hex || "").slice(0, 32))}${(it.last_hex || "").length > 32 ? "…" : ""}</td>
+        </tr>`).join("")}
+      </tbody></table></div>` : `<div class="card-desc" style="margin-top:10px;">[2초 실시간 스냅샷]을 누르면 현재 차량에서 살아있는 모든 CAN ID를 즉시 확인합니다.</div>`}`;
+    snapCard.querySelector("#can-snap-btn").onclick = canLabStartSnapshot;
+    grid.appendChild(snapCard);
+  }
+
+  // Always show user's persistently saved discoveries at the bottom
+  const discCard = document.createElement("div");
+  discCard.className = "card span-2";
+  discCard.innerHTML = `<div class="card-head">
+      <div>
+        <div class="card-title">내가 확정 저장한 EV4 CAN 발견 목록 (${discList.length}건)</div>
+        <div class="card-desc">Git 업데이트에도 지워지지 않는 영구 파일(${escHtml(cat.discoveries_path || "/data/ev4_can_discoveries.json")})에 보관됩니다.</div>
+      </div>
+    </div>
+    <div id="can-saved-list" style="margin-top:8px;"></div>`;
+  const sbox = discCard.querySelector("#can-saved-list");
+  if(!discList.length){
+    sbox.innerHTML = `<div class="card-desc">아직 저장된 발견 신호가 없습니다. Bit-Diff에서 찾은 신호의 [확정 저장]을 누르면 여기에 기록됩니다.</div>`;
+  }else{
+    discList.forEach(d => {
+      const row = document.createElement("div");
+      row.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 11px;border-radius:10px;border:1px solid var(--border);background:var(--surface2);margin-bottom:7px;";
+      row.innerHTML = `<div>
+          <div style="font-weight:800;font-size:13.5px;">B${d.bus} <span style="font-family:ui-monospace,monospace;">${escHtml(d.addr_hex)}</span> · ${escHtml(d.label)}</div>
+          <div class="card-desc" style="margin-top:2px;">dat[${d.byte}] mask ${escHtml(d.mask_hex || "-")} (${escHtml(d.before_hex || "")} → ${escHtml(d.after_hex || "")}) · ${escHtml(d.notes || "")} · ${escHtml(d.saved_at || "")}</div>
+        </div>
+        <button class="btn danger" style="min-height:34px;padding:4px 10px;font-size:12px;" data-del="${escHtml(d.id)}">삭제</button>`;
+      row.querySelector("[data-del]").onclick = () => canLabDeleteDiscovery(d.id);
+      sbox.appendChild(row);
+    });
+  }
+  grid.appendChild(discCard);
+
+  root.appendChild(grid);
+}
+
 function renderBody(){
   const root = document.getElementById("app");
   root.innerHTML = "";
@@ -4191,6 +4755,8 @@ function renderBody(){
     renderBatteryTab(root);
   }else if(activeTab === "hud"){
     renderHudTab(root);
+  }else if(activeTab === "can_lab"){
+    renderCanLabTab(root);
   }else if(activeTab === "settings"){
     renderSettingsTab(root);
   }else if(activeTab === "device"){
@@ -4279,6 +4845,10 @@ class NTuneWebServer(ThreadingHTTPServer):
       conf_path=self.conf_path,
       params=self.params,
       summary_collector=self.summary_collector,
+    )
+    self.can_lab = Ev4CanLabController(
+      repo_path=self.repo_path,
+      conf_path=self.conf_path,
     )
     self.git_updater = GitAutoUpdater(
       conf_path=self.conf_path,
@@ -4465,6 +5035,12 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
     if path == "/api/ev4_adas":
       self._send_json(200, {"ok": True, **self.server.hud_controller.get_adas_navi_payload()})
       return
+    if path == "/api/can_lab/catalog":
+      self._send_json(200, {"ok": True, **self.server.can_lab.get_catalog_payload()})
+      return
+    if path == "/api/can_lab/status":
+      self._send_json(200, {"ok": True, **self.server.can_lab.get_status()})
+      return
     self._send_json(404, {"ok": False, "error": "Not found"})
 
   def do_POST(self) -> None:
@@ -4504,6 +5080,24 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       return
     if path == "/api/git_updater":
       self._handle_git_updater_update(body)
+      return
+    if path == "/api/can_lab/diff/baseline":
+      self._handle_can_lab_baseline(body)
+      return
+    if path == "/api/can_lab/diff/action":
+      self._handle_can_lab_action(body)
+      return
+    if path == "/api/can_lab/snapshot":
+      self._handle_can_lab_snapshot(body)
+      return
+    if path == "/api/can_lab/cancel":
+      self._send_json(200, {"ok": True, **self.server.can_lab.cancel()})
+      return
+    if path == "/api/can_lab/discovery":
+      self._handle_can_lab_save_discovery(body)
+      return
+    if path == "/api/can_lab/discovery/delete":
+      self._handle_can_lab_delete_discovery(body)
       return
     self._send_json(404, {"ok": False, "error": "Not found"})
 
@@ -4874,6 +5468,58 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
     finally:
       ctrl.unregister_stream_client()
 
+  def _handle_can_lab_baseline(self, body: dict[str, Any]) -> None:
+    try:
+      res = self.server.can_lab.start_baseline(
+        preset_id=str(body.get("preset_id") or "driver_door"),
+        label=str(body.get("label") or ""),
+        duration_s=float(body.get("duration_s", 2.0)),
+        buses=body.get("buses") if isinstance(body.get("buses"), list) else None,
+        ignore_crc_cnt=bool(body.get("ignore_crc_cnt", True)),
+      )
+    except Exception as exc:
+      self._send_json(400, {"ok": False, "error": str(exc)})
+      return
+    self._send_json(200, {"ok": True, **res})
+
+  def _handle_can_lab_action(self, body: dict[str, Any]) -> None:
+    try:
+      res = self.server.can_lab.start_action(
+        duration_s=float(body.get("duration_s", 3.5)),
+        ignore_crc_cnt=body.get("ignore_crc_cnt") if "ignore_crc_cnt" in body else None,
+      )
+    except Exception as exc:
+      self._send_json(400, {"ok": False, "error": str(exc)})
+      return
+    self._send_json(200, {"ok": True, **res})
+
+  def _handle_can_lab_snapshot(self, body: dict[str, Any]) -> None:
+    try:
+      res = self.server.can_lab.start_snapshot(
+        duration_s=float(body.get("duration_s", 2.0)),
+        buses=body.get("buses") if isinstance(body.get("buses"), list) else None,
+      )
+    except Exception as exc:
+      self._send_json(400, {"ok": False, "error": str(exc)})
+      return
+    self._send_json(200, {"ok": True, **res})
+
+  def _handle_can_lab_save_discovery(self, body: dict[str, Any]) -> None:
+    try:
+      item = self.server.can_lab.save_discovery(body)
+    except Exception as exc:
+      self._send_json(400, {"ok": False, "error": str(exc)})
+      return
+    self._send_json(200, {"ok": True, "item": item})
+
+  def _handle_can_lab_delete_discovery(self, body: dict[str, Any]) -> None:
+    disc_id = str(body.get("id") or "")
+    deleted = self.server.can_lab.delete_discovery(disc_id)
+    if not deleted:
+      self._send_json(404, {"ok": False, "error": "Discovery not found"})
+      return
+    self._send_json(200, {"ok": True, "deleted": disc_id})
+
 
 def _build_discover_payload(server: NTuneWebServer) -> dict[str, Any]:
   params = server.params
@@ -5009,6 +5655,7 @@ def main() -> None:
   finally:
     discovery.stop()
     server.git_updater.stop()
+    server.can_lab.stop()
     server.hud_controller.stop()
     server.summary_collector.stop()
     server.server_close()
