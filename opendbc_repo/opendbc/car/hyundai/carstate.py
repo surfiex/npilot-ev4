@@ -939,7 +939,7 @@ class CarState(CarStateBase):
       if ts is not None:
         self._ev4_batt_ts[addr] = ts
       self._ev4_batt.feed_frame(0, addr, raw)
-    self._ev4_batt.maybe_write_shm(min_interval=0.5)
+    self._ev4_batt.maybe_write_shm(min_interval=0.25)
 
   def _register_raw_tap(self, parser: CANParser, addrs: tuple[int, ...], prefix: str, *, burst: bool = False) -> None:
     msg_states = getattr(parser, "message_states", None)

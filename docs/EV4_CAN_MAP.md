@@ -138,6 +138,7 @@ flowchart LR
 | **`0x0EA`** | 0 | 24B | **100 Hz** | `MDPS` | **조향각 주 소스 (`MDPS_EstStrAnglVal`, ANGLE_CONTROL 기준)**, 운전자 토크(`MDPS_StrTqSnsrVal`, `STEER_THRESHOLD=300`), EPS 출력 토크(`MDPS_OutTqVal`), 조향 폴트(`MDPS_LkaFailSta`, `MDPS_ADAS_AciFltSig_Lv2`) |
 | **`0x125`** | 0 | 16B | **100 Hz** | `STEERING_SENSORS` | 스티어링 휠 각도(`STEERING_ANGLE`) 및 각속도 크기(`STEERING_RATE` — `STEERING_ANGLE` 차분으로 부호 복원) |
 | **`0x11A`** | 0 | 16B | **100 Hz** | `FR_CMR_01_10ms` | 전방 카메라 10ms 고속 동기화 프레임 (100Hz ECAN 존재 확인) |
+| **`0x120`** | 0 | 32B | **50 Hz** | **`EV4_MOTOR_RPM`** | **EV4 전륜 구동 모터 회전수** (`int16_le @ dat[3:5]`, CRC-16 `^ 0x9F5B`) — 실주행 31,274샘플 검증 고정 감속비 **`91.24 RPM/(km/h)`** (후진 `-615 RPM` ~ 고속 `9,613 RPM`) → 외장 HUD Page 1·5 & 웹 실시간 표시 |
 | **`0x130`** | 0 | 16B | **50 Hz** | `GEAR_SHIFTER` | EV4 실차 변속 레버 프레임(50Hz 송출 확인, 기어 주 판독은 EV 플래그에 따라 `0x035` 사용) |
 | **`0x175`** | 0 | 24B | **50 Hz** | `TCS` | 운전자 브레이크 페달(`DriverBraking`), 크루즈 활성(`ACC_REQ`), ACC 폴트(`ACCEnable`), **브레이크등 점등(`BrakeLight@74(2)`, 회생제동 점등 포함)**, **EPB(`ESC_PrkBrkActvSta@86(2)`)** |
 | **`0x1AA`** | 0 | 16B | **50 Hz** | `CRUISE_BUTTONS_ALT` | **계기판 차속(`CLU_SPEED`)**, 속도 단위(`DISTANCE_UNIT`), 버튼 카운터(`COUNTER`) 및 백업 버튼 입력 |
@@ -149,7 +150,7 @@ flowchart LR
 | **`0x3A0`** | 0 | 16B | **5 Hz** | `TPMS` | **4륜 타이어 공기압** (`PRESSURE_FL/FR/RL/RR × UNIT×0.725`, `PSI`) → 외장 HUD 실시간 표시 및 저압 경고(`< 31 PSI`) |
 | **`0x3E3`** | 0 | 16B | **5 Hz** | `BLINKERS_ALT` | **EV4 전용 물리 깜빡이 레버 + 외부 램프 분리 프레임** — 물리 레버(`LEFT_BLINKER` byte 9 bit 2 / `RIGHT_BLINKER` byte 9 bit 4)와 외부 램프(`LEFT/RIGHT_LAMP`, byte 11)를 독립 제공 → SPAS2(`0x16A`) 자동 깜빡이 에코와 운전자 개입 완벽 분리 |
 | **`0x3C1`** | 0 | 24B | **5 Hz** | `BLINKER_STALKS` | 방향지시등 스토크 보조 상태 (Bus 1 `0x3C1` 전방 레이더와 혼동 주의) |
-| **`0x478`** | 0 | 8B | 이벤트 | `DRIVE_MODE` | 주행 모드 변경 이벤트 프레임 (에코/노멀/스포츠 변경 시 송출 확인) |
+| **`0x478`** | 0 | 8B | 이벤트 | `DRIVE_MODE` | 주행 모드 버튼 누름/뗌 이벤트 펄스 (CRC-16 `^ 0x5F29`, `dat[2]` 카운터, `dat[6]=0x01/0x02` 누름 → `0x00` 뗌) |
 
 > [!NOTE]
 > **Kia EV4에 존재하지 않는 구형 CAN-FD ID (실측 529세그먼트 0건 확인)**  
@@ -225,6 +226,7 @@ flowchart LR
 | **`0x235`** | 0 | 32B | **5 Hz** | **BMS 내부 SOC** `dat[10] × 0.5%`, **고전압 팩 전압** `uint16_le @ dat[13:15] × 0.1 V` (`200~900V`) → 실시간 전력(`kW`) · 누적 방전/회생(`kWh`) 산출 *(Bus 1 코너 레이더와 분리)* | HUD Page 1·5, 30초 전력 그래프 |
 | **`0x2B5`** | 0 | 32B | **10 Hz** | **주행가능거리 DTE** `uint16_le @ dat[8:10] km` (`0~1500 km`) → 예상 전비(`DTE / 잔여 kWh`) 자동 산출 | HUD Page 1·5 |
 | **`0x055`** | 0 | 32B | **2 Hz** | **셀 최고/최저 전압** `uint16_le @ dat[8:10], dat[10:12] mV` (`2000~4600 mV`) → 셀 편차(`ΔmV`) 산출 | HUD Page 5·6 |
+| **`0x120`** | 0 | 32B | **50 Hz** | **구동 모터 RPM** (`int16_le @ dat[3:5]`, `-5000~20000 RPM`, `91.24 RPM/(km/h)` 실측 검증 · 후진 음수) | HUD Page 1 파워바 중앙 · Page 5 · 웹 배터리 탭 |
 | **`0x150`** | 0 | 32B | **5 Hz** | **배터리 4모듈 개별 온도** `4 × int8 @ dat[7:11] °C` (`-40~+85°C`) | HUD Page 5 |
 | **`0x215`** | 0 | 32B | **10 Hz** | **93개 개별 셀 전압 멀티플렉스** (`dat[3] == 0x01`, `start_cell = dat[4] ∈ {1,14,27,40,53,66,79}`, 13셀 × `uint16_le @ dat[5..30] mV`) | HUD Page 5 막대그래프 · Page 6 93셀 매트릭스 |
 | **`0x21A`** | 0 | 32B | **1 Hz** | 표시 SOC 1차 백업(`dat[4] == 0x03`, `dat[7] × 0.5%`) + 초기 1~3번 셀 전압 보강(`dat[24] == 0x01`, `3 × uint16_le @ dat[25..30] mV`) | BMS 백업 |
@@ -243,7 +245,7 @@ flowchart LR
 | `/dev/shm/ev4_adas_navi.json` | ~6.7 Hz (`0.15s`) | `carstate.py` (`Ev4AdasNaviManager`) | `navi_controller`, `speed_controller`, `desire_helper`, `atc_controller`, `turzx_hud`, `ntune_web` | ADASIS · TBT(`0x2A3`) · 차선/버스전용(`0x362`/`0x161`) · 차로(`0x1EA`) · 7방향 레이더/컷인/군집/슬롯/동시진입(`Bus 1 52트랙`+`0x1EA`/`0x162`) · TSR(`0x1FA`/`0x380`) · 섀시 IMU/슬립/롤백/조도 · GPS(`0x206`) |
 | `/dev/shm/ev4_blinker_driver.json` | 상태 변화 / `0.20s` | `carstate.py` (`spas.py`) | `desire_helper`, `atc_controller`, `carcontroller` | 물리 깜빡이 레버(`0x3E3`) vs SPAS2(`0x16A`) 자차 점멸 에코 분리, `spas_ready` 상태 |
 | `/dev/shm/ev4_atc_status.json` | 제어 틱 변화 시 | `desire_helper` (`Ev4AtcController`) | `carcontroller`, `controlsd`, `speed_controller`, `turzx_hud`, `ntune_web` | FSD v3 ATC / 자동 추월 / 갭시킹 / 2차로 연속변경(`atc_queued_dir`) / `0x16A` 깜빡이 요청 / 목표 가감속 / HUD 배지 |
-| `/dev/shm/ev4_battery.json` | `0.50s` | `carstate.py` (`Ev4BatteryDecoder`) | `turzx_hud`, `ntune_web`, `drive_summary` | EV4 SOC, 팩 전압/전류/kW, 누적 방전·회생 kWh, DTE, 4모듈 온도, 93셀 개별 전압(`mV`), 12V 보조전압 |
+| `/dev/shm/ev4_battery.json` | `0.25s` | `carstate.py` (`Ev4BatteryDecoder`) | `turzx_hud`, `ntune_web`, `drive_summary` | EV4 SOC, 팩 전압/전류/kW, **구동 모터 RPM(`0x120`)**, 누적 방전·회생 kWh, DTE, 4모듈 온도, 93셀 개별 전압(`mV`), 12V 보조전압 |
 | `/dev/shm/navi_nda_status.json` | 수신 변화 시 | `navi_controller` | `atc_controller`, `turzx_hud`, `ntune_web` | 1순위 외부 내비(NDA·CarrotLink) + 2순위 순정 ADASIS/TBT 통합 속도제한·카메라·TBT 상태 |
 | `/dev/shm/cits_stop_status.json` | 수신 변화 시 | `cits_traffic_light` | `atc_controller`, `turzx_hud`, `drive_summary` | C-ITS 실시간 교차로 신호등 상태, 잔여시간, 정지선 거리 및 감속/정지 제어 상태 |
 

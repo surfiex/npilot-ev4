@@ -156,6 +156,46 @@ class TestEv4CanCatalogAndDiff(unittest.TestCase):
       self.assertTrue(ctrl.delete_discovery(saved["id"]))
       self.assertEqual(len(ctrl.load_discoveries()), 0)
 
+  def test_ev4_motor_rpm_0x120_decoder_and_catalog(self) -> None:
+    import struct
+    from openpilot.selfdrive.controls.neokii.ev4_battery import EV4_BATT_CAN_ADDRS, Ev4BatteryDecoder
+
+    self.assertIn(0x120, EV4_BATT_CAN_ADDRS)
+    meta = classify_stream(0, 0x120, 32, 50.2, 27, "", [])
+    self.assertEqual(meta["name"], "EV4_MOTOR_RPM")
+    self.assertEqual(meta["status"], "decoded")
+    self.assertEqual(meta["category"], "powertrain")
+
+    dec = Ev4BatteryDecoder()
+    # Forward highway: 9,124 RPM (100 km/h)
+    f_fwd = bytearray(32)
+    struct.pack_into("<h", f_fwd, 3, 9124)
+    self.assertTrue(dec.feed_frame(0, 0x120, bytes(f_fwd), now=10.0))
+    self.assertEqual(dec.motor_rpm, 9124)
+    self.assertEqual(dec.peak_motor_rpm, 9124)
+
+    # Reverse: -615 RPM (peak stays 9124)
+    f_rev = bytearray(32)
+    struct.pack_into("<h", f_rev, 3, -615)
+    self.assertTrue(dec.feed_frame(0, 0x120, bytes(f_rev), now=10.5))
+    self.assertEqual(dec.motor_rpm, -615)
+    self.assertEqual(dec.peak_motor_rpm, 9124)
+
+    # Out-of-range sentinel (30000) rejected
+    f_bad = bytearray(32)
+    struct.pack_into("<h", f_bad, 3, 30000)
+    self.assertFalse(dec.feed_frame(0, 0x120, bytes(f_bad), now=11.0))
+    self.assertEqual(dec.motor_rpm, -615)
+
+    # SHM dict sync round-trip
+    d_out = dec.to_dict(now=11.0)
+    self.assertEqual(d_out["motor_rpm"], -615)
+    self.assertEqual(d_out["peak_motor_rpm"], 9124)
+    dec2 = Ev4BatteryDecoder()
+    self.assertTrue(dec2.sync_from_dict(d_out))
+    self.assertEqual(dec2.motor_rpm, -615)
+    self.assertEqual(dec2.peak_motor_rpm, 9124)
+
 
 if __name__ == "__main__":
   unittest.main()

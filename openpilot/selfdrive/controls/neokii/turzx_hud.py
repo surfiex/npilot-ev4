@@ -582,6 +582,8 @@ class Ev4BatteryMonitor:
     self.decoder.start_soc_pct = None
     self.decoder.peak_discharge_kw = None
     self.decoder.peak_regen_kw = None
+    self.decoder.motor_rpm = None
+    self.decoder.peak_motor_rpm = 0
     self.decoder.kwh_discharged = 0.0
     self.decoder.kwh_regen = 0.0
 
@@ -612,6 +614,8 @@ class Ev4BatteryMonitor:
     st.batt_pack_v = d.pack_v
     st.batt_current_a = d.current_a
     st.batt_power_kw = d.power_kw
+    st.batt_motor_rpm = d.motor_rpm
+    st.batt_peak_motor_rpm = d.peak_motor_rpm
     st.batt_temp_c = d.temp_c
     st.batt_temp_min_c = d.temp_min_c
     st.batt_temp_max_c = d.temp_max_c
@@ -654,6 +658,8 @@ class Ev4BatteryMonitor:
       "pack_v": payload.get("pack_v"),
       "current_a": payload.get("current_a"),
       "power_kw": payload.get("power_kw"),
+      "motor_rpm": payload.get("motor_rpm"),
+      "peak_motor_rpm": payload.get("peak_motor_rpm", 0),
       "temp_c": payload.get("temp_c"),
       "aux_12v": payload.get("aux_12v"),
       "cell_min_mv": payload.get("cell_min_mv", 0),
@@ -784,6 +790,8 @@ class HudTelemetryState:
     self.batt_pack_v: float | None = None
     self.batt_current_a: float | None = None
     self.batt_power_kw: float | None = None
+    self.batt_motor_rpm: int | None = None
+    self.batt_peak_motor_rpm: int = 0
     self.batt_temp_c: float | None = None
     self.batt_temp_min_c: float | None = None
     self.batt_temp_max_c: float | None = None
@@ -3600,7 +3608,7 @@ class TurzxHudRenderer:
     tile_y0 = top + (194 if compact else 224)
     tile_h = (bot - 14 - tile_y0 - 12) // 2
     tile_w = 274
-    for idx, tlbl in enumerate(("팩 전압 · 전류", "예상 전비 · 주행", "모듈 온도", "12V 보조배터리")):
+    for idx, tlbl in enumerate(("팩 전압 · 전류 · 모터", "예상 전비 · 주행", "모듈 온도", "12V 보조배터리")):
       tx = 32 + (idx % 2) * (tile_w + 16)
       ty = tile_y0 + (idx // 2) * (tile_h + 12)
       d.rounded_rectangle((tx, ty, tx + tile_w, ty + tile_h), radius=12, fill=pal["card2"], outline=pal["border"], width=1)
@@ -4296,12 +4304,14 @@ class TurzxHudRenderer:
     pwr_hi = bool(pwr_norm > 0.72)
     regen_lit = bool(pwr_norm < -0.05)
     power_lit = bool(pwr_norm > 0.05)
-    pwr_bar_key = (theme, pwr_sign, fill_px, pwr_hi, regen_lit, power_lit)
+    rpm_live = st.batt_motor_rpm
+    rpm_q = (int(round(rpm_live / 10.0)) * 10) if (rpm_live is not None and abs(rpm_live) >= 100) else rpm_live
+    pwr_bar_key = (theme, pwr_sign, fill_px, pwr_hi, regen_lit, power_lit, rpm_q)
     pbar_ox, pbar_oy = 38, 274
     if self._p1_pwr_bar_cache is not None and self._p1_pwr_bar_cache[0] == pwr_bar_key:
       pbar_spr = self._p1_pwr_bar_cache[1]
     else:
-      pbar_w, pbar_h = 474, 38
+      pbar_w, pbar_h = 474, 52
       pbar_2x = Image.new("RGBA", (pbar_w * 2, pbar_h * 2), (0, 0, 0, 0))
       dp2 = ImageDraw.Draw(pbar_2x, "RGBA")
       lx0, lx1 = (bar_x0 - pbar_ox) * 2, (bar_x1 - pbar_ox) * 2
@@ -4326,6 +4336,22 @@ class TurzxHudRenderer:
       lbl_col_pr = pal["muted"]
       self._text(dp1, (bar_x0 + 2 - pbar_ox, bar_y0 - 6 - pbar_oy), "REGEN", fill="#18DC96" if regen_lit else lbl_col_pr, size=11, bold=True, anchor="lb")
       self._text(dp1, (bar_x1 - 2 - pbar_ox, bar_y0 - 6 - pbar_oy), "POWER", fill="#38D9F5" if power_lit else lbl_col_pr, size=11, bold=True, anchor="rb")
+      if rpm_q is not None:
+        if rpm_q < -15:
+          rpm_txt = f"R {rpm_q:,} RPM"
+          rpm_col = "#F5A623" if theme == "dark" else "#D97706"
+        elif rpm_q > 15:
+          rpm_txt = f"{rpm_q:,} RPM"
+          if regen_lit:
+            rpm_col = "#18DC96" if theme == "dark" else "#059669"
+          elif rpm_q >= 10000:
+            rpm_col = "#F5A623" if theme == "dark" else "#D97706"
+          else:
+            rpm_col = "#7DD3FC" if theme == "dark" else "#1D4ED8"
+        else:
+          rpm_txt = "0 RPM"
+          rpm_col = lbl_col_pr
+        self._text(dp1, (bar_mid - pbar_ox, bar_y1 + 13 - pbar_oy), rpm_txt, fill=rpm_col, size=14, bold=True, anchor="mm", prefer_mono=True)
       self._p1_pwr_bar_cache = (pwr_bar_key, pbar_spr)
     im.paste(pbar_spr, (pbar_ox, pbar_oy), pbar_spr)
 
@@ -9344,8 +9370,14 @@ class TurzxHudRenderer:
     v12_str = f"{st.aux_12v:.2f}V" if (st.aux_12v is not None and st.aux_12v > 5.0) else "--.-V"
     v12_col = pal["green"] if (st.aux_12v is not None and st.aux_12v >= 12.6) else (pal["amber"] if st.aux_12v is not None else pal["muted"])
 
+    if st.batt_motor_rpm is not None:
+      rpm_v = int(st.batt_motor_rpm)
+      pk_rpm = int(st.batt_peak_motor_rpm or 0)
+      rpm_sub = f"모터 {rpm_v:,} RPM" + (f" (최고 {pk_rpm:,})" if pk_rpm > 0 else "")
+    else:
+      rpm_sub = "모터 RPM 대기"
     tile_vals = (
-      (f"{v_str} · {a_str}", pal["text"], ""),
+      (f"{v_str} · {a_str}", pal["text"], rpm_sub),
       (eff_str, pal["accent"], f"유효용량 {EV4_CELL_COUNT}S · 81.4kWh"),
       (t_str, pal["amber"] if (st.batt_temp_max_c or 0) >= 42 else pal["text"], f"모듈 {mod_str}"),
       (v12_str, v12_col, "보조배터리 정상" if (st.aux_12v or 0) >= 12.6 else "보조전압 확인"),
@@ -9356,7 +9388,8 @@ class TurzxHudRenderer:
       vsz = (24 if compact else 26) if idx == 0 else (25 if compact else 28)
       self._text(d, (tx + 14, ty + int(tile_h * 0.56)), val_s, fill=v_col, size=vsz, bold=True, anchor="lm", prefer_mono=True)
       if sub_s:
-        self._text(d, (tx + 14, ty + tile_h - 14), sub_s, fill=pal["sub"], size=15 if compact else 17, anchor="lm")
+        sub_sz = (14 if compact else 15) if idx == 0 else (15 if compact else 17)
+        self._text(d, (tx + 14, ty + tile_h - 14), sub_s, fill=pal["accent"] if (idx == 0 and st.batt_motor_rpm is not None) else pal["sub"], size=sub_sz, anchor="lm", prefer_mono=(idx == 0))
 
     # Middle panel: Live kW + 30s waveform
     if st.batt_power_kw is not None:

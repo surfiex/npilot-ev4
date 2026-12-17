@@ -3912,8 +3912,9 @@ function renderBatteryTab(root){
   const kwStr = kwVal != null ? (kwVal >= 0 ? "+" : "") + kwVal.toFixed(1) + " kW" : "--.- kW";
   const kwCol = kwVal == null ? "var(--muted)" : (kwVal < -0.5 ? "var(--ok)" : (kwVal >= 40 ? "var(--warn)" : "var(--accent)"));
   const pwrState = kwVal == null ? "대기" : (kwVal < -0.5 ? "회생제동" : (kwVal > 0.5 ? "방전 주행" : "유휴"));
+  const rpmTxt = b.motor_rpm != null ? `${Number(b.motor_rpm).toLocaleString()} RPM` + (b.peak_motor_rpm ? ` (최고 ${Number(b.peak_motor_rpm).toLocaleString()})` : "") : "모터 대기";
   pwrCard.innerHTML = `<div class="card-head">
-      <div><div class="card-title">실시간 전력 · 팩 전압/전류</div><div class="card-desc">${b.pack_v != null ? b.pack_v.toFixed(1) + " V" : "-"} · ${b.current_a != null ? (b.current_a >= 0 ? "+" : "") + b.current_a.toFixed(1) + " A" : "-"}</div></div>
+      <div><div class="card-title">실시간 전력 · 팩 전압/전류 · 구동 모터</div><div class="card-desc">${b.pack_v != null ? b.pack_v.toFixed(1) + " V" : "-"} · ${b.current_a != null ? (b.current_a >= 0 ? "+" : "") + b.current_a.toFixed(1) + " A" : "-"} · <strong style="color:var(--accent);">${rpmTxt}</strong></div></div>
       <span style="font-weight:800;font-size:20px;color:${kwCol};">${kwStr} <span style="font-size:12px;">(${pwrState})</span></span>
     </div>
     ${buildKwSvg(b.kw_history)}

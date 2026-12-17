@@ -7,7 +7,7 @@ import struct
 import time
 from typing import Any
 
-EV4_BATT_CAN_ADDRS = (0x055, 0x150, 0x215, 0x21A, 0x225, 0x235, 0x255, 0x2B5, 0x2FA, 0x320)
+EV4_BATT_CAN_ADDRS = (0x055, 0x120, 0x150, 0x215, 0x21A, 0x225, 0x235, 0x255, 0x2B5, 0x2FA, 0x320)
 EV4_BATT_SHM_PATH = "/dev/shm/ev4_battery.json"
 EV4_USABLE_KWH = 81.4
 EV4_CELL_COUNT = 93
@@ -35,6 +35,9 @@ class Ev4BatteryDecoder:
     self.pack_v: float | None = None
     self.current_a: float | None = None
     self.power_kw: float | None = None
+    self.motor_rpm: int | None = None
+    self.peak_motor_rpm: int = 0
+    self._motor_rpm_mono: float = 0.0
     self.dte_km: int | None = None
     self.temp_min_c: float | None = None
     self.temp_max_c: float | None = None
@@ -191,6 +194,16 @@ class Ev4BatteryDecoder:
         self.cell_min_mv = c_min
         updated = True
 
+    elif addr == 0x120 and len(dat) >= 5:
+      # Verified Kia EV4 Bus 0 0x120 (32B, 50Hz, CRC-16 ^ 0x9F5B): front drive motor RPM (91.24 RPM per km/h)
+      raw_rpm = struct.unpack_from("<h", dat, 3)[0]
+      if -5000 <= raw_rpm <= 20000:
+        self.motor_rpm = int(raw_rpm)
+        self._motor_rpm_mono = now_mono
+        if abs(raw_rpm) > self.peak_motor_rpm:
+          self.peak_motor_rpm = abs(int(raw_rpm))
+        updated = True
+
     elif addr == 0x150 and len(dat) >= 11:
       mods = list(struct.unpack_from("<4b", dat, 7))
       if all(_valid_temp(t) for t in mods):
@@ -260,6 +273,8 @@ class Ev4BatteryDecoder:
       "pack_v": self.pack_v,
       "current_a": self.current_a,
       "power_kw": self.power_kw,
+      "motor_rpm": self.motor_rpm,
+      "peak_motor_rpm": self.peak_motor_rpm,
       "dte_km": self.dte_km,
       "est_eff_km_per_kwh": self.est_eff_km_per_kwh,
       "temp_min_c": self.temp_min_c,
@@ -296,6 +311,10 @@ class Ev4BatteryDecoder:
       self.current_a = float(data["current_a"])
     if data.get("power_kw") is not None:
       self.power_kw = float(data["power_kw"])
+    if data.get("motor_rpm") is not None:
+      self.motor_rpm = int(data["motor_rpm"])
+    if data.get("peak_motor_rpm") is not None:
+      self.peak_motor_rpm = max(self.peak_motor_rpm, int(data["peak_motor_rpm"]))
     if data.get("dte_km") is not None:
       self.dte_km = int(data["dte_km"])
     if data.get("temp_min_c") is not None:
