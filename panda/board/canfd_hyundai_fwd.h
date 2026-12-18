@@ -14,6 +14,7 @@
 #define CANFD_HYUNDAI_BFWD_REUSE_MAX 2U
 #define CANFD_HYUNDAI_SPAS_STOCK_US 100000U
 #define CANFD_HYUNDAI_SPAS_HOLD_US 50000U
+#define CANFD_HYUNDAI_162_FAULT_HOLD_US 200000U
 
 typedef struct {
   uint32_t addr;
@@ -60,6 +61,8 @@ static bool canfd_hyundai_alt2_blocked = false;
 static bool canfd_hyundai_alt2_driver_pressed = false;
 static uint32_t canfd_hyundai_alt2_req_us = 0U;
 static uint32_t canfd_hyundai_alt2_press_us = 0U;
+static bool canfd_hyundai_162_real_fault = false;
+static uint32_t canfd_hyundai_162_real_fault_us = 0U;
 
 static CanfdHyundaiClusterSlot canfd_hyundai_cluster[] = {
   {.addr = 0x161U, .len = 32U},
@@ -134,6 +137,8 @@ static void canfd_hyundai_fwd_reset(void) {
   canfd_hyundai_alt2_driver_pressed = false;
   canfd_hyundai_alt2_req_us = 0U;
   canfd_hyundai_alt2_press_us = 0U;
+  canfd_hyundai_162_real_fault = false;
+  canfd_hyundai_162_real_fault_us = 0U;
 
   for (uint32_t i = 0U; i < (sizeof(canfd_hyundai_cluster) / sizeof(canfd_hyundai_cluster[0])); i++) {
     canfd_hyundai_cluster[i].valid = false;
@@ -275,6 +280,70 @@ static bool canfd_hyundai_fwd_on_tx(const CANPacket_t *pkt) {
   return false;
 }
 
+static void canfd_hyundai_mask_fallback_cluster(CANPacket_t *pkt, uint32_t now) {
+  // Hardware-guarded fallback masking when host cluster templates are not yet valid
+  // (startup before card TX or shutdown/park after canValid drops). Preserves all
+  // genuine sensor/AEB/SCC/blockage (>=2) faults while clearing EV4 angle-control
+  // LSS/DAS=1 service-warning latches (0x162) and paired amber LKA_ICON=1 (0x161).
+  if ((pkt->addr == 0x162U) && (GET_LEN(pkt) == 32U)) {
+    const uint8_t fault_fss = (pkt->data[26] >> 5U) & 0x7U;
+    const uint8_t fault_fca = pkt->data[27] & 0x7U;
+    const uint8_t fault_lss = (pkt->data[27] >> 3U) & 0x7U;
+    const uint8_t fault_scc = (uint8_t)(((pkt->data[28] >> 7U) & 0x1U) | ((pkt->data[29] & 0x3U) << 1U));
+    const uint8_t fault_hda = (pkt->data[29] >> 5U) & 0x7U;
+    const uint8_t fault_lca = pkt->data[30] & 0x7U;
+    const uint8_t fault_das = (uint8_t)(((pkt->data[30] >> 6U) & 0x3U) | ((pkt->data[31] & 0x1U) << 2U));
+    const uint8_t fault_ess = (pkt->data[31] >> 1U) & 0x7U;
+    const bool real_fault = (fault_fss != 0U) || (fault_fca != 0U) || (fault_scc != 0U) || (fault_ess != 0U) || (fault_lss >= 2U);
+
+    if (real_fault) {
+      canfd_hyundai_162_real_fault = true;
+      canfd_hyundai_162_real_fault_us = now;
+      return;
+    }
+    canfd_hyundai_162_real_fault = false;
+
+    bool service_hidden = false;
+    bool modified = false;
+    if (fault_hda == 1U) {
+      pkt->data[29] &= (uint8_t)(~(0x7U << 5U));
+      service_hidden = true;
+      modified = true;
+    }
+    if (fault_lca == 1U) {
+      pkt->data[30] &= (uint8_t)(~0x7U);
+      service_hidden = true;
+      modified = true;
+    }
+    if (fault_lss == 1U) {
+      pkt->data[27] &= (uint8_t)(~(0x7U << 3U));
+      service_hidden = true;
+      modified = true;
+    }
+    if (service_hidden && (fault_das == 1U)) {
+      pkt->data[30] &= (uint8_t)(~(0x3U << 6U));
+      pkt->data[31] &= (uint8_t)(~0x1U);
+      modified = true;
+    }
+    if (modified) {
+      canfd_hyundai_update_crc(pkt);
+    }
+  } else if ((pkt->addr == 0x161U) && (GET_LEN(pkt) == 32U)) {
+    const bool real_fault_recent = canfd_hyundai_162_real_fault &&
+                                   ((now - canfd_hyundai_162_real_fault_us) < CANFD_HYUNDAI_162_FAULT_HOLD_US);
+    const uint8_t fca_icon = pkt->data[3] & 0x7U;
+    const uint8_t fca_alt_icon = (pkt->data[3] >> 3U) & 0x7U;
+    const uint8_t lka_icon = (uint8_t)(((pkt->data[3] >> 6U) & 0x3U) | ((pkt->data[4] & 0x1U) << 2U));
+    const uint8_t alerts_1 = pkt->data[16] & 0x3FU;
+    if (!real_fault_recent && (fca_icon == 0U) && (fca_alt_icon == 0U) && (alerts_1 == 0U) && (lka_icon == 1U)) {
+      pkt->data[3] &= (uint8_t)(~(0x3U << 6U));
+      pkt->data[4] &= (uint8_t)(~0x1U);
+      canfd_hyundai_update_crc(pkt);
+    }
+  } else {
+  }
+}
+
 static int canfd_hyundai_fwd_on_rx(CANPacket_t *to_send, int bus_fwd_num) {
   if ((bus_fwd_num < 0) || !canfd_hyundai_camera_scc_active()) {
     return bus_fwd_num;
@@ -314,10 +383,11 @@ static int canfd_hyundai_fwd_on_rx(CANPacket_t *to_send, int bus_fwd_num) {
     for (uint32_t i = 0U; i < (sizeof(canfd_hyundai_cluster) / sizeof(canfd_hyundai_cluster[0])); i++) {
       CanfdHyundaiClusterSlot *st = &canfd_hyundai_cluster[i];
       if (st->addr == addr) {
+        const bool stock_ok = (GET_LEN(to_send) == st->len) && (to_send->extended == 0U) &&
+                              (hyundai_canfd_get_checksum(to_send) == hyundai_common_canfd_compute_checksum(to_send));
+        bool used_host = false;
         ENTER_CRITICAL();
         if (st->valid) {
-          bool stock_ok = (GET_LEN(to_send) == st->len) && (to_send->extended == 0U) &&
-                          (hyundai_canfd_get_checksum(to_send) == hyundai_common_canfd_compute_checksum(to_send));
           if (((now - st->updated_us) >= CANFD_HYUNDAI_CLUSTER_MAX_AGE_US) || !stock_ok) {
             st->valid = false;
           } else {
@@ -327,7 +397,11 @@ static int canfd_hyundai_fwd_on_rx(CANPacket_t *to_send, int bus_fwd_num) {
             }
             to_send->data[2] = stock_counter;
             canfd_hyundai_update_crc(to_send);
+            used_host = true;
           }
+        }
+        if (!used_host && stock_ok) {
+          canfd_hyundai_mask_fallback_cluster(to_send, now);
         }
         EXIT_CRITICAL();
         return 0;

@@ -62,6 +62,10 @@ HANDS_FREE_RECOVERY_MIN_SCALE = 0.25
 OVERRIDE_RECOVERY_RATE_SCALE_CAP = 0.82
 LOW_SPEED_ANGLE_RATE_RAMP_SPEED = 15.0 * CV.KPH_TO_MS
 MID_SPEED_ANGLE_RATE_LIMIT_SPEED = 40.0 * CV.KPH_TO_MS
+LOW_SPEED_YIELD_MAX_SPEED = 10.0 * CV.KPH_TO_MS
+LOW_SPEED_YIELD_PRESS_TORQUE = 210.0
+LOW_SPEED_YIELD_CUT_TORQUE = 260.0
+LOW_SPEED_YIELD_CONFIRM_FRAMES = 3
 LOW_SPEED_CORNER_ANGLE_BP = (8.0, 20.0)
 LOW_SPEED_CORNER_RATE_CAP = 2.6
 LARGE_ERROR_STRAIGHT_RATE_CAP = 1.3
@@ -351,6 +355,8 @@ class CarController(CarControllerBase):
     self.pre_override_frames = 0
     self.heavy_override_frames = 0
     self.heavy_override_instant_frames = 0
+    self.low_speed_override_frames = 0
+    self.low_speed_cut_frames = 0
     self.angle_override_yield = False
     self.yield_recovering = False
     self.coop_yield_clear_frames = 0
@@ -468,6 +474,28 @@ class CarController(CarControllerBase):
       or self.heavy_override_instant_frames >= HEAVY_OVERRIDE_INSTANT_CONFIRM_FRAMES
     )
 
+    # At crawl/launch speed (<10 km/h), EV4 STEER_THRESHOLD=300 (tuned to ignore highway hand-resting)
+    # is too high for manual pull-out steering: a deliberate 210~295 torque turn stays steeringPressed=False
+    # and can clash with MDPS ACI Lv2 (MDPS_ADAS_AciFltSig_Lv2=2 -> C2239-86). Yield gently at 210+ and
+    # cut cleanly at 260+ (after 30ms debounce) while leaving >=10 km/h behavior untouched.
+    v_ego_raw = getattr(CS.out, "vEgoRaw", getattr(CS.out, "vEgo", None))
+    in_crawl_speed = (
+      v_ego_raw is not None
+      and math.isfinite(float(v_ego_raw))
+      and float(v_ego_raw) < LOW_SPEED_YIELD_MAX_SPEED
+    )
+    if CC.latActive and in_crawl_speed:
+      ls_press_lim = min(torque_threshold, LOW_SPEED_YIELD_PRESS_TORQUE)
+      ls_cut_lim = min(torque_threshold, LOW_SPEED_YIELD_CUT_TORQUE)
+      self.low_speed_override_frames = self.low_speed_override_frames + 1 if (driver_torque_abs >= ls_press_lim) else 0
+      self.low_speed_cut_frames = self.low_speed_cut_frames + 1 if (driver_torque_abs >= ls_cut_lim) else 0
+    else:
+      self.low_speed_override_frames = 0
+      self.low_speed_cut_frames = 0
+    low_speed_pressed = self.low_speed_override_frames >= LOW_SPEED_YIELD_CONFIRM_FRAMES
+    low_speed_cut = self.low_speed_cut_frames >= LOW_SPEED_YIELD_CONFIRM_FRAMES
+    effective_steering_pressed = bool(CS.out.steeringPressed or low_speed_pressed)
+
     angle_err_deg = desired_angle_deg - float(CS.out.steeringAngleDeg)
     same_dir_helping = (
       in_sharp_corner
@@ -488,8 +516,10 @@ class CarController(CarControllerBase):
       release_ratio_lim = CORNER_RELEASE_TORQUE_RATIO
     else:
       release_ratio_lim = STRAIGHT_RELEASE_TORQUE_RATIO
+    if in_crawl_speed:
+      release_ratio_lim = min(release_ratio_lim, (LOW_SPEED_YIELD_PRESS_TORQUE * 0.85) / torque_threshold)
     release_frames_lim = CORNER_OVERRIDE_RELEASE_FRAMES if (in_corner_no_override or lc_same_dir_assist) else STRAIGHT_OVERRIDE_RELEASE_FRAMES
-    if same_dir_helping:
+    if same_dir_helping and not in_crawl_speed:
       # Driver and OP both want deeper steering in the same direction on a normal curve (<140 deg):
       # keep a gentle cooperative assist ceiling (~80) so IC loops never deadlock at 0 without fighting the driver.
       self.override_latched = False
@@ -501,7 +531,7 @@ class CarController(CarControllerBase):
         torque_delta = -min(15.0, self.lkas_max_torque - help_target)
       else:
         torque_delta = 0.0
-    elif CS.out.steeringPressed:
+    elif effective_steering_pressed:
       self.override_latched = True
       self.override_release_frames = 0
       torque_delta = -20.0
@@ -518,7 +548,7 @@ class CarController(CarControllerBase):
     else:
       recovery_allowed = True
 
-    if heavy_override or (CC.latActive and CS.out.steerFaultTemporary and self.override_latched):
+    if heavy_override or low_speed_cut or (CC.latActive and CS.out.steerFaultTemporary):
       self.angle_override_yield = True
       self.yield_recovering = True
       self.coop_yield_clear_frames = 0
@@ -590,6 +620,8 @@ class CarController(CarControllerBase):
       self.pre_override_frames = 0
       self.heavy_override_frames = 0
       self.heavy_override_instant_frames = 0
+      self.low_speed_override_frames = 0
+      self.low_speed_cut_frames = 0
       self.angle_override_yield = False
       self.yield_recovering = False
       self.coop_yield_clear_frames = 0

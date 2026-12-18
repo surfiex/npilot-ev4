@@ -347,22 +347,25 @@ class TestHyundaiAngleAuthorityCornerFixes(unittest.TestCase):
     return cc
 
   def _step(self, cc, desired_angle, actual_angle, driver_torque, steering_pressed, lat_active=True,
-            left_blinker=False, right_blinker=False):
+            left_blinker=False, right_blinker=False, v_ego_raw=None, steer_fault_temp=False):
     CC_msg = SimpleNamespace(
       latActive=lat_active,
       leftBlinker=left_blinker,
       rightBlinker=right_blinker,
       actuators=SimpleNamespace(steeringAngleDeg=desired_angle),
     )
+    cs_out = SimpleNamespace(
+      steeringTorque=driver_torque,
+      steeringAngleDeg=actual_angle,
+      steeringPressed=steering_pressed,
+      steerFaultTemporary=steer_fault_temp,
+      leftBlinker=left_blinker,
+      rightBlinker=right_blinker,
+    )
+    if v_ego_raw is not None:
+      cs_out.vEgoRaw = v_ego_raw
     CS_msg = SimpleNamespace(
-      out=SimpleNamespace(
-        steeringTorque=driver_torque,
-        steeringAngleDeg=actual_angle,
-        steeringPressed=steering_pressed,
-        steerFaultTemporary=False,
-        leftBlinker=left_blinker,
-        rightBlinker=right_blinker,
-      ),
+      out=cs_out,
       model_v2=_make_model_v2(),
     )
     return cc._update_angle_authority(CC_msg, CS_msg)
@@ -446,6 +449,92 @@ class TestHyundaiAngleAuthorityCornerFixes(unittest.TestCase):
       tq = self._step(cc, -1.0, -1.0, 230.0, False)
     self.assertFalse(cc.override_latched)
     self.assertGreater(tq, 200)
+
+  def test_crawl_speed_manual_steer_yields_below_300_threshold_and_recovers(self):
+    # Exact 0000004c--15 scenario: v=2.8 km/h (0.78 m/s), driver turns with tq=-295 (< EV4 threshold 300).
+    # Must yield to 0 within 3 frames to prevent MDPS_ADAS_AciFltSig_Lv2=2 / C2239-86, then recover on release.
+    cc = self._make_cc()
+    tq = 250
+    for _ in range(3):
+      tq = self._step(cc, 2.0, -15.9, -295.0, False, v_ego_raw=2.8 / 3.6)
+    self.assertEqual(tq, 0)
+    self.assertTrue(cc.override_latched)
+    # Releasing wheel below crawl unlatch threshold restores smooth authority
+    for _ in range(60):
+      tq = self._step(cc, 0.0, 0.0, -40.0, False, v_ego_raw=2.8 / 3.6)
+    self.assertFalse(cc.override_latched)
+    self.assertGreater(tq, 150)
+
+  def test_highway_hand_rest_295_not_cut_by_crawl_yield(self):
+    # Above 10 km/h (e.g. 80 km/h), EV4 STEER_THRESHOLD=300 hand-rest protection must stay untouched.
+    cc = self._make_cc()
+    for _ in range(10):
+      tq = self._step(cc, -1.0, -1.0, -295.0, False, v_ego_raw=80.0 / 3.6)
+      self.assertGreater(tq, 200)
+    self.assertFalse(cc.angle_override_yield)
+
+  def test_steer_fault_temporary_yields_even_without_override_latch(self):
+    cc = self._make_cc()
+    tq_flt = self._step(cc, 0.0, -15.9, -150.0, False, v_ego_raw=3.5 / 3.6, steer_fault_temp=True)
+    self.assertEqual(tq_flt, 0)
+    self.assertTrue(cc.angle_override_yield)
+    # Once temporary fault clears without driver latch, authority resumes cleanly from 0 upward
+    tq_after = self._step(cc, 0.0, -10.0, -50.0, False, v_ego_raw=4.0 / 3.6, steer_fault_temp=False)
+    self.assertGreater(tq_after, 0)
+    self.assertFalse(cc.angle_override_yield)
+
+  def test_ev4_panda_fallback_0x162_0x161_masking_bit_layout(self):
+    from opendbc.car.hyundai.hyundaicanfd import hkg_can_fd_checksum
+
+    def _mask_162(raw_hex: str) -> bytes:
+      b = bytearray.fromhex(raw_hex)
+      fault_fss = (b[26] >> 5) & 0x7
+      fault_fca = b[27] & 0x7
+      fault_lss = (b[27] >> 3) & 0x7
+      fault_scc = ((b[28] >> 7) & 0x1) | ((b[29] & 0x3) << 1)
+      fault_hda = (b[29] >> 5) & 0x7
+      fault_lca = b[30] & 0x7
+      fault_das = ((b[30] >> 6) & 0x3) | ((b[31] & 0x1) << 2)
+      fault_ess = (b[31] >> 1) & 0x7
+      real_fault = any((fault_fss, fault_fca, fault_scc, fault_ess)) or (fault_lss >= 2)
+      if not real_fault:
+        hidden = False
+        if fault_hda == 1:
+          b[29] &= ~(0x7 << 5)
+          hidden = True
+        if fault_lca == 1:
+          b[30] &= ~0x7
+          hidden = True
+        if fault_lss == 1:
+          b[27] &= ~(0x7 << 3)
+          hidden = True
+        if hidden and fault_das == 1:
+          b[30] &= ~(0x3 << 6)
+          b[31] &= ~0x1
+        b[0] = 0
+        b[1] = 0
+        crc = hkg_can_fd_checksum(0x162, None, b)
+        b[0] = crc & 0xFF
+        b[1] = (crc >> 8) & 0xFF
+      return bytes(b)
+
+    # Real EV4 cold-start fault frame from 00000051--0 / 00000053--0 must become exact clean 00000047--0 frame
+    fault_51 = "7db6002100000000000000c0ff3f000000000000000000000000000800004000"
+    clean_47 = "4c4b002100000000000000c0ff3f000000000000000000000000000000000000"
+    self.assertEqual(_mask_162(fault_51).hex(), clean_47)
+
+    # Camera blockage (FAULT_LSS=2 -> byte 27 = 0x10) must NEVER be masked
+    blk = bytearray.fromhex(clean_47)
+    blk[27] = 0x10
+    blk[30] = 0x40
+    self.assertEqual(_mask_162(blk.hex())[27], 0x10)
+    self.assertEqual(_mask_162(blk.hex())[30], 0x40)
+
+    # Genuine FCA/AEB fault (FAULT_FCA=1 -> byte 27 |= 0x01) must NEVER be masked
+    fca = bytearray.fromhex(fault_51)
+    fca[27] |= 0x01
+    self.assertEqual(_mask_162(fca.hex())[27], 0x09)
+    self.assertEqual(_mask_162(fca.hex())[30], 0x40)
 
 
 
