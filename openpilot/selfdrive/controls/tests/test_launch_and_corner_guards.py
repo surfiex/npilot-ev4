@@ -149,9 +149,9 @@ class TestCornerLaneCenterGuard(unittest.TestCase):
     for _ in range(50):
       delta = g.update(True, 14.0, 0.015, md, lane_changing=False, camera_offset=0.0,
                        center_gain=1.0, straight_deadzone=0.15)
-    # Must steer LEFT (negative delta_curv reduces positive right curvature) and stay bounded
-    self.assertLess(delta, -0.0025)
-    self.assertGreaterEqual(delta, -0.0050)
+    # Must steer strongly LEFT (negative delta_curv reduces positive right curvature) and stay bounded
+    self.assertLess(delta, -0.0045)
+    self.assertGreaterEqual(delta, -0.0085)
 
   def test_left_curve_inside_cutting_steers_right(self):
     g = CornerLaneCenterGuard(DT_CTRL)
@@ -161,9 +161,9 @@ class TestCornerLaneCenterGuard(unittest.TestCase):
     for _ in range(50):
       delta = g.update(True, 10.0, -0.020, md, lane_changing=False, camera_offset=0.0,
                        center_gain=1.0, straight_deadzone=0.15)
-    # Must steer RIGHT (positive delta_curv reduces negative left curvature)
-    self.assertGreater(delta, 0.0030)
-    self.assertLessEqual(delta, 0.0060)
+    # Must steer strongly RIGHT (positive delta_curv reduces negative left curvature)
+    self.assertGreater(delta, 0.0055)
+    self.assertLessEqual(delta, 0.0105)
 
   def test_single_inside_line_and_road_edge_guard(self):
     g = CornerLaneCenterGuard(DT_CTRL)
@@ -335,6 +335,58 @@ class TestCornerLaneCenterGuard(unittest.TestCase):
       jitter_out.append(g3.update(True, 15.0, 0.0, md_j, lane_changing=False,
                                   camera_offset=0.0, center_gain=1.3, straight_deadzone=0.05))
     self.assertLess(max(abs(d) for d in jitter_out), 0.00025)
+
+  def test_real_ev4_inside_cutting_corners_and_blinker_curb_guard(self):
+    # 1. Real 00000053--9 right corner (62.9 kph = 17.5 m/s, e2e=+0.0094, L=-2.74, R=+0.75 p=0.99, 6m cut +1.02m)
+    g1 = CornerLaneCenterGuard(DT_CTRL)
+    md_53 = _make_model_v2(l_y0=-2.74, r_y0=0.75, l_p=0.87, r_p=0.99, l_std=0.15, r_std=0.09,
+                           re_l0=-5.52, re_r0=3.03, re_l_std=0.4, re_r_std=0.39)
+    d53 = 0.0
+    for _ in range(80):
+      d53 = g1.update(True, 17.5, 0.0094, md_53, lane_changing=False, camera_offset=0.0,
+                      center_gain=1.0, straight_deadzone=0.15)
+    # Previously saturated at -0.0025; now provides strong outward relief while keeping right-turn sign
+    self.assertLess(d53, -0.0045)
+    self.assertGreater(0.0094 + d53, 0.0)
+
+    # 2. Real 00000051--14 left corner (35.1 kph = 9.75 m/s, e2e=-0.0152, L=-0.70 p=0.62 std=0.28, R=+1.83)
+    g2 = CornerLaneCenterGuard(DT_CTRL)
+    md_51 = _make_model_v2(l_y0=-0.70, r_y0=1.83, l_p=0.62, r_p=0.51, l_std=0.28, r_std=0.35)
+    d51 = 0.0
+    for _ in range(80):
+      d51 = g2.update(True, 9.75, -0.0152, md_51, lane_changing=False, camera_offset=0.0,
+                      center_gain=1.0, straight_deadzone=0.15)
+    self.assertGreater(d51, 0.0060)
+    self.assertLess(-0.0152 + d51, 0.0)
+
+    # 3. Curb-adjacent right turn with blinker ON (24.9 kph = 6.9 m/s, R=+0.26 p=0.85 std=0.74, curb re_r=+1.35)
+    g3 = CornerLaneCenterGuard(DT_CTRL)
+    md_curb_r = _make_model_v2(l_y0=-1.96, r_y0=0.26, l_p=0.77, r_p=0.85, l_std=0.40, r_std=0.74,
+                               re_l0=-3.50, re_r0=1.35, re_l_std=0.40, re_r_std=0.50)
+    d_curb_r = 0.0
+    for _ in range(60):
+      d_curb_r = g3.update(True, 6.9, 0.0042, md_curb_r, lane_changing=False, camera_offset=0.0,
+                           center_gain=1.0, straight_deadzone=0.15, inside_curb_only_side="right")
+    self.assertLess(d_curb_r, -0.0040)
+
+    # 4. inside_curb_only_side="right" must NEVER push car RIGHT when left line is close and right is clear
+    g4 = CornerLaneCenterGuard(DT_CTRL)
+    md_clear_r = _make_model_v2(l_y0=-0.50, r_y0=2.30, l_p=0.90, r_p=0.90, l_std=0.15, r_std=0.15,
+                                re_l0=-0.80, re_r0=3.50, re_l_std=0.3, re_r_std=0.3)
+    for _ in range(50):
+      d_clr = g4.update(True, 6.9, 0.010, md_clear_r, lane_changing=False, camera_offset=0.0,
+                        center_gain=1.0, straight_deadzone=0.15, inside_curb_only_side="right")
+    self.assertAlmostEqual(d_clr, 0.0, places=5)
+
+    # 5. Real 0000004c--11 low-speed left lane change (16.1 kph, blk=left, L=-0.32, re_l=-8.35 -> adjacent lane exists):
+    #    must NEVER push right against driver crossing dashed lane line into an adjacent lane!
+    g5 = CornerLaneCenterGuard(DT_CTRL)
+    md_low_lc = _make_model_v2(l_y0=-0.32, r_y0=2.11, l_p=0.41, r_p=0.39, l_std=0.39, r_std=0.39,
+                               re_l0=-8.35, re_r0=4.08, re_l_std=0.40, re_r_std=0.40)
+    for _ in range(50):
+      d_lc = g5.update(True, 4.47, 0.0005, md_low_lc, lane_changing=False, camera_offset=0.0,
+                       center_gain=1.0, straight_deadzone=0.15, inside_curb_only_side="left")
+    self.assertAlmostEqual(d_lc, 0.0, places=5)
 
 
 class TestHyundaiAngleAuthorityCornerFixes(unittest.TestCase):

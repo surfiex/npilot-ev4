@@ -709,20 +709,39 @@ class Controls:
       if self.lc_abort_guard.crossed_after_abort:
         # Smoothly re-ramp lane centering in the new lane instead of slamming full-authority barrier repulsion
         self.corner_lane_guard._lc_ramp = 0.0
-      lane_changing = False if abort_guard_active else bool(
-        CS.leftBlinker
-        or CS.rightBlinker
-        or atc_turn_active
-        or model_v2.meta.laneChangeState != LaneChangeState.off
+      is_real_lc = bool(
+        model_v2.meta.laneChangeState != LaneChangeState.off
         or lat_plan.laneChangeState != LaneChangeState.off
       )
+      # Keep inside-curb physical barrier alive during low-speed right/left turns (blinker/ATC turn)
+      # while disabling full lane centering during genuine lane changes so the car crosses smoothly.
+      turn_curb_guard_side = "none"
+      if not abort_guard_active and not is_real_lc:
+        if atc_turn_active:
+          if CC.rightBlinker and not CC.leftBlinker:
+            turn_curb_guard_side = "right"
+          elif CC.leftBlinker and not CC.rightBlinker:
+            turn_curb_guard_side = "left"
+        elif CS.vEgo < (35.0 / 3.6) and (bool(CS.leftBlinker) != bool(CS.rightBlinker)):
+          turn_curb_guard_side = "right" if CS.rightBlinker else "left"
+
+      lane_changing = False if abort_guard_active else bool(
+        is_real_lc
+        or (
+          turn_curb_guard_side == "none"
+          and (CS.leftBlinker or CS.rightBlinker or atc_turn_active)
+        )
+      )
+      # Keep CornerLaneCenterGuard tracking continuously while latActive (never reset on light driver
+      # outward nudges so releasing the wheel never snaps back into Scarab's inside-cutting trajectory).
       guard_delta_curv = self.corner_lane_guard.update(
-        active=not CS.steeringPressed,
+        active=True,
         v_ego=CS.vEgo,
         e2e_curv=float(scaled_target),
         model_v2=model_v2,
         lane_changing=lane_changing,
         shyness_offset_m=shyness_m,
+        inside_curb_only_side=turn_curb_guard_side,
       )
       if abort_guard_active:
         guard_delta_curv = self.lc_abort_guard.filter_center_guard_delta(guard_delta_curv)
