@@ -371,3 +371,75 @@ class TestMonitoring(OpenpilotTestCase):
     with patch.object(AlwaysOnSleepFilter, 'update'):
       normal_levels, _ = self._run_seq([sleep] * 380 + [msg_ATTENTIVE] * 40, always_false, [True] * 419 + [False], always_false)
     assert levels == normal_levels
+
+
+def _fast_settings():
+  # nPilot ships multi-minute DM timeouts; shrink them so escalation is reachable within the test window
+  s = DRIVER_MONITOR_SETTINGS()
+  s._VISION_POLICY_ALERT_1_TIMEOUT, s._VISION_POLICY_ALERT_2_TIMEOUT, s._VISION_POLICY_ALERT_3_TIMEOUT = 5., 8., 13.
+  s._WHEELTOUCH_POLICY_ALERT_1_TIMEOUT, s._WHEELTOUCH_POLICY_ALERT_2_TIMEOUT, s._WHEELTOUCH_POLICY_ALERT_3_TIMEOUT = 5., 15., 25.
+  return s
+
+
+class TestMonitoringDisabled(OpenpilotTestCase):
+  """nPilot DisableDM: DriverMonitoring.suppress() must neutralise every escalation path."""
+
+  def _run(self, msgs, engaged, disabled, dm=None, always_on=False, speed=30.):
+    dm = dm or DriverMonitoring(settings=_fast_settings(), always_on=always_on)
+    levels, packets = [], []
+    for idx, msg in enumerate(msgs):
+      dm._update_states(msg, [0, 0, 0], speed, engaged[idx], False)
+      dm._update_events(False, engaged[idx], False, False)
+      if disabled[idx]:
+        dm.suppress()
+      levels.append(dm.alert_level)
+      packets.append(dm.get_state_packet().driverMonitoringState)
+    return levels, packets, dm
+
+  def _assert_quiet(self, p):
+    assert p.alertLevel == 0
+    assert not p.lockout and not p.alwaysOnLockout and not p.noResponseForceDecel
+    assert not p.visionPolicyState.alwaysOnSleep.warning
+    assert p.visionPolicyState.uncertainOffroadAlertPercent == 0
+    assert p.alert3Count == p.noResponseCount == p.sleepAlert1Count == 0
+
+  def test_enabled_baseline_escalates(self):
+    # sanity: the fast settings really reach red + lockout when DM is enabled
+    n = int(60 / DT_DMON)
+    levels, packets, dm = self._run([msg_DISTRACTED] * n, [True] * n, [False] * n)
+    assert max(levels) == 3 and dm.lockout_active
+    assert any(p.noResponseForceDecel for p in packets)
+
+  def test_disabled_distracted_never_alerts(self):
+    n = int(60 / DT_DMON)
+    for msgs in ([msg_DISTRACTED] * n, [msg_NO_FACE_DETECTED] * n, [msg_DISTRACTED_BUT_SOMEHOW_UNCERTAIN] * n):
+      levels, packets, dm = self._run(msgs, [True] * n, [True] * n)
+      assert all(lv == 0 for lv in levels)
+      for p in packets:
+        self._assert_quiet(p)
+      assert not dm.lockout_active and dm.awareness == 1.
+
+  def test_disabled_clears_existing_lockout(self):
+    n = int(60 / DT_DMON)
+    _, _, dm = self._run([msg_DISTRACTED] * n, [True] * n, [False] * n)
+    assert dm.lockout_active
+    _, packets, dm = self._run([msg_DISTRACTED] * 5, [True] * 5, [True] * 5, dm=dm)
+    for p in packets:
+      self._assert_quiet(p)
+
+  def test_disabled_suppresses_always_on_sleep_warning(self):
+    sleep = make_msg(True)
+    sleep.leftDriverData.sleepProb = .9
+    n = 400
+    _, packets, _ = self._run([sleep] * n, [False] * n, [False] * n, always_on=True)
+    assert any(p.visionPolicyState.alwaysOnSleep.warning for p in packets)
+    _, packets, _ = self._run([sleep] * n, [False] * n, [True] * n, always_on=True)
+    for p in packets:
+      self._assert_quiet(p)
+
+  def test_reenable_restores_monitoring(self):
+    n = int(60 / DT_DMON)
+    disabled = [True] * (n // 2) + [False] * (n - n // 2)
+    levels, _, _ = self._run([msg_DISTRACTED] * n, [True] * n, disabled)
+    assert all(lv == 0 for lv in levels[:n // 2])
+    assert max(levels[n // 2:]) == 3

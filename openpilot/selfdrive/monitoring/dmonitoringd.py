@@ -14,6 +14,9 @@ def dmonitoringd_thread():
 
   DM = DriverMonitoring(rhd_saved=params.get_bool("IsRhdDetected"), always_on=params.get_bool("AlwaysOnDM"))
   demo_mode=False
+  # nPilot: DisableDM=1 -> keep tracking but never alert/lockout (toggle from nTune web, applied live)
+  dm_disabled = params.get_bool("DisableDM")
+  dm_disabled_prev = False
 
   # 20Hz <- dmonitoringmodeld
   while True:
@@ -28,6 +31,13 @@ def dmonitoringd_thread():
     elif valid:
       DM.run_step(sm, demo=demo_mode)
 
+    # nPilot: DM disabled by user -> neutralise alerts/lockouts (driving cabin view demo is unaffected)
+    if dm_disabled and not demo_mode:
+      DM.suppress()
+      if not dm_disabled_prev:
+        params.remove("DriverTooDistracted")
+    dm_disabled_prev = dm_disabled and not demo_mode
+
     # publish
     dat = DM.get_state_packet(valid=valid)
     pm.send('driverMonitoringState', dat)
@@ -36,6 +46,7 @@ def dmonitoringd_thread():
     if sm['driverStateV2'].frameId % 40 == 1:
       DM.always_on = params.get_bool("AlwaysOnDM")
       demo_mode = params.get_bool("IsDriverViewEnabled")
+      dm_disabled = params.get_bool("DisableDM")
 
     # save rhd virtual toggle every 5 mins
     if (sm['driverStateV2'].frameId % 6000 == 0 and not demo_mode and

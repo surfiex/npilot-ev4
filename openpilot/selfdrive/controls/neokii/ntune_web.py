@@ -327,6 +327,15 @@ WEB_PARAMS_SCHEMA: list[dict[str, Any]] = [
     "requires_reboot": False,
     "desc": "크루즈 비활성 상태에서도 운전자 주시 상태 모니터링",
   },
+  {
+    "key": "DisableDM",
+    "label": "운전자 모니터링(DM) 끄기",
+    "kind": "bool",
+    "section": "driving",
+    "default": True,
+    "requires_reboot": False,
+    "desc": "ON: 주시 경고·잠금(Lockout)·무응답 감속 해제 / OFF: DM 정상 동작 (실시간 반영). 전방 주시 책임은 운전자에게 있습니다",
+  },
   # --- Live device settings ---
   {
     "key": "IsMetric",

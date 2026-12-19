@@ -447,6 +447,28 @@ class DriverMonitoring:
           self.sleep_alert_1_cnt_cooldown = int(self.settings._SLEEP_ALERT_1_CNT_COOLDOWN / DT_DMON)
           self.lockout_active |= self.sleep_alert_1_cnt >= self.settings._EXCESSIVE_SLEEP_ALERT_LOCKOUT_COUNT
 
+  def suppress(self):
+    """nPilot: user disabled DM (DisableDM param).
+
+    Face/RHD/pose tracking keeps running (modeld uses isRHD, UI shows the face state), but every
+    escalation path is neutralised so the published packet never carries alerts, lockouts,
+    sleep warnings, uncertainty alerts or a no-response force-decel request.
+    Call after run_step() and before get_state_packet().
+    """
+    self._reset_awareness()
+    self.alert_level = AlertLevel.none
+    self.lockout_active = False
+    self.lockout_time_elapsed = 0
+    self.alert_3_cnt = 0
+    self.cnt_since_alert_3 = 0
+    self.no_response_cnt = 0
+    self.sleep_alert_1_cnt = 0
+    self.sleep_alert_1_cnt_cooldown = 0
+    self.dcam_uncertain_cnt = 0
+    self.dcam_reset_cnt = 0
+    self.always_on_sleep_filter.reset()
+    self.always_on_sleep_filter.warning = False
+
   def get_state_packet(self, valid=True):
     # build driverMonitoringState packet
     dat = messaging.new_message('driverMonitoringState', valid=valid)
