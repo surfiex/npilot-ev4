@@ -51,7 +51,7 @@ def main():
   print(f"    web flip -> param {flipped} (expect {not cur}), restore -> {restored} (expect {cur})")
   ok &= r.get("ok") and flipped == (not cur) and restored == cur
 
-  if not p.get_bool("IsOnroad"):
+  if p.get_bool("IsOffroad"):
     print("[3] offroad: skip live DM stream check (start the car / ignition ON and re-run)")
   elif not cur:
     print("[3] DisableDM is OFF (DM active) -> live suppression check skipped")

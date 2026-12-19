@@ -100,7 +100,7 @@ def collect(sm, secs):
 
 
 def main():
-  if REAL_PARAMS.get_bool("IsOnroad"):
+  if not REAL_PARAMS.get_bool("IsOffroad"):
     print("ABORT: run this offroad only")
     return 1
   original = REAL_PARAMS.get_bool("DisableDM")
