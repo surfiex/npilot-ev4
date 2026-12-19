@@ -43,6 +43,7 @@ class TestEv4Stage123Upgrades(unittest.TestCase):
     common_keys = {item["key"] for item in NTUNE_SCHEMA[GroupType.COMMON]}
     scc_keys = {item["key"] for item in NTUNE_SCHEMA[GroupType.SCC]}
     self.assertIn("navSoundMode", common_keys)
+    self.assertIn("cutinAlertSound", common_keys)
     self.assertIn("autoOvertakeMultiRadar", common_keys)
     self.assertIn("ev4MultiRadarCutin", scc_keys)
 
@@ -187,6 +188,96 @@ class TestEv4Stage123Upgrades(unittest.TestCase):
       mgr.feed_frame(1, 0x3B5, _pack_3a5(20.0 + i * 0.19, 2.3 - i * 0.11, 3.8, vcnt=200), now=ti)
     self.assertFalse(mgr.to_dict(t6 + 0.45)["multi_radar"]["cutin"]["active"])
 
+    # 6. Low-speed city congestion cut-in (18 km/h = 5.0 m/s, target 11 km/h => v_rel=-1.9 m/s, d=12m) MUST trigger early!
+    t7 = 250.0
+    mgr.update_vehicle_state(v_ego_ms=5.0, left_blinker=False, right_blinker=False, left_bsd_oem=False, right_bsd_oem=False, steer_deg=1.0, gear_str="drive", now=t7)
+    for i in range(8):
+      ti = t7 + i * 0.05
+      y_cur = -2.2 + i * 0.10  # moves inward from -2.2m to -1.5m (v_inward ~2.0 m/s)
+      mgr.feed_frame(1, 0x3B6, _pack_3a5(12.0 - i * 0.08, y_cur, -1.9, vcnt=120), now=ti)
+    ci_low = mgr.to_dict(t7 + 0.35)["multi_radar"]["cutin"]
+    self.assertTrue(ci_low["active"])
+    self.assertTrue(ci_low["alert"])
+    self.assertEqual(ci_low["side"], "right")
+
+    # 7. Gentle curve (curv=-0.0030, steer=-12 deg): parallel right-lane car stays quiet, real cutting-in car triggers!
+    #    Simulate yaw_rate_dps = -deg(0.0030 * 15.0) = -2.58 deg/s via chassis
+    mgr.chassis._yaw_rate_dps = -2.58
+    mgr.chassis._ts_04a = 260.5
+    t8 = 260.0
+    mgr.update_vehicle_state(v_ego_ms=15.0, left_blinker=False, right_blinker=False, left_bsd_oem=False, right_bsd_oem=False, steer_deg=-12.0, gear_str="drive", now=t8)
+    for i in range(10):
+      ti = t8 + i * 0.05
+      d_c = 18.0 - i * 0.10
+      # Constant y_lane = -3.2m => y_rel = -3.2 + 0.5*(-0.0030)*d^2
+      y_rel_par = -3.2 + 0.5 * (-0.0030) * d_c * d_c
+      mgr.feed_frame(1, 0x3B7, _pack_3a5(d_c, y_rel_par, -2.0, vcnt=180), now=ti)
+      ev_par = mgr.to_dict(ti)["multi_radar"]
+      self.assertFalse(ev_par["cutin"]["active"])
+    # Now real right-lane car genuinely cuts in across curve (y_lane: -2.4m -> -1.4m)
+    t9 = 262.0
+    mgr.chassis._ts_04a = 262.5
+    mgr.update_vehicle_state(v_ego_ms=15.0, left_blinker=False, right_blinker=False, left_bsd_oem=False, right_bsd_oem=False, steer_deg=-12.0, gear_str="drive", now=t9)
+    ci_curve_hit = False
+    for i in range(12):
+      ti = t9 + i * 0.05
+      d_c = 16.0 - i * 0.10
+      y_lane_ci = -2.4 + i * 0.09
+      y_rel_ci = y_lane_ci + 0.5 * (-0.0030) * d_c * d_c
+      mgr.feed_frame(1, 0x3B8, _pack_3a5(d_c, y_rel_ci, -2.0, vcnt=180), now=ti)
+      ev_c = mgr.to_dict(ti)["multi_radar"]["cutin"]
+      if ev_c["active"]:
+        ci_curve_hit = True
+        self.assertEqual(ev_c["side"], "right")
+        break
+    self.assertTrue(ci_curve_hit)
+
+  def test_cutin_soundd_modes_beep_chime_voice_and_cooldown(self):
+    from unittest.mock import patch
+    from openpilot.selfdrive.ui.soundd import Soundd, AudibleAlert
+    s = Soundd()
+    for key in (
+      "beep_cutin_left", "beep_cutin_right",
+      "chime_cutin_left", "chime_cutin_right",
+      "voice_cutin_left", "voice_cutin_right",
+    ):
+      self.assertIn(key, s.loaded_nav_cues, f"missing WAV asset: {key}")
+
+    s.current_alert = AudibleAlert.none
+    s.user_volume_scale = 1.0
+    class _MockSM(dict):
+      def __init__(self, data, alive):
+        super().__init__(data)
+        self.alive = alive
+
+    sm_mad = _MockSM(
+      {"selfdriveState": SimpleNamespace(enabled=False, active=True)},
+      {"selfdriveState": True, "naviData": False},
+    )
+    # Test all 4 user modes: 0=off, 1=short beep, 2=chime, 3=korean voice
+    for mode, expected_prefix in ((0, None), (1, "beep"), (2, "chime"), (3, "voice")):
+      s.cutin_alert_sound = mode
+      s._cue_sound_key = None
+      s._cue_last_played.clear()
+      s._prev_cutin_side = ""
+      s._last_cue_poll = 0.0
+      side = "left" if mode % 2 == 1 else "right"
+      shm_payload = {"multi_radar": {"cutin": {"active": True, "alert": True, "side": side, "dist_m": 14.0}}}
+      with patch("openpilot.selfdrive.ui.soundd.read_ev4_adas_navi_shm", return_value=shm_payload), \
+           patch("openpilot.selfdrive.ui.soundd.read_ev4_atc_status_shm", return_value=None), \
+           patch("openpilot.selfdrive.ui.soundd.read_cits_stop_status_shm", return_value=None):
+        s.poll_nav_cues(sm_mad, now=100.0 + mode * 10.0)
+      if expected_prefix is None:
+        self.assertIsNone(s._cue_sound_key)
+      else:
+        self.assertEqual(s._cue_sound_key, f"{expected_prefix}_cutin_{side}")
+
+    # Cooldown prevents rapid re-fire within 4.5s on same side (mode=3 just played "left" at t=130.0), then allows after 5.0s
+    s.cutin_alert_sound = 1
+    s._cue_sound_key = None
+    self.assertFalse(s.trigger_cutin_cue("left", now=132.0))
+    self.assertTrue(s.trigger_cutin_cue("left", now=136.0))
+
 
   def test_auto_overtake_multi_radar_anti_futile_and_close_block(self):
     atc = Ev4AtcController()
@@ -244,7 +335,8 @@ class TestEv4Stage123Upgrades(unittest.TestCase):
     st.v_kph = 88.0
     st.set_kph = 100.0
     st.gear = "D"
-    st.apply_ev4_adas_navi({"multi_radar": {"cutin": {"active": True, "side": "left", "dist_m": 21.0}}})
+    st.apply_ev4_adas_navi({"multi_radar": {"cutin": {"active": True, "alert": True, "stage": "entering", "side": "left", "dist_m": 11.5, "ttc_s": 2.1}}})
+    st.side_vehicles = [{"side": -1, "d_rel": 11.5, "v_rel": -3.0}]
     for theme in ("dark", "light"):
       im = r.render(st, {"page": 1, "theme": theme})
       self.assertEqual(im.size, (1920, 462))

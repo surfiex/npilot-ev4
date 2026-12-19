@@ -3032,8 +3032,8 @@ const TAB_SECTIONS = {
       id: "sec_sound_disp",
       group: "common",
       title: "콤마4 소리 · 화면 · 계기판",
-      subtitle: "안내음 종류, 볼륨, 화면 밝기 및 EV4 계기판 표시 설정입니다",
-      basic: ["soundVolume", "navSoundMode", "screenBrightness", "screenOffOnroad"],
+      subtitle: "안내음·끼어들기 경고음 종류, 볼륨, 화면 밝기 및 EV4 계기판 표시 설정입니다",
+      basic: ["soundVolume", "navSoundMode", "cutinAlertSound", "screenBrightness", "screenOffOnroad"],
       advanced: ["soundMuteNonCriticalOnly", "ev4ClusterVisual"],
     },
     {

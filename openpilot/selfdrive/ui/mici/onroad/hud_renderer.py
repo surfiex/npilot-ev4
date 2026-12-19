@@ -29,6 +29,12 @@ except Exception:
     return None
 
 try:
+  from openpilot.selfdrive.controls.neokii.ev4_adas_navi import read_ev4_adas_navi_shm
+except Exception:
+  def read_ev4_adas_navi_shm(*_args, **_kwargs):
+    return None
+
+try:
   from openpilot.selfdrive.controls.ntune import ntune_common_get
 except Exception:
   def ntune_common_get(_key: str) -> float:
@@ -192,6 +198,7 @@ class HudRenderer(Widget):
     self._aux_shm_t: float = 0.0
     self._atc_shm: dict | None = None
     self._cits_shm: dict | None = None
+    self._ev4_shm: dict | None = None
     self._atc_mode_cfg: int = 0
     self._overtake_cfg: bool = False
 
@@ -575,10 +582,14 @@ class HudRenderer(Widget):
         rl.draw_texture_ex(self._txt_satellite, rl.Vector2(gx_pill + 7.0, rect.y + 42.5), 0.0, 1.0, _with_alpha(rl.Color(255, 255, 255, 230), alpha))
         self._draw_text_aligned(self._font_bold, f"GPS {gps_acc:.1f}m", gx_pill + 49.0, rect.y + 48.0, 9, _with_alpha(rl.Color(210, 230, 245, 235), alpha))
 
-    # Row 3: Live ATC / Auto Overtake / C-ITS Stop Mini Badge (y=66..86, strictly x<=486)
+    # Row 3: Live Cut-in / ATC / Auto Overtake / C-ITS Stop Mini Badge (y=66..86, strictly x<=486)
     now_m = time.monotonic()
-    if now_m - self._aux_shm_t >= 0.2:
+    if now_m - self._aux_shm_t >= 0.10:
       self._aux_shm_t = now_m
+      try:
+        self._ev4_shm = read_ev4_adas_navi_shm(max_age_s=1.2)
+      except Exception:
+        self._ev4_shm = None
       try:
         self._atc_shm = read_ev4_atc_status_shm()
       except Exception:
@@ -599,8 +610,24 @@ class HudRenderer(Widget):
     pill_fg = rl.Color(205, 220, 235, 235)
     cits_s = self._cits_shm if isinstance(self._cits_shm, dict) else None
     atc_s = self._atc_shm if isinstance(self._atc_shm, dict) else None
+    mr_s = self._ev4_shm.get("multi_radar") if isinstance(self._ev4_shm, dict) else None
+    ci_s = mr_s.get("cutin") if isinstance(mr_s, dict) else None
 
-    if cits_s and bool(cits_s.get("active")):
+    if isinstance(ci_s, dict) and bool(ci_s.get("active")):
+      ci_side = str(ci_s.get("side") or "")
+      ci_d = int(round(float(ci_s.get("dist_m") or 0.0)))
+      ci_urg = (ci_d <= 12) or (str(ci_s.get("stage") or "") == "entering")
+      if ci_side == "left":
+        pill_txt = f"◀ 끼어들기 {ci_d}m" if ci_d > 0 else "◀ 좌측 끼어들기"
+      elif ci_side == "right":
+        pill_txt = f"끼어들기 {ci_d}m ▶" if ci_d > 0 else "우측 끼어들기 ▶"
+      else:
+        pill_txt = f"끼어들기 {ci_d}m" if ci_d > 0 else "끼어들기 주의"
+      if ci_urg:
+        pill_bg, pill_bd, pill_fg = rl.Color(120, 18, 24, 245), rl.Color(255, 85, 85, 255), rl.Color(255, 235, 235, 255)
+      else:
+        pill_bg, pill_bd, pill_fg = rl.Color(102, 46, 10, 240), rl.Color(251, 191, 36, 250), rl.Color(254, 243, 199, 255)
+    elif cits_s and bool(cits_s.get("active")):
       c_st = str(cits_s.get("state") or "")
       c_dist = int(round(float(cits_s.get("dist_m") or 0.0)))
       if c_st == "stop":

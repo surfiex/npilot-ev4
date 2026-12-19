@@ -27,6 +27,12 @@ NAV_SOUND_MODE_OPTIONS: list[tuple[str, int]] = [
   ("구분 차임음", 1),
   ("한국어 음성", 2),
 ]
+CUTIN_ALERT_SOUND_OPTIONS: list[tuple[str, int]] = [
+  ("끄기(화면만)", 0),
+  ("짧은 경고음", 1),
+  ("차임음", 2),
+  ("한국어 음성", 3),
+]
 SCREEN_BRIGHTNESS_OPTIONS: list[tuple[str, int]] = [
   ("자동", 0),
   ("야간 (15%)", 15),
@@ -204,6 +210,35 @@ class NavSoundModeToggleMici(BigMultiToggle):
     except Exception:
       cur = 1
     nearest_label = min(NAV_SOUND_MODE_OPTIONS, key=lambda item: abs(item[1] - cur))[0]
+    self.set_value(nearest_label)
+
+
+class CutinAlertSoundToggleMici(BigMultiToggle):
+  """Multi-state toggle bound to ntune common.cutinAlertSound (0=Off, 1=Short Beep, 2=Chime, 3=Korean Voice)."""
+
+  def __init__(self):
+    super().__init__(
+      "끼어들기 경고 알림음",
+      [label for label, _ in CUTIN_ALERT_SOUND_OPTIONS],
+      select_callback=self._on_select,
+      description="옆 차로 끼어들기 차량 감지 시 짧은 경고음, 차임음, 한국어 음성('좌측/우측 끼어들기 주의') 중 원하는 알림 방식을 선택합니다.",
+    )
+    self._label_to_val = dict(CUTIN_ALERT_SOUND_OPTIONS)
+    self.refresh()
+
+  def _on_select(self, value: str):
+    val = self._label_to_val.get(value, 1)
+    try:
+      ntune_write_group(GroupType.COMMON, {"cutinAlertSound": float(val)})
+    except Exception:
+      pass
+
+  def refresh(self):
+    try:
+      cur = int(round(float(ntune_common_get("cutinAlertSound"))))
+    except Exception:
+      cur = 1
+    nearest_label = min(CUTIN_ALERT_SOUND_OPTIONS, key=lambda item: abs(item[1] - cur))[0]
     self.set_value(nearest_label)
 
 
@@ -443,6 +478,7 @@ class NPilotLayoutMici(NavScroller):
 
     self._sound_volume_toggle = SoundVolumeToggleMici()
     self._nav_sound_mode_toggle = NavSoundModeToggleMici()
+    self._cutin_alert_sound_toggle = CutinAlertSoundToggleMici()
     self._mute_non_crit_toggle = NtCommonBoolToggleMici(
       "일반 안내음만 무음",
       "soundMuteNonCriticalOnly",
@@ -555,6 +591,7 @@ class NPilotLayoutMici(NavScroller):
       self._car_select_btn,
       self._sound_volume_toggle,
       self._nav_sound_mode_toggle,
+      self._cutin_alert_sound_toggle,
       self._mute_non_crit_toggle,
       self._screen_brightness_toggle,
       self._screen_off_onroad_toggle,
@@ -609,6 +646,7 @@ class NPilotLayoutMici(NavScroller):
     self._car_select_btn.set_value(_short_car_label(cur_car.strip()))
     self._sound_volume_toggle.refresh()
     self._nav_sound_mode_toggle.refresh()
+    self._cutin_alert_sound_toggle.refresh()
     self._mute_non_crit_toggle.refresh()
     self._screen_brightness_toggle.refresh()
     self._screen_off_onroad_toggle.refresh()

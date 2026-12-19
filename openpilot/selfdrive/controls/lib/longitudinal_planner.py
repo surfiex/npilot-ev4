@@ -458,7 +458,7 @@ class LongitudinalPlanner:
       comfort_brake = 2.6
     if (not long_control_off) and v_cruise_initialized:
       now_m = time.monotonic()
-      if (now_m - self._ev4_shm_poll_mono) >= 0.10:
+      if (now_m - self._ev4_shm_poll_mono) >= 0.05:
         self._ev4_shm_poll_mono = now_m
         try:
           self._ev4_shm_cache = read_ev4_adas_navi_shm()
@@ -469,8 +469,8 @@ class LongitudinalPlanner:
         except Exception:
           self._atc_shm_cache = None
 
-    # EV4 Bus 1 multi-radar anticipatory Cut-in & Target-Lane Speed-Matching obstacles
-    if cutin_enabled and (not long_control_off) and v_cruise_initialized and v_ego >= 8.3:
+    # EV4 Bus 1 multi-radar anticipatory Cut-in (>=12 km/h) & Target-Lane Speed-Matching (>=30 km/h) obstacles
+    if cutin_enabled and (not long_control_off) and v_cruise_initialized and v_ego >= 3.3:
       cs_now = sm['carState']
       mr = self._ev4_shm_cache.get("multi_radar") if isinstance(self._ev4_shm_cache, dict) else None
       if not (cs_now.gasPressed or cs_now.leftBlinker or cs_now.rightBlinker):
@@ -481,13 +481,13 @@ class LongitudinalPlanner:
           lo = sm['radarState'].leadOne
           lead_closer = bool(getattr(lo, "present", False) and float(lo.dRel) <= d_ci + 1.5)
           if 2.5 <= d_ci <= 38.0 and not lead_closer:
-            # Scale anticipatory buffer at close range so bumper-close cut-ins get immediate braking authority
-            buf_m = min(2.5, max(0.5, d_ci * 0.25))
+            # Zero extra buffer at <=8m for immediate bumper-close cut-in protection, gentle buffer at mid-range
+            buf_m = min(1.5, max(0.0, (d_ci - 8.0) * 0.12))
             x_t = np.maximum(0.0, (d_ci + buf_m) + v_ci * T_IDXS_MPC)
             v_t = np.full_like(T_IDXS_MPC, v_ci, dtype=np.float64)
             cutin_obs = x_t + get_stopped_equivalence_factor(v_t, brake=comfort_brake)
             extra_obstacles.append(cutin_obs)
-      if not cs_now.gasPressed and isinstance(mr, dict):
+      if v_ego >= 8.3 and not cs_now.gasPressed and isinstance(mr, dict):
         meta_now = sm['modelV2'].meta
         target_lane_obs = compute_target_lane_obstacle(
           lc_state=meta_now.laneChangeState,

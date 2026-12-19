@@ -35,6 +35,12 @@ except Exception:
   def read_cits_stop_status_shm(*_args, **_kwargs):
     return None
 
+try:
+  from openpilot.selfdrive.controls.neokii.ev4_adas_navi import read_ev4_adas_navi_shm
+except Exception:
+  def read_ev4_adas_navi_shm(*_args, **_kwargs):
+    return None
+
 SAMPLE_RATE = 48000
 SAMPLE_BUFFER = 4096 # (approx 100ms)
 MAX_VOLUME = 1.0
@@ -105,6 +111,17 @@ NAV_CUE_COOLDOWN_S: dict[str, float] = {
   "overtake_return_manual": 8.0,
   "cits_red": 15.0,
   "speed_bump": 15.0,
+  "cutin_left": 4.5,
+  "cutin_right": 4.5,
+}
+CUTIN_CUE_KEYS = (
+  "cutin_left",
+  "cutin_right",
+)
+CUTIN_MODE_PREFIX: dict[int, str] = {
+  1: "beep",
+  2: "chime",
+  3: "voice",
 }
 
 def check_selfdrive_timeout_alert(sm):
@@ -135,9 +152,10 @@ class Soundd:
     self.user_volume_scale = 1.0
     self.mute_non_critical_only = False
     self.nav_sound_mode = 1  # 0=off, 1=chime, 2=korean voice
+    self.cutin_alert_sound = 1  # 0=off, 1=short beep, 2=chime, 3=korean voice
     self._last_pref_check = 0.0
 
-    # Non-critical one-shot ATC/overtake/C-ITS/bump audio cue playback state
+    # Non-critical one-shot ATC/overtake/C-ITS/bump/cut-in audio cue playback state
     self._cue_sound_key: str | None = None
     self._cue_frame: int = 0
     self._last_cue_poll: float = 0.0
@@ -146,6 +164,7 @@ class Soundd:
     self._prev_manual_return_alert: bool = False
     self._prev_cits_active_state: str = ""
     self._prev_bump_near: bool = False
+    self._prev_cutin_side: str = ""
 
     self.spl_filter_weighted = FirstOrderFilter(0, 2.5, FILTER_DT, initialized=False)
     self.refresh_user_volume_prefs(force=True)
@@ -163,10 +182,13 @@ class Soundd:
       self.mute_non_critical_only = bool(ntune_common_enabled("soundMuteNonCriticalOnly"))
       mode_raw = float(ntune_common_get("navSoundMode"))
       self.nav_sound_mode = int(round(mode_raw)) if math.isfinite(mode_raw) else 1
+      ci_mode_raw = float(ntune_common_get("cutinAlertSound"))
+      self.cutin_alert_sound = int(round(ci_mode_raw)) if math.isfinite(ci_mode_raw) else 1
     except Exception:
       self.user_volume_scale = 1.0
       self.mute_non_critical_only = False
       self.nav_sound_mode = 1
+      self.cutin_alert_sound = 1
 
   def effective_volume(self) -> float:
     if self.user_volume_scale <= 0.0:
@@ -190,22 +212,45 @@ class Soundd:
         length = wavefile.getnframes()
         self.loaded_sounds[sound] = np.frombuffer(wavefile.readframes(length), dtype=np.int16).astype(np.float32) / (2**16/2)
 
-    # Load optional ATC / Auto Overtake / C-ITS / Speed Bump chimes & Korean voice WAVs
+    # Load optional ATC / Auto Overtake / C-ITS / Speed Bump / Cut-in chimes, short beeps & Korean voice WAVs
     self.loaded_nav_cues: dict[str, np.ndarray] = {}
     npilot_dir = os.path.join(BASEDIR, "openpilot/selfdrive/assets/sounds/npilot")
-    for prefix in ("chime", "voice"):
-      for cue in NAV_CUE_KEYS:
-        key = f"{prefix}_{cue}"
-        fpath = os.path.join(npilot_dir, f"{key}.wav")
-        if not os.path.isfile(fpath):
-          continue
-        try:
-          with wave.open(fpath, 'r') as wf:
-            if wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getframerate() == SAMPLE_RATE:
-              n = wf.getnframes()
-              self.loaded_nav_cues[key] = np.frombuffer(wf.readframes(n), dtype=np.int16).astype(np.float32) / (2**16/2)
-        except Exception:
-          pass
+    cue_specs = [(p, c) for p in ("chime", "voice") for c in NAV_CUE_KEYS] + [
+      (p, c) for p in ("beep", "chime", "voice") for c in CUTIN_CUE_KEYS
+    ]
+    for prefix, cue in cue_specs:
+      key = f"{prefix}_{cue}"
+      fpath = os.path.join(npilot_dir, f"{key}.wav")
+      if not os.path.isfile(fpath):
+        continue
+      try:
+        with wave.open(fpath, 'r') as wf:
+          if wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getframerate() == SAMPLE_RATE:
+            n = wf.getnframes()
+            self.loaded_nav_cues[key] = np.frombuffer(wf.readframes(n), dtype=np.int16).astype(np.float32) / (2**16/2)
+      except Exception:
+        pass
+
+  def trigger_cutin_cue(self, side: str, now: float | None = None) -> bool:
+    prefix = CUTIN_MODE_PREFIX.get(self.cutin_alert_sound)
+    if not prefix or self.user_volume_scale <= 0.0:
+      return False
+    if self.current_alert != AudibleAlert.none:
+      return False
+    cue_name = "cutin_left" if side == "left" else ("cutin_right" if side == "right" else "")
+    if not cue_name:
+      return False
+    asset_key = f"{prefix}_{cue_name}"
+    if asset_key not in self.loaded_nav_cues:
+      return False
+    t_now = time.monotonic() if now is None else float(now)
+    cd = NAV_CUE_COOLDOWN_S.get(cue_name, 4.5)
+    if (t_now - self._cue_last_played.get(cue_name, -1e9)) < cd:
+      return False
+    self._cue_last_played[cue_name] = t_now
+    self._cue_sound_key = asset_key
+    self._cue_frame = 0
+    return True
 
   def trigger_nav_cue(self, cue_name: str, now: float | None = None) -> bool:
     if self.nav_sound_mode <= 0 or self.user_volume_scale <= 0.0:
@@ -227,13 +272,30 @@ class Soundd:
 
   def poll_nav_cues(self, sm, now: float | None = None) -> None:
     t_now = time.monotonic() if now is None else float(now)
-    if (t_now - self._last_cue_poll) < 0.2:
+    if (t_now - self._last_cue_poll) < 0.10:
       return
     self._last_cue_poll = t_now
 
     ss = sm['selfdriveState'] if sm.alive.get('selfdriveState', False) else None
     engaged = bool(ss.enabled) if ss is not None else False
     active = bool(ss.active) if ss is not None else False
+
+    # 0) EV4 Multi-Radar Cut-in Warning (highest priority among non-critical cues; works in Cruise & MAD)
+    cutin_side_now = ""
+    if engaged or active:
+      try:
+        ev4_d = read_ev4_adas_navi_shm(max_age_s=1.0)
+      except Exception:
+        ev4_d = None
+      mr = ev4_d.get("multi_radar") if isinstance(ev4_d, dict) else None
+      ci = mr.get("cutin") if isinstance(mr, dict) else None
+      if isinstance(ci, dict) and bool(ci.get("active")) and bool(ci.get("alert", True)):
+        sd = str(ci.get("side") or "")
+        if sd in ("left", "right"):
+          cutin_side_now = sd
+    if cutin_side_now and cutin_side_now != self._prev_cutin_side:
+      self.trigger_cutin_cue(cutin_side_now, t_now)
+    self._prev_cutin_side = cutin_side_now
 
     # 1) ATC & Auto Overtake phase transitions (only when engaged)
     atc = None

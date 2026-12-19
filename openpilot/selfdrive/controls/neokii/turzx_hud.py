@@ -712,8 +712,13 @@ class HudTelemetryState:
     self.cits_stop_state = "idle"
     self.cits_stop_dist_m = 0.0
     self.cutin_active = False
+    self.cutin_alert = False
+    self.cutin_stage = ""
     self.cutin_side = ""
     self.cutin_dist_m = 0.0
+    self.cutin_v_kph = 0.0
+    self.cutin_v_inward = 0.0
+    self.cutin_ttc_s = 99.0
     self.mr_left_convoy_active = False
     self.mr_left_convoy_count = 0
     self.mr_right_convoy_active = False
@@ -1051,8 +1056,13 @@ class HudTelemetryState:
       self.gps_lon = 0.0
       self.gps_heading_deg = 0.0
       self.cutin_active = False
+      self.cutin_alert = False
+      self.cutin_stage = ""
       self.cutin_side = ""
       self.cutin_dist_m = 0.0
+      self.cutin_v_kph = 0.0
+      self.cutin_v_inward = 0.0
+      self.cutin_ttc_s = 99.0
       self.mr_left_convoy_active = False
       self.mr_left_convoy_count = 0
       self.mr_right_convoy_active = False
@@ -1184,8 +1194,13 @@ class HudTelemetryState:
     mr = data.get("multi_radar") if isinstance(data.get("multi_radar"), dict) else {}
     ci = mr.get("cutin") if isinstance(mr.get("cutin"), dict) else {}
     self.cutin_active = bool(ci.get("active", False))
+    self.cutin_alert = bool(ci.get("alert", self.cutin_active))
+    self.cutin_stage = str(ci.get("stage") or "")
     self.cutin_side = str(ci.get("side") or "")
     self.cutin_dist_m = max(0.0, _finite(ci.get("dist_m", 0.0), 0.0))
+    self.cutin_v_kph = max(0.0, _finite(ci.get("v_kph", 0.0), 0.0))
+    self.cutin_v_inward = max(0.0, _finite(ci.get("v_inward_ms", 0.0), 0.0))
+    self.cutin_ttc_s = max(0.0, _finite(ci.get("ttc_s", 99.0), 99.0))
     ll_mr = mr.get("left_lane") if isinstance(mr.get("left_lane"), dict) else {}
     rl_mr = mr.get("right_lane") if isinstance(mr.get("right_lane"), dict) else {}
     self.mr_left_convoy_active = bool(ll_mr.get("convoy_active", False))
@@ -4587,12 +4602,22 @@ class TurzxHudRenderer:
         self._pill(d, cx_ct, 82, cits_tag, cits_bg, cits_fg, None, size=17, pad_x=10, pad_y=2, radius=10, min_h=24)
 
     if st.cutin_active and st.cutin_dist_m > 0.0:
-      ci_arrow = "←" if st.cutin_side == "left" else ("→" if st.cutin_side == "right" else "")
-      ci_tag = f"끼어들기 감속 {ci_arrow} {int(round(st.cutin_dist_m))}m".strip()
-      fo_ci, _ = self._smart_font(ci_tag, 19, bold=True)
-      cw_ci = d.textbbox((0, 0), ci_tag, font=fo_ci)[2] + 28
+      ci_urgent = (st.cutin_dist_m <= 12.0) or (st.cutin_stage == "entering") or (0.0 < st.cutin_ttc_s <= 2.5)
+      ci_act_lbl = "감속" if st.long_active else "주의"
+      ci_d_int = int(round(st.cutin_dist_m))
+      if st.cutin_side == "left":
+        ci_tag = f"◀◀ 좌측 끼어들기 {ci_d_int}m · {ci_act_lbl}"
+      elif st.cutin_side == "right":
+        ci_tag = f"우측 끼어들기 {ci_d_int}m · {ci_act_lbl} ▶▶"
+      else:
+        ci_tag = f"끼어들기 {ci_d_int}m · {ci_act_lbl}"
+      pulse_on = (int(time.monotonic() * 4.0) % 2) == 0
+      ci_bg = ("#DC2626" if pulse_on else "#B91C1C") if ci_urgent else ("#D97706" if pulse_on else "#B45309")
+      ci_bd = "#FECACA" if ci_urgent else "#FDE68A"
+      fo_ci, _ = self._smart_font(ci_tag, 21, bold=True)
+      cw_ci = d.textbbox((0, 0), ci_tag, font=fo_ci)[2] + 34
       cx_ci = (960 - cw_ci // 2)
-      self._pill(d, cx_ci, 114, ci_tag, "#D97706", "#FFFFFF", "#FDE68A", size=19, pad_x=14, pad_y=4, radius=12, min_h=30)
+      self._pill(d, cx_ci, 108, ci_tag, ci_bg, "#FFFFFF", ci_bd, size=21, pad_x=17, pad_y=5, radius=13, border_w=2, min_h=36)
 
     # Progressive + Sharp + S-Curve 2.5D Road Geometry:
     # Uses live drivingModelData.path.yCoefficients (0~4.2s lookahead trajectory) blended with
@@ -7063,6 +7088,8 @@ class TurzxHudRenderer:
         elif blk_lane_dir in (-1, 1):
           lc_radar_side = blk_lane_dir
 
+      cutin_side_num = -1 if (st.cutin_active and st.cutin_side == "left") else (1 if (st.cutin_active and st.cutin_side == "right") else 0)
+      cutin_car_drawn = False
       has_close_radar: dict[int, bool] = {-1: False, 1: False}
       # Render multi-radar adjacent vehicles back-to-front (farther first) with live distance + speed!
       sv_list = sorted(st.side_vehicles or [], key=lambda item: -_finite(item.get("d_rel", 0.0), 0.0))
@@ -7076,7 +7103,11 @@ class TurzxHudRenderer:
           has_close_radar[side] = True
         bsd_on = st.left_blindspot if side < 0 else st.right_blindspot
         blk_on = st.left_blinker if side < 0 else st.right_blinker
-        if bsd_on and d_sv < 13.0:
+        is_cutin_sv = bool(cutin_side_num == side and st.cutin_dist_m > 0.0 and abs(d_sv - st.cutin_dist_m) <= 6.5)
+        if is_cutin_sv:
+          alert_lvl = "red"
+          cutin_car_drawn = True
+        elif bsd_on and d_sv < 13.0:
           alert_lvl = "red" if blk_on else "amber"
         else:
           alert_lvl = "normal"
@@ -7100,7 +7131,27 @@ class TurzxHudRenderer:
         if 545.0 <= sx_c <= 1375.0:
           car_y0 = int(round(sv_tire_y - sh_c * 0.86))
           da.paste_rgba_2x(sv_spr2, sx_c - sw_c / 2.0, car_y0)
-          if d_sv >= 3.0 and car_y0 > 100:
+          if is_cutin_sv and car_y0 > 100:
+            # Draw vivid inward cut-in trajectory arrow pointing from cutting-in vehicle into ego lane!
+            in_dir = -side  # left(-1) moves right(+1), right(+1) moves left(-1)
+            ax0 = sx_c + in_dir * (sw_c * 0.45)
+            ax1 = _road_center_x(sv_tire_y) - in_dir * 26.0
+            ay = sv_tire_y - sh_c * 0.35
+            if (in_dir > 0 and ax1 > ax0 + 18.0) or (in_dir < 0 and ax1 < ax0 - 18.0):
+              a_col = (239, 68, 68, 240)
+              da.line([(ax0, ay), (ax1, ay)], fill=a_col, width=5)
+              da.polygon([
+                (ax1 + in_dir * 14.0, ay),
+                (ax1 - in_dir * 4.0, ay - 10.0),
+                (ax1 - in_dir * 4.0, ay + 10.0),
+              ], fill=a_col)
+            ci_lbl = f"끼어들기 {d_sv:.0f}m"
+            fo_cs, _ = self._smart_font(ci_lbl, 16, bold=True)
+            w_cs = d.textbbox((0, 0), ci_lbl, font=fo_cs)[2] + 18
+            px_cs = int(round(max(552.0, min(1368.0 - w_cs, sx_c - w_cs * 0.5))))
+            py_cs = int(round(max(114.0, car_y0 - 30.0)))
+            stage_post_ui.append(lambda _x=px_cs, _y=py_cs, _t=ci_lbl: self._pill(d, _x, _y, _t, "#DC2626", "#FFFFFF", "#FECACA", size=16, pad_x=9, pad_y=2, radius=8, border_w=2, min_h=26))
+          elif d_sv >= 3.0 and car_y0 > 100:
             sv_txt = f"{d_sv:.0f}m·{v_sv_kph}" if v_sv_kph >= 0 else f"{d_sv:.0f}m"
             is_tgt_car = (lc_radar_side == side)
             if is_tgt_car and alert_lvl == "normal":
@@ -7116,6 +7167,21 @@ class TurzxHudRenderer:
             else:
               lbl_c = (pal["red"] if alert_lvl == "red" else pal["amber"]) if alert_lvl != "normal" else ("#CBD5E1" if (theme == "dark" or st.adasis_tunnel_active) else "#475569")
               stage_post_ui.append(lambda _x=sx_c, _y=car_y0 - 4, _t=sv_txt, _c=lbl_c: self._text(d, (_x, _y), _t, fill=_c, size=18 if v_sv_kph >= 0 else 20, bold=True, anchor="mb", prefer_mono=True))
+
+      # If cut-in vehicle already entered inner handover zone (no longer in outer side_vehicles), still render directional inward arrow!
+      if cutin_side_num in (-1, 1) and not cutin_car_drawn and st.cutin_dist_m > 0.0:
+        d_ci_v = max(2.5, min(40.0, st.cutin_dist_m))
+        ci_y = (374.0 - (374.0 - 266.0) * (d_ci_v / 10.0)) if d_ci_v <= 10.0 else (278.0 - (278.0 - (horizon_y + 46.0)) * min(1.0, (d_ci_v / 95.0) ** 0.65))
+        in_dir = -cutin_side_num
+        ax0 = _lane_x(cutin_side_num * 0.85, ci_y)
+        ax1 = _road_center_x(ci_y) - in_dir * 18.0
+        a_col = (239, 68, 68, 240)
+        da.line([(ax0, ci_y - 16.0), (ax1, ci_y - 16.0)], fill=a_col, width=5)
+        da.polygon([
+          (ax1 + in_dir * 14.0, ci_y - 16.0),
+          (ax1 - in_dir * 4.0, ci_y - 26.0),
+          (ax1 - in_dir * 4.0, ci_y - 6.0),
+        ], fill=a_col)
 
       # Option 1 (BSD/BCW) + Rear-Corner Radar Distance & Closing Speed!
       ex_ref = _road_center_x(ego_tire_y)

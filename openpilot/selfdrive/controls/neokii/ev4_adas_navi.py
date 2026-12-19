@@ -2089,10 +2089,22 @@ class Ev4MultiRadarTracker:
   def __init__(self) -> None:
     # addr -> [d_rel, y_rel, v_rel, qual, v_lat, streak, ts_mono, src_tag, peak_abs_y, inward_streak]
     self._tracks: dict[int, list[Any]] = {}
+    # Curve-compensated lane-frame tracking per addr: addr -> [peak_y_lane, inward_streak_lane, prev_y_lane, last_eval_t]
+    self._lane_track_hist: dict[int, list[float]] = {}
     self._last_rx_mono: float = 0.0
     self._cutin_latch_until: float = 0.0
     self._cutin_latch_data: dict[str, Any] | None = None
     self._cutin_latch_addr: int | None = None
+
+  def has_cutin_activity(self, now: float) -> bool:
+    if self._cutin_latch_data is not None and now <= self._cutin_latch_until:
+      return True
+    for rec in self._tracks.values():
+      if rec[5] >= 3 and 2.0 <= rec[0] <= 40.0 and abs(rec[1]) <= 2.8:
+        in_strk = int(rec[9]) if len(rec) > 9 else 0
+        if in_strk >= 1:
+          return True
+    return False
 
   def feed_frame(self, src: int, addr: int, dat: bytes, now: float | None = None) -> bool:
     if src != 1 or len(dat) < 16:
@@ -2161,19 +2173,23 @@ class Ev4MultiRadarTracker:
         streak = prev[5] + 1
         if streak > 200:
           streak = 200
-        # Track recent outward lateral peak & sustained inward streak (decay peak when cruising in-lane so old curves never linger)
+        # Track recent outward lateral peak & sustained inward streak (gentle 2.0s decay so steady cut-ins keep travel)
         abs_y = -y_rel if y_rel < 0.0 else y_rel
         prev_inward_streak = int(prev[9]) if len(prev) > 9 else 0
         if (y_rel * prev_y) >= 0.0:
           v_in_raw = (-v_lat if y_rel > 0.0 else v_lat) if abs_y > 1e-3 else 0.0
-          if v_in_raw >= 0.35:
+          if v_in_raw >= 0.25:
             inward_streak = prev_inward_streak + 1
             if inward_streak > 50:
               inward_streak = 50
             peak_abs_y = max(prev[8], abs_y)
-          else:
+          elif v_in_raw <= -0.25:
             inward_streak = 0
-            decay = min(1.0, dt / 0.8)
+            decay = min(1.0, dt / 0.45)
+            peak_abs_y = max(abs_y, prev[8] + (abs_y - prev[8]) * decay)
+          else:
+            inward_streak = max(0, prev_inward_streak - 1)
+            decay = min(1.0, dt / 2.0)
             peak_abs_y = max(abs_y, prev[8] + (abs_y - prev[8]) * decay)
         else:
           inward_streak = 0
@@ -2214,12 +2230,20 @@ class Ev4MultiRadarTracker:
     dead = [k for k, v in self._tracks.items() if float(v[6]) < stale_cut]
     for k in dead:
       del self._tracks[k]
+      self._lane_track_hist.pop(k, None)
+    for k in list(self._lane_track_hist.keys()):
+      if k not in self._tracks:
+        del self._lane_track_hist[k]
 
     available = self._last_rx_mono > 0.0 and (now - self._last_rx_mono) <= 1.0
     curv = (math.radians(yaw_rate_dps) / max(v_ego_ms, 5.0)) if v_ego_ms >= 5.0 else 0.0
-    # Strict straight/gentle-road guard (<=10 deg steer & <=0.0020 curv) eliminates curve sagitta false cut-ins
-    straight_enough = abs(steer_deg) <= 10.0 and abs(curv) <= 0.0020
-    allow_cutin = bool(available and v_ego_ms >= 8.3 and straight_enough and not left_blinker and not right_blinker)
+    # Support straight roads, city merges (>=12 km/h), and gentle highway/urban curves (<=18 deg & <=0.0040 curv)
+    # using curve-compensated lane-frame tracking so parallel cars on curves never false-trigger.
+    abs_steer = abs(steer_deg)
+    abs_curv = abs(curv)
+    road_ok = abs_steer <= 18.0 and abs_curv <= 0.0040
+    is_curved = abs_steer > 10.0 or abs_curv > 0.0020
+    allow_cutin = bool(available and v_ego_ms >= 3.3 and road_ok and not left_blinker and not right_blinker)
 
     best_cutin: dict[str, Any] | None = None
     best_cutin_addr: int | None = None
@@ -2257,53 +2281,104 @@ class Ev4MultiRadarTracker:
       d_rel, y_rel, v_rel, qual, v_lat, streak, _ts, src_tag, peak_abs_y = rec[:9]
       inward_streak = int(rec[9]) if len(rec) > 9 else streak
       v_abs = v_ego_ms + v_rel
-      # Strictly ignore stationary clutter (guardrails, bridges, parked cars)
-      if v_abs < 4.0:
+      # Strictly ignore stationary clutter (guardrails, bridges, parked cars) while allowing slow city cut-ins (>=6.5 km/h)
+      if v_abs < 1.8:
         continue
-      curv_comp = curv if abs(curv) <= 0.0040 else 0.0
+      curv_comp = curv if abs_curv <= 0.0045 else 0.0
       y_lane = y_rel - (0.5 * curv_comp * d_rel * d_rel)
       # Curve-compensated lateral velocity (d/dt of y_lane removes gentle-curve pass-by geometric drift)
       v_lat_lane = v_lat - (curv_comp * d_rel * v_rel)
-      high_q = (qual >= 20) if src_tag == "front" else (qual >= 50)
-
-      # 1) Anticipatory Cut-in Detection (strictly excludes adjacent-lane pass-by reflection artifacts):
-      #    (a) Standard zone (1.15..2.30m): sustained inward motion (>=3 frames, >=0.65 m/s curve-compensated,
-      #        >=0.55m recent inward travel) encroaching into our lane boundary; rejects close side-by-side
-      #        overtake passes (d < 9m & |y| >= 1.85m while ego is passing >=9 km/h faster)
-      #    (b) Inner handover zone (<1.15m): keep tracking an already-cutting-in car (>=0.70m recent inward travel)
-      #        so it is never dropped in the gap before stock SCC_CONTROL locks onto it
-      inward_travel = peak_abs_y - abs(y_rel)
       abs_y_lane = abs(y_lane)
-      if allow_cutin and high_q and streak >= 6 and 2.5 <= d_rel <= 38.0 and abs_y_lane <= 2.30:
-        v_inward = -math.copysign(1.0, y_lane) * v_lat_lane if abs_y_lane > 1e-3 else 0.0
-        # Reject fast-overtaking vehicles pulling away at mid-range (e.g. d=20m, v_rel=+3.8 m/s) while keeping bumper-close merges guarded
+      v_inward = -math.copysign(1.0, y_lane) * v_lat_lane if abs_y_lane > 1e-3 else 0.0
+
+      # Update curve-compensated lane-frame peak & sustained inward streak (eliminates curve sagitta false travel)
+      lh = self._lane_track_hist.get(addr)
+      if lh is None or (now - lh[3]) > 0.60 or (y_lane * lh[2]) < 0.0:
+        # On fresh track entry, seed conservatively from current abs_y_lane (never trust huge stale raw peaks)
+        init_peak = max(abs_y_lane, min(peak_abs_y, abs_y_lane + 0.8)) if (abs_curv <= 0.0015 and abs_y_lane <= 3.6) else abs_y_lane
+        lh = [init_peak, 1.0 if v_inward >= 0.25 else 0.0, y_lane, now]
+        self._lane_track_hist[addr] = lh
+      else:
+        dt_lh = max(0.01, now - lh[3])
+        if v_inward >= 0.25:
+          lh[0] = max(lh[0], abs_y_lane)
+          lh[1] = min(50.0, lh[1] + 1.0)
+        elif v_inward <= -0.25:
+          decay_lh = min(1.0, dt_lh / 0.45)
+          lh[0] = max(abs_y_lane, lh[0] + (abs_y_lane - lh[0]) * decay_lh)
+          lh[1] = 0.0
+        else:
+          decay_lh = min(1.0, dt_lh / 2.2)
+          lh[0] = max(abs_y_lane, lh[0] + (abs_y_lane - lh[0]) * decay_lh)
+          lh[1] = max(0.0, lh[1] - 0.5)
+        lh[2] = y_lane
+        lh[3] = now
+
+      high_q = (qual >= 20) if src_tag == "front" else (qual >= 45)
+
+      # 1) Anticipatory Cut-in Detection (low-latency straight + gentle-curve + city >=12 km/h):
+      #    (a) Standard zone (1.05..2.45m): sustained curve-compensated inward motion encroaching into our lane
+      #    (b) Fast-dive outer zone (2.45..3.60m): aggressive high-speed dive-in at close range (<=18m)
+      #    (c) Inner handover zone (<1.05m): keep tracking an entering vehicle until stock SCC locks onto it
+      lane_travel = max(0.0, lh[0] - abs_y_lane)
+      raw_travel = max(0.0, peak_abs_y - abs(y_rel))
+      inward_travel = lane_travel if is_curved else max(lane_travel, raw_travel)
+      eff_inward_streak = max(int(lh[1]), inward_streak if not is_curved else 0)
+      max_cutin_d = (min(32.0, 26.0 / max(1.0, abs_curv / 0.0020)) if is_curved else 38.0)
+      if allow_cutin and high_q and streak >= 4 and 2.5 <= d_rel <= max_cutin_d and abs_y_lane <= 3.60:
+        # Reject fast-overtaking vehicles pulling away at mid-range (e.g. d=20m, v_rel=+3.8 m/s) while keeping close merges guarded
         closing_or_close = (
-          (v_rel <= -1.0)
-          or (v_rel <= 1.5 and d_rel < max(12.0, v_ego_ms * 1.1))
-          or (d_rel < 10.0 and v_rel <= 3.0)
+          (v_rel <= -0.5)
+          or (v_rel <= 1.8 and d_rel < max(16.0, v_ego_ms * 1.35))
+          or (d_rel < 12.0 and v_rel <= 3.0)
         )
         # Reject front-fender reflection-walk phantom cut-ins when ego overtakes an adjacent-lane car side-by-side
-        pass_by_adjacent = (abs_y_lane >= 1.85 and v_rel <= -2.5 and d_rel < 9.0)
+        pass_by_adjacent = (abs_y_lane >= 1.80 and v_rel <= -2.5 and d_rel < 9.5)
+        curve_v_pad = 0.20 if is_curved else 0.0
+        curve_t_pad = 0.20 if is_curved else 0.0
+        v_in_req = (0.38 if (d_rel <= 14.0 and abs_y_lane <= 1.95) else 0.45) + curve_v_pad
+        trv_req = 0.40 + curve_t_pad
         std_cutin = (
-          1.15 <= abs_y_lane <= 2.30
+          1.05 <= abs_y_lane <= 2.30
           and not pass_by_adjacent
-          and inward_streak >= 3
-          and inward_travel >= 0.55
-          and v_inward >= 0.65
-          and (abs_y_lane - v_inward * 1.1) <= 1.15
+          and eff_inward_streak >= (3 if is_curved else 2)
+          and inward_travel >= trv_req
+          and v_inward >= v_in_req
+          and (abs_y_lane - v_inward * 1.4) <= 1.15
           and closing_or_close
+        )
+        fast_dive_cutin = (
+          (not is_curved)
+          and 2.30 < abs_y_lane <= 3.60
+          and 5.5 <= d_rel <= 18.0
+          and v_rel <= -1.5
+          and not (v_rel <= -2.5 and d_rel < 9.5 and v_inward < 2.2)
+          and eff_inward_streak >= 3
+          and inward_travel >= 1.20
+          and v_inward >= 1.80
+          and (abs_y_lane - v_inward * 1.1) <= 1.20
         )
         inner_cutin = (
-          abs_y_lane < 1.15
-          and inward_travel >= 0.70
-          and (v_inward >= 0.30 or d_rel <= 15.0)
+          abs_y_lane < 1.05
+          and inward_travel >= (0.65 if is_curved else 0.45)
+          and (v_inward >= (0.35 if is_curved else 0.20) or d_rel <= 16.0)
           and closing_or_close
         )
-        if std_cutin or inner_cutin:
+        if std_cutin or fast_dive_cutin or inner_cutin:
+          ttc_s = round(d_rel / max(0.1, -v_rel), 1) if v_rel < -0.3 else 99.0
+          stage = "entering" if abs_y_lane < 1.15 else "approaching"
+          # Audible/driver alert only when genuinely relevant (close or closing), preventing alert fatigue
+          driver_alert = bool(
+            (d_rel <= 28.0 and v_rel <= 1.2)
+            or (d_rel <= 14.0 and v_rel <= 2.5)
+            or (v_rel <= -1.5 and d_rel <= 36.0)
+          )
           if best_cutin is None or d_rel < float(best_cutin["dist_m"]):
             best_cutin_addr = addr
             best_cutin = {
               "active": True,
+              "alert": driver_alert,
+              "stage": stage,
               "side": "left" if y_lane > 0.0 else "right",
               "dist_m": round(d_rel, 1),
               "v_rel_ms": round(v_rel, 2),
@@ -2311,6 +2386,7 @@ class Ev4MultiRadarTracker:
               "v_kph": round(max(0.0, v_abs * 3.6), 1),
               "y_lat_m": round(y_lane, 2),
               "v_inward_ms": round(v_inward, 2),
+              "ttc_s": ttc_s,
               "source": src_tag,
             }
 
@@ -2477,15 +2553,15 @@ class Ev4MultiRadarTracker:
     if best_cutin is not None:
       self._cutin_latch_data = best_cutin
       self._cutin_latch_addr = best_cutin_addr
-      self._cutin_latch_until = now + 0.25
+      self._cutin_latch_until = now + 0.30
     elif allow_cutin and self._cutin_latch_data is not None and now <= self._cutin_latch_until:
       # Release latch immediately if the latched track disappeared, passed ego (<2.5m), or drifted back outside our lane
       l_rec = self._tracks.get(self._cutin_latch_addr) if self._cutin_latch_addr is not None else None
       l_still_valid = False
       if l_rec is not None and float(l_rec[0]) >= 2.5:
-        l_curv = curv if abs(curv) <= 0.0040 else 0.0
+        l_curv = curv if abs_curv <= 0.0045 else 0.0
         l_y_lane = float(l_rec[1]) - (0.5 * l_curv * float(l_rec[0]) * float(l_rec[0]))
-        l_still_valid = abs(l_y_lane) <= 2.35
+        l_still_valid = abs(l_y_lane) <= 2.50
       if l_still_valid:
         best_cutin = dict(self._cutin_latch_data)
       else:
@@ -2498,7 +2574,8 @@ class Ev4MultiRadarTracker:
       self._cutin_latch_until = 0.0
 
     cutin_out = best_cutin if best_cutin is not None else {
-      "active": False, "side": "", "dist_m": 0.0, "v_rel_ms": 0.0, "v_abs_ms": 0.0, "v_kph": 0.0, "y_lat_m": 0.0, "v_inward_ms": 0.0, "source": "",
+      "active": False, "alert": False, "stage": "", "side": "", "dist_m": 0.0,
+      "v_rel_ms": 0.0, "v_abs_ms": 0.0, "v_kph": 0.0, "y_lat_m": 0.0, "v_inward_ms": 0.0, "ttc_s": 99.0, "source": "",
     }
     return {
       "available": available,
@@ -2767,7 +2844,8 @@ class Ev4AdasNaviManager:
     if not self._dirty:
       return False
     t = time.monotonic() if now is None else float(now)
-    if (t - self._last_shm_write_mono) < min_interval:
+    eff_interval = min(min_interval, 0.05) if self.multi_radar.has_cutin_activity(t) else min_interval
+    if (t - self._last_shm_write_mono) < eff_interval:
       return False
     parent = os.path.dirname(path)
     if not parent or not os.path.isdir(parent):
