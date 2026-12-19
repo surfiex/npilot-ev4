@@ -2176,7 +2176,7 @@ const agyUi = {
   proposals: [],
   activeSessionId: "",
   activeSession: null,
-  chatMode: "tune",
+  chatDraft: "",
   tuneScope: "live",
   livePollStatus: "",
   livePollText: "",
@@ -3576,7 +3576,7 @@ async function agySelectSession(sid){
 
 async function agyCreateSession(){
   try{
-    const r = await api("/api/agy/session", {title: "새 EV4 질의", mode: agyUi.chatMode});
+    const r = await api("/api/agy/session", {title: "새 EV4 질의", mode: "full"});
     if(r.session){
       agyUi.activeSessionId = r.session.id;
       agyUi.activeSession = r.session;
@@ -3588,24 +3588,26 @@ async function agyCreateSession(){
   }
 }
 
-async function agySendChat(overridePrompt, overrideMode){
+async function agySendChat(overridePrompt){
   if(agyUi.busy) return;
   const inp = document.getElementById("agy-chat-input");
-  const prompt = String(overridePrompt != null ? overridePrompt : (inp ? inp.value : "")).trim();
+  const prompt = String(overridePrompt != null ? overridePrompt : (inp ? inp.value : agyUi.chatDraft)).trim();
   if(!prompt) return;
-  if(inp) inp.value = "";
-  const mode = overrideMode || agyUi.chatMode;
   try{
     if(!agyUi.activeSessionId){
-      const nr = await api("/api/agy/session", {title: prompt.slice(0, 36), mode});
+      const nr = await api("/api/agy/session", {title: prompt.slice(0, 36), mode: "full"});
       if(nr.session){
         agyUi.activeSessionId = nr.session.id;
         agyUi.activeSession = nr.session;
         agyUi.sessions.unshift(nr.session);
       }
     }
+    if(overridePrompt == null){
+      agyUi.chatDraft = "";
+      if(inp) inp.value = "";
+    }
     agyUi.busy = true;
-    agyUi.livePollStatus = mode === "tune" ? "실시간 주행튜닝 데이터 분석 시작..." : "AGY 분석 시작...";
+    agyUi.livePollStatus = "AGY 분석 · 작업 시작...";
     agyUi.livePollText = "";
     if(agyUi.activeSession){
       agyUi.activeSession.messages = agyUi.activeSession.messages || [];
@@ -3615,12 +3617,13 @@ async function agySendChat(overridePrompt, overrideMode){
     await api("/api/agy/chat", {
       session_id: agyUi.activeSessionId,
       prompt,
-      mode,
+      mode: "full",
       scope: agyUi.tuneScope,
     });
     startAgyPoll(agyUi.activeSessionId);
   }catch(e){
     agyUi.busy = false;
+    if(overridePrompt == null && !agyUi.chatDraft) agyUi.chatDraft = prompt;
     showToast("AGY 전송 실패: " + e.message, "err");
     renderBody();
   }
@@ -3640,7 +3643,6 @@ async function agyRunAnalyze(scope){
   if(agyUi.busy) return;
   try{
     agyUi.busy = true;
-    agyUi.chatMode = "tune";
     agyUi.livePollStatus = "실시간 주행튜닝 분석 시작 중...";
     agyUi.livePollText = "";
     renderBody();
@@ -3862,11 +3864,10 @@ function renderAgyLiveTab(root){
     props.forEach(p => { propMap[p.id] = p; });
     chatCard.innerHTML = `<div class="card-head">
         <div>
-          <div class="card-title">실시간 AGY 채팅</div>
-          <div class="card-desc">${agyUi.chatMode === "tune" ? "주행튜닝 모드: 실시간 주행 데이터 + nTune 권장 카드 생성" : "일반 분석 모드: 콤마4 상태·로그 기반 읽기 전용 질의"}</div>
+          <div class="card-title">실시간 AGY 통합 채팅</div>
+          <div class="card-desc">모드 구분 없이 질문·에러 분석·실시간 주행튜닝·코드 수정안 생성을 한 번에 요청할 수 있습니다.</div>
         </div>
         <div class="row-btns" style="margin-top:0">
-          <button class="btn ${agyUi.chatMode === "tune" ? "primary" : ""}" id="btn-agy-mode">${agyUi.chatMode === "tune" ? "주행튜닝 모드" : "일반 분석 모드"}</button>
           <button class="btn" id="btn-agy-new">+ 새 대화</button>
         </div>
       </div>
@@ -3874,35 +3875,31 @@ function renderAgyLiveTab(root){
         <select id="agy-sess-sel">${(agyUi.sessions || []).length ? agyUi.sessions.map(s => `<option value="${escHtml(s.id)}" ${s.id === agyUi.activeSessionId ? "selected" : ""}>${escHtml(s.title || s.id)} (${s.message_count || 0})</option>`).join("") : '<option value="">새 대화를 시작해 주세요</option>'}</select>
       </div>
       <div class="agy-chips">
-        <button type="button" class="agy-chip accent" data-q="현재 실시간 주행 데이터를 보고 조향 안정성과 가감속 튜닝 권장안을 알려줘" data-m="tune">실시간 주행 튜닝 추천</button>
-        <button type="button" class="agy-chip" data-q="방금 코너 안쪽 쏠림이나 핸들 좌우 흔들림 원인을 분석하고 보수적 보정값을 제안해줘" data-m="tune">코너 쏠림·흔들림 진단</button>
-        <button type="button" class="agy-chip" data-q="정차 시 앞차 거리와 브레이크 저크를 부드럽게 다듬을 nTune 추천값을 알려줘" data-m="tune">정차·가감속 부드럽게</button>
-        <button type="button" class="agy-chip" data-q="현재 콤마4 상태와 에러 로그에 이상이 있는지 점검해줘" data-m="chat">상태·에러 점검</button>
+        <button type="button" class="agy-chip accent" data-q="현재 실시간 주행 데이터를 보고 조향 안정성과 가감속 튜닝 권장안을 알려줘">실시간 주행 튜닝 추천</button>
+        <button type="button" class="agy-chip" data-q="방금 코너 안쪽 쏠림이나 핸들 좌우 흔들림 원인을 분석하고 보수적 보정값을 제안해줘">코너 쏠림·흔들림 진단</button>
+        <button type="button" class="agy-chip" data-q="정차 시 앞차 거리와 브레이크 저크를 부드럽게 다듬을 nTune 추천값을 알려줘">정차·가감속 부드럽게</button>
+        <button type="button" class="agy-chip" data-q="현재 콤마4 상태와 에러 로그에 이상이 있는지 점검해줘">상태·에러 점검</button>
       </div>
       <div class="agy-chat-box" id="agy-chat-box">
         ${msgs.length ? msgs.map(m => {
           const tp = m.tuning_proposal_id ? propMap[m.tuning_proposal_id] : null;
           return `<div class="agy-msg ${m.role === "user" ? "user" : "assistant"}"><div>${m.role === "assistant" ? renderAgyMd(m.content) : escHtml(m.content)}</div>${tp ? buildAgyProposalHtml(tp, true) : ""}</div>`;
-        }).join("") : '<div class="card-desc">실시간 주행 중 느낀 점이나 개선하고 싶은 동작을 입력하면 AGY가 현재 텔레메트리와 nTune 설정을 분석해 답변합니다.</div>'}
+        }).join("") : '<div class="card-desc">실시간 주행 중 느낀 점·튜닝 요청·코드 수정을 입력하면 AGY가 현재 텔레메트리와 설정을 분석해 답변합니다.</div>'}
         ${agyUi.busy ? `<div class="agy-msg status">⏳ ${escHtml(agyUi.livePollStatus || "AGY 분석 중...")}</div>` : ""}
         ${agyUi.busy && agyUi.livePollText ? `<div class="agy-msg assistant">${renderAgyMd(agyUi.livePollText)}</div>` : ""}
       </div>
       <div class="agy-composer">
-        <textarea id="agy-chat-input" rows="2" placeholder="예: 60km/h 커브에서 안쪽으로 조금 쏠려요. 보수적으로 튜닝 추천해줘"></textarea>
+        <textarea id="agy-chat-input" rows="2" placeholder="예: 60km/h 커브에서 안쪽으로 조금 쏠려요. 보수적으로 튜닝 추천해줘">${escHtml(agyUi.chatDraft || "")}</textarea>
         ${agyUi.busy
           ? '<button class="btn danger" id="btn-agy-cancel" style="flex-shrink:0">중지</button>'
           : '<button class="btn primary" id="btn-agy-send" style="flex-shrink:0">전송</button>'}
       </div>`;
     wireAgyProposalButtons(chatCard);
-    chatCard.querySelector("#btn-agy-mode").onclick = () => {
-      agyUi.chatMode = agyUi.chatMode === "tune" ? "chat" : "tune";
-      renderBody();
-    };
     chatCard.querySelector("#btn-agy-new").onclick = () => agyCreateSession();
     const sel = chatCard.querySelector("#agy-sess-sel");
     if(sel) sel.onchange = () => { if(sel.value) agySelectSession(sel.value); };
     chatCard.querySelectorAll("[data-q]").forEach(b => {
-      b.onclick = () => agySendChat(b.getAttribute("data-q"), b.getAttribute("data-m"));
+      b.onclick = () => agySendChat(b.getAttribute("data-q"));
     });
     const sendBtn = chatCard.querySelector("#btn-agy-send");
     if(sendBtn) sendBtn.onclick = () => agySendChat();
@@ -3910,8 +3907,9 @@ function renderAgyLiveTab(root){
     if(cancelBtn) cancelBtn.onclick = () => agyCancelChat();
     const inp = chatCard.querySelector("#agy-chat-input");
     if(inp){
+      inp.oninput = () => { agyUi.chatDraft = inp.value; };
       inp.onkeydown = (ev) => {
-        if(ev.key === "Enter" && !ev.shiftKey){
+        if(ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && ev.keyCode !== 229){
           ev.preventDefault();
           agySendChat();
         }
@@ -5457,6 +5455,12 @@ function renderCanLabTab(root){
 }
 
 function renderBody(){
+  const prevAgyInp = document.getElementById("agy-chat-input");
+  const hadAgyFocus = Boolean(prevAgyInp && document.activeElement === prevAgyInp);
+  const agySelStart = hadAgyFocus ? prevAgyInp.selectionStart : null;
+  const agySelEnd = hadAgyFocus ? prevAgyInp.selectionEnd : null;
+  if(prevAgyInp) agyUi.chatDraft = prevAgyInp.value;
+
   const root = document.getElementById("app");
   root.innerHTML = "";
   if(!state) return;
@@ -5477,6 +5481,15 @@ function renderBody(){
     renderReportTab(root);
   }else if(activeTab === "agy_live"){
     renderAgyLiveTab(root);
+    if(hadAgyFocus){
+      const nextAgyInp = document.getElementById("agy-chat-input");
+      if(nextAgyInp){
+        nextAgyInp.focus();
+        if(agySelStart !== null && agySelEnd !== null){
+          try{ nextAgyInp.setSelectionRange(agySelStart, agySelEnd); }catch(_e){}
+        }
+      }
+    }
   }else if(activeTab === "battery"){
     renderBatteryTab(root);
   }else if(activeTab === "hud"){
@@ -6340,9 +6353,10 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
     self._send_json(code, data)
 
   def _handle_agy_session_create(self, body: dict[str, Any]) -> None:
+    req_mode = str(body.get("mode") or "full")
     payload = {
       "title": str(body.get("title") or "새 EV4 질의")[:80],
-      "mode": str(body.get("mode") or "tune") if str(body.get("mode") or "") in ("chat", "tune") else "tune",
+      "mode": req_mode if req_mode in ("full", "chat", "tune") else "full",
     }
     code, data = self.server.agy_bridge.request_json("POST", "/api/sessions", body=payload, timeout=5.0)
     self._send_json(code, data)
@@ -6356,9 +6370,9 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
     if not prompt:
       self._send_json(400, {"ok": False, "error": "질문 내용을 입력해 주세요"})
       return
-    mode = str(body.get("mode") or "chat")
-    if mode not in ("chat", "tune"):
-      mode = "chat"
+    mode = str(body.get("mode") or "full")
+    if mode not in ("full", "chat", "tune"):
+      mode = "full"
     payload = {
       "prompt": prompt,
       "mode": mode,
