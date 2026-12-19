@@ -312,6 +312,12 @@ class Ev4RearRadarTracker:
     self._rf_dist_m: float = 0.0
     self._rf_lat_m: float = 0.0
     self._rf_block_until: float = 0.0
+    # Close-range (1.0..6.2m) 0x1EA front-corner cut-in kinematics per side:
+    # [peak_lat, prev_lat, prev_dist, v_in_ema, d_rate_ema, inward_streak, last_t]
+    self._lf_fc_hist: list[float] | None = None
+    self._rf_fc_hist: list[float] | None = None
+    self._fc_cutin_latch_until: float = 0.0
+    self._fc_cutin_latch_data: dict[str, Any] | None = None
 
   @staticmethod
   def _front_corner_blocks(detect: int, dist_m: float, lat_m: float) -> bool:
@@ -321,6 +327,39 @@ class Ev4RearRadarTracker:
       FRONT_CORNER_BLOCK_MIN_DIST_M <= dist_m <= FRONT_CORNER_BLOCK_MAX_DIST_M
       and FRONT_CORNER_BLOCK_MIN_LAT_M <= lat_m <= FRONT_CORNER_BLOCK_MAX_LAT_M
     )
+
+  @staticmethod
+  def _step_fc_hist(
+    hist: list[float] | None,
+    det: int,
+    dist_m: float,
+    lat_m: float,
+    now: float,
+  ) -> list[float] | None:
+    # Require positive detect, bumper range 1.0..6.5m, and valid non-zero lateral (lat_m==0 is guardrail clutter)
+    if det <= 0 or not (1.0 <= dist_m <= 6.5 and 0.9 <= lat_m <= 4.2):
+      return None
+    if hist is None:
+      return [lat_m, lat_m, dist_m, 0.0, 0.0, 0.0, now]
+    dt = now - hist[6]
+    if not (0.015 <= dt <= 0.45) or abs(dist_m - hist[2]) > 2.5 or abs(lat_m - hist[1]) > 1.5:
+      return [lat_m, lat_m, dist_m, 0.0, 0.0, 0.0, now]
+    inst_vin = max(-4.0, min(4.0, (hist[1] - lat_m) / dt))
+    inst_dr = max(-15.0, min(15.0, (dist_m - hist[2]) / dt))
+    v_in = 0.60 * hist[3] + 0.40 * inst_vin
+    d_rate = 0.65 * hist[4] + 0.35 * inst_dr
+    if v_in >= 0.30:
+      peak_lat = max(hist[0], lat_m)
+      in_strk = min(50.0, hist[5] + 1.0)
+    elif v_in <= -0.25:
+      decay = min(1.0, dt / 0.40)
+      peak_lat = max(lat_m, hist[0] + (lat_m - hist[0]) * decay)
+      in_strk = 0.0
+    else:
+      decay = min(1.0, dt / 1.8)
+      peak_lat = max(lat_m, hist[0] + (lat_m - hist[0]) * decay)
+      in_strk = max(0.0, hist[5] - 0.5)
+    return [peak_lat, lat_m, dist_m, v_in, d_rate, in_strk, now]
 
   def _update_front_corner(
     self,
@@ -333,12 +372,86 @@ class Ev4RearRadarTracker:
     self._lf_lat_m = round(max(0.0, float(lf_lat)), 1)
     if self._front_corner_blocks(self._lf_detect, self._lf_dist_m, self._lf_lat_m):
       self._lf_block_until = now + FRONT_CORNER_HOLD_S
+    self._lf_fc_hist = self._step_fc_hist(self._lf_fc_hist, self._lf_detect, self._lf_dist_m, self._lf_lat_m, now)
 
     self._rf_detect = int(rf_det)
     self._rf_dist_m = round(max(0.0, float(rf_dist)), 1)
     self._rf_lat_m = round(max(0.0, float(rf_lat)), 1)
     if self._front_corner_blocks(self._rf_detect, self._rf_dist_m, self._rf_lat_m):
       self._rf_block_until = now + FRONT_CORNER_HOLD_S
+    self._rf_fc_hist = self._step_fc_hist(self._rf_fc_hist, self._rf_detect, self._rf_dist_m, self._rf_lat_m, now)
+
+  def evaluate_front_corner_cutin(
+    self,
+    now: float,
+    *,
+    v_ego_ms: float,
+    steer_deg: float,
+    curv: float,
+    left_blinker: bool,
+    right_blinker: bool,
+  ) -> dict[str, Any] | None:
+    fresh_1ea = self._ts_1ea > 0.0 and (now - self._ts_1ea) <= 0.5
+    allow = bool(
+      fresh_1ea
+      and v_ego_ms >= 3.3
+      and abs(steer_deg) <= 18.0
+      and abs(curv) <= 0.0040
+      and not left_blinker
+      and not right_blinker
+    )
+    if not allow:
+      self._fc_cutin_latch_data = None
+      self._fc_cutin_latch_until = 0.0
+      return None
+
+    best: dict[str, Any] | None = None
+    for side, det, dist_m, lat_m, hist in (
+      ("left", self._lf_detect, self._lf_dist_m, self._lf_lat_m, self._lf_fc_hist),
+      ("right", self._rf_detect, self._rf_dist_m, self._rf_lat_m, self._rf_fc_hist),
+    ):
+      if hist is None or det <= 0 or (now - hist[6]) > 0.45:
+        continue
+      peak_lat, _prev_lat, _prev_d, v_in, d_rate, in_strk, _ts = hist
+      travel = peak_lat - lat_m
+      # Reject rapid overtaking pass-by (d_rate < -2.5 m/s) and stationary roadside objects (v_abs < 1.5 m/s)
+      v_abs = v_ego_ms + d_rate
+      if (
+        1.0 <= dist_m <= 6.2
+        and 1.0 <= lat_m <= 2.35
+        and in_strk >= 3.0
+        and travel >= 0.45
+        and v_in >= 0.55
+        and d_rate >= -2.5
+        and v_abs >= 1.5
+      ):
+        if best is None or dist_m < float(best["dist_m"]):
+          y_signed = lat_m if side == "left" else -lat_m
+          ttc_s = round(dist_m / max(0.1, -d_rate), 1) if d_rate < -0.3 else 99.0
+          best = {
+            "active": True,
+            "alert": True,
+            "stage": "entering",
+            "side": side,
+            "dist_m": round(dist_m, 1),
+            "v_rel_ms": round(d_rate, 2),
+            "v_abs_ms": round(max(0.0, v_abs), 2),
+            "v_kph": round(max(0.0, v_abs * 3.6), 1),
+            "y_lat_m": round(y_signed, 2),
+            "v_inward_ms": round(v_in, 2),
+            "ttc_s": ttc_s,
+            "source": "front_corner_1ea",
+          }
+
+    if best is not None:
+      self._fc_cutin_latch_data = best
+      self._fc_cutin_latch_until = now + 0.25
+      return best
+    if self._fc_cutin_latch_data is not None and now <= self._fc_cutin_latch_until:
+      return dict(self._fc_cutin_latch_data)
+    self._fc_cutin_latch_data = None
+    self._fc_cutin_latch_until = 0.0
+    return None
 
   @staticmethod
   def _combine_dist(d_a: float, fresh_a: bool, d_b: float, fresh_b: bool) -> float:
@@ -2815,14 +2928,29 @@ class Ev4AdasNaviManager:
     adasis_d["school_zone_380"] = bool(tsr_d.get("school_zone_380", False))
 
     chassis_d = self.chassis.to_dict(t)
+    yaw_dps = float(chassis_d.get("yaw_rate_dps", 0.0))
     multi_radar_d = self.multi_radar.evaluate(
       t,
       v_ego_ms=self._v_ego_ms,
       steer_deg=self.chassis._steer_deg,
-      yaw_rate_dps=float(chassis_d.get("yaw_rate_dps", 0.0)),
+      yaw_rate_dps=yaw_dps,
       left_blinker=self._left_blinker,
       right_blinker=self._right_blinker,
     )
+    # Fuse 0x1EA front-corner bumper radar (1.0..6.2m) when Bus 1 multi-radar misses or sees a farther track
+    curv_est = (math.radians(yaw_dps) / max(self._v_ego_ms, 5.0)) if self._v_ego_ms >= 5.0 else 0.0
+    fc_ci = self.rear_radar.evaluate_front_corner_cutin(
+      t,
+      v_ego_ms=self._v_ego_ms,
+      steer_deg=self.chassis._steer_deg,
+      curv=curv_est,
+      left_blinker=self._left_blinker,
+      right_blinker=self._right_blinker,
+    )
+    if fc_ci is not None:
+      mr_ci = multi_radar_d.get("cutin")
+      if (not isinstance(mr_ci, dict)) or (not mr_ci.get("active")) or (float(fc_ci["dist_m"]) + 2.0 < float(mr_ci.get("dist_m", 99.0) or 99.0)):
+        multi_radar_d["cutin"] = fc_ci
     return {
       "updated_wall": time.time(),
       "rear_radar": self.rear_radar.to_dict(t),
@@ -2844,7 +2972,8 @@ class Ev4AdasNaviManager:
     if not self._dirty:
       return False
     t = time.monotonic() if now is None else float(now)
-    eff_interval = min(min_interval, 0.05) if self.multi_radar.has_cutin_activity(t) else min_interval
+    fc_active = self.rear_radar._fc_cutin_latch_data is not None and t <= self.rear_radar._fc_cutin_latch_until
+    eff_interval = min(min_interval, 0.05) if (self.multi_radar.has_cutin_activity(t) or fc_active) else min_interval
     if (t - self._last_shm_write_mono) < eff_interval:
       return False
     parent = os.path.dirname(path)

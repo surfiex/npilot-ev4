@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import wave
 import zlib
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -2872,6 +2873,65 @@ function makeFieldCard(group, spec, opts){
       buttons.push(btn);
       box.appendChild(btn);
     });
+    if(group === "common" && (spec.key === "cutinAlertSound" || spec.key === "navSoundMode")){
+      const getPreviewKeys = () => {
+        const v = Math.round(Number(state.ntune[group][spec.key] ?? def));
+        if(spec.key === "cutinAlertSound"){
+          if(v === 1) return ["beep_cutin_left", "beep_cutin_right"];
+          if(v === 2) return ["chime_cutin_left", "chime_cutin_right"];
+          if(v === 3) return ["voice_cutin_left", "voice_cutin_right"];
+          return [];
+        }
+        if(v === 1) return ["chime_overtake_start", "chime_atc_left"];
+        if(v === 2) return ["voice_overtake_start", "voice_atc_left"];
+        return [];
+      };
+      const pRow = document.createElement("div");
+      pRow.style.cssText = "display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;";
+      const bLocal = document.createElement("button");
+      bLocal.type = "button";
+      bLocal.className = "choice-btn";
+      bLocal.style.cssText = "flex:1;min-width:120px;font-size:12px;padding:7px 10px;";
+      bLocal.textContent = "📱 폰/PC 미리듣기";
+      bLocal.onclick = async () => {
+        const keys = getPreviewKeys();
+        if(!keys.length){ showToast("알림음이 '끄기' 상태입니다"); return; }
+        bLocal.disabled = true;
+        try {
+          for(let i = 0; i < keys.length; i++){
+            await new Promise((resolve) => {
+              const a = new Audio("/api/sound/wav?key=" + encodeURIComponent(keys[i]));
+              a.onended = () => setTimeout(resolve, 260);
+              a.onerror = () => resolve();
+              a.play().catch(() => resolve());
+            });
+          }
+        } finally {
+          bLocal.disabled = false;
+        }
+      };
+      const bDev = document.createElement("button");
+      bDev.type = "button";
+      bDev.className = "choice-btn";
+      bDev.style.cssText = "flex:1;min-width:120px;font-size:12px;padding:7px 10px;";
+      bDev.textContent = "🔊 콤마4 스피커 테스트";
+      bDev.onclick = async () => {
+        const keys = getPreviewKeys();
+        if(!keys.length){ showToast("알림음이 '끄기' 상태입니다"); return; }
+        bDev.disabled = true;
+        try {
+          const r = await api("/api/sound/preview", { method: "POST", body: JSON.stringify({ keys }) });
+          showToast(r.message || "콤마4 스피커로 테스트 재생 중");
+        } catch(e) {
+          showToast(e.message || "주행 중에는 폰/PC 미리듣기를 이용해 주세요");
+        } finally {
+          setTimeout(() => { bDev.disabled = false; }, 1200);
+        }
+      };
+      pRow.appendChild(bLocal);
+      pRow.appendChild(bDev);
+      card.appendChild(pRow);
+    }
     return card;
   }
 
@@ -5606,6 +5666,68 @@ class NTuneWebServer(ThreadingHTTPServer):
       self.git_updater.start()
 
 
+_SOUND_PREVIEW_LOCK = threading.Lock()
+_ALLOWED_PREVIEW_WAVS: frozenset[str] = frozenset({
+  "beep_cutin_left",
+  "beep_cutin_right",
+  "chime_cutin_left",
+  "chime_cutin_right",
+  "voice_cutin_left",
+  "voice_cutin_right",
+  "chime_atc_left",
+  "chime_atc_right",
+  "chime_overtake_start",
+  "chime_overtake_return",
+  "chime_cits_red",
+  "chime_speed_bump",
+  "voice_atc_left",
+  "voice_atc_right",
+  "voice_overtake_start",
+  "voice_overtake_return",
+  "voice_cits_red",
+  "voice_speed_bump",
+})
+
+
+def _resolve_preview_wav_path(key: str) -> str | None:
+  k = str(key or "").strip()
+  if k not in _ALLOWED_PREVIEW_WAVS:
+    return None
+  p = os.path.join(BASEDIR, "openpilot/selfdrive/assets/sounds/npilot", f"{k}.wav")
+  return p if os.path.isfile(p) else None
+
+
+def _play_preview_wavs_on_device(keys: list[str], volume_scale: float = 0.65) -> None:
+  if not _SOUND_PREVIEW_LOCK.acquire(blocking=False):
+    return
+  try:
+    import numpy as np
+    import sounddevice as sd
+    vol = max(0.15, min(1.0, float(volume_scale)))
+    for idx, k in enumerate(keys[:2]):
+      p = _resolve_preview_wav_path(k)
+      if not p:
+        continue
+      with wave.open(p, "rb") as wf:
+        sr = wf.getframerate()
+        raw = wf.readframes(wf.getnframes())
+      arr = (np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0) * vol
+      sd.play(arr, samplerate=sr, blocking=True)
+      if idx == 0 and len(keys) > 1:
+        time.sleep(0.32)
+  except Exception as exc:
+    cloudlog.warning(f"ntune_web sound preview failed: {exc}")
+  finally:
+    _SOUND_PREVIEW_LOCK.release()
+
+
+def _is_preview_offroad() -> bool:
+  try:
+    return bool(Params().get_bool("IsOffroad"))
+  except Exception:
+    return False
+
+
 class _RequestTooLargeError(ValueError):
   pass
 
@@ -5772,6 +5894,19 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
     if path == "/api/battery":
       self._send_json(200, {"ok": True, **self.server.hud_controller.get_battery_payload()})
       return
+    if path == "/api/sound/wav":
+      wav_key = (query.get("key") or [""])[0]
+      wav_path = _resolve_preview_wav_path(wav_key)
+      if not wav_path:
+        self._send_json(404, {"ok": False, "error": "Sound not found"})
+        return
+      try:
+        with open(wav_path, "rb") as wf:
+          data = wf.read()
+        self._send_bytes(200, "audio/wav", data, cache_control="public, max-age=3600")
+      except OSError:
+        self._send_json(500, {"ok": False, "error": "Failed to read sound"})
+      return
     if path == "/api/ev4_adas":
       self._send_json(200, {"ok": True, **self.server.hud_controller.get_adas_navi_payload()})
       return
@@ -5780,6 +5915,9 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       return
     if path == "/api/can_lab/status":
       self._send_json(200, {"ok": True, **self.server.can_lab.get_status()})
+      return
+    if path == "/api/sound/preview":
+      self._handle_sound_preview(body)
       return
     if path == "/api/agy/config":
       self._send_json(200, {"ok": True, "config": self.server.agy_bridge.get_config()})
@@ -5848,6 +5986,9 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       return
     if path == "/api/can_lab/discovery/delete":
       self._handle_can_lab_delete_discovery(body)
+      return
+    if path == "/api/sound/preview":
+      self._handle_sound_preview(body)
       return
     if path == "/api/agy/config":
       self._handle_agy_config_update(body)
@@ -6244,6 +6385,32 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       pass
     finally:
       ctrl.unregister_stream_client()
+
+  def _handle_sound_preview(self, body: dict[str, Any]) -> None:
+    keys_raw = body.get("keys")
+    if not isinstance(keys_raw, list) or not keys_raw:
+      self._send_json(400, {"ok": False, "error": "재생할 알림음 키가 없습니다."})
+      return
+    valid_keys = [str(k) for k in keys_raw[:2] if _resolve_preview_wav_path(str(k)) is not None]
+    if not valid_keys:
+      self._send_json(404, {"ok": False, "error": "요청한 알림음 파일을 찾을 수 없습니다."})
+      return
+    if not _is_preview_offroad():
+      self._send_json(409, {"ok": False, "error": "주행 중에는 안전상 콤마4 스피커 테스트가 비활성화됩니다. 폰/PC 미리듣기를 이용해 주세요."})
+      return
+    try:
+      common_vals = ntune_read_group("common")
+      vol_pct = float(common_vals.get("soundVolume", 60.0))
+      vol_scale = max(0.15, min(1.0, vol_pct / 100.0)) if vol_pct > 0 else 0.5
+    except Exception:
+      vol_scale = 0.6
+    threading.Thread(
+      target=_play_preview_wavs_on_device,
+      args=(valid_keys, vol_scale),
+      daemon=True,
+      name="ntune_sound_preview",
+    ).start()
+    self._send_json(200, {"ok": True, "keys": valid_keys, "message": "콤마4 스피커로 테스트 재생 중입니다."})
 
   def _handle_can_lab_baseline(self, body: dict[str, Any]) -> None:
     try:

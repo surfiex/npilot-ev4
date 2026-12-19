@@ -401,6 +401,62 @@ class MadDecelAssistGuard:
     return self.active, plan_lead_stop
 
 
+def compute_cutin_shyness_offset(
+  ev4_st,
+  *,
+  v_ego: float,
+  lane_changing: bool,
+  turn_curb_guard_side: str = "none",
+  steering_pressed: bool = False,
+  lead_one=None,
+) -> float:
+  """Compute gentle in-lane opposite lateral shyness (12..16 cm) away from a close cutting-in vehicle.
+
+  Sign matches CornerLaneCenterGuard: negative shifts LEFT (away from right cut-in), positive shifts RIGHT.
+  Strictly yields 0.0 if opposite lane/curb has a close vehicle, BSD, or solid/road-edge boundary.
+  """
+  if (
+    not isinstance(ev4_st, dict)
+    or lane_changing
+    or turn_curb_guard_side != "none"
+    or steering_pressed
+    or v_ego < 3.3
+  ):
+    return 0.0
+  mr = ev4_st.get("multi_radar")
+  ci = mr.get("cutin") if isinstance(mr, dict) else None
+  if not (isinstance(ci, dict) and bool(ci.get("active"))):
+    return 0.0
+  side = str(ci.get("side") or "")
+  if side not in ("left", "right"):
+    return 0.0
+  d_ci = float(ci.get("dist_m", 0.0) or 0.0)
+  y_ci = abs(float(ci.get("y_lat_m", 0.0) or 0.0))
+  if not (1.0 <= d_ci <= 16.5 and y_ci <= 2.15):
+    return 0.0
+  if lead_one is not None and bool(getattr(lead_one, "present", False)):
+    if float(getattr(lead_one, "dRel", 999.0)) <= d_ci + 1.5:
+      return 0.0
+
+  rr = ev4_st.get("rear_radar") if isinstance(ev4_st.get("rear_radar"), dict) else {}
+  lc = ev4_st.get("lane_cam") if isinstance(ev4_st.get("lane_cam"), dict) else {}
+  opp = "left" if side == "right" else "right"
+  opp_rr = rr.get(opp) if isinstance(rr.get(opp), dict) else {}
+  opp_fc = rr.get(f"front_{opp}") if isinstance(rr.get(f"front_{opp}"), dict) else {}
+  opp_mr = mr.get(f"{opp}_lane") if isinstance(mr.get(f"{opp}_lane"), dict) else {}
+
+  if bool(opp_rr.get("oem_bsd", False)) or bool(opp_fc.get("blocking", False)) or bool(opp_mr.get("close_blocking", False)):
+    return 0.0
+  opp_min_y = float(opp_mr.get("min_abs_y_near", 0.0) or 0.0)
+  if 0.1 < opp_min_y < 2.3:
+    return 0.0
+  if bool(lc.get(f"{opp}_solid", False)) or str(lc.get(f"{opp}_style") or "") in ("solid", "double_solid", "road_edge", "bus_lane"):
+    return 0.0
+
+  mag = 0.16 if (d_ci <= 11.0 or y_ci <= 1.45) else 0.12
+  return -mag if side == "right" else mag
+
+
 def apply_overtake_pid_accel_ceiling(
   pid_accel_limits: tuple[float, float],
   atc_st: dict | None,
@@ -701,11 +757,6 @@ class Controls:
         yaw_rate_dps=imu_yaw_dps,
       )
       scaled_target = float(scaled_target) + entry_delta_curv
-      shyness_m = (
-        float(atc_st.get("shyness_offset_m") or 0.0)
-        if (isinstance(atc_st, dict) and ntune_common_enabled('fsdAdjacentShyness'))
-        else 0.0
-      )
       if self.lc_abort_guard.crossed_after_abort:
         # Smoothly re-ramp lane centering in the new lane instead of slamming full-authority barrier repulsion
         self.corner_lane_guard._lc_ramp = 0.0
@@ -732,6 +783,21 @@ class Controls:
           and (CS.leftBlinker or CS.rightBlinker or atc_turn_active)
         )
       )
+      shyness_enabled = bool(ntune_common_enabled('fsdAdjacentShyness'))
+      shyness_m = (
+        float(atc_st.get("shyness_offset_m") or 0.0)
+        if (isinstance(atc_st, dict) and shyness_enabled)
+        else 0.0
+      )
+      if shyness_enabled and abs(shyness_m) < 1e-4:
+        shyness_m = compute_cutin_shyness_offset(
+          ev4_st,
+          v_ego=float(CS.vEgo),
+          lane_changing=lane_changing,
+          turn_curb_guard_side=turn_curb_guard_side,
+          steering_pressed=bool(CS.steeringPressed),
+          lead_one=self.sm['radarState'].leadOne,
+        )
       # Keep CornerLaneCenterGuard tracking continuously while latActive (never reset on light driver
       # outward nudges so releasing the wheel never snaps back into Scarab's inside-cutting trajectory).
       guard_delta_curv = self.corner_lane_guard.update(

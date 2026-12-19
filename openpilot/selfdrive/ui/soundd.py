@@ -283,16 +283,33 @@ class Soundd:
     # 0) EV4 Multi-Radar Cut-in Warning (highest priority among non-critical cues; works in Cruise & MAD)
     cutin_side_now = ""
     if engaged or active:
-      try:
-        ev4_d = read_ev4_adas_navi_shm(max_age_s=1.0)
-      except Exception:
-        ev4_d = None
-      mr = ev4_d.get("multi_radar") if isinstance(ev4_d, dict) else None
-      ci = mr.get("cutin") if isinstance(mr, dict) else None
-      if isinstance(ci, dict) and bool(ci.get("active")) and bool(ci.get("alert", True)):
-        sd = str(ci.get("side") or "")
-        if sd in ("left", "right"):
-          cutin_side_now = sd
+      driver_busy = False
+      if sm.alive.get('carState', False):
+        try:
+          cs = sm['carState']
+          driver_busy = bool(cs.brakePressed or cs.gasPressed or cs.leftBlinker or cs.rightBlinker)
+        except Exception:
+          driver_busy = False
+      if not driver_busy:
+        try:
+          ev4_d = read_ev4_adas_navi_shm(max_age_s=1.0)
+        except Exception:
+          ev4_d = None
+        mr = ev4_d.get("multi_radar") if isinstance(ev4_d, dict) else None
+        ci = mr.get("cutin") if isinstance(mr, dict) else None
+        if isinstance(ci, dict) and bool(ci.get("active")) and bool(ci.get("alert", True)):
+          d_ci = float(ci.get("dist_m", 0.0) or 0.0)
+          lead_closer = False
+          if d_ci > 0.0 and sm.alive.get('radarState', False):
+            try:
+              lo = sm['radarState'].leadOne
+              lead_closer = bool(getattr(lo, "present", False) and float(lo.dRel) <= d_ci + 1.5)
+            except Exception:
+              lead_closer = False
+          if not lead_closer:
+            sd = str(ci.get("side") or "")
+            if sd in ("left", "right"):
+              cutin_side_now = sd
     if cutin_side_now and cutin_side_now != self._prev_cutin_side:
       self.trigger_cutin_cue(cutin_side_now, t_now)
     self._prev_cutin_side = cutin_side_now
@@ -384,20 +401,24 @@ class Soundd:
           break
       return ret * self.effective_volume()
 
-    # Play ATC / overtake / C-ITS / speed-bump cue while no alert is active
-    # (independent of mute_non_critical_only; silenced when nav_sound_mode == 0 or volume == 0%)
+    # Play ATC / overtake / C-ITS / speed-bump / cut-in cue while no alert is active
+    # Cut-in cues are gated independently by cutin_alert_sound (never silenced when nav_sound_mode == 0).
     cue_key = self._cue_sound_key
-    if cue_key is not None and self.nav_sound_mode > 0 and self.user_volume_scale > 0.0:
-      cue_data = self.loaded_nav_cues.get(cue_key)
-      if cue_data is not None and self._cue_frame < len(cue_data):
-        n_write = min(frames, len(cue_data) - self._cue_frame)
-        ret[:n_write] = cue_data[self._cue_frame:self._cue_frame + n_write]
-        self._cue_frame += n_write
-        if self._cue_frame >= len(cue_data):
+    if cue_key is not None and self.user_volume_scale > 0.0:
+      is_cutin_cue = cue_key.endswith("_cutin_left") or cue_key.endswith("_cutin_right")
+      cue_enabled = (self.cutin_alert_sound > 0) if is_cutin_cue else (self.nav_sound_mode > 0)
+      if cue_enabled:
+        cue_data = self.loaded_nav_cues.get(cue_key)
+        if cue_data is not None and self._cue_frame < len(cue_data):
+          n_write = min(frames, len(cue_data) - self._cue_frame)
+          ret[:n_write] = cue_data[self._cue_frame:self._cue_frame + n_write]
+          self._cue_frame += n_write
+          if self._cue_frame >= len(cue_data):
+            self._cue_sound_key = None
+        else:
           self._cue_sound_key = None
-      else:
-        self._cue_sound_key = None
-      return ret * float(min(MAX_VOLUME, max(0.0, self.current_volume * self.user_volume_scale)))
+        return ret * float(min(MAX_VOLUME, max(0.0, self.current_volume * self.user_volume_scale)))
+      self._cue_sound_key = None
 
     return ret
 
@@ -452,7 +473,7 @@ class Soundd:
     import sounddevice as sd
     micd.patch_sounddevice(sd)
 
-    sm = messaging.SubMaster(['selfdriveState', 'soundPressure', 'naviData'])
+    sm = messaging.SubMaster(['selfdriveState', 'soundPressure', 'naviData', 'radarState', 'carState'])
 
     with self.get_stream(sd) as stream:
       rk = Ratekeeper(20)

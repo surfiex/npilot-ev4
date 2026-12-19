@@ -278,6 +278,109 @@ class TestEv4Stage123Upgrades(unittest.TestCase):
     self.assertFalse(s.trigger_cutin_cue("left", now=132.0))
     self.assertTrue(s.trigger_cutin_cue("left", now=136.0))
 
+    # Independent playback fix: nav_sound_mode == 0 must NOT silence cutinAlertSound audio in get_sound_data!
+    import numpy as np
+    s.nav_sound_mode = 0
+    s.cutin_alert_sound = 1
+    s._cue_last_played.clear()
+    self.assertTrue(s.trigger_cutin_cue("left", now=200.0))
+    pcm = s.get_sound_data(2048)
+    self.assertGreater(float(np.max(np.abs(pcm))), 0.01)
+
+    # Suppress cut-in audio when a closer leadOne is already ahead (lead=8m vs cutin=22m) OR driver is braking/gassing
+    s._cue_sound_key = None
+    s._cue_last_played.clear()
+    s._prev_cutin_side = ""
+    s._last_cue_poll = 0.0
+    sm_lead_closer = _MockSM(
+      {
+        "selfdriveState": SimpleNamespace(enabled=True, active=True),
+        "radarState": SimpleNamespace(leadOne=SimpleNamespace(present=True, dRel=8.0)),
+        "carState": SimpleNamespace(brakePressed=False, gasPressed=False, leftBlinker=False, rightBlinker=False),
+      },
+      {"selfdriveState": True, "radarState": True, "carState": True, "naviData": False},
+    )
+    far_ci = {"multi_radar": {"cutin": {"active": True, "alert": True, "side": "left", "dist_m": 22.0}}}
+    with patch("openpilot.selfdrive.ui.soundd.read_ev4_adas_navi_shm", return_value=far_ci), \
+         patch("openpilot.selfdrive.ui.soundd.read_ev4_atc_status_shm", return_value=None), \
+         patch("openpilot.selfdrive.ui.soundd.read_cits_stop_status_shm", return_value=None):
+      s.poll_nav_cues(sm_lead_closer, now=210.0)
+    self.assertIsNone(s._cue_sound_key)
+
+    sm_braking = _MockSM(
+      {
+        "selfdriveState": SimpleNamespace(enabled=True, active=True),
+        "radarState": SimpleNamespace(leadOne=SimpleNamespace(present=False, dRel=0.0)),
+        "carState": SimpleNamespace(brakePressed=True, gasPressed=False, leftBlinker=False, rightBlinker=False),
+      },
+      {"selfdriveState": True, "radarState": True, "carState": True, "naviData": False},
+    )
+    near_ci = {"multi_radar": {"cutin": {"active": True, "alert": True, "side": "right", "dist_m": 10.0}}}
+    with patch("openpilot.selfdrive.ui.soundd.read_ev4_adas_navi_shm", return_value=near_ci), \
+         patch("openpilot.selfdrive.ui.soundd.read_ev4_atc_status_shm", return_value=None), \
+         patch("openpilot.selfdrive.ui.soundd.read_cits_stop_status_shm", return_value=None):
+      s.poll_nav_cues(sm_braking, now=211.0)
+    self.assertIsNone(s._cue_sound_key)
+
+  def test_cutin_shyness_0x1ea_fusion_web_preview_and_drive_summary(self):
+    from openpilot.selfdrive.controls.controlsd import compute_cutin_shyness_offset
+    from openpilot.selfdrive.controls.neokii.ntune_web import _resolve_preview_wav_path
+    from openpilot.selfdrive.controls.neokii.drive_summary import DriveSessionAccumulator
+
+    # 1) Cut-in lateral shyness: right cut-in -> -0.16m LEFT; blocked opposite side or solid line -> 0.0
+    ev4_r = {
+      "multi_radar": {"cutin": {"active": True, "side": "right", "dist_m": 10.0, "y_lat_m": -1.5}, "left_lane": {"close_blocking": False, "min_abs_y_near": 0.0}, "right_lane": {"close_blocking": True}},
+      "rear_radar": {"left": {"oem_bsd": False}, "front_left": {"blocking": False}, "right": {"oem_bsd": False}, "front_right": {"blocking": False}},
+      "lane_cam": {"left_solid": False, "left_style": "dashed", "right_solid": False, "right_style": "dashed"},
+    }
+    self.assertAlmostEqual(compute_cutin_shyness_offset(ev4_r, v_ego=15.0, lane_changing=False), -0.16, places=3)
+    ev4_r_blk = dict(ev4_r, rear_radar={"left": {"oem_bsd": True}, "front_left": {"blocking": False}})
+    self.assertEqual(compute_cutin_shyness_offset(ev4_r_blk, v_ego=15.0, lane_changing=False), 0.0)
+    ev4_r_sol = dict(ev4_r, lane_cam={"left_solid": True, "left_style": "solid"})
+    self.assertEqual(compute_cutin_shyness_offset(ev4_r_sol, v_ego=15.0, lane_changing=False), 0.0)
+
+    # 2) 0x1EA close-range (1.0..6.2m) front-corner bumper cut-in fusion catches nose-in & rejects guardrails/pass-by
+    mgr = Ev4AdasNaviManager()
+    t0 = 300.0
+    mgr.update_vehicle_state(v_ego_ms=6.0, left_blinker=False, right_blinker=False, left_bsd_oem=False, right_bsd_oem=False, steer_deg=1.0, gear_str="drive", now=t0)
+    for i in range(8):
+      ti = t0 + i * 0.05
+      # Left front-corner car diving in at d=3.8m, lat=2.6m -> 1.55m
+      mgr.rear_radar.update_from_decoded(lf_detect=1, lf_dist_m=3.8 - i * 0.02, lf_lat_m=2.6 - i * 0.15, rf_detect=0, rf_dist_m=0.0, rf_lat_m=0.0, now=ti)
+    ci_1ea = mgr.to_dict(t0 + 0.35)["multi_radar"]["cutin"]
+    self.assertTrue(ci_1ea["active"])
+    self.assertEqual(ci_1ea["source"], "front_corner_1ea")
+    self.assertEqual(ci_1ea["side"], "left")
+
+    # Guardrail (lat=0.0) or fast overtaking pass-by (d_rate=-4.5 m/s) must NOT trigger
+    mgr2 = Ev4AdasNaviManager()
+    mgr2.update_vehicle_state(v_ego_ms=20.0, left_blinker=False, right_blinker=False, left_bsd_oem=False, right_bsd_oem=False, steer_deg=0.0, gear_str="drive", now=t0)
+    for i in range(8):
+      ti = t0 + i * 0.05
+      mgr2.rear_radar.update_from_decoded(lf_detect=1, lf_dist_m=5.5 - i * 0.25, lf_lat_m=2.5 - i * 0.12, rf_detect=1, rf_dist_m=3.0, rf_lat_m=0.0, now=ti)
+    self.assertFalse(mgr2.to_dict(t0 + 0.35)["multi_radar"]["cutin"]["active"])
+
+    # 3) Web WAV preview whitelist rejects traversal & serves valid cut-in assets
+    self.assertIsNotNone(_resolve_preview_wav_path("beep_cutin_left"))
+    self.assertIsNotNone(_resolve_preview_wav_path("voice_cutin_right"))
+    self.assertIsNone(_resolve_preview_wav_path("../engage"))
+    self.assertIsNone(_resolve_preview_wav_path("nonexistent"))
+
+    # 4) DriveSessionAccumulator records cut-in telemetry cleanly
+    acc = DriveSessionAccumulator(car="KIA_EV4")
+    from unittest.mock import patch
+    shm_ci = {"chassis": {"available": False}, "multi_radar": {"cutin": {"active": True, "alert": True, "side": "right", "dist_m": 9.2, "source": "front_corner_1ea"}}}
+    cs_mock = SimpleNamespace(vEgo=10.0, aEgo=-2.1, canValid=True, steeringAngleDeg=0.0, steeringRateDeg=0.0, steeringTorque=0.0, steeringPressed=False, brakePressed=False, gasPressed=False, leftBlinker=False, rightBlinker=False)
+    cc_mock = SimpleNamespace(enabled=True, latActive=True, longActive=True)
+    with patch("openpilot.selfdrive.controls.neokii.drive_summary.read_ev4_adas_navi_shm", return_value=shm_ci):
+      acc.feed(0.3, car_state=cs_mock, car_control=cc_mock)
+    summ = acc.to_dict()
+    self.assertEqual(summ["cutin"]["events"], 1)
+    self.assertEqual(summ["cutin"]["right"], 1)
+    self.assertEqual(summ["cutin"]["front_corner_1ea_events"], 1)
+    self.assertAlmostEqual(summ["cutin"]["min_dist_m"], 9.2, places=1)
+    self.assertAlmostEqual(summ["cutin"]["max_decel_ms2"], 2.1, places=2)
+
 
   def test_auto_overtake_multi_radar_anti_futile_and_close_block(self):
     atc = Ev4AtcController()

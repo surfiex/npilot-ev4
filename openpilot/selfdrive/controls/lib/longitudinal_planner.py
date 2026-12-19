@@ -480,7 +480,7 @@ class LongitudinalPlanner:
           v_ci = max(0.0, float(ci.get("v_abs_ms", 0.0) or 0.0))
           lo = sm['radarState'].leadOne
           lead_closer = bool(getattr(lo, "present", False) and float(lo.dRel) <= d_ci + 1.5)
-          if 2.5 <= d_ci <= 38.0 and not lead_closer:
+          if 1.0 <= d_ci <= 38.0 and not lead_closer:
             # Zero extra buffer at <=8m for immediate bumper-close cut-in protection, gentle buffer at mid-range
             buf_m = min(1.5, max(0.0, (d_ci - 8.0) * 0.12))
             x_t = np.maximum(0.0, (d_ci + buf_m) + v_ci * T_IDXS_MPC)

@@ -617,6 +617,17 @@ class DriveSessionAccumulator:
     self.chassis_slip_events = 0
     self._prev_chassis_slip = False
 
+    # EV4 Cut-in detection telemetry (Bus 1 multi-radar + 0x1EA front-corner fusion)
+    self.cutin_events = 0
+    self.cutin_left_count = 0
+    self.cutin_right_count = 0
+    self.cutin_alert_events = 0
+    self.cutin_1ea_events = 0
+    self.cutin_min_dist_m: float | None = None
+    self.cutin_max_decel_ms2 = 0.0
+    self._prev_cutin_active = False
+    self._last_cutin_ev_s = -1e9
+
   def _classify_steer_episode(self) -> tuple[str, bool]:
     if self._steer_ovr_blinker or self._steer_ovr_v_kph < 20.0:
       return "blinker_or_turn", False
@@ -1308,6 +1319,29 @@ class DriveSessionAccumulator:
           self.chassis_slip_events += 1
         self._prev_chassis_slip = slip_now
 
+      mr = ev4_shm.get("multi_radar") if isinstance(ev4_shm, dict) and isinstance(ev4_shm.get("multi_radar"), dict) else None
+      ci = mr.get("cutin") if isinstance(mr, dict) and isinstance(mr.get("cutin"), dict) else None
+      ci_now = bool(ci.get("active", False)) if isinstance(ci, dict) else False
+      if ci_now and isinstance(ci, dict):
+        d_ci = _finite(ci.get("dist_m", 0.0), 0.0)
+        if d_ci > 0.0 and (self.cutin_min_dist_m is None or d_ci < self.cutin_min_dist_m):
+          self.cutin_min_dist_m = d_ci
+        if a_ego < 0.0 and (-a_ego) > self.cutin_max_decel_ms2:
+          self.cutin_max_decel_ms2 = -a_ego
+        if (not self._prev_cutin_active) and (self.duration_s - self._last_cutin_ev_s) >= 3.0:
+          self.cutin_events += 1
+          self._last_cutin_ev_s = self.duration_s
+          sd = str(ci.get("side") or "")
+          if sd == "left":
+            self.cutin_left_count += 1
+          elif sd == "right":
+            self.cutin_right_count += 1
+          if bool(ci.get("alert", True)):
+            self.cutin_alert_events += 1
+          if str(ci.get("source") or "") == "front_corner_1ea":
+            self.cutin_1ea_events += 1
+      self._prev_cutin_active = ci_now
+
   def build_diagnostics(self) -> list[str]:
     hints: list[str] = []
     low = self.bands["low_0_30"]
@@ -1330,6 +1364,10 @@ class DriveSessionAccumulator:
 
     if self.chassis_slip_events >= 1:
       hints.append(f"4륜 노면 슬립 {self.chassis_slip_events}회 감지 (최대 편차 {self.chassis_max_slip_pct:.1f}%) -> 빗길·결빙 노면 주의 및 커브 감속 유지")
+
+    if self.cutin_events >= 1:
+      md_s = f" · 최근접 {self.cutin_min_dist_m:.1f}m" if self.cutin_min_dist_m is not None else ""
+      hints.append(f"끼어들기 차량 {self.cutin_events}회 감지 (좌 {self.cutin_left_count} · 우 {self.cutin_right_count}{md_s} · 최대 감속 {self.cutin_max_decel_ms2:.2f} m/s²)")
 
     avg_pre_stop_jerk = (self.pre_stop_jerk_sum / self.stop_total_count) if self.stop_total_count > 0 else 0.0
     if self.pre_stop_jerk_max >= 3.0 or avg_pre_stop_jerk >= 2.2:
@@ -1515,6 +1553,15 @@ class DriveSessionAccumulator:
         "peak_brake_bar": _r(self.chassis_peak_brake_bar, 1),
         "max_slip_pct": _r(self.chassis_max_slip_pct, 2),
         "slip_events": int(self.chassis_slip_events),
+      },
+      "cutin": {
+        "events": int(self.cutin_events),
+        "left": int(self.cutin_left_count),
+        "right": int(self.cutin_right_count),
+        "alert_events": int(self.cutin_alert_events),
+        "front_corner_1ea_events": int(self.cutin_1ea_events),
+        "min_dist_m": _r(self.cutin_min_dist_m, 1) if self.cutin_min_dist_m is not None else None,
+        "max_decel_ms2": _r(self.cutin_max_decel_ms2, 2),
       },
       "cits": {
         "rx_s": _r(self.cits_rx_s, 1),
@@ -1974,6 +2021,7 @@ def build_tuning_advisor(
   engaged_peak_lat_g = 0.0
   has_engaged_lat_g = False
   chassis_slip_events = 0
+  cutin_events = 0
   max_slip_pct = 0.0
   fault_count = 0
   latest_snap_ntune: dict[str, Any] = {}
@@ -2148,6 +2196,8 @@ def build_tuning_advisor(
       engaged_peak_lat_g = max(engaged_peak_lat_g, _finite(chassis.get("engaged_peak_lat_g"), 0.0))
     chassis_slip_events += int(_finite(chassis.get("slip_events"), 0))
     max_slip_pct = max(max_slip_pct, _finite(chassis.get("max_slip_pct"), 0.0))
+    cutin_obj = item.get("cutin") if isinstance(item.get("cutin"), dict) else {}
+    cutin_events += int(_finite(cutin_obj.get("events"), 0))
 
   # Derived aggregate metrics
   bands_agg: dict[str, dict[str, float]] = {}
@@ -2592,6 +2642,7 @@ def build_tuning_advisor(
       "decel_err_rms": _r(decel_err_rms, 3),
       "peak_lat_g": _r(peak_lat_g, 2),
       "chassis_slip_events": int(chassis_slip_events),
+      "cutin_events": int(cutin_events),
       "live_steer_ratio": _r(live_steer_ratio, 2) if live_steer_ratio is not None else None,
       "fault_count": int(fault_count),
     },
