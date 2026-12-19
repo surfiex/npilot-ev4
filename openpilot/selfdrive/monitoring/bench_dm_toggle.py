@@ -60,7 +60,7 @@ def publisher(stop):
     for s in INPUTS:
       if i % every[s]:
         continue
-      m = messaging.new_message(s)
+      m = messaging.new_message(s, valid=True)  # new_message defaults to valid=False -> SubMaster.all_checks fails
       if s == "carState":
         m.carState.vEgo = 30.
         m.carState.gearShifter = car.CarState.GearShifter.drive
@@ -146,4 +146,6 @@ def main():
 
 
 if __name__ == "__main__":
-  sys.exit(main())
+  rc = main()
+  sys.stdout.flush()
+  os._exit(rc)  # skip interpreter teardown while daemon msgq threads are still alive (avoids exit segfault)
