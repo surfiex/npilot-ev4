@@ -258,6 +258,27 @@ class TestAgyLiveOptionInNtuneWeb(unittest.TestCase):
     self.assertEqual(rb_res["proposal"]["status"], "rolled_back")
     self.assertIn("ntune", rb_res)
 
+  def test_bidirectional_sync_loop_guard(self) -> None:
+    # 1. Push originating from AGY server (_from_agy=True) saves locally with ZERO echo back
+    c1, r1 = _http_json(
+      f"{self.web_url}/api/agy/config",
+      {"enabled": True, "server_url": self.agy_url, "auto_interval_min": 10, "onroad_only": False, "_from_agy": True},
+    )
+    self.assertEqual(c1, 200)
+    self.assertTrue(r1["config"]["enabled"])
+    self.assertEqual(r1["config"]["auto_interval_min"], 10)
+    self.assertFalse(r1["config"]["onroad_only"])
+    self.assertEqual(len(self.mock_agy.calls), 0)
+
+    # 2. User edit on Comma 4 (:8080) syncs to AGY server with _from_comma=True
+    c2, r2 = _http_json(f"{self.web_url}/api/agy/config", {"auto_interval_min": 3})
+    self.assertEqual(c2, 200)
+    self.assertTrue(r2["synced_to_server"])
+    settings_calls = [x for x in self.mock_agy.calls if x[1] == "/api/settings"]
+    self.assertEqual(len(settings_calls), 1)
+    self.assertIs(settings_calls[0][2].get("_from_comma"), True)
+    self.assertEqual(settings_calls[0][2].get("live_tune_auto_min"), "3")
+
 
 if __name__ == "__main__":
   unittest.main()

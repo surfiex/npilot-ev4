@@ -1664,12 +1664,17 @@ class AgyLiveBridge:
     with self._lock:
       return bool(self._config.get("enabled", False))
 
-  def update_config(self, updates: dict[str, Any]) -> tuple[dict[str, Any], bool, str]:
+  def update_config(
+    self, updates: dict[str, Any], *, sync_remote: bool = True
+  ) -> tuple[dict[str, Any], bool, str]:
     with self._lock:
       merged = normalize_agy_live_config(updates, self._config)
       _atomic_write_json_file(_get_agy_live_config_path(self.conf_path), merged)
       self._config = merged
       cfg = dict(self._config)
+
+    if not sync_remote:
+      return cfg, True, ""
 
     synced = False
     sync_error = ""
@@ -1681,6 +1686,7 @@ class AgyLiveBridge:
           "live_agy_enabled": "1" if cfg["enabled"] else "0",
           "live_tune_auto_min": str(cfg["auto_interval_min"]),
           "live_tune_onroad_only": "1" if cfg["onroad_only"] else "0",
+          "_from_comma": True,
         },
         timeout=3.0,
         require_enabled=False,
@@ -6280,8 +6286,9 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
 
   # --- Opt-in External AGY Server Proxy Handlers ---
   def _handle_agy_config_update(self, body: dict[str, Any]) -> None:
+    from_agy = bool(body.get("_from_agy"))
     try:
-      cfg, synced, sync_err = self.server.agy_bridge.update_config(body)
+      cfg, synced, sync_err = self.server.agy_bridge.update_config(body, sync_remote=not from_agy)
     except ValueError as exc:
       self._send_json(400, {"ok": False, "error": str(exc)})
       return
@@ -6407,7 +6414,9 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
     if not allowed:
       self._send_json(400, {"ok": False, "error": "변경할 AGY 서버 설정이 없습니다"})
       return
-    code, data = self.server.agy_bridge.request_json("POST", "/api/settings", body=allowed, timeout=5.0)
+    upstream_payload = dict(allowed)
+    upstream_payload["_from_comma"] = True
+    code, data = self.server.agy_bridge.request_json("POST", "/api/settings", body=upstream_payload, timeout=5.0)
     if 200 <= code < 300:
       local_sync: dict[str, Any] = {}
       if "live_tune_auto_min" in allowed:
