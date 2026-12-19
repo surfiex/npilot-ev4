@@ -14,7 +14,7 @@ from openpilot.selfdrive.controls.neokii.navi_controller import (
   extract_road_limit_dict,
 )
 from openpilot.selfdrive.selfdrived.selfdrived import AVG_FREQ_IGNORED_SERVICES, _collect_comm_issue_logs
-from openpilot.system.hardware.hardwared import CanSilentIgnitionGuard, DeviceStateCadence
+from openpilot.system.hardware.hardwared import CanSilentIgnitionGuard, DeviceStateCadence, _panda_logical_bus01_rx_totals
 
 
 def _lead(present=False, d_rel=100.0):
@@ -951,6 +951,64 @@ class TestCanHotPathAndRelayBurstFixes:
     assert g.update(now=45.5, raw_ignition=True, ignition_can=False, in_car=True,
                     bus01_rx_total=rx01, bus1_rx_total=0, started=True, can_valid=False, v_ego=0.0) is False
     assert g.suppressed
+
+  def test_ev4_flipped_harness_iccu_charging_never_cycles_on_relay_close(self):
+    from openpilot.cereal import log
+
+    def _ps(flipped: bool, c0: int, c1: int, c2: int):
+      return SimpleNamespace(
+        harnessStatus=log.PandaState.HarnessStatus.flipped if flipped else log.PandaState.HarnessStatus.normal,
+        canState0=SimpleNamespace(totalRxCnt=c0),
+        canState1=SimpleNamespace(totalRxCnt=c1),
+        canState2=SimpleNamespace(totalRxCnt=c2),
+      )
+
+    # Normal harness maps logical Bus 0 -> canState0; flipped (EV4) maps logical Bus 0 -> canState2
+    assert _panda_logical_bus01_rx_totals([_ps(False, 1000, 200, 9999)]) == (1200, 200)
+    assert _panda_logical_bus01_rx_totals([_ps(True, 1000, 200, 9999)]) == (10199, 200)
+
+    # Reproduce 2026-12-19 00000061..000000aa (74x 48.5s ICCU charging loop on EV4 flipped harness):
+    # Onroad (relay open): canState0 (camera) frozen, canState1 (ADAS) = 0, canState2 (Bus 0) = +530/0.5s
+    g = CanSilentIgnitionGuard()
+    c0, c1, c2 = 1932, 0, 1868
+    for step in range(91):  # 0.0 .. 45.0s
+      t = step * 0.5
+      c2 += 530
+      bus01, bus1 = _panda_logical_bus01_rx_totals([_ps(True, c0, c1, c2)])
+      ign = g.update(now=t, raw_ignition=True, ignition_can=False, in_car=True,
+                     bus01_rx_total=bus01, bus1_rx_total=bus1, started=True, can_valid=False, v_ego=0.0)
+      if t < 45.0:
+        assert ign is True
+      else:
+        assert ign is False
+    assert g.suppressed is True
+    assert g._wake_requires_bus1 is True
+
+    # Offroad (relay closed): Bus 0 shorts onto canState0 (+530/tick on BOTH c0 and c2!), c1 stays 0.
+    # Previously this woke comma 4 after 3.5s -> 74x loop; now it must stay offroad indefinitely!
+    for step in range(1, 240):  # 2 full minutes offroad during ICCU charging
+      t = 45.0 + step * 0.5
+      c0 += 530
+      c2 += 530
+      bus01, bus1 = _panda_logical_bus01_rx_totals([_ps(True, c0, c1, c2)])
+      assert g.update(now=t, raw_ignition=True, ignition_can=False, in_car=True,
+                      bus01_rx_total=bus01, bus1_rx_total=bus1, started=False, can_valid=None, v_ego=0.0) is False
+    assert g.suppressed is True
+
+    # Driver starts EV4 (true IG-ON) -> ADAS Bus 1 (canState1) wakes at ~1900 fps -> wakes in 2 ticks (1.0s)!
+    c0 += 1300
+    c1 += 950
+    c2 += 1300
+    bus01, bus1 = _panda_logical_bus01_rx_totals([_ps(True, c0, c1, c2)])
+    assert g.update(now=170.0, raw_ignition=True, ignition_can=False, in_car=True,
+                    bus01_rx_total=bus01, bus1_rx_total=bus1, started=False, can_valid=None, v_ego=0.0) is False
+    c0 += 1300
+    c1 += 950
+    c2 += 1300
+    bus01, bus1 = _panda_logical_bus01_rx_totals([_ps(True, c0, c1, c2)])
+    assert g.update(now=170.5, raw_ignition=True, ignition_can=False, in_car=True,
+                    bus01_rx_total=bus01, bus1_rx_total=bus1, started=False, can_valid=None, v_ego=0.0) is True
+    assert g.suppressed is False
 
 
 

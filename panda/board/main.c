@@ -113,6 +113,14 @@ static void __attribute__ ((noinline)) enable_fpu(void) {
 #define HEARTBEAT_IGNITION_CNT_ON 5U
 #define HEARTBEAT_IGNITION_CNT_OFF 2U
 
+static volatile bool ign_line_seen_alive = false;
+static volatile uint32_t som_down_ticks = 0U;
+static volatile bool stop_mode_allow_stuck_ign = false;
+
+static uint32_t total_can_rx_cnt(void) {
+  return can_health[0].total_rx_cnt + can_health[1].total_rx_cnt + can_health[2].total_rx_cnt;
+}
+
 // called at 8Hz
 static void tick_handler(void) {
   if ((TICK_TIMER->SR & TIM_SR_UIF) != 0U) {
@@ -174,6 +182,30 @@ static void tick_handler(void) {
       led_set(LED_BLUE, (uptime_cnt & 1U) && power_save_enabled);
 
       const bool recent_heartbeat = heartbeat_counter == 0U;
+
+      // Track whether ignitionLine was ALREADY stuck HIGH while SOM was alive and CAN stays
+      // completely silent during a confirmed (>=3s) SOM poweroff (e.g. Kia EV4 low-voltage shutdown).
+      static uint32_t som_down_rx_snapshot = 0U;
+      const bool som_up = current_board->read_som_gpio();
+      if (recent_heartbeat && som_up) {
+        ign_line_seen_alive = harness_check_ignition();
+        som_down_ticks = 0U;
+        som_down_rx_snapshot = total_can_rx_cnt();
+        stop_mode_allow_stuck_ign = false;
+      } else if (!som_up) {
+        if (som_down_ticks == 0U) {
+          som_down_rx_snapshot = total_can_rx_cnt();
+        }
+        if (som_down_ticks < 255U) {
+          som_down_ticks += 1U;
+        }
+        stop_mode_allow_stuck_ign = ign_line_seen_alive &&
+                                    (som_down_ticks >= 3U) &&
+                                    (total_can_rx_cnt() == som_down_rx_snapshot);
+      } else {
+        som_down_ticks = 0U;
+        stop_mode_allow_stuck_ign = false;
+      }
 
       // tick drivers at 1Hz
       bool started = harness_check_ignition() || ignition_can;
@@ -365,7 +397,7 @@ int main(void) {
   while (true) {
     #ifdef ALLOW_DEBUG
     if (stop_mode_requested) {
-      enter_stop_mode();
+      enter_stop_mode(false);
     }
     #endif
     if (!power_save_enabled) {
@@ -388,9 +420,14 @@ int main(void) {
       }
     } else {
       if ((hw_type == HW_TYPE_CUATRO) && !current_board->read_som_gpio()) {
-        assert_fatal(safety_setup.current_safety_mode == SAFETY_SILENT, "Error: Entering low power mode while not in SAFETY_SILENT. Hanging\n");
-        enter_stop_mode(); // deep sleep, wakes on CAN or SBU activity
-        assert_fatal(false, "Error: enter_stop_mode returned after system reset. Hanging\n");
+        // When ignitionLine was already HIGH before SOM shutdown, require >=3s of confirmed
+        // SOM poweroff so brief Linux reboot dips never enter STOP sleep.
+        if (!ign_line_seen_alive || (som_down_ticks >= 3U)) {
+          const bool allow_sleep = stop_mode_allow_stuck_ign;
+          assert_fatal(safety_setup.current_safety_mode == SAFETY_SILENT, "Error: Entering low power mode while not in SAFETY_SILENT. Hanging\n");
+          enter_stop_mode(allow_sleep); // deep sleep, wakes on CAN or SBU activity
+          assert_fatal(false, "Error: enter_stop_mode returned after system reset. Hanging\n");
+        }
       }
       // cppcheck-suppress misra-c2012-17.3 ; CMSIS __WFI macro expands to inline asm
       __WFI();

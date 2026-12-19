@@ -206,11 +206,32 @@ class CanSilentIgnitionGuard:
         and (bus1_rx_total is None or bus1_silent_s >= self.silent_offroad_s)):
       self.suppressed = True
       self._suppressed_since = now
-      self._wake_requires_bus1 = bool(bus1_rx_total is not None and delta_rx > 0)
+      bus0_recently_active = (delta_rx > 0) or ((now - self._last_rx_activity_ts) < 5.0)
+      self._wake_requires_bus1 = bool(bus1_rx_total is not None and bus0_recently_active)
       self._wake_ticks = 0
       return False
 
     return True
+
+
+def _panda_logical_bus01_rx_totals(valid_pandas) -> tuple[int, int]:
+  """Map Panda hardware canState0/1/2 counters to logical Bus 0 + Bus 1 RX totals.
+
+  Panda can_health[0..2] is indexed by hardware transceiver (can_number), not logical bus:
+  when harnessStatus == flipped (e.g. Kia EV4 Q-harness), logical Bus 0 (vehicle ECAN)
+  maps to canState2 while canState0 is logical Bus 2 (camera). Reading canState0 as Bus 0
+  caused CanSilentIgnitionGuard to miss active Bus 0 ICCU charging frames while onroad
+  (relay open) and immediately re-wake 3.5s after going offroad when relay closure shorted
+  Bus 0 back into canState0.
+  """
+  bus01_rx_total = 0
+  bus1_rx_total = 0
+  for ps in valid_pandas:
+    bus0_rx = int(ps.canState2.totalRxCnt) if ps.harnessStatus == log.PandaState.HarnessStatus.flipped else int(ps.canState0.totalRxCnt)
+    bus1_rx = int(ps.canState1.totalRxCnt)
+    bus01_rx_total += bus0_rx + bus1_rx
+    bus1_rx_total += bus1_rx
+  return bus01_rx_total, bus1_rx_total
 
 class Chestnut:
   # flash before going onroad, modeld ignores chestnut until the product string matches
@@ -461,11 +482,7 @@ def hardware_thread(end_event, hw_queue) -> None:
       valid_pandas = [ps for ps in pandaStates if ps.pandaType != log.PandaState.PandaType.unknown]
       raw_ignition = any(ps.ignitionLine or ps.ignitionCan for ps in valid_pandas)
       ignition_can = any(ps.ignitionCan for ps in valid_pandas)
-      bus01_rx_total = sum(
-        int(ps.canState0.totalRxCnt) + int(ps.canState1.totalRxCnt)
-        for ps in valid_pandas
-      )
-      bus1_rx_total = sum(int(ps.canState1.totalRxCnt) for ps in valid_pandas)
+      bus01_rx_total, bus1_rx_total = _panda_logical_bus01_rx_totals(valid_pandas)
 
       pandaState = pandaStates[0]
 
@@ -488,7 +505,8 @@ def hardware_thread(end_event, hw_queue) -> None:
       )
       if can_ign_guard.suppressed != prev_suppressed:
         cloudlog.warning(
-          f"CanSilentIgnitionGuard {'suppressed ghost ignition (CAN bus 0/1 silent -> offroad)' if can_ign_guard.suppressed else 'cleared (CAN resumed)'}"
+          f"CanSilentIgnitionGuard {'suppressed ghost ignition' if can_ign_guard.suppressed else 'cleared (CAN resumed)'} "
+          f"(bus01={bus01_rx_total}, bus1={bus1_rx_total}, wake_bus1={can_ign_guard._wake_requires_bus1})"
         )
 
     elif (time.monotonic() - sm.recv_time['pandaStates']) > DISCONNECT_TIMEOUT:

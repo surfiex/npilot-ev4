@@ -196,6 +196,54 @@ class TestEv4CanCatalogAndDiff(unittest.TestCase):
     self.assertEqual(dec2.motor_rpm, -615)
     self.assertEqual(dec2.peak_motor_rpm, 9124)
 
+  def test_ev4_20261220_nine_stimulus_signals_in_catalog_and_json(self) -> None:
+    expected = {
+      0x3E2: ("EV4_DRIVER_DOOR", "decoded", "body"),
+      0x3E0: ("EV4_SEATBELT_STATUS", "decoded", "body"),
+      0x20A: ("EV4_SRS_SEATBELT_10HZ", "decoded", "body"),
+      0x3E1: ("EV4_HAZARD_DOOR_STATUS", "decoded", "body"),
+      0x389: ("EV4_DRIVE_MODE_BTN", "decoded", "body"),
+      0x205: ("EV4_DRIVE_MODE_STATE", "decoded", "body"),
+      0x404: ("EV4_STALK_WIPER_HIGHBEAM", "decoded", "body"),
+      0x3D7: ("EV4_WIPER_MOTOR_STATUS", "decoded", "body"),
+      0x35A: ("EV4_HEADLAMP_LEFT", "decoded", "body"),
+      0x35B: ("EV4_HEADLAMP_RIGHT", "decoded", "body"),
+      0x170: ("EV4_DOOR_INTERLOCK_50HZ", "partial", "body"),
+      0x3D3: ("EV4_SEATBELT_WARN_3D3", "partial", "body"),
+    }
+    for addr, (name, status, cat) in expected.items():
+      meta = classify_stream(0, addr, 16, 5.0, 0 if addr == 0x389 else 4, "", [])
+      self.assertEqual((meta["name"], meta["status"], meta["category"]), (name, status, cat))
+
+    # Verify docs/EV4_CAN_CATALOG.json is synchronized
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
+    cat_path = os.path.join(repo_root, "docs", "EV4_CAN_CATALOG.json")
+    with open(cat_path, "r", encoding="utf-8") as f:
+      cat_doc = json.load(f)
+    by_b0 = {int(e["addr"]): e for e in cat_doc["entries"] if int(e["bus"]) == 0}
+    for addr, (name, status, cat) in expected.items():
+      self.assertIn(addr, by_b0)
+      self.assertEqual(by_b0[addr]["name"], name)
+      self.assertEqual(by_b0[addr]["status"], status)
+      self.assertEqual(by_b0[addr]["category"], cat)
+
+  def test_ev4_door_0x3e2_and_seatbelt_0x3e0_real_payload_decoding(self) -> None:
+    # Real Kia EV4 Bus 0 frames from 2026-12-20 000000ab (parked stimulus) & 00000053 (104.4 km/h highway)
+    door_closed = bytes.fromhex("58380300000000000054010001000000")
+    door_open = bytes.fromhex("823f0400000000000154010001000000")
+    door_hwy = bytes.fromhex("30d60e00000000000000000001000000")
+    self.assertFalse(bool(door_closed[8] & 0x01))
+    self.assertTrue(bool(door_open[8] & 0x01))
+    self.assertFalse(bool(door_hwy[8] & 0x01))
+
+    belt_unbuckled = bytes.fromhex("a8e00808a086010084040000b8060000000000000a020000")
+    belt_buckled = bytes.fromhex("79ff0909a086010084040002b8060000000000000a020000")
+    belt_hwy = bytes.fromhex("e5e02009a086010084040002b8060000000000000a020000")
+    is_unlatched = lambda raw: ((raw[3] & 0x01) == 0) and ((raw[11] & 0x02) == 0)
+    self.assertTrue(is_unlatched(belt_unbuckled))
+    self.assertFalse(is_unlatched(belt_buckled))
+    self.assertFalse(is_unlatched(belt_hwy))
+
 
 if __name__ == "__main__":
   unittest.main()

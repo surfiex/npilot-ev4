@@ -55,7 +55,7 @@ void set_power_save_state(bool enable) {
   }
 }
 
-static void enter_stop_mode(void) {
+static void enter_stop_mode(bool allow_ign_high_sleep) {
   // the SPI CS interrupt shares an IRQ with the FDCAN3 RX wakeup line, and doesn't clear its pending bit
   nvic_disable(EXTI15_10_IRQn);
 
@@ -132,7 +132,8 @@ static void enter_stop_mode(void) {
   EXTI->PR1 = (1U << 1) | (1U << 4) | can_exti_line;
 
   // reset if ignition just came on before going to sleep
-  if (harness_check_ignition()) {
+  // (skip when ignitionLine was already stuck HIGH during silent-CAN SOM shutdown, e.g. Kia EV4 Q-harness)
+  if (!allow_ign_high_sleep && harness_check_ignition()) {
     NVIC_SystemReset();
   }
 

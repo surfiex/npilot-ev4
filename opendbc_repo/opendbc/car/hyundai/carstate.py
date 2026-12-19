@@ -192,6 +192,7 @@ class CarState(CarStateBase):
       Ev4BatteryDecoder is not None and (CP.flags & HyundaiFlags.EV) and (CP.flags & HyundaiFlags.CANFD)
     ) else None
     self._ev4_batt_registered = False
+    self._ev4_door_belt_registered = False
     self._ev4_batt_ts: dict[int, int] = {}
     self._ev4_adas_navi = Ev4AdasNaviManager() if (
       Ev4AdasNaviManager is not None and (CP.flags & HyundaiFlags.EV) and (CP.flags & HyundaiFlags.CANFD)
@@ -501,11 +502,23 @@ class CarState(CarStateBase):
     ret.brakePressed = tcs_vl["DriverBraking"] == 1
     ret.parkingBrake = int(tcs_vl["ESC_PrkBrkActvSta"]) == 1
 
-    # DOORS_SEATBELTS (0x411) is absent on Kia EV4; only parse when received
+    # DOORS_SEATBELTS (0x411) is absent on Kia EV4; fall back to verified Bus 0 0x3E2 (driver door) & 0x3E0 (seatbelt)
     if 0x411 in cp_dat:
       ds_vl = cp_vl["DOORS_SEATBELTS"]
       ret.doorOpen = ds_vl["DRIVER_DOOR"] == 1
       ret.seatbeltUnlatched = ds_vl["DRIVER_SEATBELT"] == 0
+    elif self.CP.carFingerprint == CAR.KIA_EV4:
+      if not self._ev4_door_belt_registered:
+        self._register_raw_tap(cp, (0x3E2, 0x3E0), "EV4_DOOR_BELT", burst=False)
+        self._ev4_door_belt_registered = True
+      raw_3e2 = cp_dat.get(0x3E2)
+      if raw_3e2 is not None and len(raw_3e2) >= 16:
+        ret.doorOpen = bool(raw_3e2[8] & 0x01)
+      raw_3e0 = cp_dat.get(0x3E0)
+      if raw_3e0 is not None and len(raw_3e0) >= 12:
+        # Dual-bit consensus verified on EV4 parked toggle + 104 km/h highway logs:
+        # buckled -> B03 bit0=1 & B11 bit1=1; unbuckled -> both 0
+        ret.seatbeltUnlatched = ((raw_3e0[3] & 0x01) == 0) and ((raw_3e0[11] & 0x02) == 0)
 
     gear = accel_vl["GEAR"] if self.gear_msg_canfd == self.accelerator_msg_canfd else cp_vl[self.gear_msg_canfd]["GEAR"]
     ret.gearShifter = self.parse_gear_shifter(self.shifter_values.get(gear))
