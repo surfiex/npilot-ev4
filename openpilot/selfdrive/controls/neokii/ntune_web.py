@@ -15,7 +15,9 @@ import threading
 import time
 import zlib
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.request import Request as UrlRequest, urlopen
 
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
@@ -1585,6 +1587,154 @@ class GitAutoUpdater:
       self._wake_event.clear()
 
 
+AGY_LIVE_DEFAULTS: dict[str, Any] = {
+  "enabled": False,
+  "server_url": os.environ.get("NPILOT_AGY_SERVER_URL", "http://100.93.116.4:8800"),
+  "auto_interval_min": 0,
+  "onroad_only": True,
+}
+_SAFE_AGY_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _get_agy_live_config_path(conf_path: str | None = None) -> str:
+  base = conf_path if conf_path is not None else CONF_PATH
+  return os.path.join(base, "agy_live.json")
+
+
+def _normalize_agy_server_url(raw: Any, fallback: str) -> str:
+  val = str(raw or "").strip().rstrip("/")
+  if not val:
+    return fallback
+  if len(val) > 200 or any(ch.isspace() for ch in val) or "@" in val:
+    raise ValueError("올바르지 않은 AGY 서버 주소입니다")
+  parsed = urlparse(val)
+  if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    raise ValueError("AGY 서버 주소는 http:// 또는 https:// 형식이어야 합니다")
+  netloc = parsed.hostname
+  if parsed.port is not None:
+    netloc = f"{netloc}:{parsed.port}"
+  base_path = parsed.path.rstrip("/")
+  return f"{parsed.scheme}://{netloc}{base_path}"
+
+
+def normalize_agy_live_config(raw: Any, base: dict[str, Any] | None = None) -> dict[str, Any]:
+  cur = dict(AGY_LIVE_DEFAULTS)
+  if isinstance(base, dict):
+    cur.update(base)
+  if not isinstance(raw, dict):
+    return cur
+  if "enabled" in raw:
+    cur["enabled"] = bool(raw["enabled"])
+  if "server_url" in raw:
+    cur["server_url"] = _normalize_agy_server_url(raw["server_url"], cur["server_url"])
+  if "auto_interval_min" in raw:
+    try:
+      iv = int(raw["auto_interval_min"])
+    except (TypeError, ValueError):
+      iv = 0
+    cur["auto_interval_min"] = iv if iv in (0, 3, 5, 10) else 0
+  if "onroad_only" in raw:
+    cur["onroad_only"] = bool(raw["onroad_only"])
+  return cur
+
+
+def load_agy_live_config(conf_path: str | None = None) -> dict[str, Any]:
+  path = _get_agy_live_config_path(conf_path)
+  try:
+    with open(path, encoding="utf-8") as fh:
+      raw = json.load(fh)
+    return normalize_agy_live_config(raw, AGY_LIVE_DEFAULTS)
+  except Exception:
+    return dict(AGY_LIVE_DEFAULTS)
+
+
+class AgyLiveBridge:
+  """Opt-in zero-overhead HTTP bridge from Comma 4 nPilot Web (:8080) to external AGY Server (:8800)."""
+
+  def __init__(self, conf_path: str | None = None) -> None:
+    self.conf_path = conf_path
+    self._lock = threading.RLock()
+    self._config = load_agy_live_config(conf_path)
+
+  def get_config(self) -> dict[str, Any]:
+    with self._lock:
+      return dict(self._config)
+
+  def is_enabled(self) -> bool:
+    with self._lock:
+      return bool(self._config.get("enabled", False))
+
+  def update_config(self, updates: dict[str, Any]) -> tuple[dict[str, Any], bool, str]:
+    with self._lock:
+      merged = normalize_agy_live_config(updates, self._config)
+      _atomic_write_json_file(_get_agy_live_config_path(self.conf_path), merged)
+      self._config = merged
+      cfg = dict(self._config)
+
+    synced = False
+    sync_error = ""
+    try:
+      status, _ = self.request_json(
+        "POST",
+        "/api/settings",
+        body={
+          "live_agy_enabled": "1" if cfg["enabled"] else "0",
+          "live_tune_auto_min": str(cfg["auto_interval_min"]),
+          "live_tune_onroad_only": "1" if cfg["onroad_only"] else "0",
+        },
+        timeout=3.0,
+        require_enabled=False,
+      )
+      synced = 200 <= status < 300
+      if not synced:
+        sync_error = f"HTTP {status}"
+    except Exception as exc:
+      sync_error = str(exc)
+    return cfg, synced, sync_error
+
+  def request_json(
+    self,
+    method: str,
+    path: str,
+    *,
+    query: dict[str, str] | None = None,
+    body: dict[str, Any] | None = None,
+    timeout: float = 5.0,
+    require_enabled: bool = True,
+  ) -> tuple[int, dict[str, Any]]:
+    cfg = self.get_config()
+    if require_enabled and not cfg.get("enabled"):
+      return 409, {"ok": False, "error": "실시간 AGY 채팅·주행튜닝 분석 옵션이 꺼져 있습니다."}
+    base = str(cfg.get("server_url") or AGY_LIVE_DEFAULTS["server_url"]).rstrip("/")
+    url = f"{base}{path}"
+    if query:
+      url += "?" + urlencode(query)
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+    headers = {"Accept": "application/json"}
+    if data is not None:
+      headers["Content-Type"] = "application/json"
+    req = UrlRequest(url, data=data, headers=headers, method=method.upper())
+    try:
+      with urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        parsed = json.loads(raw) if raw.strip() else {"ok": True}
+        return int(resp.status), parsed if isinstance(parsed, dict) else {"ok": True, "data": parsed}
+    except HTTPError as exc:
+      raw = ""
+      try:
+        raw = exc.read().decode("utf-8", errors="replace")
+      except Exception:
+        pass
+      try:
+        parsed = json.loads(raw) if raw.strip() else {}
+      except json.JSONDecodeError:
+        parsed = {}
+      err_msg = parsed.get("detail") or parsed.get("error") or f"AGY 서버 오류 (HTTP {exc.code})"
+      return int(exc.code), {"ok": False, "error": str(err_msg), **({"detail": parsed} if parsed else {})}
+    except (URLError, TimeoutError, OSError) as exc:
+      return 502, {"ok": False, "reachable": False, "error": f"AGY 서버({base}) 연결 실패: {exc}"}
+
+
 def _build_state_payload(server: "NTuneWebServer") -> dict[str, Any]:
   ip = get_local_ip()
   port = server.bind_port
@@ -1608,6 +1758,7 @@ def _build_state_payload(server: "NTuneWebServer") -> dict[str, Any]:
     "system": {
       "git": git_info,
       "git_updater": server.git_updater.get_payload(),
+      "agy_live": server.agy_bridge.get_config(),
       "calibration": _get_calibration_info(server.params),
       "storage": _get_storage_info(),
       "health": _get_system_health(),
@@ -1905,6 +2056,21 @@ select{min-height:44px;font-weight:600;}
 #toast.show{transform:translateX(-50%) translateY(0);opacity:1;}
 #toast.err{background:var(--danger);}
 #toast.ok{background:var(--ok);}
+.agy-chips{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0;}
+.agy-chip{padding:7px 11px;border-radius:999px;border:1px solid var(--border-strong);background:var(--surface2);color:var(--text);font-size:12px;font-weight:700;cursor:pointer;}
+.agy-chip.accent{border-color:var(--accent-border, rgba(37,99,235,.35));color:var(--accent);background:var(--accent-soft, rgba(37,99,235,.07));}
+.agy-chat-box{display:flex;flex-direction:column;gap:8px;max-height:420px;overflow-y:auto;padding:10px;border-radius:12px;border:1px solid var(--border);background:var(--surface2);margin-top:8px;}
+.agy-msg{max-width:92%;padding:10px 12px;border-radius:13px;font-size:13px;line-height:1.52;white-space:pre-wrap;word-break:break-word;}
+.agy-msg.user{align-self:flex-end;background:var(--accent);color:#fff;}
+.agy-msg.assistant{align-self:flex-start;background:var(--surface);border:1px solid var(--border);color:var(--text);}
+.agy-msg.status{align-self:flex-start;background:var(--accent-soft, rgba(37,99,235,.08));border:1px dashed var(--accent);color:var(--accent);font-size:12px;}
+.agy-msg code{background:rgba(15,23,42,.08);padding:1px 5px;border-radius:5px;font-family:ui-monospace,Consolas,monospace;font-size:12px;}
+.agy-tune-card{padding:11px 12px;border-radius:12px;border:1px solid var(--border-strong);background:var(--surface);margin-top:8px;}
+.agy-tune-card.pending{border-color:var(--accent);}
+.agy-tune-row{padding:8px 9px;border-radius:9px;background:var(--surface2);border:1px solid var(--border);margin-top:6px;}
+.agy-tune-val{font-family:ui-monospace,Consolas,monospace;font-size:12.5px;font-weight:800;color:var(--accent);margin-top:3px;}
+.agy-composer{display:flex;gap:8px;align-items:flex-end;margin-top:10px;}
+.agy-composer textarea{min-height:46px;max-height:120px;font-family:inherit;font-size:13.5px;resize:vertical;}
 </style>
 </head>
 <body class="hide-dev-keys">
@@ -1945,6 +2111,7 @@ const TABS = [
   {id:"scc_v3", label:"가감속 · 안전"},
   {id:"steer_ui", label:"조향 · 화면 · 소리"},
   {id:"report", label:"주행 리포트"},
+  {id:"agy_live", label:"AGY 튜닝·채팅"},
   {id:"battery", label:"EV4 배터리"},
   {id:"hud", label:"외부 HUD"},
   {id:"can_lab", label:"CAN 분석"},
@@ -1993,6 +2160,21 @@ let advisorRollback = (function(){
 let hudData = null;
 let hudAutoPreview = false;
 let hudPreviewTs = Date.now();
+const agyUi = {
+  reachable: false,
+  loading: false,
+  busy: false,
+  error: "",
+  liveStatus: null,
+  sessions: [],
+  proposals: [],
+  activeSessionId: "",
+  activeSession: null,
+  chatMode: "tune",
+  tuneScope: "live",
+  livePollStatus: "",
+  livePollText: "",
+};
 const timers = {};
 const selectedSteps = {};
 
@@ -2156,6 +2338,8 @@ async function loadState(notify){
     renderTabs();
     if(activeTab === "report"){
       await loadReports();
+    }else if(activeTab === "agy_live"){
+      await loadAgyLive(false);
     }else if(activeTab === "hud"){
       await loadHud();
     }else{
@@ -2556,7 +2740,8 @@ function renderTabs(){
   const root = document.getElementById("tabs");
   root.innerHTML = "";
   const isEv4 = Boolean(state && state.device && state.device.car_is_ev4);
-  const visibleTabs = TABS.filter(t => !(t.id === "lat_extra" && isEv4));
+  const agyEnabled = Boolean(state && state.system && state.system.agy_live && state.system.agy_live.enabled);
+  const visibleTabs = TABS.filter(t => !(t.id === "lat_extra" && isEv4) && !(t.id === "agy_live" && !agyEnabled));
   if(!visibleTabs.some(t => t.id === activeTab)){
     activeTab = "lane_ot";
   }
@@ -2587,9 +2772,15 @@ function renderTabs(){
         clearInterval(timers._canPoll);
         timers._canPoll = null;
       }
+      if(activeTab !== "agy_live" && timers._agyPoll){
+        clearInterval(timers._agyPoll);
+        timers._agyPoll = null;
+      }
       renderTabs();
       if(t.id === "report"){
         loadReports();
+      }else if(t.id === "agy_live"){
+        loadAgyLive(false);
       }else if(t.id === "hud"){
         loadHud();
       }else if(t.id === "can_lab"){
@@ -3264,6 +3455,469 @@ async function saveGitUpdater(updates, toastMsg){
   }
 }
 
+async function saveAgyConfig(updates, toastMsg){
+  try{
+    const r = await api("/api/agy/config", updates);
+    if(state && state.system && r.config){
+      state.system.agy_live = r.config;
+    }
+    if(!r.config.enabled && activeTab === "agy_live"){
+      activeTab = "device";
+    }
+    renderTabs();
+    renderBody();
+    if(toastMsg){
+      const extra = r.synced_to_server ? " (AGY 서버 동기화됨)" : (r.config.enabled ? " (로컬 저장됨 · AGY 서버 오프라인)" : "");
+      showToast(toastMsg + extra, "ok");
+    }
+  }catch(e){
+    showToast("AGY 옵션 저장 실패: " + e.message, "err");
+  }
+}
+
+function renderAgyMd(txt){
+  let s = escHtml(txt || "");
+  s = s.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  return s;
+}
+
+function stopAgyPoll(){
+  if(timers._agyPoll){
+    clearInterval(timers._agyPoll);
+    timers._agyPoll = null;
+  }
+}
+
+function startAgyPoll(sid){
+  stopAgyPoll();
+  if(!sid) return;
+  timers._agyPoll = setInterval(async () => {
+    if(activeTab !== "agy_live"){
+      stopAgyPoll();
+      return;
+    }
+    try{
+      const r = await api("/api/agy/session?id=" + encodeURIComponent(sid));
+      agyUi.activeSession = r.session || agyUi.activeSession;
+      agyUi.busy = Boolean(r.running);
+      agyUi.livePollStatus = r.live_status || "";
+      agyUi.livePollText = r.live_text || "";
+      if(!r.running){
+        stopAgyPoll();
+        await loadAgyLive(true);
+      }else{
+        renderBody();
+      }
+    }catch(_e){
+      stopAgyPoll();
+      agyUi.busy = false;
+      renderBody();
+    }
+  }, 1200);
+}
+
+async function loadAgyLive(silent){
+  if(!state || !state.system || !state.system.agy_live || !state.system.agy_live.enabled) return;
+  if(!silent) agyUi.loading = true;
+  if(!silent) renderBody();
+  try{
+    const r = await api("/api/agy/status");
+    agyUi.reachable = Boolean(r.reachable);
+    agyUi.error = r.error || "";
+    agyUi.liveStatus = r.live_status || null;
+    agyUi.sessions = r.sessions || [];
+    agyUi.proposals = r.proposals || [];
+    if(agyUi.reachable){
+      if(!agyUi.activeSessionId && agyUi.sessions.length){
+        agyUi.activeSessionId = agyUi.sessions[0].id;
+      }
+      if(agyUi.activeSessionId){
+        const sr = await api("/api/agy/session?id=" + encodeURIComponent(agyUi.activeSessionId)).catch(() => null);
+        if(sr && sr.session){
+          agyUi.activeSession = sr.session;
+          agyUi.busy = Boolean(sr.running);
+          agyUi.livePollStatus = sr.live_status || "";
+          agyUi.livePollText = sr.live_text || "";
+          if(sr.running) startAgyPoll(agyUi.activeSessionId);
+        }
+      }
+    }
+  }catch(e){
+    agyUi.reachable = false;
+    agyUi.error = e.message;
+  }finally{
+    agyUi.loading = false;
+    renderBody();
+  }
+}
+
+async function agySelectSession(sid){
+  agyUi.activeSessionId = sid;
+  stopAgyPoll();
+  try{
+    const sr = await api("/api/agy/session?id=" + encodeURIComponent(sid));
+    agyUi.activeSession = sr.session || null;
+    agyUi.busy = Boolean(sr.running);
+    agyUi.livePollStatus = sr.live_status || "";
+    agyUi.livePollText = sr.live_text || "";
+    if(sr.running) startAgyPoll(sid);
+  }catch(e){
+    showToast("대화 불러오기 실패: " + e.message, "err");
+  }
+  renderBody();
+}
+
+async function agyCreateSession(){
+  try{
+    const r = await api("/api/agy/session", {title: "새 EV4 질의", mode: agyUi.chatMode});
+    if(r.session){
+      agyUi.activeSessionId = r.session.id;
+      agyUi.activeSession = r.session;
+      agyUi.sessions.unshift(r.session);
+      renderBody();
+    }
+  }catch(e){
+    showToast("새 대화 생성 실패: " + e.message, "err");
+  }
+}
+
+async function agySendChat(overridePrompt, overrideMode){
+  if(agyUi.busy) return;
+  const inp = document.getElementById("agy-chat-input");
+  const prompt = String(overridePrompt != null ? overridePrompt : (inp ? inp.value : "")).trim();
+  if(!prompt) return;
+  if(inp) inp.value = "";
+  const mode = overrideMode || agyUi.chatMode;
+  try{
+    if(!agyUi.activeSessionId){
+      const nr = await api("/api/agy/session", {title: prompt.slice(0, 36), mode});
+      if(nr.session){
+        agyUi.activeSessionId = nr.session.id;
+        agyUi.activeSession = nr.session;
+        agyUi.sessions.unshift(nr.session);
+      }
+    }
+    agyUi.busy = true;
+    agyUi.livePollStatus = mode === "tune" ? "실시간 주행튜닝 데이터 분석 시작..." : "AGY 분석 시작...";
+    agyUi.livePollText = "";
+    if(agyUi.activeSession){
+      agyUi.activeSession.messages = agyUi.activeSession.messages || [];
+      agyUi.activeSession.messages.push({role: "user", content: prompt});
+    }
+    renderBody();
+    await api("/api/agy/chat", {
+      session_id: agyUi.activeSessionId,
+      prompt,
+      mode,
+      scope: agyUi.tuneScope,
+    });
+    startAgyPoll(agyUi.activeSessionId);
+  }catch(e){
+    agyUi.busy = false;
+    showToast("AGY 전송 실패: " + e.message, "err");
+    renderBody();
+  }
+}
+
+async function agyCancelChat(){
+  if(!agyUi.activeSessionId) return;
+  try{
+    await api("/api/agy/cancel", {session_id: agyUi.activeSessionId});
+    showToast("응답 중지 요청됨", "ok");
+  }catch(e){
+    showToast("중지 실패: " + e.message, "err");
+  }
+}
+
+async function agyRunAnalyze(scope){
+  if(agyUi.busy) return;
+  try{
+    agyUi.busy = true;
+    agyUi.chatMode = "tune";
+    agyUi.livePollStatus = "실시간 주행튜닝 분석 시작 중...";
+    agyUi.livePollText = "";
+    renderBody();
+    const r = await api("/api/agy/analyze", {scope: scope || agyUi.tuneScope});
+    if(r.session_id){
+      agyUi.activeSessionId = r.session_id;
+      const sr = await api("/api/agy/session?id=" + encodeURIComponent(r.session_id)).catch(() => null);
+      if(sr && sr.session) agyUi.activeSession = sr.session;
+      startAgyPoll(r.session_id);
+      renderBody();
+    }
+  }catch(e){
+    agyUi.busy = false;
+    showToast("주행튜닝 분석 시작 실패: " + e.message, "err");
+    renderBody();
+  }
+}
+
+async function agyProposalAction(pid, action){
+  if(action === "apply" && !confirm("AGY 권장 nTune 값을 콤마4에 즉시 반영할까요? (약 1초 내 핫-리로드 · 언제든 되돌리기 가능)")) return;
+  if(action === "rollback" && !confirm("적용 직전의 원래 nTune 값으로 즉시 되돌릴까요?")) return;
+  try{
+    const r = await api("/api/agy/proposal/" + action, {id: pid});
+    if(state && r.ntune) state.ntune = r.ntune;
+    const msg = action === "apply" ? "콤마4에 즉시 반영 완료 (1초 핫-리로드)" : (action === "rollback" ? "적용 전 값으로 원복 완료" : "제안을 거절했습니다");
+    showToast(msg, "ok");
+    await loadAgyLive(true);
+  }catch(e){
+    showToast("처리 실패: " + e.message, "err");
+  }
+}
+
+async function agySaveServerSettings(obj, toastMsg){
+  try{
+    await api("/api/agy/server_settings", obj);
+    if(state && state.system && state.system.agy_live){
+      if("live_tune_auto_min" in obj) state.system.agy_live.auto_interval_min = Number(obj.live_tune_auto_min || 0);
+      if("live_tune_onroad_only" in obj) state.system.agy_live.onroad_only = String(obj.live_tune_onroad_only) === "1";
+    }
+    if(toastMsg) showToast(toastMsg, "ok");
+    await loadAgyLive(true);
+  }catch(e){
+    showToast("AGY 서버 설정 실패: " + e.message, "err");
+  }
+}
+
+function buildAgyProposalHtml(tp, inlineMode){
+  const stMap = {proposed:"승인 대기", applied:"적용됨", rolled_back:"되돌림", rejected:"거절됨", failed:"실패"};
+  const recsHtml = (tp.recommendations || []).map(r => {
+    const sign = Number(r.delta) > 0 ? "+" : "";
+    return `<div class="agy-tune-row">
+      <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
+        <strong style="font-size:12.5px">${escHtml(r.label || r.key)}</strong>
+        <span style="font-size:11px;color:var(--muted);font-family:ui-monospace,monospace">${escHtml(r.group)}.${escHtml(r.key)}</span>
+      </div>
+      <div class="agy-tune-val">${r.current}${escHtml(r.unit || "")} → ${r.recommended}${escHtml(r.unit || "")} (${sign}${r.delta})</div>
+      <div class="card-desc" style="margin-top:2px">${escHtml(r.reason || "")}</div>
+    </div>`;
+  }).join("");
+  let btns = "";
+  if(tp.status === "proposed" || tp.status === "rolled_back"){
+    btns = `<div class="row-btns" style="margin-top:8px">
+      <button class="btn ok" data-tp-act="apply" data-tp-id="${escHtml(tp.id)}">콤마4 즉시 적용 (1초 반영)</button>
+      <button class="btn danger" data-tp-act="reject" data-tp-id="${escHtml(tp.id)}">거절</button>
+    </div>`;
+  }else if(tp.status === "applied"){
+    btns = `<div class="row-btns" style="margin-top:8px">
+      <button class="btn warn" data-tp-act="rollback" data-tp-id="${escHtml(tp.id)}">적용 전으로 되돌리기</button>
+    </div>`;
+  }
+  return `<div class="agy-tune-card ${tp.status === "proposed" ? "pending" : ""}">
+    <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap">
+      <strong style="font-size:13px">${tp.source === "auto" ? "[자동] " : ""}${escHtml(tp.summary || "AGY 주행튜닝 제안")}</strong>
+      <span class="val-badge">${escHtml(stMap[tp.status] || tp.status)}</span>
+    </div>
+    ${recsHtml}
+    ${btns}
+    ${tp.apply_log && !inlineMode ? `<pre class="log-box" style="margin-top:8px;max-height:110px">${escHtml(tp.apply_log)}</pre>` : ""}
+  </div>`;
+}
+
+function wireAgyProposalButtons(container){
+  container.querySelectorAll("[data-tp-act]").forEach(btn => {
+    btn.onclick = () => agyProposalAction(btn.getAttribute("data-tp-id"), btn.getAttribute("data-tp-act"));
+  });
+}
+
+function fmtAgyAutoStatus(st){
+  const s = String(st || "idle");
+  const map = {
+    idle: "대기",
+    disabled: "비활성",
+    manual_only: "수동 전용",
+    busy: "분석 진행 중",
+    comma_offline: "콤마4 오프라인",
+    waiting_onroad: "주행 시작 대기",
+    waiting_live_data: "주행 데이터 대기",
+    no_new_drive_data: "신규 주행 대기",
+    running: "분석 실행 중",
+    dispatched: "자동 분석 요청됨",
+    error: "일시 오류",
+  };
+  if(map[s]) return map[s];
+  const m = s.match(/^collecting\((\d+)s\/(\d+)s\)$/);
+  if(m) return `주행 수집 중 (${m[1]}초/${m[2]}초)`;
+  return s;
+}
+
+function renderAgyLiveTab(root){
+  const cfg = (state && state.system && state.system.agy_live) || {enabled:false, server_url:"", auto_interval_min:0, onroad_only:true};
+  const ls = agyUi.liveStatus || {};
+  const autoMin = ls.auto_min != null ? Number(ls.auto_min) : Number(cfg.auto_interval_min || 0);
+  const onroadOnly = ls.onroad_only != null ? Boolean(ls.onroad_only) : Boolean(cfg.onroad_only);
+  const curModel = ls.agy_model || "gemini-4-neon-xhigh";
+  const modelLabelMap = {"gemini-4-neon-xhigh":"네온 최고성능", "gemini-4-neon-high":"네온 고속", "gemini-4-neon-medium":"네온 표준"};
+  const grid = document.createElement("div");
+  grid.className = "grid";
+
+  const ctrlCard = document.createElement("div");
+  ctrlCard.className = "card span-2 advisor-card";
+  ctrlCard.innerHTML = `
+    <div class="card-head">
+      <div>
+        <div class="card-title">실시간 AGY 채팅 · 주행튜닝 분석 (별도 옵션 켜짐)</div>
+        <div class="card-desc">외부 AGY 서버: <code>${escHtml(cfg.server_url || "-")}</code> · ${agyUi.reachable ? "연결됨 (" + escHtml(modelLabelMap[curModel] || curModel) + ")" : (agyUi.loading ? "연결 확인 중..." : "연결 불가")}</div>
+      </div>
+      <div class="row-btns" style="margin-top:0">
+        <button class="btn" id="btn-agy-ref">새로고침</button>
+        <button class="btn danger" id="btn-agy-off">옵션 끄기</button>
+      </div>
+    </div>
+    ${!agyUi.reachable && !agyUi.loading ? `<div class="banner warn" style="margin-top:10px">${escHtml(agyUi.error || "외부 AGY 서버에 연결할 수 없습니다. 장치·업데이트 탭에서 서버 주소를 확인해 주세요.")}</div>` : ""}
+    ${agyUi.reachable ? `
+      <div class="stat-grid" style="margin-top:10px">
+        <div class="stat-box">
+          <div class="stat-k">차량 · 실시간 주행</div>
+          <div class="stat-v">${ls.onroad ? "주행 중" : "주차 대기"} · ${ls.live_active ? (Math.round(ls.live_duration_s || 0) + "초 / " + Number(ls.live_distance_km || 0).toFixed(1) + "km") : "수집 대기"}</div>
+          <div class="stat-sub">기기 내 어드바이저 준비도 ${(ls.advisor && ls.advisor.readiness_pct) || 0}%</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-k">자동 주행튜닝 분석</div>
+          <div class="stat-v">${autoMin ? (autoMin + "분 간격") : "수동 전용"}</div>
+          <div class="stat-sub">상태: ${escHtml(fmtAgyAutoStatus(ls.last_auto_status))} · 적용은 항상 수동 승인</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-k">승인 대기 튜닝 제안</div>
+          <div class="stat-v">${Number(ls.pending_proposals || 0)}건</div>
+          <div class="stat-sub">적용 후 1초 내 즉시 반영 · 언제든 되돌리기 가능</div>
+        </div>
+      </div>
+      <div class="mini-lbl" style="margin-top:12px">AGY 응답 모델 · 자동 주행튜닝 주기</div>
+      <div class="choices" id="agy-model-choices"></div>
+      <div class="choices" id="agy-auto-choices" style="margin-top:8px"></div>
+      <div class="switch-row" style="margin-top:10px">
+        <div>
+          <div class="card-title" style="font-size:13.5px">주행 중(60초 이상)일 때만 자동 분석</div>
+          <div class="card-desc">주차 상태나 중복 주행 구간에서는 불필요한 자동 AGY 호출을 막습니다.</div>
+        </div>
+        <button class="toggle ${onroadOnly ? "on" : ""}" id="agy-onroad-only-btn"></button>
+      </div>
+      <div class="row-btns" style="margin-top:12px">
+        <button class="btn ${agyUi.tuneScope === "live" ? "primary" : ""}" id="btn-agy-scope-live">실시간 주행 기준</button>
+        <button class="btn ${agyUi.tuneScope === "multi" ? "primary" : ""}" id="btn-agy-scope-multi">최근 누적 (5회)</button>
+        <button class="btn ok" id="btn-agy-analyze" ${agyUi.busy ? "disabled" : ""}>${agyUi.busy ? "AGY 분석 진행 중..." : "지금 실시간 주행튜닝 분석"}</button>
+      </div>
+    ` : ""}`;
+  ctrlCard.querySelector("#btn-agy-ref").onclick = () => loadAgyLive(false);
+  ctrlCard.querySelector("#btn-agy-off").onclick = () => saveAgyConfig({enabled: false}, "실시간 AGY 옵션이 꺼졌습니다");
+  if(agyUi.reachable){
+    const mBox = ctrlCard.querySelector("#agy-model-choices");
+    [["gemini-4-neon-xhigh","네온 최고성능"],["gemini-4-neon-high","네온 고속"],["gemini-4-neon-medium","네온 표준"]].forEach(([mv, ml]) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "choice-btn" + (curModel === mv ? " active" : "");
+      b.textContent = ml;
+      b.onclick = () => agySaveServerSettings({agy_model: mv}, "AGY 모델 변경: " + ml);
+      mBox.appendChild(b);
+    });
+    const aBox = ctrlCard.querySelector("#agy-auto-choices");
+    [[0,"수동만(기본)"],[3,"3분 자동"],[5,"5분 자동"],[10,"10분 자동"]].forEach(([av, al]) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "choice-btn" + (autoMin === av ? " active" : "");
+      b.textContent = al;
+      b.onclick = () => agySaveServerSettings({live_tune_auto_min: String(av)}, av ? ("자동 주행튜닝 " + av + "분 설정됨") : "수동 요청 전용으로 변경됨");
+      aBox.appendChild(b);
+    });
+    ctrlCard.querySelector("#agy-onroad-only-btn").onclick = () => agySaveServerSettings(
+      {live_tune_onroad_only: onroadOnly ? "0" : "1"},
+      onroadOnly ? "주차 중에도 자동 분석 허용" : "주행 중 전용으로 설정됨"
+    );
+    ctrlCard.querySelector("#btn-agy-scope-live").onclick = () => { agyUi.tuneScope = "live"; renderBody(); };
+    ctrlCard.querySelector("#btn-agy-scope-multi").onclick = () => { agyUi.tuneScope = "multi"; renderBody(); };
+    ctrlCard.querySelector("#btn-agy-analyze").onclick = () => agyRunAnalyze(agyUi.tuneScope);
+  }
+  grid.appendChild(ctrlCard);
+
+  if(agyUi.reachable){
+    // Proposal list card
+    const propCard = document.createElement("div");
+    propCard.className = "card span-2";
+    const props = agyUi.proposals || [];
+    propCard.innerHTML = `<div class="card-head">
+        <div>
+          <div class="card-title">AGY 주행튜닝 권장안 (${props.length}건)</div>
+          <div class="card-desc">AI가 주행 데이터를 분석해 제안한 안전한 보정값입니다. 승인 시 1초 내 반영되며 언제든 되돌릴 수 있습니다.</div>
+        </div>
+      </div>
+      <div id="agy-prop-list">${props.length ? props.slice(0, 8).map(tp => buildAgyProposalHtml(tp, false)).join("") : '<div class="card-desc" style="margin-top:8px">아직 생성된 AGY 튜닝 권장안이 없습니다. 위 [지금 실시간 주행튜닝 분석]을 눌러 보세요.</div>'}</div>`;
+    wireAgyProposalButtons(propCard);
+    grid.appendChild(propCard);
+
+    // Real-time AGY chat card
+    const chatCard = document.createElement("div");
+    chatCard.className = "card span-2";
+    const sess = agyUi.activeSession;
+    const msgs = (sess && sess.messages) || [];
+    const propMap = {};
+    props.forEach(p => { propMap[p.id] = p; });
+    chatCard.innerHTML = `<div class="card-head">
+        <div>
+          <div class="card-title">실시간 AGY 채팅</div>
+          <div class="card-desc">${agyUi.chatMode === "tune" ? "주행튜닝 모드: 실시간 주행 데이터 + nTune 권장 카드 생성" : "일반 분석 모드: 콤마4 상태·로그 기반 읽기 전용 질의"}</div>
+        </div>
+        <div class="row-btns" style="margin-top:0">
+          <button class="btn ${agyUi.chatMode === "tune" ? "primary" : ""}" id="btn-agy-mode">${agyUi.chatMode === "tune" ? "주행튜닝 모드" : "일반 분석 모드"}</button>
+          <button class="btn" id="btn-agy-new">+ 새 대화</button>
+        </div>
+      </div>
+      <div style="margin-top:8px">
+        <select id="agy-sess-sel">${(agyUi.sessions || []).length ? agyUi.sessions.map(s => `<option value="${escHtml(s.id)}" ${s.id === agyUi.activeSessionId ? "selected" : ""}>${escHtml(s.title || s.id)} (${s.message_count || 0})</option>`).join("") : '<option value="">새 대화를 시작해 주세요</option>'}</select>
+      </div>
+      <div class="agy-chips">
+        <button type="button" class="agy-chip accent" data-q="현재 실시간 주행 데이터를 보고 조향 안정성과 가감속 튜닝 권장안을 알려줘" data-m="tune">실시간 주행 튜닝 추천</button>
+        <button type="button" class="agy-chip" data-q="방금 코너 안쪽 쏠림이나 핸들 좌우 흔들림 원인을 분석하고 보수적 보정값을 제안해줘" data-m="tune">코너 쏠림·흔들림 진단</button>
+        <button type="button" class="agy-chip" data-q="정차 시 앞차 거리와 브레이크 저크를 부드럽게 다듬을 nTune 추천값을 알려줘" data-m="tune">정차·가감속 부드럽게</button>
+        <button type="button" class="agy-chip" data-q="현재 콤마4 상태와 에러 로그에 이상이 있는지 점검해줘" data-m="chat">상태·에러 점검</button>
+      </div>
+      <div class="agy-chat-box" id="agy-chat-box">
+        ${msgs.length ? msgs.map(m => {
+          const tp = m.tuning_proposal_id ? propMap[m.tuning_proposal_id] : null;
+          return `<div class="agy-msg ${m.role === "user" ? "user" : "assistant"}"><div>${m.role === "assistant" ? renderAgyMd(m.content) : escHtml(m.content)}</div>${tp ? buildAgyProposalHtml(tp, true) : ""}</div>`;
+        }).join("") : '<div class="card-desc">실시간 주행 중 느낀 점이나 개선하고 싶은 동작을 입력하면 AGY가 현재 텔레메트리와 nTune 설정을 분석해 답변합니다.</div>'}
+        ${agyUi.busy ? `<div class="agy-msg status">⏳ ${escHtml(agyUi.livePollStatus || "AGY 분석 중...")}</div>` : ""}
+        ${agyUi.busy && agyUi.livePollText ? `<div class="agy-msg assistant">${renderAgyMd(agyUi.livePollText)}</div>` : ""}
+      </div>
+      <div class="agy-composer">
+        <textarea id="agy-chat-input" rows="2" placeholder="예: 60km/h 커브에서 안쪽으로 조금 쏠려요. 보수적으로 튜닝 추천해줘"></textarea>
+        ${agyUi.busy
+          ? '<button class="btn danger" id="btn-agy-cancel" style="flex-shrink:0">중지</button>'
+          : '<button class="btn primary" id="btn-agy-send" style="flex-shrink:0">전송</button>'}
+      </div>`;
+    wireAgyProposalButtons(chatCard);
+    chatCard.querySelector("#btn-agy-mode").onclick = () => {
+      agyUi.chatMode = agyUi.chatMode === "tune" ? "chat" : "tune";
+      renderBody();
+    };
+    chatCard.querySelector("#btn-agy-new").onclick = () => agyCreateSession();
+    const sel = chatCard.querySelector("#agy-sess-sel");
+    if(sel) sel.onchange = () => { if(sel.value) agySelectSession(sel.value); };
+    chatCard.querySelectorAll("[data-q]").forEach(b => {
+      b.onclick = () => agySendChat(b.getAttribute("data-q"), b.getAttribute("data-m"));
+    });
+    const sendBtn = chatCard.querySelector("#btn-agy-send");
+    if(sendBtn) sendBtn.onclick = () => agySendChat();
+    const cancelBtn = chatCard.querySelector("#btn-agy-cancel");
+    if(cancelBtn) cancelBtn.onclick = () => agyCancelChat();
+    const inp = chatCard.querySelector("#agy-chat-input");
+    if(inp){
+      inp.onkeydown = (ev) => {
+        if(ev.key === "Enter" && !ev.shiftKey){
+          ev.preventDefault();
+          agySendChat();
+        }
+      };
+    }
+    const cbox = chatCard.querySelector("#agy-chat-box");
+    if(cbox) cbox.scrollTop = cbox.scrollHeight;
+    grid.appendChild(chatCard);
+  }
+  root.appendChild(grid);
+}
+
 function confirmRebootAction(){
   const d = (state && state.device) || {};
   const drivingWarn = d.onroad && (d.gear !== "P" || Number(d.v_kph || 0) >= 1.0 || d.engaged);
@@ -3429,6 +4083,69 @@ function renderDeviceTab(root){
   gitCard.querySelector("#btn-git-reboot").onclick = () => confirmRebootAction();
   if(mergedLog) gitCard.querySelector("#git-log").textContent = mergedLog;
   grid.appendChild(gitCard);
+
+  const agyCfg = sys.agy_live || {enabled: false, server_url: "http://100.93.116.4:8800", auto_interval_min: 0, onroad_only: true};
+  const agyCard = document.createElement("div");
+  agyCard.className = "card span-2";
+  agyCard.innerHTML = `
+    <div class="switch-row">
+      <div>
+        <div class="card-title">실시간 AGY 채팅 · 주행튜닝 분석 (별도 옵션)</div>
+        <div class="card-desc">기본 꺼짐 · 켜면 외부 AGY 서버와 연동해 <b>AGY 튜닝·채팅</b> 탭이 열리며, 실시간 주행 분석·원클릭 튜닝 적용/되돌리기를 사용할 수 있습니다. (꺼짐 시 백그라운드 통신·CPU 부하 0%)</div>
+      </div>
+      <button class="toggle ${agyCfg.enabled ? "on" : ""}" id="agy-opt-toggle" aria-label="실시간 AGY 옵션"></button>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:10px;margin-top:12px;padding:12px;border-radius:12px;background:var(--surface2);border:1px solid var(--border)">
+      <div>
+        <div class="mini-lbl" style="margin-top:0">외부 AGY 서버 주소 (테일스케일 / 내부망)</div>
+        <div style="display:flex;gap:8px;margin-top:6px">
+          <input type="text" id="agy-url-input" value="${escHtml(agyCfg.server_url || "http://100.93.116.4:8800")}" placeholder="http://100.93.116.4:8800">
+          <button class="btn primary" id="agy-url-save" style="flex-shrink:0">저장</button>
+        </div>
+      </div>
+      <div>
+        <div class="mini-lbl" style="margin-top:4px">주기적 자동 주행튜닝 분석 (선택 · 적용은 항상 수동 승인)</div>
+        <div class="choices" id="agy-dev-auto-choices" style="margin-top:6px"></div>
+      </div>
+      <div class="switch-row">
+        <div>
+          <div class="card-title" style="font-size:13.5px">주행 중일 때만 자동 분석</div>
+          <div class="card-desc">주차 중에는 자동 AGY 호출을 하지 않습니다.</div>
+        </div>
+        <button class="toggle ${agyCfg.onroad_only !== false ? "on" : ""}" id="agy-dev-onroad-btn"></button>
+      </div>
+      ${agyCfg.enabled ? '<div class="row-btns" style="margin-top:2px"><button class="btn primary" id="agy-open-tab-btn">AGY 튜닝·채팅 탭 열기</button></div>' : ""}
+    </div>`;
+  agyCard.querySelector("#agy-opt-toggle").onclick = () => saveAgyConfig(
+    {enabled: !agyCfg.enabled},
+    !agyCfg.enabled ? "실시간 AGY 옵션 켜짐 (AGY 튜닝·채팅 탭 활성화)" : "실시간 AGY 옵션 꺼짐"
+  );
+  agyCard.querySelector("#agy-url-save").onclick = () => {
+    const val = (agyCard.querySelector("#agy-url-input").value || "").trim();
+    saveAgyConfig({server_url: val}, "AGY 서버 주소 저장됨");
+  };
+  const daBox = agyCard.querySelector("#agy-dev-auto-choices");
+  [[0,"수동만(기본)"],[3,"3분"],[5,"5분"],[10,"10분"]].forEach(([iv, il]) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "choice-btn" + (Number(agyCfg.auto_interval_min || 0) === iv ? " active" : "");
+    b.textContent = il;
+    b.onclick = () => saveAgyConfig({auto_interval_min: iv}, iv ? ("자동 주행튜닝 " + iv + "분으로 설정됨") : "수동 요청 전용으로 변경됨");
+    daBox.appendChild(b);
+  });
+  agyCard.querySelector("#agy-dev-onroad-btn").onclick = () => saveAgyConfig(
+    {onroad_only: !(agyCfg.onroad_only !== false)},
+    (agyCfg.onroad_only !== false) ? "주차 중에도 자동 분석 허용" : "주행 중 전용으로 설정됨"
+  );
+  const openBtn = agyCard.querySelector("#agy-open-tab-btn");
+  if(openBtn){
+    openBtn.onclick = () => {
+      activeTab = "agy_live";
+      renderTabs();
+      loadAgyLive(false);
+    };
+  }
+  grid.appendChild(agyCard);
 
   const maintCard = document.createElement("div");
   maintCard.className = "card span-2";
@@ -4752,6 +5469,8 @@ function renderBody(){
     renderStructuredTab(root, "steer_ui", "E2E 차선 중앙 · 소리 · 화면 · 조향");
   }else if(activeTab === "report"){
     renderReportTab(root);
+  }else if(activeTab === "agy_live"){
+    renderAgyLiveTab(root);
   }else if(activeTab === "battery"){
     renderBatteryTab(root);
   }else if(activeTab === "hud"){
@@ -4859,6 +5578,7 @@ class NTuneWebServer(ThreadingHTTPServer):
       write_lock=self.write_lock,
       summary_collector=self.summary_collector,
     )
+    self.agy_bridge = AgyLiveBridge(conf_path=self.conf_path)
     super().__init__(server_address, RequestHandlerClass)
     self.bind_port = int(self.server_address[1])
     if start_collector:
@@ -5042,6 +5762,16 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
     if path == "/api/can_lab/status":
       self._send_json(200, {"ok": True, **self.server.can_lab.get_status()})
       return
+    if path == "/api/agy/config":
+      self._send_json(200, {"ok": True, "config": self.server.agy_bridge.get_config()})
+      return
+    if path == "/api/agy/status":
+      self._handle_agy_status()
+      return
+    if path == "/api/agy/session":
+      sid = (query.get("id") or [""])[0]
+      self._handle_agy_session_get(sid)
+      return
     self._send_json(404, {"ok": False, "error": "Not found"})
 
   def do_POST(self) -> None:
@@ -5099,6 +5829,33 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       return
     if path == "/api/can_lab/discovery/delete":
       self._handle_can_lab_delete_discovery(body)
+      return
+    if path == "/api/agy/config":
+      self._handle_agy_config_update(body)
+      return
+    if path == "/api/agy/session":
+      self._handle_agy_session_create(body)
+      return
+    if path == "/api/agy/chat":
+      self._handle_agy_chat(body)
+      return
+    if path == "/api/agy/cancel":
+      self._handle_agy_cancel(body)
+      return
+    if path == "/api/agy/analyze":
+      self._handle_agy_analyze(body)
+      return
+    if path == "/api/agy/proposal/apply":
+      self._handle_agy_proposal_action(body, "apply")
+      return
+    if path == "/api/agy/proposal/rollback":
+      self._handle_agy_proposal_action(body, "rollback")
+      return
+    if path == "/api/agy/proposal/reject":
+      self._handle_agy_proposal_action(body, "reject")
+      return
+    if path == "/api/agy/server_settings":
+      self._handle_agy_server_settings(body)
       return
     self._send_json(404, {"ok": False, "error": "Not found"})
 
@@ -5520,6 +6277,152 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       self._send_json(404, {"ok": False, "error": "Discovery not found"})
       return
     self._send_json(200, {"ok": True, "deleted": disc_id})
+
+  # --- Opt-in External AGY Server Proxy Handlers ---
+  def _handle_agy_config_update(self, body: dict[str, Any]) -> None:
+    try:
+      cfg, synced, sync_err = self.server.agy_bridge.update_config(body)
+    except ValueError as exc:
+      self._send_json(400, {"ok": False, "error": str(exc)})
+      return
+    self._send_json(
+      200,
+      {"ok": True, "config": cfg, "synced_to_server": synced, "sync_error": sync_err},
+    )
+
+  def _handle_agy_status(self) -> None:
+    bridge = self.server.agy_bridge
+    cfg = bridge.get_config()
+    if not cfg.get("enabled"):
+      self._send_json(409, {"ok": False, "enabled": False, "error": "실시간 AGY 옵션이 꺼져 있습니다."})
+      return
+    st_code, st_data = bridge.request_json("GET", "/api/live_tuning/status", timeout=4.5)
+    if st_code >= 400:
+      self._send_json(
+        200,
+        {
+          "ok": True,
+          "reachable": False,
+          "config": cfg,
+          "error": st_data.get("error", f"HTTP {st_code}"),
+          "sessions": [],
+          "proposals": [],
+        },
+      )
+      return
+    _, ss_data = bridge.request_json("GET", "/api/sessions", query={"limit": "20"}, timeout=4.0)
+    _, tp_data = bridge.request_json("GET", "/api/tuning_proposals", query={"limit": "20"}, timeout=4.0)
+    self._send_json(
+      200,
+      {
+        "ok": True,
+        "reachable": True,
+        "config": cfg,
+        "live_status": st_data,
+        "sessions": ss_data.get("sessions", []) if isinstance(ss_data, dict) else [],
+        "proposals": tp_data.get("proposals", []) if isinstance(tp_data, dict) else [],
+      },
+    )
+
+  def _handle_agy_session_get(self, session_id: str) -> None:
+    sid = str(session_id or "").strip()
+    if not _SAFE_AGY_ID_RE.match(sid):
+      self._send_json(400, {"ok": False, "error": "올바르지 않은 세션 ID입니다"})
+      return
+    code, data = self.server.agy_bridge.request_json("GET", f"/api/sessions/{sid}", timeout=5.0)
+    self._send_json(code, data)
+
+  def _handle_agy_session_create(self, body: dict[str, Any]) -> None:
+    payload = {
+      "title": str(body.get("title") or "새 EV4 질의")[:80],
+      "mode": str(body.get("mode") or "tune") if str(body.get("mode") or "") in ("chat", "tune") else "tune",
+    }
+    code, data = self.server.agy_bridge.request_json("POST", "/api/sessions", body=payload, timeout=5.0)
+    self._send_json(code, data)
+
+  def _handle_agy_chat(self, body: dict[str, Any]) -> None:
+    sid = str(body.get("session_id") or "").strip()
+    prompt = str(body.get("prompt") or "").strip()
+    if not _SAFE_AGY_ID_RE.match(sid):
+      self._send_json(400, {"ok": False, "error": "올바르지 않은 세션 ID입니다"})
+      return
+    if not prompt:
+      self._send_json(400, {"ok": False, "error": "질문 내용을 입력해 주세요"})
+      return
+    mode = str(body.get("mode") or "chat")
+    if mode not in ("chat", "tune"):
+      mode = "chat"
+    payload = {
+      "prompt": prompt,
+      "mode": mode,
+      "scope": "multi" if str(body.get("scope") or "live") == "multi" else "live",
+      "include_live_context": True,
+      "stream": False,
+    }
+    code, data = self.server.agy_bridge.request_json(
+      "POST", f"/api/sessions/{sid}/chat", body=payload, timeout=8.0
+    )
+    self._send_json(code, data)
+
+  def _handle_agy_cancel(self, body: dict[str, Any]) -> None:
+    sid = str(body.get("session_id") or "").strip()
+    if not _SAFE_AGY_ID_RE.match(sid):
+      self._send_json(400, {"ok": False, "error": "올바르지 않은 세션 ID입니다"})
+      return
+    code, data = self.server.agy_bridge.request_json("POST", f"/api/sessions/{sid}/cancel", body={}, timeout=5.0)
+    self._send_json(code, data)
+
+  def _handle_agy_analyze(self, body: dict[str, Any]) -> None:
+    payload: dict[str, Any] = {
+      "scope": "multi" if str(body.get("scope") or "live") == "multi" else "live",
+      "stream": False,
+    }
+    prompt = str(body.get("prompt") or "").strip()
+    if prompt:
+      payload["prompt"] = prompt
+    sid = str(body.get("session_id") or "").strip()
+    if sid and _SAFE_AGY_ID_RE.match(sid):
+      payload["session_id"] = sid
+    code, data = self.server.agy_bridge.request_json("POST", "/api/live_tuning/analyze", body=payload, timeout=8.0)
+    self._send_json(code, data)
+
+  def _handle_agy_proposal_action(self, body: dict[str, Any], action: str) -> None:
+    pid = str(body.get("id") or "").strip()
+    if not _SAFE_AGY_ID_RE.match(pid):
+      self._send_json(400, {"ok": False, "error": "올바르지 않은 제안 ID입니다"})
+      return
+    req_body: dict[str, Any] = {}
+    if action == "apply" and isinstance(body.get("ids"), list):
+      req_body["ids"] = body["ids"]
+    code, data = self.server.agy_bridge.request_json(
+      "POST", f"/api/tuning_proposals/{pid}/{action}", body=req_body, timeout=10.0
+    )
+    if 200 <= code < 300 and isinstance(data, dict):
+      data = dict(data)
+      data["ntune"] = _read_all_ntune(self.server.conf_path)
+    self._send_json(code, data)
+
+  def _handle_agy_server_settings(self, body: dict[str, Any]) -> None:
+    allowed = {k: v for k, v in body.items() if k in ("agy_model", "live_tune_auto_min", "live_tune_onroad_only")}
+    if not allowed:
+      self._send_json(400, {"ok": False, "error": "변경할 AGY 서버 설정이 없습니다"})
+      return
+    code, data = self.server.agy_bridge.request_json("POST", "/api/settings", body=allowed, timeout=5.0)
+    if 200 <= code < 300:
+      local_sync: dict[str, Any] = {}
+      if "live_tune_auto_min" in allowed:
+        local_sync["auto_interval_min"] = allowed["live_tune_auto_min"]
+      if "live_tune_onroad_only" in allowed:
+        local_sync["onroad_only"] = str(allowed["live_tune_onroad_only"]).lower() in ("1", "true", "on")
+      if local_sync:
+        try:
+          with self.server.agy_bridge._lock:
+            merged = normalize_agy_live_config(local_sync, self.server.agy_bridge._config)
+            _atomic_write_json_file(_get_agy_live_config_path(self.server.agy_bridge.conf_path), merged)
+            self.server.agy_bridge._config = merged
+        except Exception:
+          pass
+    self._send_json(code, data)
 
 
 def _build_discover_payload(server: NTuneWebServer) -> dict[str, Any]:
