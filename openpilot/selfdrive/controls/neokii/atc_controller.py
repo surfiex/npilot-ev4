@@ -100,7 +100,7 @@ def compute_atc_prep_start_dist_m(
   cap = max(0.0, float(max_dist_m))
   if is_freeway:
     reserve = 450.0
-    move = max(250.0, v * (13.0 + delay))
+    move = max(250.0, v * (18.0 + delay))
     extra = max(move, 500.0)
     start = reserve + move + float(changes - 1) * extra
   else:

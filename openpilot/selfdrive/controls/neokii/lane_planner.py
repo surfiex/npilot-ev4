@@ -365,6 +365,7 @@ class CornerLaneCenterGuard:
     self._geom_hist.append((t, raw_center, width_m, path_y0, min_prob))
     if jumped:
       self._geom_suppress_until = t + self.GEOM_SUPPRESS_S
+      self._geom_hist.clear()
       self._geom_stable_hist.clear()
       self.geom_suppressed = True
       return False
