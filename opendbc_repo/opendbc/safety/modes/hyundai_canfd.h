@@ -385,7 +385,7 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
                         (msg->data[3] == 0U) && (msg->data[4] == 0U) && (msg->data[5] == 0U) && (msg->data[6] == 0U) && (msg->data[7] == 0U);
     bool is_parked_bms_read = safety_setup.hyundai_camera_scc &&
                               (msg->bus == 0U) &&
-                              !safety.vehicle_moving && !safety.controls_allowed &&
+                              !safety.vehicle_moving && !safety.cruise_engaged_prev &&
                               (is_read_did || is_flow_ctrl);
     if (!is_parked_bms_read) {
       tx = false;
