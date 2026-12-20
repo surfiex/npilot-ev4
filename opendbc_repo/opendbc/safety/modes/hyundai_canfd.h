@@ -126,12 +126,15 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *msg) {
   // gas press, different for EV, hybrid, and ICE models
   if (msg_matches(msg, 0x35U, pt_bus) && safety_setup.hyundai_ev_gas_signal) {
     safety.gas_pressed = msg->data[5] != 0U;
+    safety.hyundai_spas_gas_pressed = safety.gas_pressed;
   }
   if (msg_matches(msg, 0x105U, pt_bus) && safety_setup.hyundai_hybrid_gas_signal) {
     safety.gas_pressed = ((msg->data[12] >> 7) | msg->data[13] | (msg->data[14] & 1U)) != 0U;
+    safety.hyundai_spas_gas_pressed = safety.gas_pressed;
   }
   if (msg_matches(msg, 0x100U, pt_bus) && !safety_setup.hyundai_ev_gas_signal && !safety_setup.hyundai_hybrid_gas_signal) {
     safety.gas_pressed = GET_BIT(msg, 176U);
+    safety.hyundai_spas_gas_pressed = safety.gas_pressed;
   }
 
   // brake press
@@ -160,7 +163,7 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *msg) {
 
   // Reset SPAS1 steering continuity whenever hardware envelope drops so re-entry always requires
   // a fresh mode-4 handshake matched against actual steering angle (0xEA).
-  if (!safety.controls_allowed || safety.gas_pressed || (safety.vehicle_speed.max > 7500)) {
+  if (!safety.controls_allowed || safety.hyundai_spas_gas_pressed || (safety.vehicle_speed.max > 7500)) {
     safety.hyundai_spas_steer_active = false;
   }
 }
@@ -312,7 +315,7 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
               safety.hyundai_spas_steer_active = false;
             }
           } else {
-            const bool env_ok = safety.controls_allowed && !safety.gas_pressed &&
+            const bool env_ok = safety.controls_allowed && !safety.hyundai_spas_gas_pressed &&
                                 (safety.vehicle_speed.max <= HYUNDAI_SPAS_MAX_SPEED);
             const bool angle_ok = !safety_max_limit_check(spas_angle_raw, HYUNDAI_SPAS_MAX_ANGLE, -HYUNDAI_SPAS_MAX_ANGLE);
             bool rate_ok = false;

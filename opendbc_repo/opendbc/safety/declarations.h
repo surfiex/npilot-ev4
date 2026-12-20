@@ -332,6 +332,7 @@ typedef struct {
   uint32_t hyundai_last_ts_mdps12;
   uint32_t hyundai_last_ts_fca11;
   bool hyundai_spas_steer_active;
+  bool hyundai_spas_gas_pressed;
   int hyundai_spas_angle_last;
 
   bool tesla_stock_aeb;
