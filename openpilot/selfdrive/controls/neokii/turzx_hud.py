@@ -638,6 +638,17 @@ class Ev4BatteryMonitor:
     st.batt_peak_regen_kw = d.peak_regen_kw
     st.batt_kwh_discharged = d.kwh_discharged
     st.batt_kwh_regen = d.kwh_regen
+    st.batt_soh_pct = d.soh_pct
+    st.batt_soh_max_det_cell = d.soh_max_det_cell
+    st.batt_soh_min_det_cell = d.soh_min_det_cell
+    st.batt_op_time_hr = d.op_time_hr
+    st.batt_cum_chg_kwh = d.cum_chg_kwh
+    st.batt_cum_dischg_kwh = d.cum_dischg_kwh
+    st.batt_cum_chg_ah = d.cum_chg_ah
+    st.batt_cum_dischg_ah = d.cum_dischg_ah
+    st.batt_quick_charge_count = d.quick_charge_count
+    st.batt_normal_charge_count = d.normal_charge_count
+    st.batt_uds_status = d.uds_status
     if not st.trace_batt_kw and d.kw_history:
       for _, kw in d.kw_history:
         st.trace_batt_kw.append(kw)
@@ -819,6 +830,17 @@ class HudTelemetryState:
     self.batt_peak_regen_kw: float | None = None
     self.batt_kwh_discharged: float = 0.0
     self.batt_kwh_regen: float = 0.0
+    self.batt_soh_pct: float | None = None
+    self.batt_soh_max_det_cell: int | None = None
+    self.batt_soh_min_det_cell: int | None = None
+    self.batt_op_time_hr: float | None = None
+    self.batt_cum_chg_kwh: float | None = None
+    self.batt_cum_dischg_kwh: float | None = None
+    self.batt_cum_chg_ah: float | None = None
+    self.batt_cum_dischg_ah: float | None = None
+    self.batt_quick_charge_count: int | None = None
+    self.batt_normal_charge_count: int | None = None
+    self.batt_uds_status: str = "pending"
     self.trace_batt_kw: deque[float] = deque(maxlen=300)
     self.aux_12v: float | None = None
 
@@ -3707,7 +3729,7 @@ class TurzxHudRenderer:
     tile_y0 = top + (194 if compact else 224)
     tile_h = (bot - 14 - tile_y0 - 12) // 2
     tile_w = 274
-    for idx, tlbl in enumerate(("팩 전압 · 전류 · 모터", "예상 전비 · 주행", "모듈 온도", "12V 보조배터리")):
+    for idx, tlbl in enumerate(("팩 전압 · 전류 · 모터", "총 동작시간 · 충전횟수", "모듈별 온도", "누적 충·방전 · 12V")):
       tx = 32 + (idx % 2) * (tile_w + 16)
       ty = tile_y0 + (idx // 2) * (tile_h + 12)
       d.rounded_rectangle((tx, ty, tx + tile_w, ty + tile_h), radius=12, fill=pal["card2"], outline=pal["border"], width=1)
@@ -9523,6 +9545,19 @@ class TurzxHudRenderer:
     top = 60 if compact else 10
     bot = 454
 
+    # SOH Health Pill Badge in Left Panel Top-Right (x <= 602)
+    if st.batt_soh_pct is not None:
+      soh_v = float(st.batt_soh_pct)
+      soh_col = pal["green"] if soh_v >= 95.0 else (pal["amber"] if soh_v >= 85.0 else pal["red"])
+      soh_bg = pal["green_soft"] if soh_v >= 95.0 else (pal["amber_soft"] if soh_v >= 85.0 else pal["red_soft"])
+      soh_txt = f"SOH {soh_v:.1f}%"
+    else:
+      soh_col, soh_bg = pal["muted"], pal["card2"]
+      soh_txt = "SOH 주차조회" if st.batt_uds_status != "no_reply" else "SOH OBD대기"
+    fo_soh, _ = self._smart_font(soh_txt, 20 if compact else 21, bold=True)
+    soh_w = d.textbbox((0, 0), soh_txt, font=fo_soh)[2] + 22
+    self._pill(d, 600 - soh_w, top + 8, soh_txt, soh_bg, soh_col, soh_col, size=20 if compact else 21, pad_x=11, pad_y=3, min_h=36)
+
     soc = st.batt_soc_pct
     if soc is not None:
       soc_c = max(0.0, min(100.0, float(soc)))
@@ -9530,8 +9565,13 @@ class TurzxHudRenderer:
       self._text(d, (32, top + (48 if compact else 50)), f"{soc_c:.1f}%", fill=s_col, size=56 if compact else 68, bold=True, prefer_mono=True)
       dte_txt = f"주행가능 {int(st.batt_dte_km)} km" if (st.batt_dte_km is not None and st.batt_dte_km > 0) else "주행거리 수신중"
       self._text(d, (336, top + (54 if compact else 58)), dte_txt, fill=pal["text"], size=25 if compact else 28, bold=True)
+      sub_soc_parts = []
       if st.batt_bms_soc_pct is not None:
-        self._text(d, (336, top + (88 if compact else 98)), f"BMS {st.batt_bms_soc_pct:.1f}%", fill=pal["sub"], size=19 if compact else 21, bold=True, prefer_mono=True)
+        sub_soc_parts.append(f"BMS {st.batt_bms_soc_pct:.1f}%")
+      if st.batt_est_eff_km_per_kwh is not None:
+        sub_soc_parts.append(f"{st.batt_est_eff_km_per_kwh:.1f} km/kWh")
+      if sub_soc_parts:
+        self._text(d, (336, top + (88 if compact else 98)), " · ".join(sub_soc_parts), fill=pal["sub"], size=18 if compact else 19, bold=True, prefer_mono=True)
 
       bar_x0, bar_y0, bar_w, bar_h = 32, top + (126 if compact else 144), 564, 16
       d.rounded_rectangle((bar_x0, bar_y0, bar_x0 + bar_w, bar_y0 + bar_h), radius=8, fill=pal["track"])
@@ -9573,19 +9613,46 @@ class TurzxHudRenderer:
       rpm_sub = f"모터 {rpm_v:,} RPM" + (f" (최고 {pk_rpm:,})" if pk_rpm > 0 else "")
     else:
       rpm_sub = "모터 RPM 대기"
+
+    if st.batt_op_time_hr is not None:
+      op_hr = float(st.batt_op_time_hr)
+      op_days = int(op_hr // 24.0)
+      op_val_s = f"{op_hr:,.1f}h ({op_days}일)" if op_days >= 1 else f"{op_hr:,.1f} 시간"
+      op_col = pal["accent"]
+    else:
+      op_val_s = "주차 조회대기"
+      op_col = pal["muted"]
+    qc_s = f"{int(st.batt_quick_charge_count)}" if st.batt_quick_charge_count is not None else "--"
+    nc_s = f"{int(st.batt_normal_charge_count)}" if st.batt_normal_charge_count is not None else "--"
+    chg_cnt_sub = f"급속 {qc_s}회 · 완속 {nc_s}회"
+
+    if st.batt_cum_chg_kwh is not None or st.batt_cum_dischg_kwh is not None:
+      c_kwh = f"{int(round(st.batt_cum_chg_kwh)):,}" if st.batt_cum_chg_kwh is not None else "--"
+      d_kwh = f"{int(round(st.batt_cum_dischg_kwh)):,}" if st.batt_cum_dischg_kwh is not None else "--"
+      cum_val_s = f"충{c_kwh}/방{d_kwh}kWh"
+      cum_col = pal["text"]
+      cum_sub = f"12V {v12_str}" + (f" · {eff_str}" if st.batt_est_eff_km_per_kwh is not None else "")
+    else:
+      cum_val_s = f"12V {v12_str}"
+      cum_col = v12_col
+      cum_sub = "누적 충·방전 주차조회대기"
+
     tile_vals = (
       (f"{v_str} · {a_str}", pal["text"], rpm_sub),
-      (eff_str, pal["accent"], f"유효용량 {EV4_CELL_COUNT}S · 81.4kWh"),
-      (t_str, pal["amber"] if (st.batt_temp_max_c or 0) >= 42 else pal["text"], f"모듈 {mod_str}"),
-      (v12_str, v12_col, "보조배터리 정상" if (st.aux_12v or 0) >= 12.6 else "보조전압 확인"),
+      (op_val_s, op_col, chg_cnt_sub),
+      (t_str, pal["amber"] if (st.batt_temp_max_c or 0) >= 42 else pal["text"], f"M1~4: {mod_str}" if st.batt_module_temps_c else "모듈 대기"),
+      (cum_val_s, cum_col, cum_sub),
     )
     for idx, (val_s, v_col, sub_s) in enumerate(tile_vals):
       tx = 32 + (idx % 2) * (tile_w + 16)
       ty = tile_y0 + (idx // 2) * (tile_h + 12)
-      vsz = (24 if compact else 26) if idx == 0 else (25 if compact else 28)
-      self._text(d, (tx + 14, ty + int(tile_h * 0.56)), val_s, fill=v_col, size=vsz, bold=True, anchor="lm", prefer_mono=True)
+      vsz = (
+        ((18 if compact else 19) if len(val_s) >= 17 else (20 if compact else 22))
+        if idx in (1, 3) else ((24 if compact else 26) if idx == 0 else (25 if compact else 28))
+      )
+      self._text(d, (tx + 14, ty + int(tile_h * 0.56)), val_s, fill=v_col, size=vsz, bold=True, anchor="lm", prefer_mono=(idx != 1 or st.batt_op_time_hr is not None))
       if sub_s:
-        sub_sz = (14 if compact else 15) if idx == 0 else (15 if compact else 17)
+        sub_sz = (14 if compact else 15) if idx in (0, 2, 3) else (15 if compact else 16)
         self._text(d, (tx + 14, ty + tile_h - 14), sub_s, fill=pal["accent"] if (idx == 0 and st.batt_motor_rpm is not None) else pal["sub"], size=sub_sz, anchor="lm", prefer_mono=(idx == 0))
 
     # Middle panel: Live kW + 30s waveform
@@ -9689,7 +9756,11 @@ class TurzxHudRenderer:
     else:
       self._text(d, (1640, (cb_y0 + cb_y1) // 2), "93셀 개별 전압 프레임(0x215) 수신 대기 중", fill=pal["muted"], size=21, bold=True, anchor="mm")
 
-    self._text(d, (1410, bot - 30), "5/6 · EV4 BMS", fill=pal["sub"], size=19 if compact else 21, bold=True, anchor="lm")
+    p5_foot = (
+      f"5/6 · EV4 BMS · SOH {st.batt_soh_pct:.1f}%"
+      if st.batt_soh_pct is not None else "5/6 · EV4 BMS"
+    )
+    self._text(d, (1410, bot - 30), p5_foot, fill=pal["sub"], size=19 if compact else 21, bold=True, anchor="lm")
     return im
 
   # ------------------------------------------------------------------
@@ -9709,6 +9780,7 @@ class TurzxHudRenderer:
     mod_temps_t = tuple(int(round(t)) for t in st.batt_module_temps_c[:4])
     pack_v_k = round(float(st.batt_pack_v), 1) if st.batt_pack_v is not None else None
     soc_k = round(float(st.batt_soc_pct), 1) if st.batt_soc_pct is not None else None
+    soh_k = round(float(st.batt_soh_pct), 1) if st.batt_soh_pct is not None else None
     cache_key = (
       theme,
       compact,
@@ -9718,6 +9790,7 @@ class TurzxHudRenderer:
       int(st.batt_cell_diff_mv),
       pack_v_k,
       soc_k,
+      soh_k,
       mod_temps_t,
     )
     if self._p6_frame_cache is not None and self._p6_frame_cache[0] == cache_key:
@@ -9778,7 +9851,9 @@ class TurzxHudRenderer:
       sub_parts.append(f"팩 {pack_v_k:.1f}V")
     if soc_k is not None:
       sub_parts.append(f"SOC {soc_k:.1f}%")
-    self._text(d, (30, top + (42 if compact else 45)), " · ".join(sub_parts), fill=pal["sub"], size=16 if compact else 17, bold=True, prefer_mono=True)
+    if soh_k is not None:
+      sub_parts.append(f"SOH {soh_k:.1f}%")
+    self._text(d, (30, top + (42 if compact else 45)), " · ".join(sub_parts), fill=pal["sub"], size=15 if compact else 16, bold=True, prefer_mono=True)
 
     # Top 3 KPI tiles: MAX / MIN / ΔV
     kpi_y0 = top + (60 if compact else 68)

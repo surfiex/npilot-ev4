@@ -14,9 +14,14 @@ from opendbc.car.interfaces import CarStateBase
 from openpilot.selfdrive.controls.neokii.cruise_state_manager import CruiseStateManager
 
 try:
-  from openpilot.selfdrive.controls.neokii.ev4_battery import EV4_BATT_CAN_ADDRS, Ev4BatteryDecoder
+  from openpilot.selfdrive.controls.neokii.ev4_battery import (
+    EV4_BATT_CAN_ADDRS,
+    EV4_BMS_UDS_RX_ADDR,
+    Ev4BatteryDecoder,
+  )
 except Exception:
   EV4_BATT_CAN_ADDRS = ()
+  EV4_BMS_UDS_RX_ADDR = 0x7EC
   Ev4BatteryDecoder = None
 
 try:
@@ -969,11 +974,32 @@ class CarState(CarStateBase):
           dict.__setitem__(cp.vl, addr, {})
           cp.vl_all[addr] = {}
           cp.ts_nanos[addr] = {}
+      self._register_raw_tap(cp, (EV4_BMS_UDS_RX_ADDR,), "EV4_BMS_UDS", burst=True)
       self._ev4_batt_registered = True
 
     dat_map = getattr(cp, "dat", None)
     if not isinstance(dat_map, dict):
       return
+    # Drain burst ISO-TP UDS responses on 0x7EC first (preserves every consecutive frame!)
+    if isinstance(msg_states, dict):
+      st_uds = msg_states.get(EV4_BMS_UDS_RX_ADDR)
+      burst_uds = getattr(st_uds, "raw_burst", None) if st_uds is not None else None
+      if burst_uds:
+        last_uds_ts = None
+        while burst_uds:
+          ts_u, raw_u = burst_uds.popleft()
+          self._ev4_batt.feed_uds_rx(raw_u)
+          last_uds_ts = ts_u
+        if last_uds_ts is not None:
+          self._ev4_batt_ts[EV4_BMS_UDS_RX_ADDR] = last_uds_ts
+      else:
+        raw_u = dat_map.get(EV4_BMS_UDS_RX_ADDR)
+        if raw_u is not None:
+          ts_u = st_uds.timestamps[-1] if (st_uds is not None and getattr(st_uds, "timestamps", None)) else None
+          if ts_u is None or ts_u != self._ev4_batt_ts.get(EV4_BMS_UDS_RX_ADDR):
+            if ts_u is not None:
+              self._ev4_batt_ts[EV4_BMS_UDS_RX_ADDR] = ts_u
+            self._ev4_batt.feed_uds_rx(raw_u)
     batt_seq = getattr(cp, "_update_seq", None)
     batt_upd = getattr(cp, "last_updated_addrs", None)
     if isinstance(batt_seq, int) and isinstance(batt_upd, set):

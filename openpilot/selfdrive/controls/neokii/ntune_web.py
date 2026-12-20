@@ -4690,6 +4690,7 @@ function renderBatteryTab(root){
     </div>
     <div class="tbl-wrap"><table class="tbl"><tbody>
       <tr><td>예상 전비</td><td>${effTxt}</td></tr>
+      <tr><td>배터리 열화상태 (SOH)</td><td><strong style="color:${b.soh_pct != null ? (Number(b.soh_pct) >= 95 ? "var(--ok)" : (Number(b.soh_pct) >= 85 ? "var(--warn)" : "var(--danger)")) : "var(--muted)"};">${b.soh_pct != null ? Number(b.soh_pct).toFixed(1) + "%" : "주차 시 자동 조회"}</strong></td></tr>
       <tr><td>주행 시작 SOC</td><td>${b.start_soc_pct != null ? Number(b.start_soc_pct).toFixed(1) + "%" : "-"}${b.used_soc_pct != null ? " (변화 " + (-Number(b.used_soc_pct)).toFixed(1) + "%)" : ""}</td></tr>
     </tbody></table></div>`;
   socCard.querySelector("#btn-batt-refresh").onclick = () => loadBattery(true);
@@ -4729,6 +4730,44 @@ function renderBatteryTab(root){
       <tr><td>12V 보조배터리</td><td>${b.aux_12v != null ? Number(b.aux_12v).toFixed(2) + " V" : "-"}</td></tr>
     </tbody></table></div>`;
   grid.appendChild(healthCard);
+
+  // Card 3B: EV4 BMS Lifetime Diagnostics (UDS 0x7E4 -> 0x7EC: SOH, Operating Time, Cumulative kWh/Ah, DC/AC Charge Counts)
+  const udsCard = document.createElement("div");
+  udsCard.className = "card span-2";
+  const sohVal = b.soh_pct != null ? Number(b.soh_pct) : null;
+  const sohBadge = sohVal != null ? sohVal.toFixed(1) + "%" : (b.uds_status === "no_reply" ? "OBD 확인 필요" : "주차 조회 대기");
+  const sohCol = sohVal == null ? "var(--muted)" : (sohVal >= 95 ? "var(--ok)" : (sohVal >= 85 ? "var(--warn)" : "var(--danger)"));
+  const opHrTxt = b.op_time_hr != null ? `${Number(b.op_time_hr).toLocaleString(undefined,{maximumFractionDigits:1})} 시간 (${(Number(b.op_time_hr)/24).toFixed(1)}일)` : "-";
+  const cecTxt = b.cum_chg_kwh != null ? `${Number(b.cum_chg_kwh).toLocaleString(undefined,{maximumFractionDigits:1})} kWh` + (b.cum_chg_ah != null ? ` (${Number(b.cum_chg_ah).toLocaleString(undefined,{maximumFractionDigits:1})} Ah)` : "") : "-";
+  const cedTxt = b.cum_dischg_kwh != null ? `${Number(b.cum_dischg_kwh).toLocaleString(undefined,{maximumFractionDigits:1})} kWh` + (b.cum_dischg_ah != null ? ` (${Number(b.cum_dischg_ah).toLocaleString(undefined,{maximumFractionDigits:1})} Ah)` : "") : "-";
+  const qcTxt = b.quick_charge_count != null ? `${Number(b.quick_charge_count).toLocaleString()} 회` : "-";
+  const ncTxt = b.normal_charge_count != null ? `${Number(b.normal_charge_count).toLocaleString()} 회` : "-";
+  const detCellTxt = (b.soh_max_det_cell != null || b.soh_min_det_cell != null)
+    ? `최대 열화 #${b.soh_max_det_cell || "-"} · 최소 열화 #${b.soh_min_det_cell || "-"}`
+    : "-";
+  const didsSeen = Array.isArray(b.uds_dids_seen) && b.uds_dids_seen.length ? b.uds_dids_seen.join(", ") : "대기";
+  udsCard.innerHTML = `<div class="card-head">
+      <div><div class="card-title">EV4 BMS 생애 진단 · SOH · 누적 충방전 · 충전 횟수</div><div class="card-desc">주차(P) 상태 읽기전용 UDS 0x7E4 자동 조회 · 수신 DID: ${escHtml(didsSeen)}</div></div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span class="val-badge" style="color:${sohCol};">SOH ${sohBadge}</span>
+        <button class="btn" id="btn-bms-uds-poll">주차 정밀 조회</button>
+      </div>
+    </div>
+    <div class="tbl-wrap"><table class="tbl"><tbody>
+      <tr><td>배터리 열화상태 (SOH)</td><td><strong style="color:${sohCol};">${sohBadge}</strong> (${detCellTxt})</td></tr>
+      <tr><td>총 배터리 동작시간</td><td>${opHrTxt}</td></tr>
+      <tr><td>누적 충전량 (CEC / CCC)</td><td>${cecTxt}</td></tr>
+      <tr><td>누적 방전량 (CED / CDC)</td><td>${cedTxt}</td></tr>
+      <tr><td>급속(DC) / 완속(AC) 충전 횟수</td><td>급속 <strong>${qcTxt}</strong> · 완속 <strong>${ncTxt}</strong></td></tr>
+    </tbody></table></div>`;
+  udsCard.querySelector("#btn-bms-uds-poll").onclick = async () => {
+    try {
+      const r = await api("/api/battery/uds_refresh", {method: "POST", body: "{}"});
+      toast(r.ok ? "주차(P) 상태일 때 BMS 정밀 조회(SOH/누적/충전횟수)를 시작합니다" : (r.error || "요청 실패"));
+      setTimeout(() => loadBattery(true), 2200);
+    } catch(e) { toast("조회 요청 실패: " + e.message); }
+  };
+  grid.appendChild(udsCard);
 
   // Card 4: 93-Cell Voltage Bar Chart
   const cellCard = document.createElement("div");
@@ -5998,6 +6037,11 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       return
     if path == "/api/sound/preview":
       self._handle_sound_preview(body)
+      return
+    if path == "/api/battery/uds_refresh":
+      from openpilot.selfdrive.controls.neokii.ev4_battery import request_ev4_bms_uds_refresh
+      ok_req = request_ev4_bms_uds_refresh()
+      self._send_json(200, {"ok": bool(ok_req)})
       return
     if path == "/api/agy/config":
       self._handle_agy_config_update(body)

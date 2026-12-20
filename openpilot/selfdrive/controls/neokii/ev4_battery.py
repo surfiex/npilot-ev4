@@ -8,12 +8,265 @@ import time
 from typing import Any
 
 EV4_BATT_CAN_ADDRS = (0x055, 0x120, 0x150, 0x215, 0x21A, 0x225, 0x235, 0x255, 0x2B5, 0x2FA, 0x320)
+EV4_BMS_UDS_TX_ADDR = 0x7E4
+EV4_BMS_UDS_RX_ADDR = 0x7EC
+EV4_BMS_UDS_FC_FRAME = b"\x30\x00\x19\x00\x00\x00\x00\x00"  # ISO-TP Flow Control: CTS, BS=0, STmin=25ms
+EV4_BMS_UDS_DIDS = (0x0101, 0x0105, 0x0106, 0x0111, 0x010C, 0x010D, 0x010E)
 EV4_BATT_SHM_PATH = "/dev/shm/ev4_battery.json"
+EV4_BMS_UDS_CACHE_PATH = "/data/community/ev4_bms_uds_cache.json"
+EV4_BMS_UDS_REQ_SHM_PATH = "/dev/shm/ev4_bms_uds_req.json"
 EV4_USABLE_KWH = 81.4
 EV4_CELL_COUNT = 93
 
 _SHM_CACHE_MTIME: float | None = None
 _SHM_CACHE_DATA: dict[str, Any] | None = None
+
+
+def build_bms_uds_read_frame(did: int) -> bytes:
+  """Build an 8-byte UDS Service 0x22 ReadDataByIdentifier request frame for EV4 BMS (0x7E4)."""
+  hi = (int(did) >> 8) & 0xFF
+  lo = int(did) & 0xFF
+  return bytes((0x03, 0x22, hi, lo, 0x00, 0x00, 0x00, 0x00))
+
+
+def request_ev4_bms_uds_refresh(path: str = EV4_BMS_UDS_REQ_SHM_PATH) -> bool:
+  """Signal parked CarController to immediately re-run the EV4 BMS UDS diagnostic sweep."""
+  parent = os.path.dirname(path)
+  if not parent or not os.path.isdir(parent):
+    return False
+  tmp = f"{path}.tmp.{os.getpid()}"
+  try:
+    with open(tmp, "w", encoding="utf-8") as f:
+      f.write(json.dumps({"wall": round(time.time(), 3), "mono": round(time.monotonic(), 3)}))
+    os.replace(tmp, path)
+    return True
+  except Exception:
+    try:
+      if os.path.exists(tmp):
+        os.unlink(tmp)
+    except Exception:
+      pass
+    return False
+
+
+def read_ev4_bms_uds_refresh_req(path: str = EV4_BMS_UDS_REQ_SHM_PATH, max_age_s: float = 120.0) -> float:
+  """Return request wall timestamp (>0) if a fresh manual refresh was requested via web UI."""
+  try:
+    st = os.stat(path)
+    if max_age_s > 0.0 and (time.time() - st.st_mtime) > max_age_s:
+      return 0.0
+    with open(path, "r", encoding="utf-8") as f:
+      d = json.load(f)
+    return float(d.get("wall", st.st_mtime) or st.st_mtime) if isinstance(d, dict) else 0.0
+  except Exception:
+    return 0.0
+
+
+class Ev4BmsIsoTpReassembler:
+  """Reassembles classic CAN (8B) and CAN-FD (up to 64B) ISO-TP UDS responses from EV4 BMS (0x7EC)."""
+
+  def __init__(self) -> None:
+    self._buf = bytearray()
+    self._expected_len: int = 0
+    self._next_seq: int = 1
+    self._last_ts: float = 0.0
+    self.needs_fc: bool = False
+
+  def reset(self) -> None:
+    self._buf.clear()
+    self._expected_len = 0
+    self._next_seq = 1
+    self._last_ts = 0.0
+    self.needs_fc = False
+
+  def feed(self, dat: bytes, now: float) -> bytes | None:
+    if not dat or len(dat) < 2:
+      return None
+    if self._expected_len > 0 and self._last_ts > 0.0 and (now - self._last_ts) > 0.8:
+      self.reset()
+
+    b0 = dat[0]
+    pci_type = (b0 >> 4) & 0x0F
+
+    # 1) Single Frame (classic 1..7B OR CAN-FD extended 2-byte header when b0 == 0x00)
+    if pci_type == 0:
+      sf_len = b0 & 0x0F
+      if sf_len == 0:
+        if len(dat) < 3:
+          return None
+        sf_len = dat[1]
+        if sf_len <= 0 or len(dat) < 2 + sf_len:
+          return None
+        self.reset()
+        return bytes(dat[2:2 + sf_len])
+      if len(dat) < 1 + sf_len:
+        return None
+      self.reset()
+      return bytes(dat[1:1 + sf_len])
+
+    # 2) First Frame (multi-frame start -> signals Flow Control needed!)
+    if pci_type == 1:
+      total_len = ((b0 & 0x0F) << 8) | dat[1]
+      hdr_len = 2
+      if total_len == 0:
+        if len(dat) < 7:
+          return None
+        total_len = int.from_bytes(dat[2:6], "big")
+        hdr_len = 6
+      if total_len <= 0 or total_len > 512:
+        self.reset()
+        return None
+      self._buf = bytearray(dat[hdr_len:])
+      self._expected_len = total_len
+      self._next_seq = 1
+      self._last_ts = now
+      if len(self._buf) >= self._expected_len:
+        out = bytes(self._buf[:self._expected_len])
+        self.reset()
+        return out
+      self.needs_fc = True
+      return None
+
+    # 3) Consecutive Frame
+    if pci_type == 2 and self._expected_len > 0:
+      seq = b0 & 0x0F
+      if seq != self._next_seq:
+        self.reset()
+        return None
+      self._buf.extend(dat[1:])
+      self._next_seq = (self._next_seq + 1) & 0x0F
+      self._last_ts = now
+      if len(self._buf) >= self._expected_len:
+        out = bytes(self._buf[:self._expected_len])
+        self.reset()
+        return out
+      return None
+
+    return None
+
+
+def _u16_be(b: bytes, idx: int) -> int | None:
+  if idx < 0 or idx + 2 > len(b):
+    return None
+  return (b[idx] << 8) | b[idx + 1]
+
+
+def _u32_be(b: bytes, idx: int) -> int | None:
+  if idx < 0 or idx + 4 > len(b):
+    return None
+  return (b[idx] << 24) | (b[idx + 1] << 16) | (b[idx + 2] << 8) | b[idx + 3]
+
+
+def parse_hkmc_bms_uds_220101(
+  payload: bytes,
+  *,
+  live_pack_v: float | None = None,
+  live_bms_soc: float | None = None,
+) -> dict[str, Any]:
+  """Decode HKMC / E-GMP BMS UDS 22 01 01 (cumulative Ah/kWh, operating time, temps)."""
+  if len(payload) < 52 or payload[:3] != b"\x62\x01\x01":
+    return {}
+  d = payload[3:]  # Torque Pro byte 'a' == d[0]
+
+  # Auto-verify payload alignment against live passive Bus 0 Pack V & BMS SOC when available
+  best_shift = 0
+  if live_pack_v is not None or live_bms_soc is not None:
+    best_score = -1
+    for sh in (0, 1, -1):
+      score = 0
+      pv_raw = _u16_be(d, 12 + sh)
+      if pv_raw is not None and live_pack_v is not None and abs(pv_raw * 0.1 - live_pack_v) <= 8.0:
+        score += 2
+      if 0 <= 4 + sh < len(d) and live_bms_soc is not None and abs(d[4 + sh] * 0.5 - live_bms_soc) <= 3.0:
+        score += 1
+      if score > best_score:
+        best_score = score
+        best_shift = sh
+    if best_score <= 0:
+      best_shift = 0
+
+  out: dict[str, Any] = {"shift": best_shift}
+  sh = best_shift
+
+  ccc = _u32_be(d, 30 + sh)  # ae..ah: Cumulative Charge Current (0.1 Ah)
+  cdc = _u32_be(d, 34 + sh)  # ai..al: Cumulative Discharge Current (0.1 Ah)
+  cec = _u32_be(d, 38 + sh)  # am..ap: Cumulative Energy Charged (0.1 kWh)
+  ced = _u32_be(d, 42 + sh)  # aq..at: Cumulative Energy Discharged (0.1 kWh)
+  op_s = _u32_be(d, 46 + sh)  # au..ax: Cumulative Operating Time (seconds)
+
+  if ccc is not None and 0 < ccc < 50_000_000:
+    out["cum_chg_ah"] = round(ccc * 0.1, 1)
+  if cdc is not None and 0 < cdc < 50_000_000:
+    out["cum_dischg_ah"] = round(cdc * 0.1, 1)
+  if cec is not None and 0 < cec < 50_000_000:
+    out["cum_chg_kwh"] = round(cec * 0.1, 1)
+  if ced is not None and 0 < ced < 50_000_000:
+    out["cum_dischg_kwh"] = round(ced * 0.1, 1)
+  if op_s is not None and 0 < op_s < 1_500_000_000:
+    out["op_time_sec"] = int(op_s)
+    out["op_time_hr"] = round(op_s / 3600.0, 1)
+
+  # Optional module temps backup (q..t = d[16..19])
+  if 16 + sh >= 0 and 20 + sh <= len(d):
+    mods = [struct.unpack("<b", d[16 + sh + i:17 + sh + i])[0] for i in range(4)]
+    if all(_valid_temp(t) for t in mods):
+      out["uds_module_temps_c"] = mods
+
+  return out
+
+
+def parse_hkmc_bms_uds_220105(
+  payload: bytes,
+  *,
+  live_disp_soc: float | None = None,
+) -> dict[str, Any]:
+  """Decode HKMC / E-GMP BMS UDS 22 01 05 (SOH 0.1%, deterioration cell numbers)."""
+  if len(payload) < 30 or payload[:3] != b"\x62\x01\x05":
+    return {}
+  d = payload[3:]  # Torque Pro byte 'a' == d[0]
+
+  best_shift = 0
+  if live_disp_soc is not None:
+    for sh in (0, 1, -1):
+      idx_soc = 31 + sh
+      if 0 <= idx_soc < len(d) and abs(d[idx_soc] * 0.5 - live_disp_soc) <= 2.5:
+        soh_try = _u16_be(d, 25 + sh)
+        if soh_try is not None and 500 <= soh_try <= 1050:
+          best_shift = sh
+          break
+
+  sh = best_shift
+  out: dict[str, Any] = {"shift": sh}
+  soh_raw = _u16_be(d, 25 + sh)  # z..aa: SOH (0.1%)
+  if soh_raw is not None and 500 <= soh_raw <= 1050:
+    out["soh_pct"] = round(min(100.0, soh_raw * 0.1), 1)
+  if 0 <= 27 + sh < len(d) and 1 <= d[27 + sh] <= 120:
+    out["soh_max_det_cell"] = int(d[27 + sh])
+  min_det_raw = _u16_be(d, 28 + sh)
+  if min_det_raw is not None and 500 <= min_det_raw <= 1050:
+    out["soh_min_det_pct"] = round(min(100.0, min_det_raw * 0.1), 1)
+  if 0 <= 30 + sh < len(d) and 1 <= d[30 + sh] <= 120:
+    out["soh_min_det_cell"] = int(d[30 + sh])
+  return out
+
+
+def parse_hkmc_bms_uds_charge_counts(did: int, payload: bytes) -> dict[str, Any]:
+  """Decode HKMC / E-GMP DC quick & AC normal charge session counters when present in DID 0x0111 / 0x0106."""
+  if len(payload) < 12 or payload[0] != 0x62:
+    return {}
+  resp_did = (payload[1] << 8) | payload[2]
+  if resp_did != did:
+    return {}
+  d = payload[3:]
+  out: dict[str, Any] = {}
+  # HKMC E-GMP extended charge counter block (DID 0x0111: after 4B 0xFFFFFFFF header, uint16_be normal/quick counts)
+  if did == 0x0111 and len(d) >= 12 and d[:4] == b"\xff\xff\xff\xff":
+    ac_cnt = _u16_be(d, 4)
+    dc_cnt = _u16_be(d, 6)
+    if ac_cnt is not None and dc_cnt is not None and ac_cnt <= 20000 and dc_cnt <= 20000 and (ac_cnt + dc_cnt) > 0:
+      out["normal_charge_count"] = int(ac_cnt)
+      out["quick_charge_count"] = int(dc_cnt)
+  return out
 
 
 def _valid_temp(val: int) -> bool:
@@ -27,7 +280,7 @@ def _valid_cell_mv(mv: int) -> bool:
 class Ev4BatteryDecoder:
   """Pure-Python decoder for verified Kia EV4 Bus 0 CAN-FD BMS frames."""
 
-  def __init__(self) -> None:
+  def __init__(self, *, uds_cache_path: str | None = EV4_BMS_UDS_CACHE_PATH) -> None:
     self.soc_pct: float | None = None
     self.soc_source: str | None = None
     self.bms_soc_pct: float | None = None
@@ -54,12 +307,188 @@ class Ev4BatteryDecoder:
     self.kwh_regen: float = 0.0
     self.kw_history: deque[tuple[float, float]] = deque(maxlen=90)
 
+    # EV4 BMS UDS (0x7E4 -> 0x7EC) lifetime health & charge diagnostics (persisted across reboots)
+    self.soh_pct: float | None = None
+    self.soh_max_det_cell: int | None = None
+    self.soh_min_det_pct: float | None = None
+    self.soh_min_det_cell: int | None = None
+    self.op_time_sec: int | None = None
+    self.op_time_hr: float | None = None
+    self.cum_chg_kwh: float | None = None
+    self.cum_dischg_kwh: float | None = None
+    self.cum_chg_ah: float | None = None
+    self.cum_dischg_ah: float | None = None
+    self.quick_charge_count: int | None = None
+    self.normal_charge_count: int | None = None
+    self.uds_updated_wall: float = 0.0
+    self.uds_status: str = "pending"   # "pending" | "ok" | "no_reply"
+    self.uds_raw_dids: dict[str, str] = {}
+    self._uds_cache_path: str | None = uds_cache_path
+    self._uds_isotp = Ev4BmsIsoTpReassembler()
+    self._uds_pending_fc: bool = False
+    self._uds_last_did_rx_mono: float = 0.0
+    self._uds_last_rx_did: int = 0
+
     self.last_rx_mono: float = 0.0
     self.last_rx_wall: float = 0.0
     self._last_power_mono: float = 0.0
     self._last_history_mono: float = 0.0
     self._last_shm_write_mono: float = 0.0
     self._dirty: bool = False
+
+    if self._uds_cache_path:
+      self.load_uds_cache(self._uds_cache_path)
+
+  def load_uds_cache(self, path: str | None = None) -> bool:
+    p = path or self._uds_cache_path
+    if not p or not os.path.isfile(p):
+      return False
+    try:
+      with open(p, "r", encoding="utf-8") as f:
+        d = json.load(f)
+      if not isinstance(d, dict):
+        return False
+      self._apply_uds_dict(d)
+      return True
+    except Exception:
+      return False
+
+  def save_uds_cache(self, path: str | None = None) -> bool:
+    p = path or self._uds_cache_path
+    if not p:
+      return False
+    parent = os.path.dirname(p)
+    if parent:
+      try:
+        os.makedirs(parent, exist_ok=True)
+      except Exception:
+        return False
+    payload = {
+      "soh_pct": self.soh_pct,
+      "soh_max_det_cell": self.soh_max_det_cell,
+      "soh_min_det_pct": self.soh_min_det_pct,
+      "soh_min_det_cell": self.soh_min_det_cell,
+      "op_time_sec": self.op_time_sec,
+      "op_time_hr": self.op_time_hr,
+      "cum_chg_kwh": self.cum_chg_kwh,
+      "cum_dischg_kwh": self.cum_dischg_kwh,
+      "cum_chg_ah": self.cum_chg_ah,
+      "cum_dischg_ah": self.cum_dischg_ah,
+      "quick_charge_count": self.quick_charge_count,
+      "normal_charge_count": self.normal_charge_count,
+      "uds_updated_wall": self.uds_updated_wall,
+      "uds_status": self.uds_status,
+      "uds_raw_dids": dict(self.uds_raw_dids),
+    }
+    tmp = f"{p}.tmp.{os.getpid()}"
+    try:
+      with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+      os.replace(tmp, p)
+      return True
+    except Exception:
+      try:
+        if os.path.exists(tmp):
+          os.unlink(tmp)
+      except Exception:
+        pass
+      return False
+
+  def _apply_uds_dict(self, data: dict[str, Any]) -> None:
+    if data.get("soh_pct") is not None:
+      self.soh_pct = float(data["soh_pct"])
+    if data.get("soh_max_det_cell") is not None:
+      self.soh_max_det_cell = int(data["soh_max_det_cell"])
+    if data.get("soh_min_det_pct") is not None:
+      self.soh_min_det_pct = float(data["soh_min_det_pct"])
+    if data.get("soh_min_det_cell") is not None:
+      self.soh_min_det_cell = int(data["soh_min_det_cell"])
+    if data.get("op_time_sec") is not None:
+      self.op_time_sec = int(data["op_time_sec"])
+    if data.get("op_time_hr") is not None:
+      self.op_time_hr = float(data["op_time_hr"])
+    if data.get("cum_chg_kwh") is not None:
+      self.cum_chg_kwh = float(data["cum_chg_kwh"])
+    if data.get("cum_dischg_kwh") is not None:
+      self.cum_dischg_kwh = float(data["cum_dischg_kwh"])
+    if data.get("cum_chg_ah") is not None:
+      self.cum_chg_ah = float(data["cum_chg_ah"])
+    if data.get("cum_dischg_ah") is not None:
+      self.cum_dischg_ah = float(data["cum_dischg_ah"])
+    if data.get("quick_charge_count") is not None:
+      self.quick_charge_count = int(data["quick_charge_count"])
+    if data.get("normal_charge_count") is not None:
+      self.normal_charge_count = int(data["normal_charge_count"])
+    if data.get("uds_updated_wall"):
+      self.uds_updated_wall = float(data["uds_updated_wall"])
+    if data.get("uds_status"):
+      self.uds_status = str(data["uds_status"])
+    raw_d = data.get("uds_raw_dids")
+    if isinstance(raw_d, dict):
+      for k, v in raw_d.items():
+        if isinstance(k, str) and isinstance(v, str):
+          self.uds_raw_dids[k] = v
+
+  def pop_pending_fc(self) -> bool:
+    if self._uds_pending_fc:
+      self._uds_pending_fc = False
+      return True
+    return False
+
+  def mark_uds_no_reply(self) -> None:
+    if self.uds_status == "pending":
+      self.uds_status = "no_reply"
+      self._dirty = True
+      self.save_uds_cache()
+
+  def feed_uds_rx(self, dat: bytes, now: float | None = None) -> bool:
+    """Feed a raw 0x7EC ISO-TP frame from EV4 BMS; returns True when a full UDS message is decoded."""
+    now_mono = time.monotonic() if now is None else float(now)
+    payload = self._uds_isotp.feed(dat, now_mono)
+    if self._uds_isotp.needs_fc:
+      self._uds_pending_fc = True
+      self._uds_isotp.needs_fc = False
+    if payload is None or len(payload) < 3:
+      return False
+
+    # Negative response (0x7F 0x22 NRC): mark DID completed so poller advances cleanly
+    if payload[0] == 0x7F and payload[1] == 0x22:
+      self._uds_last_did_rx_mono = now_mono
+      self._uds_last_rx_did = -1
+      return False
+
+    if payload[0] != 0x62:
+      return False
+
+    did = (payload[1] << 8) | payload[2]
+    did_key = f"{did:04x}"
+    self.uds_raw_dids[did_key] = payload.hex()
+    self._uds_last_did_rx_mono = now_mono
+    self._uds_last_rx_did = did
+    self.uds_status = "ok"
+    self.uds_updated_wall = time.time()
+
+    if did == 0x0101:
+      parsed = parse_hkmc_bms_uds_220101(payload, live_pack_v=self.pack_v, live_bms_soc=self.bms_soc_pct)
+      if parsed:
+        self._apply_uds_dict(parsed)
+        if not self.module_temps_c and parsed.get("uds_module_temps_c"):
+          self.module_temps_c = list(parsed["uds_module_temps_c"])
+          self._refresh_temp_summary()
+    elif did == 0x0105:
+      parsed = parse_hkmc_bms_uds_220105(payload, live_disp_soc=self.soc_pct)
+      if parsed:
+        self._apply_uds_dict(parsed)
+    else:
+      parsed = parse_hkmc_bms_uds_charge_counts(did, payload)
+      if parsed:
+        self._apply_uds_dict(parsed)
+
+    self.last_rx_mono = max(self.last_rx_mono, now_mono)
+    self.last_rx_wall = max(self.last_rx_wall, self.uds_updated_wall)
+    self._dirty = True
+    self.save_uds_cache()
+    return True
 
   def _update_soc(self, raw_half_pct: int, source: str) -> bool:
     # Ignore 0x00 (0.0%) boot-init frames emitted briefly at EV4 IG-ON before BMS initializes
@@ -146,6 +575,8 @@ class Ev4BatteryDecoder:
     return round(self.dte_km / rem_kwh, 2)
 
   def feed_frame(self, src: int, addr: int, dat: bytes, now: float | None = None) -> bool:
+    if src == 0 and addr == EV4_BMS_UDS_RX_ADDR:
+      return self.feed_uds_rx(dat, now)
     if src != 0 or addr not in EV4_BATT_CAN_ADDRS:
       return False
     now_mono = time.monotonic() if now is None else float(now)
@@ -294,11 +725,29 @@ class Ev4BatteryDecoder:
       "kwh_discharged": round(self.kwh_discharged, 4),
       "kwh_regen": round(self.kwh_regen, 4),
       "kw_history": [kw for _, kw in self.kw_history],
+      "soh_pct": self.soh_pct,
+      "soh_max_det_cell": self.soh_max_det_cell,
+      "soh_min_det_pct": self.soh_min_det_pct,
+      "soh_min_det_cell": self.soh_min_det_cell,
+      "op_time_sec": self.op_time_sec,
+      "op_time_hr": self.op_time_hr,
+      "cum_chg_kwh": self.cum_chg_kwh,
+      "cum_dischg_kwh": self.cum_dischg_kwh,
+      "cum_chg_ah": self.cum_chg_ah,
+      "cum_dischg_ah": self.cum_dischg_ah,
+      "quick_charge_count": self.quick_charge_count,
+      "normal_charge_count": self.normal_charge_count,
+      "uds_updated_wall": self.uds_updated_wall,
+      "uds_status": self.uds_status,
+      "uds_dids_seen": sorted(self.uds_raw_dids.keys()),
     }
 
   def sync_from_dict(self, data: dict[str, Any]) -> bool:
-    if not isinstance(data, dict) or not data.get("available"):
+    if not isinstance(data, dict):
       return False
+    self._apply_uds_dict(data)
+    if not data.get("available"):
+      return bool(self.soh_pct is not None or self.op_time_hr is not None or self.cum_chg_kwh is not None)
     if data.get("soc_pct") is not None:
       self.soc_pct = float(data["soc_pct"])
       if self.start_soc_pct is None:

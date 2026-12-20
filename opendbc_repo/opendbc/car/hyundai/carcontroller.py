@@ -15,6 +15,23 @@ from openpilot.selfdrive.controls.neokii.cruise_state_manager import CruiseState
 from openpilot.selfdrive.controls.neokii.navi_controller import SpeedLimiter
 from openpilot.selfdrive.controls.ntune import ntune_common_enabled, ntune_common_get
 
+try:
+  from openpilot.selfdrive.controls.neokii.ev4_battery import (
+    EV4_BMS_UDS_DIDS,
+    EV4_BMS_UDS_FC_FRAME,
+    EV4_BMS_UDS_TX_ADDR,
+    build_bms_uds_read_frame,
+    read_ev4_bms_uds_refresh_req,
+  )
+except Exception:
+  EV4_BMS_UDS_DIDS = ()
+  EV4_BMS_UDS_FC_FRAME = b"\x30\x00\x19\x00\x00\x00\x00\x00"
+  EV4_BMS_UDS_TX_ADDR = 0x7E4
+  def build_bms_uds_read_frame(_did: int) -> bytes:
+    return b"\x03\x22\x01\x01\x00\x00\x00\x00"
+  def read_ev4_bms_uds_refresh_req(*_args, **_kwargs) -> float:
+    return 0.0
+
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 
@@ -622,6 +639,15 @@ class CarController(CarControllerBase):
     self.ev4_park_dtc_clear_enabled = bool(self._is_ev4 and (CP.flags & HyundaiFlags.CANFD_CAMERA_SCC))
     self.ev4_park_dtc_dirty = False
     self.ev4_park_dtc_start_frame: int | None = None
+    # EV4 parked read-only BMS UDS (0x7E4 -> 0x7EC) SOH / operating time / cumulative kWh / charge count poller
+    self.ev4_bms_uds_enabled = bool(self.ev4_park_dtc_clear_enabled and len(EV4_BMS_UDS_DIDS) > 0)
+    self._ev4_bms_uds_done = False
+    self._ev4_bms_uds_idx = 0
+    self._ev4_bms_uds_sent_frame: int | None = None
+    self._ev4_bms_uds_last_rx_mono: float = 0.0
+    self._ev4_bms_uds_got_any: bool = False
+    self._ev4_bms_uds_req_wall: float = 0.0
+    self._ev4_bms_uds_park_frames: int = 0
 
   def _update_angle_authority(self, CC, CS) -> int:
     torque_threshold = max(float(self.params.STEER_THRESHOLD), 1.0)
@@ -1163,6 +1189,7 @@ class CarController(CarControllerBase):
             self.last_button_frame = self.frame
 
     can_sends.extend(self._ev4_park_dtc_clear_msgs(CC, CS))
+    can_sends.extend(self._ev4_park_bms_uds_msgs(CC, CS))
     return can_sends
 
   def _ev4_park_dtc_clear_msgs(self, CC, CS) -> list[CanData]:
@@ -1207,6 +1234,76 @@ class CarController(CarControllerBase):
           self.ev4_park_dtc_start_frame = None
         break
     return msgs
+
+  def _ev4_park_bms_uds_msgs(self, CC, CS) -> list[CanData]:
+    """Strictly parked, disengaged, read-only EV4 BMS UDS (0x7E4 bus 0) sweep for SOH & lifetime stats."""
+    if not self.ev4_bms_uds_enabled:
+      return []
+    batt = getattr(CS, "_ev4_batt", None)
+    if batt is None:
+      return []
+    parked = (
+      CS.out.gearShifter == structs.CarState.GearShifter.park
+      and CS.out.standstill
+      and not CC.enabled
+      and not CC.latActive
+      and self.ev4_park_dtc_start_frame is None
+    )
+    if not parked:
+      self._ev4_bms_uds_park_frames = 0
+      self._ev4_bms_uds_sent_frame = None
+      return []
+
+    self._ev4_bms_uds_park_frames += 1
+
+    # Always answer ISO-TP Flow Control promptly while parked if a 0x7EC First Frame just arrived
+    if batt.pop_pending_fc():
+      return [CanData(EV4_BMS_UDS_TX_ADDR, EV4_BMS_UDS_FC_FRAME, self.CAN.ECAN)]
+
+    # Check on-demand web UI refresh trigger once per second while parked
+    if self._ev4_bms_uds_done and (self.frame % 100 == 0):
+      req_w = read_ev4_bms_uds_refresh_req()
+      if req_w > self._ev4_bms_uds_req_wall + 0.5:
+        self._ev4_bms_uds_req_wall = req_w
+        self._ev4_bms_uds_done = False
+        self._ev4_bms_uds_idx = 0
+        self._ev4_bms_uds_sent_frame = None
+        self._ev4_bms_uds_got_any = False
+        self._ev4_bms_uds_last_rx_mono = float(getattr(batt, "_uds_last_did_rx_mono", 0.0) or 0.0)
+
+    if self._ev4_bms_uds_done:
+      return []
+
+    # Wait 1.5s parked after IG-ON so EV4 BMS is awake before starting the read-only sweep
+    if self._ev4_bms_uds_park_frames < 150:
+      return []
+
+    # If a request is in flight, wait until full reply/NRC arrives (+30ms) or 350ms timeout
+    if self._ev4_bms_uds_sent_frame is not None:
+      rx_mono = float(getattr(batt, "_uds_last_did_rx_mono", 0.0) or 0.0)
+      got_reply = rx_mono > self._ev4_bms_uds_last_rx_mono
+      elapsed = self.frame - self._ev4_bms_uds_sent_frame
+      if got_reply:
+        if int(getattr(batt, "_uds_last_rx_did", 0) or 0) > 0:
+          self._ev4_bms_uds_got_any = True
+        if elapsed < 3:
+          return []
+      elif elapsed < 35:
+        return []
+      self._ev4_bms_uds_last_rx_mono = rx_mono
+      self._ev4_bms_uds_idx += 1
+      self._ev4_bms_uds_sent_frame = None
+
+    if self._ev4_bms_uds_idx >= len(EV4_BMS_UDS_DIDS):
+      self._ev4_bms_uds_done = True
+      if not self._ev4_bms_uds_got_any:
+        batt.mark_uds_no_reply()
+      return []
+
+    did = EV4_BMS_UDS_DIDS[self._ev4_bms_uds_idx]
+    self._ev4_bms_uds_last_rx_mono = float(getattr(batt, "_uds_last_did_rx_mono", 0.0) or 0.0)
+    self._ev4_bms_uds_sent_frame = self.frame
+    return [CanData(EV4_BMS_UDS_TX_ADDR, build_bms_uds_read_frame(did), self.CAN.ECAN)]
 
   def get_stock_cam_accel(self, apply_accel, stock_accel, scc11):
     stock_cam = scc11["Navi_SCC_Camera_Act"] == 2 and scc11["Navi_SCC_Camera_Status"] == 2
