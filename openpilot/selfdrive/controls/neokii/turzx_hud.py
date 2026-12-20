@@ -67,6 +67,15 @@ except Exception:
     return None
 
 try:
+  from openpilot.selfdrive.controls.neokii.lane_estimator import (
+    HybridLaneEstimator,
+    extract_radar_max_lat,
+  )
+except Exception:
+  HybridLaneEstimator = None  # type: ignore[assignment]
+  extract_radar_max_lat = None  # type: ignore[assignment]
+
+try:
   from openpilot.selfdrive.controls.neokii.navi_controller import read_navi_nda_status_shm
 except Exception:
   def read_navi_nda_status_shm(*_args: Any, **_kwargs: Any) -> dict[str, Any] | None:  # type: ignore[misc]
@@ -857,6 +866,8 @@ class HudTelemetryState:
     self.lane_right_solid: bool = False
     self.lane_left_yellow: bool = False
     self.lane_right_yellow: bool = False
+    self.lane_left_blue: bool = False
+    self.lane_right_blue: bool = False
     self.lane_current: int = 0
     self.lane_count: int = 0
     self.lane_pos_label: str = ""
@@ -868,6 +879,18 @@ class HudTelemetryState:
     self.road_edge_right_m: float = 0.0
     self.road_edge_left_std: float = 9.9
     self.road_edge_right_std: float = 9.9
+    self.mr_max_left_lat_m: float = 0.0
+    self.mr_max_right_lat_m: float = 0.0
+    self.atc_lane_cur: int = 0
+    self.atc_lane_tot: int = 0
+    self.atc_lane_left: int = 0
+    self.atc_lane_right: int = 0
+    self.atc_lane_conf: float = 0.0
+    self.atc_lane_source: str = "none"
+    self.atc_lane_label: str = ""
+    self._lane_estimator = HybridLaneEstimator(hysteresis_frames=2) if HybridLaneEstimator is not None else None
+    self._prev_hud_lc_state: str = "off"
+    self._prev_hud_lc_dir: int = 0
 
     self.tsr_available: bool = False
     self.tsr_speed_limit_kph: int = 0
@@ -1011,6 +1034,8 @@ class HudTelemetryState:
       self.lane_right_solid = False
       self.lane_left_yellow = False
       self.lane_right_yellow = False
+      self.lane_left_blue = False
+      self.lane_right_blue = False
       self.lane_current = 0
       self.lane_count = 0
       self.lane_pos_label = ""
@@ -1130,6 +1155,8 @@ class HudTelemetryState:
       self.lane_right_solid = bool(lc.get("right_solid", False))
       self.lane_left_yellow = bool(lc.get("left_yellow", False))
       self.lane_right_yellow = bool(lc.get("right_yellow", False))
+      self.lane_left_blue = bool(lc.get("left_blue", False)) or self.lane_left_style in ("blue_solid", "blue_dashed")
+      self.lane_right_blue = bool(lc.get("right_blue", False)) or self.lane_right_style in ("blue_solid", "blue_dashed")
       raw_cur = max(0, int(_finite(lc.get("current_lane", 0), 0)))
       raw_cnt = max(0, int(_finite(lc.get("lane_count", 0), 0)))
       now_l = time.monotonic()
@@ -1156,6 +1183,8 @@ class HudTelemetryState:
       self.lane_right_solid = False
       self.lane_left_yellow = False
       self.lane_right_yellow = False
+      self.lane_left_blue = False
+      self.lane_right_blue = False
       self.lane_current = 0
       self.lane_count = 0
       self.lane_pos_label = ""
@@ -1192,6 +1221,8 @@ class HudTelemetryState:
     self.chassis_slip_active = bool(ch.get("slip_active", False))
 
     mr = data.get("multi_radar") if isinstance(data.get("multi_radar"), dict) else {}
+    self.mr_max_left_lat_m = max(0.0, _finite(mr.get("max_left_lat_m", 0.0), 0.0))
+    self.mr_max_right_lat_m = max(0.0, _finite(mr.get("max_right_lat_m", 0.0), 0.0))
     ci = mr.get("cutin") if isinstance(mr.get("cutin"), dict) else {}
     self.cutin_active = bool(ci.get("active", False))
     self.cutin_alert = bool(ci.get("alert", self.cutin_active))
@@ -1284,6 +1315,13 @@ class HudTelemetryState:
       self.atc_pass_through_active = False
       self.atc_shyness_offset_m = 0.0
       self.atc_target_lane = 0
+      self.atc_lane_cur = 0
+      self.atc_lane_tot = 0
+      self.atc_lane_left = 0
+      self.atc_lane_right = 0
+      self.atc_lane_conf = 0.0
+      self.atc_lane_source = "none"
+      self.atc_lane_label = ""
       return
     self.atc_active = bool(atc.get("active", False))
     self.atc_mode = max(0, int(_finite(atc.get("mode", 0), 0)))
@@ -1308,6 +1346,13 @@ class HudTelemetryState:
     self.atc_pass_through_active = bool(atc.get("pass_through_active", False))
     self.atc_shyness_offset_m = max(-0.35, min(0.35, _finite(atc.get("shyness_offset_m", 0.0), 0.0)))
     self.atc_target_lane = max(0, int(_finite(atc.get("target_lane", 0), 0)))
+    self.atc_lane_cur = max(0, int(_finite(atc.get("current_lane", 0), 0)))
+    self.atc_lane_tot = max(0, int(_finite(atc.get("lane_count", 0), 0)))
+    self.atc_lane_left = max(0, int(_finite(atc.get("lane_est_left", 0), 0)))
+    self.atc_lane_right = max(0, int(_finite(atc.get("lane_est_right", 0), 0)))
+    self.atc_lane_conf = max(0.0, min(1.0, _finite(atc.get("lane_est_conf", 0.0), 0.0)))
+    self.atc_lane_source = str(atc.get("lane_est_source") or "none")
+    self.atc_lane_label = str(atc.get("lane_est_label") or "")
     if not self.atc_hud_badge:
       if self.atc_manual_return_alert:
         self.atc_hud_badge = "우측 직접 복귀"
@@ -1599,6 +1644,14 @@ class HudTelemetryState:
       else:
         self.lane_change_state = "off"
         self.lane_change_dir = 0
+      # Shift local fallback lane estimator immediately when laneChangeFinishing completes
+      if self._prev_hud_lc_state == "laneChangeFinishing" and self.lane_change_state == "off":
+        if self._lane_estimator is not None and self._prev_hud_lc_dir in (-1, 1):
+          w_lc = (self.lane_right_y - self.lane_left_y) if (self.lane_left_prob >= 0.35 and self.lane_right_prob >= 0.35) else 3.45
+          self._lane_estimator.notify_lane_change_completed("left" if self._prev_hud_lc_dir < 0 else "right", lane_w=w_lc)
+      self._prev_hud_lc_state = self.lane_change_state
+      if self.lane_change_dir in (-1, 1):
+        self._prev_hud_lc_dir = self.lane_change_dir
 
     if model_v2 is not None:
       try:
@@ -1664,59 +1717,90 @@ class HudTelemetryState:
         self.trace_straight_err.append(self.act_angle_deg - self.angle_offset_avg_deg)
 
   def resolve_lane_layout(self) -> tuple[int, int, int, int, str]:
-    """Resolve (ego_lane_1based, total_lanes, lanes_left, lanes_right, source) from EV4 0x1EA + ADASIS + roadEdges."""
+    """Resolve (ego_lane_1based, total_lanes, lanes_left, lanes_right, source).
+
+    Priority:
+    1) EV4 OEM ADRV_0x1ea real-time lane index (1 <= cur <= tot <= 10)
+    2) Authoritative HybridLaneEstimator output published by modeld via ev4_atc_status SHM
+    3) Local HybridLaneEstimator multi-sensor fallback (vision roadEdges + 0x362 yellow/blue
+       + Bus 1 multi-radar / side_vehicles + ADASIS map lane count), supporting 1..8 lanes.
+    """
+    lane_w = 3.45
+    if self.lane_left_prob >= 0.35 and self.lane_right_prob >= 0.35:
+      w_c = float(self.lane_right_y - self.lane_left_y)
+      if 2.7 <= w_c <= 4.5:
+        lane_w = w_c
+
     # 1) Primary: EV4 OEM ADRV_0x1ea real-time lane index & total road lanes (1 <= cur <= tot <= 10)
     if 1 <= self.lane_current <= self.lane_count <= 10:
       cur = int(self.lane_current)
       tot = int(self.lane_count)
+      if self._lane_estimator is not None:
+        self._lane_estimator.update(
+          navi_current_lane=cur,
+          navi_lane_count=tot,
+          mapped_lane_count=self.adasis_map_lane_count,
+          segment_lane_count=self.adasis_segment_lane_count,
+          lane_width_m=lane_w,
+        )
       return (cur, tot, cur - 1, tot - cur, "can_1ea")
 
-    # 2) Secondary: Vision roadEdges + 0x161 yellow centerline + ADASIS map lane count
-    valid_l = (0.5 < self.road_edge_left_m < 18.0) and (self.road_edge_left_std < 1.35)
-    valid_r = (0.5 < self.road_edge_right_m < 18.0) and (self.road_edge_right_std < 1.35)
+    # 2) Secondary: Authoritative HybridLaneEstimator from modeld (ev4_atc_status.json SHM)
+    if 1 <= self.atc_lane_cur <= self.atc_lane_tot <= 10 and (self.atc_lane_source == "navi" or self.atc_lane_conf >= 0.50):
+      cur = int(self.atc_lane_cur)
+      tot = int(self.atc_lane_tot)
+      src_tag = (
+        "can_1ea" if self.atc_lane_source == "navi" else (
+          "edge_map" if self.atc_lane_source == "edge_map" else "sensor"
+        )
+      )
+      if self._lane_estimator is not None:
+        self._lane_estimator.update(
+          navi_current_lane=cur,
+          navi_lane_count=tot,
+          mapped_lane_count=self.adasis_map_lane_count,
+          segment_lane_count=self.adasis_segment_lane_count,
+          lane_width_m=lane_w,
+        )
+      return (cur, tot, max(0, cur - 1), max(0, tot - cur), src_tag)
 
-    def _edge_to_lanes(dist_m: float) -> int:
-      if dist_m < 3.05:
-        return 0
-      if dist_m < 6.45:
-        return 1
-      if dist_m < 9.85:
-        return 2
-      return 3
+    # 3) Local HybridLaneEstimator fallback (standalone HUD / simulator / pre-modeld)
+    valid_l = (0.5 < self.road_edge_left_m < 24.0) and (self.road_edge_left_std < 1.35)
+    valid_r = (0.5 < self.road_edge_right_m < 24.0) and (self.road_edge_right_std < 1.35)
+    left_blue = bool(self.lane_left_blue or self.lane_left_style in ("blue_solid", "blue_dashed"))
+    right_blue = bool(self.lane_right_blue or self.lane_right_style in ("blue_solid", "blue_dashed"))
 
-    est_l = 0 if self.lane_left_yellow else (_edge_to_lanes(self.road_edge_left_m) if valid_l else -1)
-    est_r = _edge_to_lanes(self.road_edge_right_m) if valid_r else -1
-    tot_m = self.adasis_map_lane_count if (1 <= self.adasis_map_lane_count <= 10) else (
-      self.adasis_segment_lane_count if (1 <= self.adasis_segment_lane_count <= 10) else 0
-    )
+    rad_l, rad_r = self.mr_max_left_lat_m, self.mr_max_right_lat_m
+    if extract_radar_max_lat is not None and self.side_vehicles:
+      sv_l, sv_r = extract_radar_max_lat(side_vehicles=self.side_vehicles)
+      rad_l = max(rad_l, sv_l)
+      rad_r = max(rad_r, sv_r)
 
-    if tot_m >= 2:
-      if est_l == 0:
-        return (1, tot_m, 0, tot_m - 1, "edge_map")
-      if est_r == 0:
-        return (tot_m, tot_m, tot_m - 1, 0, "edge_map")
-      if est_l >= 0 and est_r >= 0:
-        if est_l + 1 + est_r == tot_m:
-          cur = est_l + 1
-        elif self.road_edge_left_m <= self.road_edge_right_m:
-          cur = max(1, min(tot_m, est_l + 1))
-        else:
-          cur = max(1, min(tot_m, tot_m - est_r))
-        return (cur, tot_m, cur - 1, tot_m - cur, "edge_map")
-      if est_l >= 0:
-        cur = max(1, min(tot_m, est_l + 1))
-        return (cur, tot_m, cur - 1, tot_m - cur, "edge_map")
-      if est_r >= 0:
-        cur = max(1, min(tot_m, tot_m - est_r))
-        return (cur, tot_m, cur - 1, tot_m - cur, "edge_map")
-      return (0, tot_m, 1, 1, "map_only")
-
-    if est_l >= 0 or est_r >= 0:
-      ll = est_l if est_l >= 0 else 1
-      lr = est_r if est_r >= 0 else 1
-      if est_l >= 0 and est_r >= 0 and (ll + 1 + lr) <= 4:
-        return (ll + 1, ll + 1 + lr, ll, lr, "vision_edge")
-      return (0, 0, ll, lr, "vision_edge")
+    if self._lane_estimator is not None:
+      left_avail = (self.road_edge_left_m >= 2.85) if valid_l else None
+      right_avail = (self.road_edge_right_m >= 2.85) if valid_r else None
+      est = self._lane_estimator.update(
+        navi_current_lane=0,
+        navi_lane_count=0,
+        mapped_lane_count=self.adasis_map_lane_count,
+        segment_lane_count=self.adasis_segment_lane_count,
+        lane_width_m=lane_w,
+        left_road_edge_m=self.road_edge_left_m if valid_l else 0.0,
+        right_road_edge_m=self.road_edge_right_m if valid_r else 0.0,
+        left_lane_available=left_avail,
+        right_lane_available=right_avail,
+        left_line_yellow=bool(self.lane_left_yellow or self.lane_left_style in ("solid_yellow", "dashed_yellow")),
+        left_line_blue=left_blue,
+        right_line_blue=right_blue,
+        right_line_solid=bool(self.lane_right_solid or self.lane_right_style in ("solid_white", "solid_yellow", "blue_solid")),
+        left_radar_max_lat_m=rad_l,
+        right_radar_max_lat_m=rad_r,
+        tunnel_active=bool(self.adasis_tunnel_active),
+      )
+      if est.valid:
+        return (est.current_lane, est.total_lanes, est.lanes_left, est.lanes_right, est.source)
+      if est.total_lanes >= 2:
+        return (0, est.total_lanes, 1, 1, "map_only")
 
     return (0, 0, 1, 1, "default")
 
@@ -3945,7 +4029,7 @@ class TurzxHudRenderer:
     eff_sec_avg = st.section_avg_kph if st.section_avg_kph > 0 else st.adasis_section_avg_kph
     ego_lane_cur, ego_lane_tot, real_lanes_l, real_lanes_r, lane_layout_src = st.resolve_lane_layout()
     lane_badge = (
-      f"{ego_lane_cur}/{ego_lane_tot}차로" if (ego_lane_tot >= 2 and 1 <= ego_lane_cur <= ego_lane_tot)
+      f"{ego_lane_cur}/{ego_lane_tot}차로" if (ego_lane_tot >= 1 and 1 <= ego_lane_cur <= ego_lane_tot)
       else (st.lane_pos_label or (f"{st.adasis_map_lane_count}차로" if st.adasis_map_lane_count > 0 else ""))
     )
 
@@ -4757,13 +4841,19 @@ class TurzxHudRenderer:
         ego_lane_hw = 188.0
         adj_w = 217.0
       else:
-        vis_l = min(real_lanes_l, 3)
-        vis_r = min(real_lanes_r, 3)
-        is_wide_lanes = (vis_l >= 2 or vis_r >= 2)
-        ego_lane_hw = 172.0 if is_wide_lanes else 188.0
-        adj_w = 188.0 if is_wide_lanes else 217.0
-      true_left_edge = (real_lanes_l <= 3) and not (tbt_branch_active and tbt_branch_side < 0)
-      true_right_edge = (real_lanes_r <= 3) and not (tbt_branch_active and tbt_branch_side > 0)
+        vis_l = min(real_lanes_l, 4)
+        vis_r = min(real_lanes_r, 4)
+        if vis_l >= 3 or vis_r >= 3:
+          ego_lane_hw = 158.0
+          adj_w = 166.0
+        elif vis_l >= 2 or vis_r >= 2:
+          ego_lane_hw = 172.0
+          adj_w = 188.0
+        else:
+          ego_lane_hw = 188.0
+          adj_w = 217.0
+      true_left_edge = (real_lanes_l <= 4) and not (tbt_branch_active and tbt_branch_side < 0)
+      true_right_edge = (real_lanes_r <= 4) and not (tbt_branch_active and tbt_branch_side > 0)
     else:
       vis_l, vis_r = 1, 1
       ego_lane_hw = 188.0
@@ -6811,6 +6901,8 @@ class TurzxHudRenderer:
         _draw_tapered_lane(-ego_lane_hw + 7.0, yellow_lane_col, 4.6, 1.4, dashed=False)
         if solid_block_enabled and st.left_blinker:
           _draw_tapered_lane(-ego_lane_hw + 18.0, "#EF4444", 6.0, 1.5, dashed=False)
+      elif st.lane_left_style == "dashed_yellow":
+        _draw_tapered_lane(-ego_lane_hw, yellow_lane_col, 7.2, 2.0, dashed=True, scrolling=True)
       elif use_dyn_lanes and vis_l == 0:
         # Ego is in Lane 1 (1차로): solid amber-yellow median line (skip duplicate when U-turn draws open double yellow!)
         if not uturn_3d_active:
@@ -6838,6 +6930,8 @@ class TurzxHudRenderer:
         _draw_tapered_lane(ego_lane_hw + 7.0, yellow_lane_col, 4.6, 1.4, dashed=False)
         if solid_block_enabled and st.right_blinker:
           _draw_tapered_lane(ego_lane_hw - 18.0, "#EF4444", 6.0, 1.5, dashed=False)
+      elif st.lane_right_style == "dashed_yellow":
+        _draw_tapered_lane(ego_lane_hw, yellow_lane_col, 7.2, 2.0, dashed=True, scrolling=True)
       elif (use_dyn_lanes and vis_r == 0) or st.lane_right_style == "solid_white":
         # Ego is in rightmost lane (끝차로) or solid white border: crisp solid white shoulder line!
         _draw_tapered_lane(ego_lane_hw, ego_lane_white, 7.4, 2.0, dashed=False)
@@ -8506,7 +8600,15 @@ class TurzxHudRenderer:
       im.paste(atc_spr, (ax_p, 84 if ts_visible else 22), atc_spr)
 
     # Bottom Center Floating Telemetry Dock (Cached shell + GAP bars + Real Multi-Lane Strip + Quantized Steer Icon!)
-    has_lane_strip = bool(ego_lane_tot >= 2 and 1 <= ego_lane_cur <= ego_lane_tot)
+    has_lane_strip = bool(ego_lane_tot >= 1 and 1 <= ego_lane_cur <= ego_lane_tot)
+    dock_left_blue = bool(st.lane_left_blue or st.lane_left_style in ("blue_solid", "blue_dashed"))
+    dock_right_blue = bool(st.lane_right_blue or st.lane_right_style in ("blue_solid", "blue_dashed"))
+    dock_left_yellow = bool(st.lane_left_yellow or st.lane_left_style in ("solid_yellow", "dashed_yellow"))
+    dock_src_tier = (
+      "oem" if lane_layout_src in ("can_1ea", "navi") else (
+        "map" if lane_layout_src == "edge_map" else "sensor"
+      )
+    )
     dock_lc_mode = 2 if (lc_state == "laneChangeStarting" and lc_dir in (-1, 1)) else (
       3 if (lc_state == "laneChangeFinishing" and lc_dir in (-1, 1)) else (1 if blk_lane_dir != 0 else 0)
     )
@@ -8535,7 +8637,19 @@ class TurzxHudRenderer:
       if _d_tgt > 0 and (_d_tgt - ego_lane_cur) * dock_lc_dir >= 2:
         dock_step2_lane = _d_tgt
     dock_cy = (dock_y0 + dock_y1) // 2
-    dock_key = (theme, int(st.gap_bars), ego_lane_cur if has_lane_strip else 0, ego_lane_tot if has_lane_strip else 0, dock_lc_dir if has_lane_strip else 0, dock_lc_mode if has_lane_strip else 0, atc_exit_edge_dir if has_lane_strip else 0, dock_step2_lane if has_lane_strip else 0)
+    dock_key = (
+      theme, int(st.gap_bars),
+      ego_lane_cur if has_lane_strip else 0,
+      ego_lane_tot if has_lane_strip else 0,
+      dock_lc_dir if has_lane_strip else 0,
+      dock_lc_mode if has_lane_strip else 0,
+      atc_exit_edge_dir if has_lane_strip else 0,
+      dock_step2_lane if has_lane_strip else 0,
+      dock_src_tier if has_lane_strip else "",
+      dock_left_blue if has_lane_strip else False,
+      dock_right_blue if has_lane_strip else False,
+      dock_left_yellow if has_lane_strip else False,
+    )
     dock_spr = self._p1_dock_cache.get(dock_key)
     if dock_spr is None:
       dw_s = dock_x1 - dock_x0 + 2
@@ -8556,13 +8670,14 @@ class TurzxHudRenderer:
           dd_aa.rounded_rectangle((bx, dcy_l - 4, bx + 28, dcy_l + 5), radius=4, fill=bar_c)
         dd_aa.line((258, 14, 258, (dock_y1 - dock_y0) - 14), fill=pal["border"], width=1)
 
-        # Center zone (x=270..594): Luxury Genesis/ccIC Multi-Lane Real Position Bay Strip!
+        # Center zone (x=266..598): Luxury Genesis/ccIC Multi-Lane Real Position Bay Strip!
         n_disp = min(ego_lane_tot, 8)
         cur_disp = max(1, min(n_disp, ego_lane_cur))
         tgt_slot = (cur_disp + dock_lc_dir) if (dock_lc_mode in (1, 2) and dock_lc_dir != 0 and 1 <= cur_disp + dock_lc_dir <= n_disp) else 0
-        slot_w = min(36, max(22, int(202 // n_disp)))
+        slot_w = min(40, max(23, int(196 // max(1, n_disp))))
         bays_w = n_disp * slot_w
         step2_slot = dock_step2_lane if (1 <= dock_step2_lane <= n_disp) else 0
+        bus_slot = (cur_disp - 1) if (dock_left_blue and cur_disp >= 2) else ((cur_disp + 1) if (dock_right_blue and cur_disp < n_disp) else 0)
         if dock_lc_mode == 2 and tgt_slot > 0 and step2_slot > 0:
           lbl_main = f"{ego_lane_cur}→{ego_lane_cur + dock_lc_dir}→{dock_step2_lane}"
           lbl_suf = "차로"
@@ -8572,52 +8687,65 @@ class TurzxHudRenderer:
         else:
           lbl_main = str(ego_lane_cur)
           lbl_suf = f"/{ego_lane_tot}차로"
-        lc_main_sz = 19 if step2_slot > 0 else (22 if dock_lc_mode == 2 else 23)
+        src_lbl = "순정차로" if dock_src_tier == "oem" else ("맵·센서" if dock_src_tier == "map" else "센서추정")
+        src_dot_c = "#10E69E" if dock_src_tier == "oem" else ("#38E8FF" if dock_src_tier == "map" else "#60A5FA")
+        lc_main_sz = 18 if step2_slot > 0 else (20 if dock_lc_mode == 2 else 22)
+        lc_suf_sz = 16 if step2_slot > 0 else 17
         fo_lc, _ = self._smart_font(lbl_main, lc_main_sz, bold=True)
-        fo_ls, _ = self._smart_font(lbl_suf, 18, bold=True)
+        fo_ls, _ = self._smart_font(lbl_suf, lc_suf_sz, bold=True)
+        fo_sr, _ = self._smart_font(src_lbl, 12, bold=True)
         w_lc = dd.textbbox((0, 0), lbl_main, font=fo_lc)[2]
         w_ls = dd.textbbox((0, 0), lbl_suf, font=fo_ls)[2]
-        grp_w = bays_w + 14 + w_lc + 1 + w_ls
-        gx0 = 270 + max(0, (324 - grp_w) // 2)
-        by0_l, by1_l = 10, 48
+        w_sr = dd.textbbox((0, 0), src_lbl, font=fo_sr)[2] + 10
+        txt_col_w = max(w_lc + 1 + w_ls, w_sr)
+        grp_w = bays_w + 13 + txt_col_w
+        gx0 = 266 + max(0, (332 - grp_w) // 2)
+        by0_l, by1_l = 9, 49
         # Inset dark/cool road tray behind lane bays
-        tray_bg = "#0C1422" if theme == "dark" else "#E2E8F0"
+        tray_bg = "#0B1322" if theme == "dark" else "#E2E8F0"
         tray_bd = "#26364D" if theme == "dark" else "#CBD5E1"
         dd_aa.rounded_rectangle((gx0 - 4, by0_l - 1, gx0 + bays_w + 4, by1_l + 1), radius=9, fill=tray_bg, outline=tray_bd, width=1)
         # Left amber-yellow median edge & right white/slate outer shoulder edge
-        dd_aa.line((gx0 - 1, by0_l + 4, gx0 - 1, by1_l - 4), fill="#F59E0B", width=2)
+        med_c = "#FACC15" if dock_left_yellow else "#F59E0B"
+        dd_aa.line((gx0 - 1, by0_l + 4, gx0 - 1, by1_l - 4), fill=med_c, width=2)
         dd_aa.line((gx0 + bays_w + 1, by0_l + 4, gx0 + bays_w + 1, by1_l - 4), fill="#CBD5E1" if theme == "dark" else "#64748B", width=2)
         exit_edge_slot = (1 if atc_exit_edge_dir < 0 else (n_disp if atc_exit_edge_dir > 0 else 0))
-        exit_lbl_pos: list[tuple[int, str]] = []
+        bay_texts: list[tuple[int, int, str, str, int]] = []
         for li in range(1, n_disp + 1):
           sx0_l = gx0 + (li - 1) * slot_w
           sx1_l = sx0_l + slot_w
           scx_l = (sx0_l + sx1_l) // 2
           if li > 1:
-            div_c = "#334763" if theme == "dark" else "#94A3B8"
-            for dy_t in (by0_l + 5, by0_l + 15, by0_l + 25):
-              dd_aa.line((sx0_l, dy_t, sx0_l, dy_t + 6), fill=div_c, width=1)
+            is_bus_div = (bus_slot > 0) and ((li == bus_slot + 1 and dock_left_blue) or (li == bus_slot and dock_right_blue))
+            div_c = "#3B82F6" if is_bus_div else ("#334763" if theme == "dark" else "#94A3B8")
+            for dy_t in (by0_l + 5, by0_l + 16, by0_l + 27):
+              dd_aa.line((sx0_l, dy_t, sx0_l, dy_t + 6), fill=div_c, width=2 if is_bus_div else 1)
           if li == cur_disp:
             hi_fill = "#0D3B56" if theme == "dark" else "#0284C7"
             hi_rim = "#10E69E" if (dock_lc_mode == 3 and theme == "dark") else ("#38E8FF" if theme == "dark" else "#0369A1")
             dd_aa.rounded_rectangle((sx0_l + 3, by0_l + 3, sx1_l - 3, by1_l - 3), radius=6, fill=hi_fill, outline=hi_rim, width=2)
-            dd_aa.polygon([(scx_l, by0_l + 10), (scx_l - 7, by1_l - 10), (scx_l, by1_l - 14), (scx_l + 7, by1_l - 10)], fill="#FFFFFF" if theme == "light" else "#5CF2FF")
+            # Sleek EV4 directional chevron centered in upper half + crisp ego lane number below
+            dd_aa.polygon([(scx_l, by0_l + 7), (scx_l - 6, by0_l + 19), (scx_l, by0_l + 16), (scx_l + 6, by0_l + 19)], fill="#FFFFFF" if theme == "light" else "#5CF2FF")
+            bay_texts.append((scx_l, by1_l - 11, str(li), "#FFFFFF" if theme == "light" else "#E0F9FF", 12))
           elif li == tgt_slot:
             if dock_lc_mode == 2:
               dd_aa.rounded_rectangle((sx0_l + 3, by0_l + 3, sx1_l - 3, by1_l - 3), radius=6, fill="#084738" if theme == "dark" else "#0EA5E9", outline="#34D399" if theme == "dark" else "#0284C7", width=2)
-              dd_aa.polygon([(scx_l, by0_l + 11), (scx_l - 6, by1_l - 11), (scx_l, by1_l - 14), (scx_l + 6, by1_l - 11)], fill="#6EE7B7" if theme == "dark" else "#FFFFFF")
+              dd_aa.polygon([(scx_l, by0_l + 8), (scx_l - 5, by0_l + 19), (scx_l, by0_l + 16), (scx_l + 5, by0_l + 19)], fill="#6EE7B7" if theme == "dark" else "#FFFFFF")
+              bay_texts.append((scx_l, by1_l - 11, str(li), "#A7F3D0" if theme == "dark" else "#FFFFFF", 12))
             else:
               dd_aa.rounded_rectangle((sx0_l + 3, by0_l + 4, sx1_l - 3, by1_l - 4), radius=6, fill="#3D2607" if theme == "dark" else "#FEF3C7", outline="#F59E0B", width=1)
-              dd_aa.polygon([(scx_l, by0_l + 13), (scx_l - 5, by1_l - 13), (scx_l + 5, by1_l - 13)], fill="#FBBF24" if theme == "dark" else "#D97706")
+              bay_texts.append((scx_l, dcy_l, str(li), "#FBBF24" if theme == "dark" else "#B45309", 15))
           elif li == exit_edge_slot:
             dd_aa.rounded_rectangle((sx0_l + 3, by0_l + 4, sx1_l - 3, by1_l - 4), radius=6, fill="#4C0D26" if theme == "dark" else "#FFE4E6", outline="#FB7185" if theme == "dark" else "#E11D48", width=1)
-            exit_lbl_pos.append((scx_l, "↖" if atc_exit_edge_dir < 0 else "↗"))
+            bay_texts.append((scx_l, dcy_l, "↖" if atc_exit_edge_dir < 0 else "↗", "#FDA4AF" if theme == "dark" else "#BE123C", 15))
           elif li == step2_slot:
             dd_aa.rounded_rectangle((sx0_l + 3, by0_l + 4, sx1_l - 3, by1_l - 4), radius=6, fill="#0C3B5E" if theme == "dark" else "#E0F2FE", outline="#38BDF8" if theme == "dark" else "#0284C7", width=1)
-            dd_aa.polygon([(scx_l, by0_l + 13), (scx_l - 5, by1_l - 13), (scx_l + 5, by1_l - 13)], fill="#7DD3FC" if theme == "dark" else "#0284C7")
+            bay_texts.append((scx_l, dcy_l, str(li), "#7DD3FC" if theme == "dark" else "#0369A1", 15))
+          elif li == bus_slot:
+            dd_aa.rounded_rectangle((sx0_l + 3, by0_l + 4, sx1_l - 3, by1_l - 4), radius=6, fill="#1E3A8A" if theme == "dark" else "#DBEAFE", outline="#3B82F6", width=1)
+            bay_texts.append((scx_l, dcy_l, "B", "#93C5FD" if theme == "dark" else "#1D4ED8", 14))
           else:
-            dot_c = "#3B4F6B" if theme == "dark" else "#94A3B8"
-            dd_aa.ellipse((scx_l - 2, dcy_l - 2, scx_l + 2, dcy_l + 2), fill=dot_c)
+            bay_texts.append((scx_l, dcy_l, str(li), "#64748B" if theme == "dark" else "#64748B", 15 if slot_w >= 26 else 13))
         if dock_lc_mode == 2 and tgt_slot > 0:
           div_x = gx0 + (max(cur_disp, tgt_slot) - 1) * slot_w
           ar_c = "#34D399" if theme == "dark" else "#0284C7"
@@ -8632,15 +8760,18 @@ class TurzxHudRenderer:
               dd_aa.polygon([(div_x2 - 3, dcy_l - 5), (div_x2 + 4, dcy_l), (div_x2 - 3, dcy_l + 5)], fill=ar_c2)
             else:
               dd_aa.polygon([(div_x2 + 3, dcy_l - 5), (div_x2 - 4, dcy_l), (div_x2 + 3, dcy_l + 5)], fill=ar_c2)
+        tx_l = gx0 + bays_w + 13
+        # Jewel source dot next to Row 2 source tag
+        dd_aa.ellipse((tx_l, 39, tx_l + 6, 45), fill=src_dot_c)
         dd_aa.line((602, 14, 602, (dock_y1 - dock_y0) - 14), fill=pal["border"], width=1)
         dd_aa.flush()
         self._text(dd, (22, dcy_l), f"GAP {st.gap_bars}", fill=pal["sub"], size=21, bold=True, anchor="lm")
-        for scx_ex, ch_ex in exit_lbl_pos:
-          self._text(dd, (scx_ex, dcy_l), ch_ex, fill="#FDA4AF" if theme == "dark" else "#BE123C", size=15, bold=True, anchor="mm")
-        tx_l = gx0 + bays_w + 14
+        for bx_t, by_t, bt_s, bt_c, bt_sz in bay_texts:
+          self._text(dd, (bx_t, by_t), bt_s, fill=bt_c, size=bt_sz, bold=True, anchor="mm")
         cur_col = "#34D399" if (dock_lc_mode >= 2 and theme == "dark") else ("#38E8FF" if theme == "dark" else "#0284C7")
-        self._text(dd, (tx_l, dcy_l), lbl_main, fill=cur_col, size=lc_main_sz, bold=True, anchor="lm")
-        self._text(dd, (tx_l + w_lc + 1, dcy_l + 1), lbl_suf, fill=pal["sub"], size=18, bold=True, anchor="lm")
+        self._text(dd, (tx_l, 20), lbl_main, fill=cur_col, size=lc_main_sz, bold=True, anchor="lm")
+        self._text(dd, (tx_l + w_lc + 1, 21), lbl_suf, fill=pal["sub"], size=lc_suf_sz, bold=True, anchor="lm")
+        self._text(dd, (tx_l + 10, 42), src_lbl, fill=pal["muted"], size=12, bold=True, anchor="lm")
       else:
         for b_idx in range(4):
           bx = 128 + b_idx * 42

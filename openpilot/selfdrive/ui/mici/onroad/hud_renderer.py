@@ -142,6 +142,40 @@ def _camera_type_label(cam_type: int, is_section: bool, rear_passed: bool) -> st
   return "과속"
 
 
+def extract_mici_lane_badge(
+  atc_shm: dict | None,
+  ev4_shm: dict | None,
+) -> tuple[int, int, str, bool, bool, bool]:
+  """Resolve (cur_lane, tot_lanes, source, left_yellow, left_blue, right_blue) for comma 4 HUD."""
+  lc_d = ev4_shm.get("lane_cam") if isinstance(ev4_shm, dict) and isinstance(ev4_shm.get("lane_cam"), dict) else {}
+  ad_d = ev4_shm.get("adasis") if isinstance(ev4_shm, dict) and isinstance(ev4_shm.get("adasis"), dict) else {}
+  left_yellow = bool(lc_d.get("left_yellow", False))
+  left_blue = bool(lc_d.get("left_blue", False))
+  right_blue = bool(lc_d.get("right_blue", False))
+
+  # Priority 1: EV4 OEM 0x1EA live lane index
+  if bool(lc_d.get("lane_pos_valid", False)):
+    cur = int(lc_d.get("current_lane", 0) or 0)
+    tot = int(lc_d.get("lane_count", 0) or 0)
+    if 1 <= cur <= tot <= 8:
+      return cur, tot, "navi", left_yellow, left_blue, right_blue
+
+  # Priority 2: HybridLaneEstimator authoritative output from ev4_atc_status SHM
+  if isinstance(atc_shm, dict):
+    cur = int(atc_shm.get("current_lane", 0) or 0)
+    tot = int(atc_shm.get("lane_count", 0) or 0)
+    src = str(atc_shm.get("lane_est_source") or "")
+    conf = float(atc_shm.get("lane_est_conf", 0.0) or 0.0)
+    if 1 <= cur <= tot <= 8 and (src == "navi" or conf >= 0.55):
+      return cur, tot, (src or "sensor"), left_yellow, left_blue, right_blue
+
+  # Priority 3: ADASIS single-lane confirmation
+  if bool(ad_d.get("available", False)) and int(ad_d.get("map_lane_count", 0) or 0) == 1:
+    return 1, 1, "edge_map", left_yellow, left_blue, right_blue
+
+  return 0, 0, "none", left_yellow, left_blue, right_blue
+
+
 class HudRenderer(Widget):
   def __init__(self):
     super().__init__()
@@ -732,6 +766,49 @@ class HudRenderer(Widget):
         _with_alpha(pill_bg, alpha), _with_alpha(pill_bd, alpha), 1.1
       )
       self._draw_text_aligned(self._font_bold, pill_txt, z4_x + 51.0, rect.y + 76.0, 9, _with_alpha(pill_fg, alpha))
+
+    # =========================================================================
+    # ZONE 3B: Compact Visual Multi-Lane Position Pill (right below Hero Speed)
+    # Centered at spd_cx (rect.x + 232), y = 66..86 -> ZERO collision with Zones 1..6!
+    # =========================================================================
+    lp_cur, lp_tot, lp_src, lp_ly, lp_lb, lp_rb = extract_mici_lane_badge(atc_s, self._ev4_shm)
+    if 1 <= lp_cur <= lp_tot <= 8:
+      is_confirmed = lp_src in ("navi", "edge_map")
+      lp_txt = f"{lp_cur}/{lp_tot}차로" if is_confirmed else f"~{lp_cur}/{lp_tot}차로"
+      lp_bg = rl.Color(10, 22, 34, 212) if is_confirmed else rl.Color(12, 20, 32, 198)
+      lp_bd = rl.Color(56, 224, 248, 225) if lp_src == "navi" else (
+        rl.Color(74, 222, 128, 210) if lp_src == "edge_map" else rl.Color(125, 195, 255, 185)
+      )
+      lp_fg = rl.Color(186, 244, 255, 255) if is_confirmed else rl.Color(195, 225, 250, 240)
+      n_bars = min(lp_tot, 6)
+      cur_bar = max(1, min(n_bars, lp_cur))
+      bar_w = 5.0 if n_bars <= 4 else 4.0
+      bar_gap = 2.0
+      bars_total_w = n_bars * bar_w + max(0, n_bars - 1) * bar_gap
+      txt_sz = measure_text_cached(self._font_bold, lp_txt, 9)
+      pill_w = min(114.0, max(78.0, 10.0 + bars_total_w + 7.0 + txt_sz.x + 8.0))
+      px_lp = spd_cx - pill_w * 0.5
+      py_lp = rect.y + 66.0
+      self._draw_rounded_box(px_lp, py_lp, pill_w, 20.0, 7.0, _with_alpha(lp_bg, alpha), _with_alpha(lp_bd, alpha), 1.1)
+      bx_start = px_lp + 7.0
+      if lp_ly:
+        rl.draw_line_ex(
+          rl.Vector2(bx_start - 2.5, py_lp + 4.5), rl.Vector2(bx_start - 2.5, py_lp + 15.5),
+          1.4, _with_alpha(rl.Color(250, 204, 21, 245), alpha)
+        )
+      for bi in range(1, n_bars + 1):
+        bx_i = bx_start + (bi - 1) * (bar_w + bar_gap)
+        is_ego_b = (bi == cur_bar)
+        is_bus_b = (lp_lb and bi == cur_bar - 1) or (lp_rb and bi == cur_bar + 1)
+        if is_ego_b:
+          b_col = rl.Color(56, 238, 255, 255) if lp_src == "navi" else rl.Color(74, 232, 165, 255)
+          self._draw_rounded_box(bx_i, py_lp + 4.0, bar_w, 12.0, 2.0, _with_alpha(b_col, alpha))
+        elif is_bus_b:
+          self._draw_rounded_box(bx_i, py_lp + 5.0, bar_w, 10.0, 2.0, _with_alpha(rl.Color(59, 130, 246, 240), alpha))
+        else:
+          self._draw_rounded_box(bx_i, py_lp + 5.5, bar_w, 9.0, 1.8, _with_alpha(rl.Color(120, 145, 175, 135), alpha))
+      tx_lp = bx_start + bars_total_w + 6.0
+      self._draw_text_aligned(self._font_bold, lp_txt, tx_lp, py_lp + 10.0, 9, _with_alpha(lp_fg, alpha), align_x="left")
 
     # =========================================================================
     # ZONE 5: Bottom-Left Status — Brake Light + AUTO HOLD (x=80..163, y=196..230)

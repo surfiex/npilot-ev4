@@ -396,6 +396,11 @@ class AtcDecision:
   tbt_label: str = ""
   current_lane: int = 0
   lane_count: int = 0
+  lane_est_left: int = 0
+  lane_est_right: int = 0
+  lane_est_conf: float = 0.0
+  lane_est_source: str = "none"    # "navi" | "edge_map" | "sensor" | "map_only" | "none"
+  lane_est_label: str = ""
   target_speed_kph: float = 0.0
   blocked_reason: str = ""
   hud_badge: str = ""
@@ -584,6 +589,21 @@ class Ev4AtcController:
     self._gap_seek_cooldown_until: float = 0.0
     # Cached latest context for manual blinker law/4-zone side shield evaluation
     self._last_ctx: dict[str, Any] = {}
+    self._last_lane_est_meta: tuple[int, int, int, int, float, str, str] = (0, 0, 0, 0, 0.0, "none", "")
+
+  def _stamp_lane_est(self, dec: AtcDecision) -> AtcDecision:
+    ecur, etot, el, er, econf, esrc, elbl = self._last_lane_est_meta
+    if dec.current_lane <= 0 and ecur > 0:
+      dec.current_lane = ecur
+    if dec.lane_count <= 0 and etot > 0:
+      dec.lane_count = etot
+    if not dec.lane_est_source or dec.lane_est_source == "none":
+      dec.lane_est_left = el
+      dec.lane_est_right = er
+      dec.lane_est_conf = econf
+      dec.lane_est_source = esrc
+      dec.lane_est_label = elbl
+    return dec
 
   def reset_session(self) -> None:
     self._active_blinker_key = None
@@ -2388,6 +2408,59 @@ class Ev4AtcController:
     far_bsd_block: bool | None = None,
     overtake_cfg: AutoOvertakeConfig | None = None,
     dm_alert: bool = False,
+    lane_est: Any = None,
+    publish_shm: bool = True,
+  ) -> AtcDecision:
+    dec = self._update_impl(
+      carstate,
+      lateral_active,
+      left_bsd_hold=left_bsd_hold,
+      right_bsd_hold=right_bsd_hold,
+      left_geom_ok=left_geom_ok,
+      right_geom_ok=right_geom_ok,
+      now=now,
+      ev4_shm=ev4_shm,
+      nda_shm=nda_shm,
+      cits_shm=cits_shm,
+      radar_state=radar_state,
+      v_cruise_kph=v_cruise_kph,
+      cruise_enabled=cruise_enabled,
+      curvature=curvature,
+      atc_mode=atc_mode,
+      pre_lane_enabled=pre_lane_enabled,
+      blinker_kick_enabled=blinker_kick_enabled,
+      far_bsd_block=far_bsd_block,
+      overtake_cfg=overtake_cfg,
+      dm_alert=dm_alert,
+      lane_est=lane_est,
+      publish_shm=publish_shm,
+    )
+    return self._stamp_lane_est(dec)
+
+  def _update_impl(
+    self,
+    carstate: Any,
+    lateral_active: bool,
+    *,
+    left_bsd_hold: bool = False,
+    right_bsd_hold: bool = False,
+    left_geom_ok: bool = True,
+    right_geom_ok: bool = True,
+    now: float | None = None,
+    ev4_shm: dict[str, Any] | None = None,
+    nda_shm: dict[str, Any] | None = None,
+    cits_shm: dict[str, Any] | None = None,
+    radar_state: Any = None,
+    v_cruise_kph: float | None = None,
+    cruise_enabled: bool | None = None,
+    curvature: float = 0.0,
+    atc_mode: int | None = None,
+    pre_lane_enabled: bool | None = None,
+    blinker_kick_enabled: bool | None = None,
+    far_bsd_block: bool | None = None,
+    overtake_cfg: AutoOvertakeConfig | None = None,
+    dm_alert: bool = False,
+    lane_est: Any = None,
     publish_shm: bool = True,
   ) -> AtcDecision:
     t = time.monotonic() if now is None else float(now)
@@ -2416,6 +2489,27 @@ class Ev4AtcController:
     law_zones = nda_data.get("law_zones") if isinstance(nda_data, dict) and isinstance(nda_data.get("law_zones"), dict) else {}
     cits_dist_m = float(cits_data.get("dist_m", 0.0) or 0.0) if (isinstance(cits_data, dict) and cits_data.get("active")) else 0.0
     lc_avail, l_style, r_style, cur_lane, lane_cnt, lane_pos_valid = self._update_lane_cam_timers(lane_cam, t, dt)
+    if lane_pos_valid:
+      self._last_lane_est_meta = (
+        cur_lane, lane_cnt, max(0, cur_lane - 1), max(0, lane_cnt - cur_lane),
+        1.0, "navi", f"{cur_lane}/{lane_cnt}",
+      )
+    elif lane_est is not None and int(getattr(lane_est, "total_lanes", 0) or 0) >= 1:
+      est_cur = int(getattr(lane_est, "current_lane", 0) or 0)
+      est_tot = int(getattr(lane_est, "total_lanes", 0) or 0)
+      est_l = int(getattr(lane_est, "lanes_left", 0) or 0)
+      est_r = int(getattr(lane_est, "lanes_right", 0) or 0)
+      est_conf = float(getattr(lane_est, "confidence", 0.0) or 0.0)
+      est_src = str(getattr(lane_est, "source", "none") or "none")
+      est_lbl = str(getattr(lane_est, "label", "") or (f"{est_cur}/{est_tot}" if est_cur > 0 else ""))
+      self._last_lane_est_meta = (est_cur, est_tot, est_l, est_r, est_conf, est_src, est_lbl)
+      # Feed high-confidence multi-sensor lane estimate into ATC & Auto-Overtake when OEM 0x1EA is 0xFF
+      if est_conf >= 0.65 and est_tot >= 2 and 1 <= est_cur <= est_tot:
+        cur_lane = est_cur
+        lane_cnt = est_tot
+        lane_pos_valid = True
+    else:
+      self._last_lane_est_meta = (0, 0, 0, 0, 0.0, "none", "")
 
     tbt_active, tbt_src, tbt_dir, dist_m, tbt_lbl, ctrl_access, tunnel_active, stub_dist_m, stub_exit_side = self._resolve_tbt(
       ev4_data, nda_data, v_ego, dt,
@@ -3093,6 +3187,7 @@ class Ev4AtcController:
     return dec
 
   def publish_status(self, dec: AtcDecision, phase: str, now: float, *, force: bool = False) -> None:
+    self._stamp_lane_est(dec)
     sig = (
       dec.mode,
       dec.active,
@@ -3106,6 +3201,10 @@ class Ev4AtcController:
       int(round(dec.tbt_dist_m / 10.0)),
       dec.current_lane,
       dec.lane_count,
+      dec.lane_est_left,
+      dec.lane_est_right,
+      int(round(dec.lane_est_conf * 20.0)),
+      dec.lane_est_source,
       int(round(dec.target_speed_kph)),
       dec.blocked_reason,
       dec.hud_badge,
@@ -3144,6 +3243,11 @@ class Ev4AtcController:
       "tbt_label": dec.tbt_label,
       "current_lane": dec.current_lane,
       "lane_count": dec.lane_count,
+      "lane_est_left": dec.lane_est_left,
+      "lane_est_right": dec.lane_est_right,
+      "lane_est_conf": round(dec.lane_est_conf, 2),
+      "lane_est_source": dec.lane_est_source,
+      "lane_est_label": dec.lane_est_label,
       "target_speed_kph": round(dec.target_speed_kph, 1),
       "blocked_reason": dec.blocked_reason,
       "hud_badge": dec.hud_badge,

@@ -1,3 +1,4 @@
+import time
 import numpy as np
 import raylib_nb as rl
 from openpilot.cereal import log
@@ -10,6 +11,12 @@ from openpilot.selfdrive.ui.mici.onroad.status import StatusFade
 from openpilot.selfdrive.ui.onroad.model_renderer import ModelRenderer as BaseModelRenderer, CLIP_MARGIN, MAX_DRAW_DISTANCE, STOCK_PATH_GRADIENT
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.polygon import Gradient, draw_polygon
+
+try:
+  from openpilot.selfdrive.controls.neokii.ev4_adas_navi import read_ev4_adas_navi_shm
+except Exception:
+  def read_ev4_adas_navi_shm(*_args, **_kwargs):
+    return None
 
 LEAD_BAR_LENGTH = 10.0  # px
 LEAD_BAR_WIDTH = 1.8  # m
@@ -87,6 +94,49 @@ def hysteresis(x: float, state: bool, on: float, off: float) -> bool:
   return x > on or (state and x > off)
 
 
+def resolve_oem_lane_style(
+  style: str,
+  prob: float,
+  visible: float,
+  base_color: rl.Color,
+  *,
+  high_torque_side: bool = False,
+) -> tuple[rl.Color, bool]:
+  """Map EV4 OEM 0x362/0x161 lane style to (raylib color, is_dashed) while preserving torque alerts."""
+  is_dashed = style in ("dashed", "dashed_yellow", "blue_dashed")
+  if high_torque_side:
+    return base_color, is_dashed
+  alpha_u8 = max(0, min(255, int(round(float(np.clip(prob, 0.0, 0.85)) * visible * 255.0))))
+  if style in ("solid_yellow", "dashed_yellow"):
+    return rl.Color(250, 204, 21, alpha_u8), is_dashed
+  if style in ("blue_solid", "blue_dashed"):
+    return rl.Color(59, 130, 246, alpha_u8), is_dashed
+  if style == "solid_white":
+    return rl.Color(245, 248, 255, alpha_u8), False
+  return base_color, is_dashed
+
+
+def split_dashed_polygon(pts: np.ndarray) -> list[np.ndarray]:
+  """Slice a projected 2*N lane ribbon polygon into perspective-foreshortened dash quads."""
+  total_pts = pts.shape[0]
+  if total_pts < 8 or (total_pts % 2) != 0:
+    return [pts] if total_pts >= 3 else []
+  m = total_pts // 2
+  left = pts[:m]
+  right = pts[m:][::-1]
+  dashes: list[np.ndarray] = []
+  k = 0
+  while k < m - 1:
+    # Quadratic T_IDXS density: 2-step dashes near bumper, 1-step dashes farther out
+    dash_len = 2 if k < 10 else 1
+    k_end = min(m - 1, k + dash_len)
+    if k_end > k:
+      seg = np.vstack((left[k:k_end + 1], right[k:k_end + 1][::-1]))
+      dashes.append(seg)
+    k = k_end + 1
+  return dashes
+
+
 class ModelRenderer(BaseModelRenderer):
   LANE_LINE_WIDTHS = (0.12, 0.16, 0.16, 0.16)
   ROAD_EDGE_WIDTH = 0.16
@@ -99,6 +149,9 @@ class ModelRenderer(BaseModelRenderer):
     self._torque_filter = FirstOrderFilter(0, 0.1, 1 / gui_app.target_fps)
     self._status = StatusFade(0.1)
     self._visible = 0.0
+    self._ev4_lane_t = 0.0
+    self._oem_left_style = "none"
+    self._oem_right_style = "none"
 
   def _draw_offset(self) -> np.ndarray:
     # car space transform maps to rect-origin space
@@ -140,6 +193,23 @@ class ModelRenderer(BaseModelRenderer):
 
       self._update_model(lead_one, path_x_array)
       self._transform_dirty = False
+
+    # Poll EV4 OEM camera 0x362/0x161 lane styles at 10 Hz (zero FPS impact)
+    now_m = time.monotonic()
+    if now_m - self._ev4_lane_t >= 0.10:
+      self._ev4_lane_t = now_m
+      try:
+        ev4_s = read_ev4_adas_navi_shm(max_age_s=1.2)
+        lc_s = ev4_s.get("lane_cam") if isinstance(ev4_s, dict) and isinstance(ev4_s.get("lane_cam"), dict) else None
+        if lc_s and lc_s.get("available"):
+          self._oem_left_style = str(lc_s.get("left_style") or "none")
+          self._oem_right_style = str(lc_s.get("right_style") or "none")
+        else:
+          self._oem_left_style = "none"
+          self._oem_right_style = "none"
+      except Exception:
+        self._oem_left_style = "none"
+        self._oem_right_style = "none"
 
     # lane lines and path fade out while disengaged
     self._visible = 1 - self._status.weight(UIStatus.DISENGAGED)
@@ -233,22 +303,45 @@ class ModelRenderer(BaseModelRenderer):
     return color
 
   def _draw_lane_lines(self):
-    """Draw lane lines and road edges. Two closest lines should be green (lane line or road edges)."""
+    """Draw lane lines (with EV4 OEM 0x362/0x161 color & dashed/solid style) and road edges."""
     offset = self._draw_offset()
+    torque = self._torque_filter.x
+    high_torque = abs(torque) > 0.6
 
     for i, lane_line in enumerate(self._lane_lines):
       if lane_line.projected_points.size == 0:
         continue
 
-      color = self._get_ll_color(float(self._lane_line_probs[i]), i in (1, 2), i in (0, 1))
-      draw_polygon(self._rect, lane_line.projected_points + offset, color)
+      prob = float(self._lane_line_probs[i])
+      is_adj = i in (1, 2)
+      is_left = i in (0, 1)
+      base_color = self._get_ll_color(prob, is_adj, is_left)
+      pts = lane_line.projected_points + offset
+
+      if is_adj:
+        oem_style = self._oem_left_style if i == 1 else self._oem_right_style
+        ht_side = bool(high_torque and (is_left == (torque > 0)))
+        color, is_dashed = resolve_oem_lane_style(oem_style, prob, self._visible, base_color, high_torque_side=ht_side)
+        if is_dashed:
+          for seg in split_dashed_polygon(pts):
+            draw_polygon(self._rect, seg, color)
+        else:
+          draw_polygon(self._rect, pts, color)
+      else:
+        draw_polygon(self._rect, pts, base_color)
 
     for i, road_edge in enumerate(self._road_edges):
       if road_edge.projected_points.size == 0:
         continue
 
-      # if closest lane lines are not confident, make road edges green
-      color = self._get_ll_color(float(1.0 - self._road_edge_stds[i]), float(self._lane_line_probs[i + 1]) < 0.25, i == 0)
+      # If closest lane line is not confident, road edge takes over as primary green boundary;
+      # otherwise highlight road edges in distinct coral-crimson so lane vs curb is unmistakable.
+      edge_prob = float(1.0 - self._road_edge_stds[i])
+      if float(self._lane_line_probs[i + 1]) < 0.25:
+        color = self._get_ll_color(edge_prob, True, i == 0)
+      else:
+        edge_a = max(0, min(255, int(round(float(np.clip(edge_prob, 0.0, 0.72)) * self._visible * 235.0))))
+        color = rl.Color(244, 63, 94, edge_a)
       draw_polygon(self._rect, road_edge.projected_points + offset, color)
 
   def _draw_path(self):

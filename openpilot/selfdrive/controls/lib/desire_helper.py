@@ -37,6 +37,21 @@ except Exception:
   def log_fsd_lc_event(*_args, **_kwargs):
     return False
 
+try:
+  from openpilot.selfdrive.controls.neokii.lane_estimator import (
+    DEFAULT_LANE_W,
+    HybridLaneEstimator,
+    LanePositionEstimate,
+    extract_model_lane_geometry,
+    extract_radar_max_lat,
+  )
+except Exception:
+  DEFAULT_LANE_W = 3.45
+  HybridLaneEstimator = None
+  LanePositionEstimate = None
+  extract_model_lane_geometry = None
+  extract_radar_max_lat = None
+
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
 
@@ -186,6 +201,9 @@ class DesireHelper:
     self._manual_hold_dir: str = "none"
     self._manual_hold_req_id: int = 9000
     self.manual_turn_dir = LaneChangeDirection.none
+    self.lane_estimator = HybridLaneEstimator() if HybridLaneEstimator is not None else None
+    self.last_lane_estimate = LanePositionEstimate() if LanePositionEstimate is not None else None
+    self._last_lane_w: float = DEFAULT_LANE_W
 
   @staticmethod
   def get_lane_change_direction(CS):
@@ -488,6 +506,40 @@ class DesireHelper:
     lc_prob_raw = float(lane_change_prob)
     lc_prob = lc_prob_raw if math.isfinite(lc_prob_raw) else 0.0
 
+    # Update HybridLaneEstimator (OEM 0x1EA -> vision roadEdges + 0x362 yellow/blue + Bus 1 multi-radar + ADASIS map)
+    ev4_eff = ev4_shm if isinstance(ev4_shm, dict) else (read_ev4_adas_navi_shm(max_age_s=2.5) if self.lane_estimator is not None else None)
+    if self.lane_estimator is not None and extract_model_lane_geometry is not None and extract_radar_max_lat is not None:
+      geom = extract_model_lane_geometry(modeldata)
+      self._last_lane_w = float(geom["lane_width_m"])
+      lc_d = ev4_eff.get("lane_cam") if isinstance(ev4_eff, dict) and isinstance(ev4_eff.get("lane_cam"), dict) else {}
+      ad_d = ev4_eff.get("adasis") if isinstance(ev4_eff, dict) and isinstance(ev4_eff.get("adasis"), dict) else {}
+      mr_d = ev4_eff.get("multi_radar") if isinstance(ev4_eff, dict) and isinstance(ev4_eff.get("multi_radar"), dict) else {}
+      navi_valid = bool(lc_d.get("lane_pos_valid", False))
+      navi_cur = int(lc_d.get("current_lane", 0) or 0) if navi_valid else 0
+      navi_tot = int(lc_d.get("lane_count", 0) or 0) if navi_valid else 0
+      map_cnt = int(ad_d.get("map_lane_count", 0) or 0) if ad_d.get("available") else 0
+      seg_cnt = int(ad_d.get("segment_lane_count", 0) or 0) if ad_d.get("available") else 0
+      tun_act = bool(ad_d.get("tunnel_active", False)) if ad_d.get("available") else False
+      rad_l, rad_r = extract_radar_max_lat(radar_state=radar_state, multi_radar=mr_d)
+      self.last_lane_estimate = self.lane_estimator.update(
+        navi_current_lane=navi_cur,
+        navi_lane_count=navi_tot,
+        mapped_lane_count=map_cnt,
+        segment_lane_count=seg_cnt,
+        lane_width_m=self._last_lane_w,
+        left_road_edge_m=float(geom["left_road_edge_m"]),
+        right_road_edge_m=float(geom["right_road_edge_m"]),
+        left_lane_available=geom["left_lane_available"],
+        right_lane_available=geom["right_lane_available"],
+        left_line_yellow=bool(lc_d.get("left_yellow", False)),
+        left_line_blue=bool(lc_d.get("left_blue", False)),
+        right_line_blue=bool(lc_d.get("right_blue", False)),
+        right_line_solid=bool(lc_d.get("right_solid", False)),
+        left_radar_max_lat_m=rad_l,
+        right_radar_max_lat_m=rad_r,
+        tunnel_active=tun_act,
+      )
+
     # Evaluate TBT ATC navigation planner + Auto Overtake (Priority 1 TBT -> Auto Overtake when idle)
     atc_dec = None
     if self.enable_atc and self.atc is not None:
@@ -499,7 +551,7 @@ class DesireHelper:
         left_geom_ok=self._side_geom_available(modeldata, LaneChangeDirection.left),
         right_geom_ok=self._side_geom_available(modeldata, LaneChangeDirection.right),
         now=t,
-        ev4_shm=ev4_shm,
+        ev4_shm=ev4_eff if ev4_eff is not None else ev4_shm,
         nda_shm=nda_shm,
         cits_shm=cits_shm,
         radar_state=radar_state,
@@ -511,6 +563,7 @@ class DesireHelper:
         blinker_kick_enabled=blinker_kick_enabled,
         overtake_cfg=overtake_cfg,
         dm_alert=dm_alert,
+        lane_est=self.last_lane_estimate,
         publish_shm=False,
       )
       self.last_atc_decision = atc_dec
@@ -938,6 +991,13 @@ class DesireHelper:
           self.lane_change_timer += DT_MDL
           if self.lane_change_ll_prob >= 0.99:
             completed_dur = float(self.lane_change_timer)
+            completed_side = (
+              "left" if self.lane_change_direction == LaneChangeDirection.left else (
+                "right" if self.lane_change_direction == LaneChangeDirection.right else "none"
+              )
+            )
+            if completed_side in ("left", "right") and self.lane_estimator is not None:
+              self.lane_estimator.notify_lane_change_completed(completed_side, lane_w=self._last_lane_w)
             self.lane_change_timer = 0.0
             self.lane_change_delay_timer = 0.0
             if self.atc_active_lc:

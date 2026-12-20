@@ -2539,6 +2539,8 @@ class Ev4MultiRadarTracker:
     right_mutual_d = 0.0
     right_mutual_vin = 0.0
     right_pass_through = False
+    max_left_lat_m = 0.0
+    max_right_lat_m = 0.0
     min_side_gap = max(6.0, min(12.0, v_ego_ms * 0.30))
     if v_ego_ms <= 15.0:
       ttc_lim = 2.2 + (3.0 - 2.2) * (max(0.0, v_ego_ms) / 15.0)
@@ -2731,6 +2733,15 @@ class Ev4MultiRadarTracker:
               right_mutual_d = round(d_rel, 1)
               right_mutual_vin = round(v_inward_m, 2)
 
+      # 4) Same-direction lateral traffic span for HybridLaneEstimator (strictly v_abs >= 3.5 m/s -> rejects oncoming/parked)
+      if high_q and streak >= 5 and v_abs >= 3.5 and 3.0 <= d_rel <= 90.0 and 1.8 <= abs_y_lane <= 13.5:
+        if y_lane > 0.0:
+          if abs_y_lane > max_left_lat_m:
+            max_left_lat_m = abs_y_lane
+        else:
+          if abs_y_lane > max_right_lat_m:
+            max_right_lat_m = abs_y_lane
+
     def _analyze_side_lane(tracks: list[tuple[float, float, float, float]]) -> dict[str, Any]:
       if not tracks:
         return {
@@ -2848,6 +2859,8 @@ class Ev4MultiRadarTracker:
     return {
       "available": available,
       "track_count": len(self._tracks),
+      "max_left_lat_m": round(max_left_lat_m, 2),
+      "max_right_lat_m": round(max_right_lat_m, 2),
       "cutin": cutin_out,
       "mutual_merge": {
         "left": left_mutual,
