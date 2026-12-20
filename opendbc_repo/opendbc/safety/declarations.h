@@ -331,6 +331,8 @@ typedef struct {
   uint32_t hyundai_last_ts_scc12;
   uint32_t hyundai_last_ts_mdps12;
   uint32_t hyundai_last_ts_fca11;
+  bool hyundai_spas_steer_active;
+  int hyundai_spas_angle_last;
 
   bool tesla_stock_aeb;
   // Only rising edges while controls are not allowed are considered for these systems:

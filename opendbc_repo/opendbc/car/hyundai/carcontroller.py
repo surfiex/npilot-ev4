@@ -79,6 +79,26 @@ EV4_BLINKER_KICK_ECHO_HOLD_SEC = 1.8
 EV4_BLINKER_KICK_OFF_TAIL_FRAMES = 5
 EV4_ATC_STATUS_MAX_AGE_SEC = 0.6
 
+# EV4 low-speed wide-angle steering handoff via RSPA / SPAS1 (0x165, +/-450 deg, Panda hard cap 27.0 km/h)
+SPAS_ASSIST_MAX_CONFIG_KPH = 25.0
+SPAS_ASSIST_SPEED_HYST_KPH = 1.5
+SPAS_ASSIST_ACTUAL_ENTER_DEG = 150.0
+SPAS_ASSIST_ENTER_DEG = 165.0
+SPAS_ASSIST_EXIT_DEG = 150.0
+SPAS_ASSIST_UNWIND_ACTUAL_DEG = 165.0
+SPAS_ASSIST_MAX_ANGLE_DEG = 450.0
+SPAS_ASSIST_RATE_DEG_PER_TICK = 1.0      # 100 deg/s (matches stock RSPA, safely below Panda 3.5 deg/frame cap)
+SPAS_ASSIST_ASK_FRAMES = 10              # 0.10 s mode 4 ask holding current wheel angle
+SPAS_ASSIST_ECHO_WAIT_FRAMES = 15        # 0.15 s window for MDPS 0xEA byte 5 to echo mode 4/5
+SPAS_ASSIST_OVERRIDE_FRAMES = 15         # 0.15 s sustained driver torque override while SPAS is active
+SPAS_ASSIST_REJECT_COOLDOWN_FRAMES = 100 # 1.0 s cooldown after MDPS rejects SPAS1
+SPAS_ASSIST_EXIT_TAIL_FRAMES = 2         # 20 ms idle mode 3 tail so 50 Hz piggyback always delivers clean exit
+
+# EV4 reverse-gear automatic hazard lights (0.35 s R-gear debounce ignores P->R->N->D shifter pass-through)
+EV4_REVERSE_HAZARD_DEBOUNCE_FRAMES = 35
+EV4_REVERSE_HAZARD_OFF_TAIL_FRAMES = 5
+EV4_REVERSE_HAZARD_MAX_KPH = 26.5
+
 
 class Ev4BlinkerKickController:
   """Stock-following SPAS1/SPAS2 (0x165/0x16A) auto turn-signal controller for Kia EV4.
@@ -214,6 +234,232 @@ class Ev4BlinkerKickController:
         self.off_tail_frames -= 1
 
     return ret
+
+
+class Ev4SpasSteerAssist:
+  """Low-speed wide-angle steering handoff via SPAS1 (0x165) for Kia EV4 angle-control.
+
+  Normal LFA_ALT (0x0CB) caps at +/-176.7 deg. When enabled (up to 25 km/h + 1.5 km/h hysteresis,
+  strictly within Panda's 27.0 km/h hardware cap), smoothly hands steering to SPAS1 (0x165)
+  up to +/-450 deg at 100 deg/s, verifies MDPS 0xEA byte 5 mode 4/5 echo within 0.15 s, and
+  falls back cleanly to 0x0CB if MDPS rejects or speed/driver-override limits are reached.
+  """
+
+  def __init__(self, CP, CAN) -> None:
+    self.CAN = CAN
+    self.safety_supported = any(
+      (cfg.safetyParam & HyundaiSafetyFlags.CANFD_BLINKER_KICK.value) for cfg in getattr(CP, "safetyConfigs", ())
+    )
+    self.car_supported = bool(
+      CP.carFingerprint == CAR.KIA_EV4
+      and (CP.flags & HyundaiFlags.ANGLE_CONTROL)
+      and (CP.flags & HyundaiFlags.CANFD_CAMERA_SCC)
+      and self.safety_supported
+    )
+    self.max_kph_cached = 0.0
+    self._last_opt_mono = -1.0
+    self.active = False
+    self.start_frame = 0
+    self.spas_angle = 0.0
+    self.override_frames = 0
+    self.cooldown_until = 0
+    self.exit_tail_frames = 0
+    self.last_mdps_rejected = False
+
+  def _get_max_kph(self, now: float) -> float:
+    if self._last_opt_mono < 0.0 or (now - self._last_opt_mono) >= 0.5:
+      self._last_opt_mono = now
+      try:
+        self.max_kph_cached = _sclip(float(ntune_common_get("ev4SpasSteerMaxKph")), 0.0, SPAS_ASSIST_MAX_CONFIG_KPH)
+      except Exception:
+        self.max_kph_cached = 0.0
+    return self.max_kph_cached
+
+  def update(self, frame: int, CC, CS, target_angle_deg: float, *,
+             now: float | None = None, max_kph_override: float | None = None) -> tuple[bool, float, list[CanData]]:
+    if not self.car_supported:
+      return False, 0.0, []
+    t = time.monotonic() if now is None else float(now)
+    enter_kph = (
+      _sclip(float(max_kph_override), 0.0, SPAS_ASSIST_MAX_CONFIG_KPH)
+      if max_kph_override is not None else self._get_max_kph(t)
+    )
+    exit_kph = enter_kph + SPAS_ASSIST_SPEED_HYST_KPH
+    monitor = getattr(CS, "spas_monitor", None)
+    stock_ready = bool(monitor is not None and monitor.stock_ready(t))
+
+    v_kph = float(getattr(CS.out, "vEgoRaw", getattr(CS.out, "vEgo", 0.0))) * CV.MS_TO_KPH
+    actual = float(getattr(CS.out, "steeringAngleDeg", 0.0))
+    target = float(target_angle_deg)
+    if not (math.isfinite(v_kph) and math.isfinite(actual) and math.isfinite(target)):
+      actual = 0.0
+      target = 0.0
+      v_kph = 999.0
+
+    mdps_raw = getattr(CS, "mdps_raw", None)
+    mdps_spas_mode = (mdps_raw[5] & 0x07) if (mdps_raw is not None and len(mdps_raw) > 5) else None
+
+    if self.active and bool(getattr(CS.out, "steeringPressed", False)):
+      self.override_frames += 1
+    else:
+      self.override_frames = 0
+    driver_override = (
+      self.override_frames >= SPAS_ASSIST_OVERRIDE_FRAMES
+      if self.active else bool(getattr(CS.out, "steeringPressed", False))
+    )
+
+    eligible = (
+      enter_kph > 0.0
+      and stock_ready
+      and bool(getattr(CC, "latActive", False))
+      and bool(getattr(CS.out, "canValid", False))
+      and getattr(CS.out, "gearShifter", None) == structs.CarState.GearShifter.drive
+      and not bool(getattr(CS.out, "gasPressed", False))
+      and not driver_override
+      and frame >= self.cooldown_until
+    )
+
+    was_active = self.active
+    self.last_mdps_rejected = False
+    if eligible:
+      if self.active:
+        age = frame - self.start_frame
+        mdps_rejected = (
+          mdps_spas_mode is not None
+          and age > SPAS_ASSIST_ECHO_WAIT_FRAMES
+          and mdps_spas_mode not in (4, 5)
+        )
+        if mdps_rejected:
+          self.active = False
+          self.cooldown_until = frame + SPAS_ASSIST_REJECT_COOLDOWN_FRAMES
+          self.last_mdps_rejected = True
+        else:
+          # Keep SPAS active while unwinding past 165 deg so handback to 0x0CB happens smoothly below its 176.7 deg cap.
+          self.active = (
+            v_kph <= exit_kph
+            and (abs(target) >= SPAS_ASSIST_EXIT_DEG or abs(actual) >= SPAS_ASSIST_UNWIND_ACTUAL_DEG)
+          )
+      else:
+        near_lkas_limit = (abs(actual) >= SPAS_ASSIST_ACTUAL_ENTER_DEG) and (actual * target > 0.0)
+        if v_kph <= enter_kph and near_lkas_limit and abs(target) >= SPAS_ASSIST_ENTER_DEG:
+          self.active = True
+          self.start_frame = frame
+          self.spas_angle = _sclip(actual, -SPAS_ASSIST_MAX_ANGLE_DEG, SPAS_ASSIST_MAX_ANGLE_DEG)
+          self.exit_tail_frames = 0
+    else:
+      self.active = False
+
+    if self.active:
+      age = frame - self.start_frame
+      mode = 4 if age < SPAS_ASSIST_ASK_FRAMES else 5
+      if mode == 4:
+        # Hold actual wheel angle during mode 4 handshake (rate-limited after frame 0 for Panda continuity).
+        clamped_actual = _sclip(actual, -SPAS_ASSIST_MAX_ANGLE_DEG, SPAS_ASSIST_MAX_ANGLE_DEG)
+        if age == 0:
+          self.spas_angle = clamped_actual
+        else:
+          self.spas_angle = _sclip(
+            clamped_actual,
+            self.spas_angle - SPAS_ASSIST_RATE_DEG_PER_TICK,
+            self.spas_angle + SPAS_ASSIST_RATE_DEG_PER_TICK,
+          )
+      else:
+        clamped_target = _sclip(target, -SPAS_ASSIST_MAX_ANGLE_DEG, SPAS_ASSIST_MAX_ANGLE_DEG)
+        self.spas_angle = _sclip(
+          clamped_target,
+          self.spas_angle - SPAS_ASSIST_RATE_DEG_PER_TICK,
+          self.spas_angle + SPAS_ASSIST_RATE_DEG_PER_TICK,
+        )
+      c165 = monitor.next_counter(0x165)
+      return True, float(self.spas_angle), [spas.steer_frame(c165, mode, self.spas_angle, self.CAN.ECAN)]
+
+    if was_active:
+      self.exit_tail_frames = SPAS_ASSIST_EXIT_TAIL_FRAMES
+    if self.exit_tail_frames > 0 and stock_ready:
+      self.exit_tail_frames -= 1
+      c165 = monitor.next_counter(0x165)
+      return False, 0.0, [spas.steer_frame(c165, 3, 0.0, self.CAN.ECAN)]
+    self.exit_tail_frames = 0
+    return False, 0.0, []
+
+
+class Ev4ReverseHazardController:
+  """Automatic exterior hazard lights on Reverse gear (ON in R after 0.35 s debounce, instant OFF on leaving R).
+
+  Mode 0: OFF
+  Mode 1: ADRV_0x1ea bit 104 (default/recommended for EV4 ccNC — RX-paced in Panda, zero SPAS2 bus load)
+  Mode 2: SPAS2 0x16A BLINKER_CONTROL=1 backup (trailing stock-1 counter in Panda, <= 27 km/h)
+  """
+
+  def __init__(self, CP, CAN) -> None:
+    self.CAN = CAN
+    self.car_supported = bool(
+      CP.carFingerprint == CAR.KIA_EV4 and (CP.flags & HyundaiFlags.CANFD_CAMERA_SCC)
+    )
+    self.spas_safety_supported = any(
+      (cfg.safetyParam & HyundaiSafetyFlags.CANFD_BLINKER_KICK.value) for cfg in getattr(CP, "safetyConfigs", ())
+    )
+    self.mode_cached = 1
+    self._last_opt_mono = -1.0
+    self.reverse_frames = 0
+    self.active = False
+    self.active_spas2 = False
+    self.spas2_off_tail = 0
+
+  def _get_mode(self, now: float) -> int:
+    if self._last_opt_mono < 0.0 or (now - self._last_opt_mono) >= 0.5:
+      self._last_opt_mono = now
+      try:
+        val = int(round(float(ntune_common_get("ev4ReverseAutoHazard"))))
+        self.mode_cached = val if val in (0, 1, 2) else 1
+      except Exception:
+        self.mode_cached = 1
+    return self.mode_cached
+
+  def update(self, frame: int, CS, *,
+             now: float | None = None, mode_override: int | None = None) -> tuple[bool, list[CanData]]:
+    if not self.car_supported:
+      return False, []
+    t = time.monotonic() if now is None else float(now)
+    mode = int(mode_override) if mode_override is not None else self._get_mode(t)
+    in_reverse = (
+      bool(getattr(CS.out, "canValid", False))
+      and getattr(CS.out, "gearShifter", None) == structs.CarState.GearShifter.reverse
+    )
+
+    if mode in (1, 2) and in_reverse:
+      self.reverse_frames = min(self.reverse_frames + 1, EV4_REVERSE_HAZARD_DEBOUNCE_FRAMES)
+      self.active = self.reverse_frames >= EV4_REVERSE_HAZARD_DEBOUNCE_FRAMES
+    else:
+      self.reverse_frames = 0
+      self.active = False
+
+    hazard_1ea = bool(self.active and mode == 1)
+
+    spas2_msgs: list[CanData] = []
+    monitor = getattr(CS, "spas_monitor", None)
+    stock_ready = bool(self.spas_safety_supported and monitor is not None and monitor.stock_ready(t))
+    v_kph = float(getattr(CS.out, "vEgoRaw", getattr(CS.out, "vEgo", 0.0))) * CV.MS_TO_KPH
+    want_spas2 = bool(self.active and mode == 2 and stock_ready and math.isfinite(v_kph) and v_kph <= EV4_REVERSE_HAZARD_MAX_KPH)
+
+    prev_spas2 = self.active_spas2
+    if want_spas2:
+      self.active_spas2 = True
+      self.spas2_off_tail = 0
+      if frame % 2 == 0 or not prev_spas2:
+        spas2_msgs.append(spas.frame(0x16A, monitor.next_counter(0x16A), "hazard", self.CAN.ECAN))
+    else:
+      if prev_spas2:
+        self.spas2_off_tail = EV4_REVERSE_HAZARD_OFF_TAIL_FRAMES
+      self.active_spas2 = False
+      if self.spas2_off_tail > 0 and stock_ready:
+        if frame % 2 == 0 or prev_spas2:
+          spas2_msgs.append(spas.frame(0x16A, monitor.next_counter(0x16A), None, self.CAN.ECAN))
+          self.spas2_off_tail -= 1
+      elif not stock_ready:
+        self.spas2_off_tail = 0
+
+    return hazard_1ea, spas2_msgs
 
 
 def process_hud_alert(enabled, fingerprint, hud_control):
@@ -366,6 +612,8 @@ class CarController(CarControllerBase):
     self.ldws_opt = self.param.get_bool('IsLdwsCar')
     self.stock_accel_weight = 0.0
     self.ev4_blinker_kick = Ev4BlinkerKickController(CP, self.CAN)
+    self.ev4_spas_steer = Ev4SpasSteerAssist(CP, self.CAN)
+    self.ev4_reverse_hazard = Ev4ReverseHazardController(CP, self.CAN)
     # EV4 low-speed steering shudder damping (9-10 Hz column mode mitigation)
     self._is_ev4 = (CP.carFingerprint == CAR.KIA_EV4)
     self.ev4_angle_smoother = AngleStepSmoother() if self._is_ev4 else None
@@ -695,8 +943,16 @@ class CarController(CarControllerBase):
     if not CC.latActive:
       apply_torque = 0
 
+    spas_owns_steering, spas_angle_deg, spas_steer_msgs = (
+      self.ev4_spas_steer.update(self.frame, CC, CS, actuators.steeringAngleDeg)
+      if (self.CP.flags & HyundaiFlags.CANFD) else (False, 0.0, [])
+    )
+    if spas_owns_steering:
+      self.apply_angle_last = _sclip(spas_angle_deg, -EV4_MDPS_MAX_STEER_ANGLE_DEG, EV4_MDPS_MAX_STEER_ANGLE_DEG)
+    else:
+      self.apply_angle_last = apply_angle
+
     self.apply_torque_last = apply_torque
-    self.apply_angle_last = apply_angle
 
     accel = float(np.clip(actuators.accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX))
     stopping = actuators.longControlState == LongCtrlState.stopping
@@ -717,7 +973,8 @@ class CarController(CarControllerBase):
 
     if self.CP.flags & HyundaiFlags.CANFD:
       can_sends.extend(self.create_canfd_msgs(apply_steer_req, apply_torque, apply_angle, steering_authority,
-                                              angle_control, set_speed_in_units, accel, stopping, hud_control, CS, CC))
+                                              angle_control, set_speed_in_units, accel, stopping, hud_control, CS, CC,
+                                              spas_owns_steering=spas_owns_steering, spas_steer_msgs=spas_steer_msgs))
     else:
       torque_fault = CC.latActive and not apply_steer_req
       can_sends.extend(self.create_can_msgs(apply_steer_req, apply_torque, torque_fault, set_speed_in_units, accel,
@@ -726,7 +983,7 @@ class CarController(CarControllerBase):
     new_actuators = actuators.as_builder()
     new_actuators.torque = apply_torque / self.params.STEER_MAX
     new_actuators.torqueOutputCan = float(steering_authority if angle_control else apply_torque)
-    new_actuators.steeringAngleDeg = float(apply_angle)
+    new_actuators.steeringAngleDeg = float(spas_angle_deg if spas_owns_steering else apply_angle)
     new_actuators.accel = accel
 
     self.frame += 1
@@ -788,54 +1045,11 @@ class CarController(CarControllerBase):
     if self.frame % 50 == 0 and self.CP.openpilotLongitudinalControl and self.CP.sccBus == 0:
       can_sends.append(hyundaican.create_frt_radar_opt(self.packer))
 
-    can_sends.extend(self._ev4_park_dtc_clear_msgs(CC, CS))
     return can_sends
 
-  def _ev4_park_dtc_clear_msgs(self, CC, CS) -> list[CanData]:
-    """Clear EV4 FR_CMR (0x7C4 bus 0) & ADAS_DRV (0x730 bus 2) steering-mismatch DTCs once parked.
-
-    Strictly gated in BOTH software (P gear, standstill, !enabled, !latActive, only after latActive
-    was used) AND Panda hardware safety (!vehicle_moving, !controls_allowed, exact 3 UDS payloads).
-    """
-    if not self.ev4_park_dtc_clear_enabled:
-      return []
-    if CC.latActive:
-      self.ev4_park_dtc_dirty = True
-      self.ev4_park_dtc_start_frame = None
-      return []
-    parked = (
-      CS.out.gearShifter == structs.CarState.GearShifter.park
-      and CS.out.standstill
-      and not CC.enabled
-      and not CC.latActive
-    )
-    if not parked:
-      self.ev4_park_dtc_start_frame = None
-      return []
-    if not self.ev4_park_dtc_dirty:
-      return []
-    if self.ev4_park_dtc_start_frame is None:
-      self.ev4_park_dtc_start_frame = self.frame
-    elapsed = self.frame - self.ev4_park_dtc_start_frame
-    schedule = (
-      (5, b"\x04\x14\xFF\xFF\xFF\x00\x00\x00"),   # +50 ms: ClearDTC (Default session)
-      (11, b"\x02\x10\x03\x00\x00\x00\x00\x00"),  # +110 ms: Extended diagnostic session
-      (16, b"\x04\x14\xFF\xFF\xFF\x00\x00\x00"),  # +160 ms: ClearDTC (Extended session)
-      (21, b"\x02\x10\x01\x00\x00\x00\x00\x00"),  # +210 ms: Return to Default session
-    )
-    msgs: list[CanData] = []
-    for step_frame, payload in schedule:
-      if elapsed == step_frame:
-        msgs.append(CanData(0x7C4, payload, self.CAN.ECAN))
-        msgs.append(CanData(0x730, payload, self.CAN.CAM))
-        if step_frame == schedule[-1][0]:
-          self.ev4_park_dtc_dirty = False
-          self.ev4_park_dtc_start_frame = None
-        break
-    return msgs
-
   def create_canfd_msgs(self, apply_steer_req, apply_torque, apply_angle, steering_authority, angle_control,
-                        set_speed_in_units, accel, stopping, hud_control, CS, CC):
+                        set_speed_in_units, accel, stopping, hud_control, CS, CC,
+                        *, spas_owns_steering: bool = False, spas_steer_msgs: list[CanData] | None = None):
     can_sends = []
 
     camera_scc = bool(self.CP.flags & HyundaiFlags.CANFD_CAMERA_SCC)
@@ -847,15 +1061,25 @@ class CarController(CarControllerBase):
       long_engaged = bool(CC.enabled)
     long_gas_override = bool(long_engaged and CC.cruiseControl.override)
 
+    cc_steer = CC
+    steer_req_cmd = apply_steer_req
+    steer_auth_cmd = steering_authority
+    if spas_owns_steering:
+      steer_req_cmd = False
+      steer_auth_cmd = 0
+      cc_steer = CC.as_builder()
+      cc_steer.latActive = False
+      cc_steer = cc_steer.as_reader()
+
     if camera_scc:
       can_sends.extend(hyundaicanfd.create_steering_messages_camera_scc(
-        self.frame, self.packer, self.CP, self.CAN, CC, apply_steer_req, apply_torque,
-        CS, apply_angle, steering_authority, angle_control,
+        self.frame, self.packer, self.CP, self.CAN, cc_steer, steer_req_cmd, apply_torque,
+        CS, apply_angle, steer_auth_cmd, angle_control,
       ))
     else:
       can_sends.extend(hyundaicanfd.create_steering_messages(
-        self.packer, self.CP, self.CAN, CC.enabled, apply_steer_req, apply_torque,
-        apply_angle, steering_authority, angle_control,
+        self.packer, self.CP, self.CAN, CC.enabled, steer_req_cmd, apply_torque,
+        apply_angle, steer_auth_cmd, angle_control,
       ))
 
     if self.frame % 5 == 0 and lka_steering and not camera_scc:
@@ -870,9 +1094,16 @@ class CarController(CarControllerBase):
       if msg is not None:
         can_sends.append(msg)
 
+    if spas_steer_msgs:
+      can_sends.extend(spas_steer_msgs)
+
+    reverse_hazard_1ea, reverse_hazard_spas2 = self.ev4_reverse_hazard.update(self.frame, CS)
+    if reverse_hazard_spas2:
+      can_sends.extend(reverse_hazard_spas2)
+
     if lka_steering and (self.CP.flags & HyundaiFlags.CANFD_ENABLE_BLINKERS) and not camera_scc:
       can_sends.extend(hyundaicanfd.create_spas_messages(self.packer, self.CAN, CC.leftBlinker, CC.rightBlinker))
-    elif camera_scc and self.ev4_blinker_kick.safety_supported:
+    elif camera_scc and self.ev4_blinker_kick.safety_supported and not spas_steer_msgs and not reverse_hazard_spas2:
       can_sends.extend(self.ev4_blinker_kick.update(self.frame, CC, CS))
 
     if self.CP.openpilotLongitudinalControl:
@@ -881,6 +1112,7 @@ class CarController(CarControllerBase):
         can_sends.extend(hyundaicanfd.create_ccnc_messages(
           self.CP, self.packer, self.CAN, self.frame, CC, CS, hud_control,
           left_lane_warning, right_lane_warning, stopping, long_engaged=long_engaged,
+          reverse_hazard=reverse_hazard_1ea,
         ))
       elif lka_steering:
         can_sends.extend(hyundaicanfd.create_adrv_messages(self.packer, self.CAN, self.frame, CP=self.CP))

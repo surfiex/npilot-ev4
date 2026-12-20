@@ -15,6 +15,24 @@ EMERGENCY_STEERING_ALERTS = (11, 12, 13, 14, 15, 21, 22, 23, 24, 25, 26)
 BLINK_HOLD_CROSS_NEAR_M = 1.0
 BLINK_HOLD_CROSS_JUMP_M = 1.5
 BLINK_HOLD_RELEASE_PROGRESS = 0.6
+HAZARD_REQUEST_BIT_1EA = 104  # ADRV_0x1ea byte 13 bit 0 (ccNC / EV4 exterior hazard request)
+
+
+def _set_canfd_raw_bit(msg: tuple[int, bytes, int], bit: int, value: int) -> tuple[int, bytes, int]:
+  addr, raw, bus = msg
+  byte_idx = bit >> 3
+  if len(raw) <= byte_idx or len(raw) < 3:
+    return msg
+  dat = bytearray(raw)
+  mask = 1 << (bit & 7)
+  if value:
+    dat[byte_idx] |= mask
+  else:
+    dat[byte_idx] &= (~mask & 0xFF)
+  crc = hkg_can_fd_checksum(addr, None, dat)
+  dat[0] = crc & 0xFF
+  dat[1] = (crc >> 8) & 0xFF
+  return addr, bytes(dat), bus
 
 
 def longitudinal_interlock_active(CS) -> bool:
@@ -601,7 +619,8 @@ def _encode_ccnc_0x161_curvature(steering_angle_deg: float, lat_active: bool, de
   return mag - 2  # raw = 16..30 -> (1 << 4) | (mag - 1)
 
 
-def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_warning, right_lane_warning, stopping, long_engaged=None):
+def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_warning, right_lane_warning, stopping,
+                         long_engaged=None, reverse_hazard: bool = False):
   ret = []
   if not (CP.flags & HyundaiFlags.CANFD_CAMERA_SCC):
     return ret
@@ -766,7 +785,10 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
       for side in ("LF", "RF", "LR", "RR"):
         if stock_1ea.get(f"{side}_DETECT_DISTANCE", 0) != 0 and stock_1ea.get(f"{side}_DETECT", 0) >= 4:
           u1ea[f"{side}_DETECT"] = 1
-      ret.append(pack_from_rx_template(packer, "ADRV_0x1ea", CAN.ECAN, CS.adrv_0x1ea_raw, u1ea))
+      msg_1ea = pack_from_rx_template(packer, "ADRV_0x1ea", CAN.ECAN, CS.adrv_0x1ea_raw, u1ea)
+      if reverse_hazard:
+        msg_1ea = _set_canfd_raw_bit(msg_1ea, HAZARD_REQUEST_BIT_1EA, 1)
+      ret.append(msg_1ea)
 
     if CS.ccnc_0x162 is not None:
       stock_162 = CS.ccnc_0x162

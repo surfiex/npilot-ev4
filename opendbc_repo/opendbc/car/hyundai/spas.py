@@ -54,9 +54,30 @@ def frame(address: int, counter: int, direction: str | None, bus: int) -> CanDat
   data = bytearray(SPAS[address])
   data[2] = int(counter) & 0xFF
   if address == 0x16A:
-    data[16] = {None: 0x00, "none": 0x00, "left": 0x60, "right": 0x80}[direction]
+    data[16] = {None: 0x00, "none": 0x00, "hazard": 0x20, "left": 0x60, "right": 0x80}[direction]
   data[:2] = checksum(address, data).to_bytes(2, "little")
   return CanData(address, bytes(data), bus)
+
+
+def steer_frame(counter: int, mode: int, angle_deg: float, bus: int, *, byte3: int = 0x4B) -> CanData:
+  """Build a 24-byte SPAS1 (0x165) RSPA steering handoff frame with Hyundai CAN-FD CRC-16.
+
+  mode: 3=idle/exit, 4=ask/handshake, 5=active steering; angle_deg: signed (+left, -right), +/-450 deg max.
+  """
+  mode_i = int(mode)
+  if mode_i not in (3, 4, 5):
+    raise ValueError(f"Unsupported SPAS1 steering mode: {mode}")
+  b3 = int(byte3)
+  if b3 not in (0x48, 0x49, 0x4B):
+    raise ValueError(f"Unsupported SPAS1 byte3: 0x{b3:02X}")
+  raw_angle = 0 if mode_i == 3 else max(-4500, min(4500, int(round(float(angle_deg) * 10.0))))
+  data = bytearray(SPAS[0x165])
+  data[2] = int(counter) & 0xFF
+  data[3] = b3
+  data[11] = (mode_i & 0x07) << 2
+  data[12:14] = raw_angle.to_bytes(2, "little", signed=True)
+  data[:2] = checksum(0x165, data).to_bytes(2, "little")
+  return CanData(0x165, bytes(data), bus)
 
 
 @dataclass

@@ -324,6 +324,7 @@ MAD_DECEL_STOP_LEAD_MAX_D = 15.0
 
 ANGLE_ENVELOPE_SUSPEND_PRESSED_DEG = 176.7
 ANGLE_ENVELOPE_SUSPEND_ABS_DEG = 185.0
+ANGLE_ENVELOPE_SPAS_ABS_DEG = 455.0
 ANGLE_ENVELOPE_RESUME_DEG = 165.0
 ANGLE_ENVELOPE_RESUME_HOLD_S = 0.3
 LIVE_SR_CLAMP_LOW_FACTOR = 0.94
@@ -600,9 +601,20 @@ class Controls:
 
     # Automatic EV4 / CAN-FD angle-envelope protection: if driver steers beyond the 176.7 deg MDPS ACI Lv2
     # hardware ceiling (e.g. U-turn / parking garage), suspend latActive cleanly to prevent MDPS AciFltSig_Lv2=2.
+    # When low-speed SPAS1 (0x165) wide-angle assist is enabled and active-eligible (<= max_kph + 1.5, Drive,
+    # hands-free, no gas), allow up to 455 deg so CarController can seamlessly hand off 176.7..450 deg to SPAS1.
     if self.CP.steerControlType == car.CarParams.SteerControlType.angle and self.sm['selfdriveState'].active:
       abs_sw = abs(float(CS.steeringAngleDeg))
-      if (CS.steeringPressed and abs_sw > ANGLE_ENVELOPE_SUSPEND_PRESSED_DEG) or abs_sw > ANGLE_ENVELOPE_SUSPEND_ABS_DEG:
+      spas_max_kph = min(25.0, max(0.0, float(ntune_common_get('ev4SpasSteerMaxKph'))))
+      spas_wide_zone = (
+        spas_max_kph > 0.0
+        and CS.gearShifter == car.CarState.GearShifter.drive
+        and not CS.gasPressed
+        and not CS.steeringPressed
+        and (float(CS.vEgoRaw) * CV.MS_TO_KPH) <= (spas_max_kph + 1.5)
+      )
+      abs_suspend_lim = ANGLE_ENVELOPE_SPAS_ABS_DEG if spas_wide_zone else ANGLE_ENVELOPE_SUSPEND_ABS_DEG
+      if (CS.steeringPressed and abs_sw > ANGLE_ENVELOPE_SUSPEND_PRESSED_DEG) or abs_sw > abs_suspend_lim:
         self.angle_env_suspend = True
         self.angle_env_resume_t = 0.0
       elif self.angle_env_suspend:

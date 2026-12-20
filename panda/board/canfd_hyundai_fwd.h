@@ -63,6 +63,8 @@ static uint32_t canfd_hyundai_alt2_req_us = 0U;
 static uint32_t canfd_hyundai_alt2_press_us = 0U;
 static bool canfd_hyundai_162_real_fault = false;
 static uint32_t canfd_hyundai_162_real_fault_us = 0U;
+static bool canfd_hyundai_spas2_trail = false;
+static uint32_t canfd_hyundai_spas2_trail_us = 0U;
 
 static CanfdHyundaiClusterSlot canfd_hyundai_cluster[] = {
   {.addr = 0x161U, .len = 32U},
@@ -139,6 +141,8 @@ static void canfd_hyundai_fwd_reset(void) {
   canfd_hyundai_alt2_press_us = 0U;
   canfd_hyundai_162_real_fault = false;
   canfd_hyundai_162_real_fault_us = 0U;
+  canfd_hyundai_spas2_trail = false;
+  canfd_hyundai_spas2_trail_us = 0U;
 
   for (uint32_t i = 0U; i < (sizeof(canfd_hyundai_cluster) / sizeof(canfd_hyundai_cluster[0])); i++) {
     canfd_hyundai_cluster[i].valid = false;
@@ -490,6 +494,7 @@ static bool canfd_hyundai_spas_piggyback_on_rx(const CANPacket_t *rx_pkt, CANPac
       }
       const uint32_t now = microsecond_timer_get();
       bool emit = false;
+      uint8_t step = 1U;
       ENTER_CRITICAL();
       pb->stock_seen = true;
       pb->stock_us = now;
@@ -497,6 +502,19 @@ static bool canfd_hyundai_spas_piggyback_on_rx(const CANPacket_t *rx_pkt, CANPac
         if ((now - pb->held_us) < CANFD_HYUNDAI_SPAS_HOLD_US) {
           canfd_hyundai_copy_pkt(out_pkt, &pb->pkt);
           emit = true;
+          if (addr == 0x16AU) {
+            uint8_t blink = (uint8_t)(out_pkt->data[16] >> 5U);
+            if (blink == 1U) {
+              canfd_hyundai_spas2_trail = true;
+              canfd_hyundai_spas2_trail_us = now;
+            } else if ((blink != 0U) || ((now - canfd_hyundai_spas2_trail_us) >= 120000U)) {
+              canfd_hyundai_spas2_trail = false;
+            } else {
+            }
+            // Hazard (1) trails stock counter (stock - 1) so stock 0 frames don't cause 10 Hz flicker;
+            // turn signals (3/4) continue stock + 1.
+            step = canfd_hyundai_spas2_trail ? 255U : 1U;
+          }
         }
         pb->held = false;
       }
@@ -507,7 +525,7 @@ static bool canfd_hyundai_spas_piggyback_on_rx(const CANPacket_t *rx_pkt, CANPac
         out_pkt->extended = 0U;
         out_pkt->returned = 0U;
         out_pkt->rejected = 0U;
-        out_pkt->data[2] = (uint8_t)(rx_pkt->data[2] + 1U);
+        out_pkt->data[2] = (uint8_t)(rx_pkt->data[2] + step);
         canfd_hyundai_update_crc(out_pkt);
         return true;
       }

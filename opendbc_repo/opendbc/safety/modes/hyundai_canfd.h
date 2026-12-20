@@ -157,6 +157,12 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *msg) {
     bool cruise_engaged = (cruise_status == 1U) || (cruise_status == 2U);
     hyundai_common_cruise_state_check(cruise_engaged);
   }
+
+  // Reset SPAS1 steering continuity whenever hardware envelope drops so re-entry always requires
+  // a fresh mode-4 handshake matched against actual steering angle (0xEA).
+  if (!safety.controls_allowed || safety.gas_pressed || (safety.vehicle_speed.max > 7500)) {
+    safety.hyundai_spas_steer_active = false;
+  }
 }
 
 static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
@@ -237,8 +243,10 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
     }
   }
 
-  // SPAS1 (0x165, 24B) / SPAS2 (0x16A, 32B) on ECAN bus 0 for EV4 stock-following auto blinker kick:
-  // Only zeroed payload bytes are permitted besides CRC (0..1), counter (2), and 0x16A byte 16 bits 5..7 in {0, 3, 4}.
+  // SPAS1 (0x165, 24B) / SPAS2 (0x16A, 32B) on ECAN bus 0 for EV4 stock-following piggyback:
+  // - 0x165: zeroed companion frame OR low-speed RSPA steering (<= 27.0 km/h, +/-450 deg) with strict
+  //   Panda hardware entry-angle match (against 0xEA angle_meas) and step rate limit (<= 3.5 deg/frame).
+  // - 0x16A: zeroed frame OR BLINKER_CONTROL in {0 off, 1 low-speed hazard <= 27 km/h, 3 left, 4 right}.
   if ((msg->addr == 0x165U) || (msg->addr == 0x16aU)) {
     const uint32_t expected_len = (msg->addr == 0x165U) ? 24U : 32U;
     bool valid_spas = safety_setup.hyundai_camera_scc &&
@@ -247,13 +255,15 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
                       (msg->extended == 0U) &&
                       (GET_LEN(msg) == expected_len) &&
                       (hyundai_canfd_get_checksum(msg) == hyundai_common_canfd_compute_checksum(msg));
-    if (valid_spas) {
+    if (valid_spas && (msg->addr == 0x16aU)) {
       for (uint32_t i = 3U; i < expected_len; i++) {
-        if ((msg->addr == 0x16aU) && (i == 16U)) {
+        if (i == 16U) {
           uint8_t blink_cmd = msg->data[16] >> 5U;
           bool low_zero = (msg->data[16] & 0x1FU) == 0U;
-          bool valid_cmd = (blink_cmd == 0U) || (blink_cmd == 3U) || (blink_cmd == 4U);
-          bool active_allowed = (blink_cmd == 0U) || safety.controls_allowed;
+          bool valid_cmd = (blink_cmd == 0U) || (blink_cmd == 1U) || (blink_cmd == 3U) || (blink_cmd == 4U);
+          bool active_allowed = (blink_cmd == 0U) ||
+                                ((blink_cmd == 1U) && (safety.vehicle_speed.max <= 7500)) ||
+                                safety.controls_allowed;
           if (!low_zero || !valid_cmd || !active_allowed) {
             valid_spas = false;
             break;
@@ -264,6 +274,67 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
         } else {
         }
       }
+    } else if (valid_spas && (msg->addr == 0x165U)) {
+      const int HYUNDAI_SPAS_MAX_SPEED = 7500;       // 7.5 m/s = 27.0 km/h (VEHICLE_SPEED_FACTOR = 1000)
+      const int HYUNDAI_SPAS_MAX_ANGLE = 4500;       // +/-450.0 deg in 0.1 deg units
+      const int HYUNDAI_SPAS_ENTRY_TOL = 250;        // +/-25.0 deg max offset from measured wheel angle on entry
+      const int HYUNDAI_SPAS_MAX_STEP = 35;          // +/-3.5 deg/frame hard hardware rate cap
+
+      bool all_zero = true;
+      for (uint32_t i = 3U; i < expected_len; i++) {
+        if (msg->data[i] != 0U) {
+          all_zero = false;
+          break;
+        }
+      }
+      if (all_zero) {
+        safety.hyundai_spas_steer_active = false;
+      } else {
+        const uint8_t b3 = msg->data[3];
+        const uint8_t b11 = msg->data[11];
+        const bool b3_ok = (b3 == 0x48U) || (b3 == 0x49U) || (b3 == 0x4BU);
+        const bool b11_ok = (b11 == 0x0CU) || (b11 == 0x10U) || (b11 == 0x14U);
+        bool shape_ok = b3_ok && b11_ok;
+        for (uint32_t i = 4U; shape_ok && (i < expected_len); i++) {
+          if ((i != 11U) && (i != 12U) && (i != 13U) && (msg->data[i] != 0U)) {
+            shape_ok = false;
+          }
+        }
+        if (!shape_ok) {
+          valid_spas = false;
+        } else {
+          const uint8_t spas_mode = (b11 >> 2U) & 0x7U;  // 3=idle, 4=ask, 5=active
+          const int spas_angle_raw = to_signed(GET_BYTES_LE(msg, 12, 2), 16);
+          if (spas_mode == 3U) {
+            if (safety_max_limit_check(spas_angle_raw, HYUNDAI_SPAS_MAX_ANGLE, -HYUNDAI_SPAS_MAX_ANGLE)) {
+              valid_spas = false;
+            } else {
+              safety.hyundai_spas_steer_active = false;
+            }
+          } else {
+            const bool env_ok = safety.controls_allowed && !safety.gas_pressed &&
+                                (safety.vehicle_speed.max <= HYUNDAI_SPAS_MAX_SPEED);
+            const bool angle_ok = !safety_max_limit_check(spas_angle_raw, HYUNDAI_SPAS_MAX_ANGLE, -HYUNDAI_SPAS_MAX_ANGLE);
+            bool rate_ok = false;
+            if (!safety.hyundai_spas_steer_active) {
+              // Must initiate via mode 4 (ask) matched to current measured wheel angle (0xEA)
+              const int entry_min = safety.angle_meas.min - HYUNDAI_SPAS_ENTRY_TOL;
+              const int entry_max = safety.angle_meas.max + HYUNDAI_SPAS_ENTRY_TOL;
+              rate_ok = (spas_mode == 4U) && (spas_angle_raw >= entry_min) && (spas_angle_raw <= entry_max);
+            } else {
+              const int delta = spas_angle_raw - safety.hyundai_spas_angle_last;
+              rate_ok = (delta >= -HYUNDAI_SPAS_MAX_STEP) && (delta <= HYUNDAI_SPAS_MAX_STEP);
+            }
+            if (env_ok && angle_ok && rate_ok) {
+              safety.hyundai_spas_steer_active = true;
+              safety.hyundai_spas_angle_last = spas_angle_raw;
+            } else {
+              valid_spas = false;
+            }
+          }
+        }
+      }
+    } else {
     }
     if (!valid_spas) {
       tx = false;
