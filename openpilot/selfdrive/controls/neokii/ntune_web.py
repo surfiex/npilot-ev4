@@ -3058,7 +3058,7 @@ const TAB_SECTIONS = {
       group: "common",
       title: "깜빡이 차선변경 · 도로교통법 안전",
       subtitle: "수동 깜빡이 차선변경 동작과 실선·버스전용차로 보호 규칙입니다",
-      basic: ["autoLaneChange", "autoLaneChangeOneTouchHold", "ev4SolidLineBlock", "ev4BusLaneBlock", "ev4KoreaLawGuard"],
+      basic: ["autoLaneChange", "ev4ManualBlinkerPriority", "autoLaneChangeOneTouchHold", "ev4SolidLineBlock", "ev4BusLaneBlock", "ev4KoreaLawGuard"],
       advanced: ["autoLaneChangeDelay", "manualLowSpeedTurn", "fsdLcEntryAssist", "fsdAdjacentShyness", "ev4FarBsdBlock"],
     },
   ],

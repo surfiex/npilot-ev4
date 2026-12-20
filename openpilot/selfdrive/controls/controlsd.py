@@ -52,14 +52,101 @@ ENTRY_ASSIST_START_S = 0.20
 ENTRY_ASSIST_END_S = 1.05
 ENTRY_ASSIST_RAMP_S = 0.30
 ENTRY_ASSIST_MIN_SPEED_MS = 50.0 * CV.KPH_TO_MS
-ENTRY_ASSIST_MAX_E2E_CURV = 0.0018
-ENTRY_ASSIST_TARGET_MIN_CURV = 0.00040
-ENTRY_ASSIST_MAX_DELTA_CURV = 0.00028
+ENTRY_ASSIST_MAX_E2E_CURV = 0.0007
+ENTRY_ASSIST_TARGET_MIN_CURV = 0.00038
+ENTRY_ASSIST_MAX_DELTA_CURV = 0.00025
 ENTRY_ASSIST_IMU_FADE_START_G = 0.10
 ENTRY_ASSIST_IMU_FADE_END_G = 0.14
 ENTRY_ASSIST_YAW_MAX_DPS = 8.0
 ABORT_GUARD_POST_CROSS_JUMP_M = 1.5
 ABORT_GUARD_MAX_CENTER_DELTA = 0.0005
+
+# Dedicated smooth lane-change curvature envelope (prevents abrupt 10+ deg entry snaps & post-entry overshoot)
+LC_SMOOTH_ENTRY_S = 1.20
+LC_SMOOTH_ENTRY_TAU = 0.22
+LC_SMOOTH_FINISH_TAU = 0.14
+LC_SMOOTH_TAIL_S = 0.50
+LC_ENTRY_MAX_LAT_JERK = 1.6
+LC_FINISH_MAX_LAT_JERK = 2.2
+LC_ENTRY_CURV_RATE_MIN = 0.0022
+LC_ENTRY_CURV_RATE_MAX = 0.0068
+LC_FINISH_CURV_RATE_MIN = 0.0028
+LC_FINISH_CURV_RATE_MAX = 0.0090
+
+
+class LaneChangeCurvatureSmoother:
+  """Dedicated calm curvature rate & filter envelope during lane changes.
+
+  Replaces the sharp-corner 0.03s tau / 5.0 m/s^3 jerk path during laneChangeStarting,
+  laneChangeFinishing, and a 0.5s handoff tail so entry is smooth without sacrificing
+  road-curve tracking or emergency abort responsiveness.
+  """
+
+  def __init__(self, dt: float = DT_CTRL):
+    self.dt = float(dt)
+    self._elapsed: float = 0.0
+    self._tail_rem: float = 0.0
+
+  def reset(self) -> None:
+    self._elapsed = 0.0
+    self._tail_rem = 0.0
+
+  def update(
+    self,
+    *,
+    lat_active: bool,
+    lc_state,
+    v_ego: float,
+    target_curv: float,
+    prev_curv: float,
+    normal_tau: float,
+    abort_guard_active: bool = False,
+    steering_pressed: bool = False,
+  ) -> tuple[float, bool]:
+    if (
+      not lat_active
+      or abort_guard_active
+      or steering_pressed
+      or not math.isfinite(float(target_curv))
+      or not math.isfinite(float(prev_curv))
+    ):
+      self.reset()
+      return float(target_curv), False
+
+    v = max(float(v_ego), 5.0)
+    if lc_state == LaneChangeState.laneChangeStarting:
+      self._elapsed += self.dt
+      self._tail_rem = LC_SMOOTH_TAIL_S
+      u = min(1.0, self._elapsed / LC_SMOOTH_ENTRY_S)
+      tau = LC_SMOOTH_ENTRY_TAU + u * (LC_SMOOTH_FINISH_TAU - LC_SMOOTH_ENTRY_TAU)
+      jerk = LC_ENTRY_MAX_LAT_JERK + u * (LC_FINISH_MAX_LAT_JERK - LC_ENTRY_MAX_LAT_JERK)
+      r_min = LC_ENTRY_CURV_RATE_MIN + u * (LC_FINISH_CURV_RATE_MIN - LC_ENTRY_CURV_RATE_MIN)
+      r_max = LC_ENTRY_CURV_RATE_MAX + u * (LC_FINISH_CURV_RATE_MAX - LC_ENTRY_CURV_RATE_MAX)
+      max_rate = max(r_min, min(r_max, jerk / (v * v)))
+      smoothed = smooth_value(float(target_curv), float(prev_curv), tau, dt=self.dt)
+      step = max_rate * self.dt
+      out = max(float(prev_curv) - step, min(float(prev_curv) + step, float(smoothed)))
+      return float(out), True
+
+    if lc_state == LaneChangeState.laneChangeFinishing:
+      self._elapsed = LC_SMOOTH_ENTRY_S
+      self._tail_rem = LC_SMOOTH_TAIL_S
+      max_rate = max(LC_FINISH_CURV_RATE_MIN, min(LC_FINISH_CURV_RATE_MAX, LC_FINISH_MAX_LAT_JERK / (v * v)))
+      smoothed = smooth_value(float(target_curv), float(prev_curv), LC_SMOOTH_FINISH_TAU, dt=self.dt)
+      step = max_rate * self.dt
+      out = max(float(prev_curv) - step, min(float(prev_curv) + step, float(smoothed)))
+      return float(out), True
+
+    if self._tail_rem > 0.0:
+      self._elapsed = 0.0
+      w = max(0.0, min(1.0, self._tail_rem / LC_SMOOTH_TAIL_S))
+      self._tail_rem = max(0.0, self._tail_rem - self.dt)
+      tau = float(normal_tau) + w * (LC_SMOOTH_FINISH_TAU - float(normal_tau))
+      smoothed = smooth_value(float(target_curv), float(prev_curv), tau, dt=self.dt)
+      return float(smoothed), True
+
+    self._elapsed = 0.0
+    return float(target_curv), False
 
 
 class LaneChangeEntryAssist:
@@ -522,6 +609,7 @@ class Controls:
     self.corner_lane_guard = CornerLaneCenterGuard(DT_CTRL)
     self.lc_abort_guard = LaneChangeAbortCurvatureGuard(DT_CTRL)
     self.lc_entry_assist = LaneChangeEntryAssist(DT_CTRL)
+    self.lc_curv_smoother = LaneChangeCurvatureSmoother(DT_CTRL)
     self.LaC: LatControl
     if self.CP.steerControlType == car.CarParams.SteerControlType.angle:
       self.LaC = LatControlAngle(self.CP, self.CI, DT_CTRL)
@@ -716,11 +804,13 @@ class Controls:
       self.corner_lane_guard.reset()
       self.lc_abort_guard.reset()
       self.lc_entry_assist.reset()
+      self.lc_curv_smoother.reset()
       new_desired_curvature = self.curvature
     elif lat_plan.useLaneLines and len(lat_plan.curvatures) > 0:
       self.corner_lane_guard.update(False, CS.vEgo, 0.0, model_v2, lane_changing=True)
       self.lc_abort_guard.reset()
       self.lc_entry_assist.reset()
+      self.lc_curv_smoother.reset()
       scaled_target, _ = LanePlanner.get_lag_adjusted_curvature(
         CS.vEgo, lat_plan.psis, lat_plan.curvatures, lat_plan.distances, lp.roll,
         self.sm["lateralDelay"].lateralDelay, prev_curvature=self.desired_curvature, apply_path_factor=True,
@@ -825,7 +915,25 @@ class Controls:
         guard_delta_curv = self.lc_abort_guard.filter_center_guard_delta(guard_delta_curv)
       scaled_target = float(scaled_target) + guard_delta_curv
       laneless_tau = laneless_curvature_smooth_tau(CS.vEgo, scaled_target, self.desired_curvature)
-      new_desired_curvature = smooth_value(scaled_target, self.desired_curvature, laneless_tau, dt=DT_CTRL)
+      eff_lc_state = (
+        lat_plan.laneChangeState
+        if lat_plan.laneChangeState in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing)
+        else model_v2.meta.laneChangeState
+      )
+      lc_smoothed, lc_smooth_active = self.lc_curv_smoother.update(
+        lat_active=CC.latActive,
+        lc_state=eff_lc_state,
+        v_ego=float(CS.vEgo),
+        target_curv=float(scaled_target),
+        prev_curv=float(self.desired_curvature),
+        normal_tau=laneless_tau,
+        abort_guard_active=abort_guard_active,
+        steering_pressed=bool(CS.steeringPressed),
+      )
+      if lc_smooth_active:
+        new_desired_curvature = lc_smoothed
+      else:
+        new_desired_curvature = smooth_value(scaled_target, self.desired_curvature, laneless_tau, dt=DT_CTRL)
     self.desired_curvature, curvature_limited = clip_curvature(
       CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll, apply_path_factor=False
     )

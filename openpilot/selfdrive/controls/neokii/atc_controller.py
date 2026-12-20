@@ -1111,12 +1111,16 @@ class Ev4AtcController:
     ev4_shm: dict[str, Any] | None = None,
     nda_shm: dict[str, Any] | None = None,
     cits_shm: dict[str, Any] | None = None,
+    manual_priority: bool = False,
   ) -> tuple[bool, str, bool]:
     """Evaluate unified 4-Zone Side Safety Shield + Korean Traffic Law for manual blinker auto lane change.
 
     Returns (clear, blocked_reason, hard_safety_block).
-    - hard_safety_block=True for immediate collision risks (BSD / front-corner / close multi-radar / fast rear closing)
-    - hard_safety_block=False for law/geometry blocks (solid line, bus lane, tunnel, etc.), which allow explicit driver torque override.
+    - When manual_priority=True (user explicitly turned on the blinker), only immediate physical
+      side-collision hazards (live OEM BSD, side-by-side <=6.5m / front-corner <=5.5m & lat<=2.6m,
+      fast-closing rear <18m) pause execution; soft law/solid/centerline/curve/far-target checks
+      are bypassed so manual blinker reliably executes the lane change.
+    - When manual_priority=False (strict law mode), full Korean traffic law checks apply.
     """
     if side not in ("left", "right"):
       return True, "", False
@@ -1131,19 +1135,28 @@ class Ev4AtcController:
     tsr_dict = ev4.get("tsr") if isinstance(ev4, dict) and isinstance(ev4.get("tsr"), dict) else {}
     law_zones = nda.get("law_zones") if isinstance(nda, dict) and isinstance(nda.get("law_zones"), dict) else {}
 
-    # 1. Hard physical collision guards (ALWAYS active, NEVER disabled by ev4SolidLineBlock!)
-    if bsd_active or bsd_hold_active:
+    # 1. Hard physical collision guards
+    if bsd_active or (not manual_priority and bsd_hold_active):
       return False, "후측방 대기", True
     fc = rear_radar.get("front_left" if side == "left" else "front_right") if isinstance(rear_radar, dict) else None
     if isinstance(fc, dict) and bool(fc.get("blocking", False)):
-      return False, "측방차량 대기", True
+      fc_d = float(fc.get("dist_m", 0.0) or 0.0)
+      fc_lat = float(fc.get("lat_m", 0.0) or 0.0)
+      fc_close = (fc_lat <= 0.0) or (fc_d <= 5.5 and fc_lat <= 2.6)
+      if not manual_priority or fc_close:
+        return False, "측방차량 대기", True
     mr_side = multi_radar.get(f"{side}_lane") if isinstance(multi_radar, dict) else None
     if isinstance(mr_side, dict):
-      if bool(mr_side.get("mutual_merge", False)):
-        return False, "동시변경 차단", True
+      if not manual_priority and bool(mr_side.get("mutual_merge", False)):
+        return False, "동시변경 차단", False
       if bool(mr_side.get("close_blocking", False)):
-        return False, "측방차량 대기", True
-      if bool(mr_side.get("front_ttc_unsafe", False)):
+        mr_d = float(mr_side.get("front_closest_d_m", 0.0) or 0.0)
+        mr_immediate = (mr_d <= 0.0) or (0.1 <= mr_d <= 6.5)
+        if mr_immediate:
+          return False, "측방차량 대기", True
+        if not manual_priority:
+          return False, "측방차량 대기", False
+      if not manual_priority and bool(mr_side.get("front_ttc_unsafe", False)):
         return False, "목표차로 저속", False
     sd = rear_radar.get(side) if isinstance(rear_radar, dict) else None
     try:
@@ -1156,10 +1169,18 @@ class Ev4AtcController:
       rr_d = float(sd.get("dist_m", 0.0) or 0.0)
       rr_close = float(sd.get("closing_ms", 0.0) or 0.0)
       rr_ttc = float(sd.get("rear_ttc_s", 99.0) or 99.0)
-      if 0.1 <= rr_d < 24.9 and (rr_close >= 2.5 or rr_ttc < 3.0):
-        return False, "후측방 고속접근", True
-      if far_bsd_on and bool(sd.get("far_approach", False)):
-        return False, "후방접근 대기", False
+      if manual_priority:
+        if 0.1 <= rr_d < 18.0 and (rr_close >= 3.0 or rr_ttc < 2.5):
+          return False, "후측방 고속접근", True
+      else:
+        if 0.1 <= rr_d < 24.9 and (rr_close >= 2.5 or rr_ttc < 3.0):
+          return False, "후측방 고속접근", True
+        if far_bsd_on and bool(sd.get("far_approach", False)):
+          return False, "후방접근 대기", False
+
+    # User-priority manual blinker mode: immediate physical collision shield is clear -> execute lane change!
+    if manual_priority:
+      return True, "", False
 
     # 2. Sharp curve guard for automatic blinker LC
     curv_abs = abs(float(curvature)) if math.isfinite(float(curvature)) else 0.0

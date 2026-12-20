@@ -56,7 +56,7 @@ LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
 
 # Carrot-aligned thresholds for blinker auto lane change
-LANE_CHANGE_SPEED_MIN = 30.0 * CV.KPH_TO_MS
+LANE_CHANGE_SPEED_MIN = 25.0 * CV.KPH_TO_MS
 LANE_CHANGE_TIME_MAX = 10.0
 LANE_CHANGE_START_TIME = 0.5
 BSD_HOLD_SEC = 1.0
@@ -271,8 +271,21 @@ class DesireHelper:
         return ctx_ev4
     return read_ev4_adas_navi_shm(max_age_s=1.5)
 
-  def _extract_dynamic_side_threat(self, direction, ev4_shm=None, *, unforgiving_rear: bool = False) -> bool:
-    """Immediate mid-lane-change collision threat on target side (front corner, close multi-radar, fast closing rear)."""
+  def _extract_dynamic_side_threat(
+    self,
+    direction,
+    ev4_shm=None,
+    *,
+    unforgiving_rear: bool = False,
+    mid_lc: bool = False,
+  ) -> bool:
+    """Immediate side collision threat on target side (front corner, close multi-radar, fast closing rear).
+
+    When mid_lc=True (vehicle is already steering/crossing in laneChangeStarting):
+    - Never abort on mutual_merge (ego's own lane-change yaw creates false inward velocity on 2-lane-over cars).
+    - Narrow close_blocking & front_corner to genuine side-by-side collision distances (<=6.5m / <=5.5m & lat<=2.6m)
+      so adjacent cars 8-16m ahead never trigger violent mid-crossing keepLeft/keepRight aborts.
+    """
     if direction not in (LaneChangeDirection.left, LaneChangeDirection.right):
       return False
     shm = self._get_ev4_data(ev4_shm)
@@ -283,7 +296,12 @@ class DesireHelper:
     if isinstance(rr, dict):
       fc = rr.get("front_left" if side == "left" else "front_right")
       if isinstance(fc, dict) and bool(fc.get("blocking", False)):
-        return True
+        if not mid_lc:
+          return True
+        fc_d = float(fc.get("dist_m", 0.0) or 0.0)
+        fc_lat = float(fc.get("lat_m", 0.0) or 0.0)
+        if fc_lat <= 0.0 or (fc_d <= 5.5 and fc_lat <= 2.6):
+          return True
       sd = rr.get(side)
       if isinstance(sd, dict):
         if bool(sd.get("oem_bsd", False)):
@@ -294,13 +312,23 @@ class DesireHelper:
         if unforgiving_rear:
           if (0.1 <= rr_d < 24.9) or bool(sd.get("far_approach", False)):
             return True
+        elif mid_lc:
+          if 0.1 <= rr_d < 20.0 and (rr_close >= 3.0 or rr_ttc < 2.5):
+            return True
         elif 0.1 <= rr_d < 24.9 and (rr_close >= 2.5 or rr_ttc < 3.0):
           return True
     mr = shm.get("multi_radar")
     if isinstance(mr, dict):
       ms = mr.get(f"{side}_lane")
-      if isinstance(ms, dict) and (bool(ms.get("close_blocking", False)) or bool(ms.get("mutual_merge", False))):
-        return True
+      if isinstance(ms, dict):
+        if not mid_lc and bool(ms.get("mutual_merge", False)):
+          return True
+        if bool(ms.get("close_blocking", False)):
+          if not mid_lc:
+            return True
+          mr_d = float(ms.get("front_closest_d_m", 0.0) or 0.0)
+          if mr_d <= 0.0 or (0.1 <= mr_d <= 6.5):
+            return True
     return False
 
   def _ev4_auto_lc_blocked(self, direction, ev4_shm=None) -> bool:
@@ -783,6 +811,7 @@ class DesireHelper:
             geom_available = self._side_geom_available(modeldata, self.lane_change_direction)
             cur_side = "left" if self.lane_change_direction == LaneChangeDirection.left else "right"
 
+            manual_priority = _safe_ntune_enabled("ev4ManualBlinkerPriority", default=True)
             if self.atc is not None and auto_lane_change:
               shield_clear, shield_reason, hard_safety_block = self.atc.check_manual_side_shield(
                 side=cur_side,
@@ -794,6 +823,7 @@ class DesireHelper:
                 ev4_shm=ev4_shm,
                 nda_shm=nda_shm,
                 cits_shm=cits_shm,
+                manual_priority=manual_priority,
               )
               self.manual_blocked_reason = "" if shield_clear else shield_reason
               auto_ready = (
@@ -803,27 +833,40 @@ class DesireHelper:
                 and (self.lane_change_delay_timer + 1e-6 >= auto_delay)
               )
               manual_torque_ok = (not self.next_lane_change) or (self.lane_change_delay_timer + 1e-6 >= NEXT_LC_MANUAL_TORQUE_SETTLE_S)
-              manual_ready = torque_applied and manual_torque_ok and not blindspot_detected and not hard_safety_block
+              manual_ready = torque_applied and manual_torque_ok and not blindspot_detected and (manual_priority or not hard_safety_block)
             else:
-              ev4_blocked = self._ev4_auto_lc_blocked(self.lane_change_direction, ev4_shm=ev4_shm) if auto_lane_change else False
-              hard_safety_block = blindspot_detected or self._extract_dynamic_side_threat(self.lane_change_direction, ev4_shm=ev4_shm)
-              if blindspot_detected or bsd_hold_active:
-                self.manual_blocked_reason = "후측방 대기"
-              elif ev4_blocked:
-                self.manual_blocked_reason = "실선/측방 대기"
-              elif not geom_available:
-                self.manual_blocked_reason = "차로 공간 대기"
-              auto_ready = (
-                auto_lane_change
-                and not self.next_lane_change
-                and not blindspot_detected
-                and not bsd_hold_active
-                and geom_available
-                and not ev4_blocked
-                and (self.lane_change_delay_timer + 1e-6 >= auto_delay)
-              )
+              if manual_priority:
+                hard_safety_block = blindspot_detected or self._extract_dynamic_side_threat(
+                  self.lane_change_direction, ev4_shm=ev4_shm, mid_lc=True,
+                )
+                ev4_blocked = hard_safety_block
+                self.manual_blocked_reason = "후측방 대기" if blindspot_detected else ("측방차량 대기" if hard_safety_block else "")
+                auto_ready = (
+                  auto_lane_change
+                  and not self.next_lane_change
+                  and not hard_safety_block
+                  and (self.lane_change_delay_timer + 1e-6 >= auto_delay)
+                )
+              else:
+                ev4_blocked = self._ev4_auto_lc_blocked(self.lane_change_direction, ev4_shm=ev4_shm) if auto_lane_change else False
+                hard_safety_block = blindspot_detected or self._extract_dynamic_side_threat(self.lane_change_direction, ev4_shm=ev4_shm)
+                if blindspot_detected or bsd_hold_active:
+                  self.manual_blocked_reason = "후측방 대기"
+                elif ev4_blocked:
+                  self.manual_blocked_reason = "실선/측방 대기"
+                elif not geom_available:
+                  self.manual_blocked_reason = "차로 공간 대기"
+                auto_ready = (
+                  auto_lane_change
+                  and not self.next_lane_change
+                  and not blindspot_detected
+                  and not bsd_hold_active
+                  and geom_available
+                  and not ev4_blocked
+                  and (self.lane_change_delay_timer + 1e-6 >= auto_delay)
+                )
               manual_torque_ok = (not self.next_lane_change) or (self.lane_change_delay_timer + 1e-6 >= NEXT_LC_MANUAL_TORQUE_SETTLE_S)
-              manual_ready = torque_applied and manual_torque_ok and not hard_safety_block
+              manual_ready = torque_applied and manual_torque_ok and not blindspot_detected and (manual_priority or not hard_safety_block)
 
             if auto_ready or manual_ready:
               self._stop_manual_hold(t, mask_tail=True)
@@ -871,7 +914,7 @@ class DesireHelper:
           can_abort_safely = self.lane_change_timer < BSD_ABORT_WINDOW_SEC
         unforgiving_right = bool(self.atc_active_lc and self.atc_action in ("overtake_return_right", "keep_right_return"))
         dynamic_threat = blindspot_detected or self._extract_dynamic_side_threat(
-          self.lane_change_direction, ev4_shm=ev4_shm, unforgiving_rear=unforgiving_right,
+          self.lane_change_direction, ev4_shm=ev4_shm, unforgiving_rear=unforgiving_right, mid_lc=True,
         )
 
         if self.atc_active_lc:
@@ -1048,6 +1091,8 @@ class DesireHelper:
 
     if self.lane_change_state == LaneChangeState.laneChangeStarting:
       self.lane_change_ll_prob = max(self.lane_change_ll_prob - 2 * DT_MDL, 0.0)
+    elif self.lane_change_state == LaneChangeState.laneChangeFinishing:
+      self.lane_change_ll_prob = min(self.lane_change_ll_prob + DT_MDL / 1.15, 1.0)
     else:
       self.lane_change_ll_prob = min(self.lane_change_ll_prob + DT_MDL, 1.0)
 

@@ -195,7 +195,8 @@ class CornerLaneCenterGuard:
   LOOKAHEAD_MAX_X_M = 12.0               # m
   LOOKAHEAD_WEIGHT = 0.32                # max blend weight of proactive lookahead error (scaled smoothly by curve_blend)
   LOOKAHEAD_MAX_ERR_M = 0.95             # m clamp on lookahead deviation
-  POST_LC_RAMP_S = 1.5                   # s smooth ramp after lane change to prevent overshoot ping-pong
+  POST_LC_RAMP_S = 2.5                   # s smooth ramp after lane change to prevent overshoot ping-pong
+  POST_LC_STRAIGHT_CURVE_BLEND_MAX = 0.30 # straight/mild-bend threshold where post-LC painted-line barrier is quadratically softened
   K_P = 1.05                             # (m/s^2)/m curve & physical-barrier centering stiffness (high phase margin)
   K_D = 0.95                             # (m/s^2)/(m/s) critically-damped curve return (kills corner sawtooth oscillation)
   STRAIGHT_K_P = 0.45                    # (m/s^2)/m gentle straight-road centering trim (high phase margin, zero ping-pong)
@@ -235,6 +236,8 @@ class CornerLaneCenterGuard:
     self.out_filter = FirstOrderFilter(0.0, 0.10, dt)
     self._prev_err = 0.0
     self._prev_out = 0.0
+    self._prev_raw_l_y0: float | None = None
+    self._prev_raw_r_y0: float | None = None
     self._lc_ramp = 1.0
     self._shyness_eff = 0.0
     self._md_obj = None
@@ -317,6 +320,8 @@ class CornerLaneCenterGuard:
     self.out_filter.x = 0.0
     self._prev_err = 0.0
     self._prev_out = 0.0
+    self._prev_raw_l_y0 = None
+    self._prev_raw_r_y0 = None
     self._lc_ramp = 1.0
     self._shyness_eff = 0.0
     self._geom_hist.clear()
@@ -448,6 +453,8 @@ class CornerLaneCenterGuard:
     curb_side = inside_curb_only_side if inside_curb_only_side in ("left", "right") else "none"
     if lane_changing and curb_side == "none":
       self._lc_ramp = 0.0
+      self._prev_raw_l_y0 = None
+      self._prev_raw_r_y0 = None
       return self._decay()
     if not active or v_ego < self.MIN_SPEED_MS or not math.isfinite(e2e_curv):
       if not active:
@@ -602,6 +609,27 @@ class CornerLaneCenterGuard:
         if curb_side in ("none", "right") and re_r_std < self.EDGE_STD_MAX and raw_re_r0 < right_edge_m:
           edge_err += (raw_re_r0 - right_edge_m) * 0.90
 
+    # Detect unannounced lane-index swap (>= 1.5 m jump in L/R line when crossing after blinker turns off early,
+    # e.g. 000000b2--34 #20 at 83 km/h) on straight multi-lane roads with no physical wall/curb -> engage post-LC soft ramp!
+    if (
+      curb_side == "none"
+      and curve_blend < self.POST_LC_STRAIGHT_CURVE_BLEND_MAX
+      and abs(edge_err) < 0.15
+      and self._prev_raw_l_y0 is not None
+      and self._prev_raw_r_y0 is not None
+      and (abs(raw_l_y0 - self._prev_raw_l_y0) >= 1.5 or abs(raw_r_y0 - self._prev_raw_r_y0) >= 1.5)
+    ):
+      self._lc_ramp = 0.0
+    self._prev_raw_l_y0 = raw_l_y0
+    self._prev_raw_r_y0 = raw_r_y0
+
+    # Post-LC settle protection: right after crossing a lane line on straight/mild roads (curve_blend < 0.30),
+    # quadratically soften painted-line barrier_err (never physical curb/road-edge edge_err!) so the lane line
+    # just crossed cannot trigger a full-authority barrier slam or left-right ping-pong.
+    in_post_lc = (curb_side == "none" and self._lc_ramp < 1.0)
+    if in_post_lc and curve_blend < self.POST_LC_STRAIGHT_CURVE_BLEND_MAX:
+      barrier_err *= (self._lc_ramp * self._lc_ramp)
+
     if curb_side != "none":
       center_eff = 0.0
       self.avoidance_active = False
@@ -705,13 +733,29 @@ class CornerLaneCenterGuard:
     eff_curve_max = curve_max_curv + inside_cut_blend * (inside_max_curv - curve_max_curv)
     straight_max_curv = float(interp(v_ego, self.STRAIGHT_MAX_CURV_BP, self.STRAIGHT_MAX_CURV_VALS))
     base_max_curv = straight_max_curv + auth_blend * (eff_curve_max - straight_max_curv)
+    # On straight multi-lane roads with NO physical curb/wall nearby (curve_blend < 0.30, edge_err < 0.15),
+    # bound painted-line barrier corrections to calm highway trim (~2.7 deg) instead of 9+ deg emergency swerves.
+    if curb_side == "none" and curve_blend < self.POST_LC_STRAIGHT_CURVE_BLEND_MAX and abs(edge_err) < 0.15:
+      painted_cap = float(interp(v_ego, [10.0, 25.0], [0.0020, 0.0012]))
+      w_curve = curve_blend / self.POST_LC_STRAIGHT_CURVE_BLEND_MAX
+      eff_cap = painted_cap + w_curve * (base_max_curv - painted_cap)
+      base_max_curv = min(base_max_curv, eff_cap)
     max_curv = base_max_curv * float(clip(gain, 0.5, 1.15))
     raw_delta_curv = float(clip(raw_delta_curv, -max_curv, max_curv))
 
     # Never reverse E2E's steering sign on turns/bends (>= 3.4 deg EV4) unless severe physical wall/curb intrusion.
-    # Bound non-barrier curve unwinding to <= 42-52% of e2e_curv so centering cannot saw the wheel back and forth.
-    if curb_side == "none" and abs(e2e_curv) >= self.ANTI_REVERSAL_MIN_CURV and abs(edge_err) < 0.25 and abs(barrier_err) < 0.30:
-      max_unwind_frac = 0.42 + 0.18 * safety_blend + 0.10 * inside_cut_blend
+    # During post-LC settle, always preserve E2E's centering sign against painted-line rebound unless physical edge_err >= 0.25 m.
+    anti_rev_min_curv = 0.0006 if in_post_lc else self.ANTI_REVERSAL_MIN_CURV
+    if (
+      curb_side == "none"
+      and abs(e2e_curv) >= anti_rev_min_curv
+      and abs(edge_err) < 0.25
+      and (in_post_lc or abs(barrier_err) < 0.30)
+    ):
+      if in_post_lc and curve_blend < self.POST_LC_STRAIGHT_CURVE_BLEND_MAX:
+        max_unwind_frac = 0.25
+      else:
+        max_unwind_frac = 0.42 + 0.18 * safety_blend + 0.10 * inside_cut_blend
       if e2e_curv > 0.0:
         raw_delta_curv = max(raw_delta_curv, -max_unwind_frac * e2e_curv)
       else:
@@ -720,7 +764,8 @@ class CornerLaneCenterGuard:
     ramp_eff = 1.0 if curb_side != "none" else self._lc_ramp
     target_out = float(self.out_filter.update(raw_delta_curv * ramp_eff))
     curve_rate = self.CURVE_MAX_CURV_RATE + safety_blend * (self.BARRIER_MAX_CURV_RATE - self.CURVE_MAX_CURV_RATE)
-    max_rate = self.STRAIGHT_MAX_CURV_RATE + auth_blend * (curve_rate - self.STRAIGHT_MAX_CURV_RATE)
+    eff_auth_rate = auth_blend * self._lc_ramp if (in_post_lc and curve_blend < self.POST_LC_STRAIGHT_CURVE_BLEND_MAX and abs(edge_err) < 0.15) else auth_blend
+    max_rate = self.STRAIGHT_MAX_CURV_RATE + eff_auth_rate * (curve_rate - self.STRAIGHT_MAX_CURV_RATE)
     max_step = max_rate * max(self.dt, 1e-3)
     out = float(clip(target_out, self._prev_out - max_step, self._prev_out + max_step))
     self._prev_out = out

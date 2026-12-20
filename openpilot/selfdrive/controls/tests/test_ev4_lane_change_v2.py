@@ -8,7 +8,8 @@ from opendbc.car.hyundai.carcontroller import Ev4BlinkerKickController
 from opendbc.car.hyundai.values import HyundaiSafetyFlags
 from openpilot.cereal import log
 from openpilot.common.realtime import DT_MDL
-from openpilot.selfdrive.controls.controlsd import LaneChangeAbortCurvatureGuard
+from openpilot.selfdrive.controls.controlsd import LaneChangeAbortCurvatureGuard, LaneChangeCurvatureSmoother
+from openpilot.selfdrive.controls.neokii.lane_planner import CornerLaneCenterGuard
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneCrossingDetector
 from openpilot.selfdrive.controls.lib.longitudinal_planner import compute_target_lane_obstacle
 from openpilot.selfdrive.controls.neokii.atc_controller import (
@@ -589,6 +590,143 @@ class TestEv4LaneChangeAndSmartOvertakeV2(unittest.TestCase):
     active_post, _ = guard.update(lat_active=True, lc_state=LaneChangeState.off, lc_dir=LaneChangeDirection.none, e2e_curv=0.0003, model_v2=md_after_cross, shm_abort_dir="left")
     self.assertFalse(active_post)
     self.assertTrue(guard.crossed_after_abort)
+
+  def test_smooth_lc_entry_post_lc_pingpong_guard_false_abort_and_manual_blinker_priority(self):
+    # 1) LaneChangeCurvatureSmoother: prevents abrupt 10+ deg entry snap at 37 km/h while yielding on abort/driver steer
+    sm = LaneChangeCurvatureSmoother(dt=0.01)
+    prev = 0.0
+    max_step = 0.0
+    for _ in range(50):  # first 0.50s of sudden E2E step 0.0 -> -0.0046 (~10.5 deg)
+      curv, active = sm.update(
+        lat_active=True, lc_state=LaneChangeState.laneChangeStarting,
+        v_ego=37.0 / 3.6, target_curv=-0.0046, prev_curv=prev, normal_tau=0.03,
+      )
+      self.assertTrue(active)
+      max_step = max(max_step, abs(curv - prev))
+      prev = curv
+    # Bounded rate <= 0.0078 (1/m)/s and smooth ramp (not jumped to -0.0045 in 0.5s!)
+    self.assertLessEqual(max_step, 0.000085)
+    self.assertGreater(prev, -0.0036)
+    # Emergency abort or driver override bypasses smoother immediately
+    c_ab, act_ab = sm.update(
+      lat_active=True, lc_state=LaneChangeState.laneChangeStarting,
+      v_ego=20.0, target_curv=0.0030, prev_curv=-0.0020, normal_tau=0.03,
+      abort_guard_active=True,
+    )
+    self.assertFalse(act_ab)
+    self.assertAlmostEqual(c_ab, 0.0030, places=6)
+
+    # 2) CornerLaneCenterGuard post-LC ping-pong fix (exact 000000b2--34 #20: 84 km/h, e2e=+0.00161 right, r_y0=+0.15m, no curb)
+    clg = CornerLaneCenterGuard(dt=0.01)
+    md_post_20 = SimpleNamespace(
+      laneLines=[
+        SimpleNamespace(y=[-6.8] * 33),
+        SimpleNamespace(y=[-3.25] * 33, x=[float(i) for i in range(33)]),
+        SimpleNamespace(y=[0.15] * 33, x=[float(i) for i in range(33)]),
+        SimpleNamespace(y=[3.55] * 33),
+      ],
+      laneLineProbs=[0.8, 0.95, 0.95, 0.8],
+      laneLineStds=[0.2, 0.12, 0.12, 0.2],
+      roadEdges=[SimpleNamespace(y=[-5.5] * 33), SimpleNamespace(y=[4.5] * 33)],
+      roadEdgeStds=[0.2, 0.2],
+      position=None,
+    )
+    for _ in range(30):
+      clg.update(True, 84.0 / 3.6, -0.0010, md_post_20, lane_changing=True, camera_offset=0.0, center_gain=1.0, straight_deadzone=0.15)
+    worst_delta = 0.0
+    for _ in range(150):  # 1.5s post-LC settle
+      d = clg.update(True, 84.0 / 3.6, 0.00161, md_post_20, lane_changing=False, camera_offset=0.0, center_gain=1.0, straight_deadzone=0.15)
+      if abs(d) > abs(worst_delta):
+        worst_delta = d
+      # Previously slammed -0.00440 (+10.1 deg left) reversing E2E! Now calm and NEVER reverses E2E sign!
+      self.assertGreater(0.00161 + d, 0.0)
+    self.assertLess(abs(worst_delta), 0.00055)
+
+    # 2b) Unannounced lane-index swap (L:-0.84->-3.26, R:+2.45->+0.45 at 83 km/h after early blinker-off) resets post-LC ramp!
+    clg_swap = CornerLaneCenterGuard(dt=0.01)
+    md_before_swap = SimpleNamespace(
+      laneLines=[
+        SimpleNamespace(y=[-4.4] * 33),
+        SimpleNamespace(y=[-0.84] * 33, x=[float(i) for i in range(33)]),
+        SimpleNamespace(y=[2.45] * 33, x=[float(i) for i in range(33)]),
+        SimpleNamespace(y=[5.8] * 33),
+      ],
+      laneLineProbs=[0.8, 0.95, 0.95, 0.8],
+      laneLineStds=[0.2, 0.12, 0.12, 0.2],
+      roadEdges=[SimpleNamespace(y=[-7.9] * 33), SimpleNamespace(y=[6.9] * 33)],
+      roadEdgeStds=[0.2, 0.2],
+      position=None,
+    )
+    for _ in range(5):
+      clg_swap.update(True, 83.0 / 3.6, 0.0010, md_before_swap, lane_changing=False, camera_offset=0.0, center_gain=1.0, straight_deadzone=0.15)
+    self.assertAlmostEqual(clg_swap._lc_ramp, 1.0, places=5)
+    d_swap = clg_swap.update(True, 83.0 / 3.6, 0.0010, md_post_20, lane_changing=False, camera_offset=0.0, center_gain=1.0, straight_deadzone=0.15)
+    self.assertLess(clg_swap._lc_ramp, 0.05)
+    # Decays previous positive trim smoothly toward 0 without EVER slamming left (negative) after lane-index swap!
+    self.assertGreater(d_swap, -0.0001)
+    for _ in range(40):
+      d_swap = clg_swap.update(True, 83.0 / 3.6, 0.0010, md_post_20, lane_changing=False, camera_offset=0.0, center_gain=1.0, straight_deadzone=0.15)
+    self.assertLess(abs(d_swap), 0.0002)
+
+    # 3) mutual_merge suppressed during ego yaw/steering AND never aborts mid-LC; 14m close_blocking never aborts mid-LC
+    tr = Ev4MultiRadarTracker()
+    t = 700.0
+    tr._last_rx_mono = t
+    tr._tracks[0x237] = [25.0, 6.2, 0.0, 80, -0.9, 6, t, "corner", 7.1]
+    ev_yaw = tr.evaluate(t, v_ego_ms=25.0, steer_deg=-4.5, yaw_rate_dps=-2.4, left_blinker=True, right_blinker=False)
+    self.assertFalse(ev_yaw["left_lane"]["mutual_merge"])
+
+    dh_mid = DesireHelper(enable_atc=True)
+    md_mid = _model_geom(left_y0=-1.8, right_y0=1.6, left_open=True, right_open=True)
+    ev_clr = _ev4_shm(left_style="dashed", right_style="dashed", current_lane=2, lane_count=4)
+    with patch("openpilot.selfdrive.controls.lib.desire_helper.ntune_common_enabled", side_effect=lambda k: k in ("autoLaneChange", "ev4ManualBlinkerPriority")), \
+         patch("openpilot.selfdrive.controls.lib.desire_helper.ntune_common_get", return_value=0.0):
+      dh_mid.update(_cs(v_ego=25.0), True, 0.0, modeldata=md_mid, now=t, ev4_shm=ev_clr, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      t += DT_MDL
+      dh_mid.update(_cs(v_ego=25.0, right_blinker=True), True, 0.0, modeldata=md_mid, now=t, ev4_shm=ev_clr, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      t += DT_MDL
+      dh_mid.update(_cs(v_ego=25.0, right_blinker=True), True, 0.0, modeldata=md_mid, now=t, ev4_shm=ev_clr, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      self.assertEqual(dh_mid.lane_change_state, LaneChangeState.laneChangeStarting)
+      # Mid-LC mutual_merge + 14m close_blocking MUST NOT falsely abort!
+      ev_false_ab = _ev4_shm(
+        right_style="dashed",
+        multi_radar={"right_lane": {"mutual_merge": True, "close_blocking": True, "front_closest_d_m": 14.0}},
+      )
+      t += DT_MDL
+      dh_mid.update(_cs(v_ego=25.0, right_blinker=True), True, 0.8, modeldata=md_mid, now=t, ev4_shm=ev_false_ab, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      self.assertEqual(dh_mid.lane_change_state, LaneChangeState.laneChangeStarting)
+      # Real side-by-side (d=4.5m) STILL aborts immediately!
+      ev_real_ab = _ev4_shm(
+        right_style="dashed",
+        multi_radar={"right_lane": {"mutual_merge": False, "close_blocking": True, "front_closest_d_m": 4.5}},
+      )
+      t += DT_MDL
+      dh_mid.update(_cs(v_ego=25.0, right_blinker=True), True, 0.8, modeldata=md_mid, now=t, ev4_shm=ev_real_ab, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      self.assertEqual(dh_mid.lane_change_state, LaneChangeState.preLaneChange)
+
+    # 4) Manual blinker priority (ev4ManualBlinkerPriority=True): executes across solid/centerline/14m/27kph,
+    #    while STILL pausing on live OEM BSD and launching immediately once BSD clears!
+    dh_man = DesireHelper(enable_atc=True)
+    ev_yellow_14m = _ev4_shm(
+      left_style="dashed_yellow", current_lane=1, lane_count=2, link_class=4,
+      multi_radar={"left_lane": {"close_blocking": True, "front_closest_d_m": 14.0, "front_ttc_unsafe": True, "mutual_merge": True}},
+    )
+    t = 800.0
+    with patch("openpilot.selfdrive.controls.lib.desire_helper.ntune_common_enabled", side_effect=lambda k: k in ("autoLaneChange", "ev4ManualBlinkerPriority", "ev4SolidLineBlock", "ev4KoreaLawGuard")), \
+         patch("openpilot.selfdrive.controls.lib.desire_helper.ntune_common_get", return_value=0.0):
+      # Live OEM BSD still blocks manual blinker safely
+      dh_man.update(_cs(v_ego=27.0 / 3.6), True, 0.0, modeldata=md_mid, now=t, ev4_shm=ev_yellow_14m, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      t += DT_MDL
+      dh_man.update(_cs(v_ego=27.0 / 3.6, left_blinker=True, left_bsd=True), True, 0.0, modeldata=md_mid, now=t, ev4_shm=ev_yellow_14m, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      t += DT_MDL
+      dh_man.update(_cs(v_ego=27.0 / 3.6, left_blinker=True, left_bsd=True), True, 0.0, modeldata=md_mid, now=t, ev4_shm=ev_yellow_14m, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      self.assertEqual(dh_man.lane_change_state, LaneChangeState.preLaneChange)
+      # Moment OEM BSD clears -> immediately launches lane change even across dashed_yellow & 14m front car & 27 km/h!
+      t += DT_MDL
+      dh_man.update(_cs(v_ego=27.0 / 3.6, left_blinker=True, left_bsd=False), True, 0.0, modeldata=md_mid, now=t, ev4_shm=ev_yellow_14m, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      self.assertEqual(dh_man.lane_change_state, LaneChangeState.laneChangeStarting)
+      self.assertEqual(dh_man.desire, log.Desire.laneChangeLeft)
+    self.assertEqual(ntune_defaults(GroupType.COMMON)["ev4ManualBlinkerPriority"], 1.0)
 
 
 if __name__ == "__main__":

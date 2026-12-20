@@ -2835,10 +2835,13 @@ class Ev4MultiRadarTracker:
               right_slow_v_kph = round(vk, 1)
               right_slow_v_rel = round(v_rel, 2)
 
-      # 3) 2-Lane-Over Mutual Merge Collision Predictor (5.2..8.5m lateral moving sharply inward >= 0.60 m/s)
-      if streak >= 4 and 5.0 <= d_rel <= 45.0 and 5.2 <= abs_y_lane <= 8.5:
+      # 3) 2-Lane-Over Mutual Merge Collision Predictor (5.2..8.5m lateral moving sharply inward >= 0.75 m/s)
+      # Suppress when ego is actively yawing/steering (|yaw_rate| >= 1.8 dps or |steer| >= 3.5 deg) so ego's own
+      # lane-change rotation never creates a geometric inward-velocity illusion on straight-moving cars 2 lanes over.
+      ego_straight_for_mm = (abs(float(yaw_rate_dps)) < 1.8 and abs(float(steer_deg)) < 3.5)
+      if ego_straight_for_mm and high_q and v_abs >= 5.0 and streak >= 6 and 5.0 <= d_rel <= 45.0 and 5.2 <= abs_y_lane <= 8.5:
         v_inward_m = -math.copysign(1.0, y_lane) * v_lat_lane if abs_y_lane > 1e-3 else 0.0
-        if v_inward_m >= 0.60 and inward_travel >= 0.45:
+        if v_inward_m >= 0.75 and inward_travel >= 0.60:
           if y_lane > 0.0:
             left_mutual = True
             if left_mutual_d <= 0.0 or d_rel < left_mutual_d:
