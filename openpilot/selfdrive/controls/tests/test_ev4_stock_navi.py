@@ -527,3 +527,72 @@ class TestEv4StockNavi:
     renderer = TurzxHudRenderer()
     img = renderer.render(st, {"page": 1, "theme": "dark", "auto_park_summary": False}, {}, None)
     assert img.size == (1920, 462)
+
+  def test_ev4_speed_bump_triple_block_regressions(self):
+    # Regression for 000000ac--4..7:
+    # 1) Distant future 0x099 (offset=1669m, rc=3) must NOT overwrite current surface road_class=5
+    # 2) Sparse 0x099 (>2.5s gap) must NOT expire active route_state=1
+    # 3) Distant 1935m speed camera must NOT hide a close 122m speed bump
+    mgr = Ev4AdasNaviManager()
+    t = 100.0
+    mgr.feed_frame(0, 0x364, _pack_364(link_class=5, speed_limit=30), now=t)
+    mgr.feed_frame(0, 0x099, _pack_099(offset=0, path_idx=8, route_state=1, road_class=5), now=t)
+    # Future arterial road 1669m ahead arrives on 0x099
+    mgr.feed_frame(0, 0x099, _pack_099(offset=1669, path_idx=8, route_state=1, road_class=3), now=t + 0.5)
+    assert mgr.adasis.road_class == 5
+
+    # Advance 10s (past old 2.5s ADASIS_ROUTE_TIMEOUT_S) while keeping 0x364 alive
+    t += 10.0
+    mgr.feed_frame(0, 0x364, _pack_364(link_class=5, speed_limit=30), now=t)
+    # Distant 70 km/h camera at 1935m (kind=0, spd_code=15 -> (15-1)*5=70)
+    pval_cam = (15 << 4) | 0
+    raw_cam = b"\x00" * 8 + (pval_cam | (1935 << 32) | (8 << 48) | (16 << 54)).to_bytes(8, "little") + b"\xff" * 8
+    mgr.feed_frame(0, 0x093, raw_cam, now=t)
+    # Close speed bump at 122m (pval=6)
+    raw_bump = b"\x00" * 8 + (6 | (122 << 32) | (8 << 48) | (16 << 54)).to_bytes(8, "little") + b"\xff" * 8
+    mgr.feed_frame(0, 0x093, raw_bump, now=t + 0.1)
+
+    snap = mgr.to_dict(t + 0.2)["adasis"]
+    assert snap["route_state"] == 1
+    assert snap["road_class"] == 5
+    assert snap["cam_speed_kph"] == 70
+    assert abs(snap["cam_dist_m"] - 1935.0) < 1.0
+    assert abs(snap["bump_dist_m"] - 122.0) < 1.0
+
+    # Once vehicle actually travels 1650m into the future rc=3 segment, road_class promotes to 3
+    for _ in range(165):
+      t += 1.0
+      mgr.update_vehicle_state(v_ego_ms=10.0, left_blinker=False, right_blinker=False, left_bsd_oem=False, right_bsd_oem=False, now=t)
+    assert mgr.adasis.road_class == 3
+
+  def test_ev4_09a_real_road_attr_sub_flags_and_highway_fork_tbt_fallback(self):
+    # Regression for ev4_adas_navi.py:993 bit-shift bug:
+    # Real Kia EV4 0x09A always sets STUB_ROAD_ATTR upper nibble = 0xA (e.g. 0xA9),
+    # while STUB_SUB_PATH_FLAGS lives at bits 21..23 (0 for 0xA9 primary, 1 for 0x49 branch).
+    mgr = Ev4AdasNaviManager()
+    t = 200.0
+    mgr.feed_frame(0, 0x363, _pack_363(pos_offset=100, range_avg=0, map_lanes=4), now=t)
+    mgr.feed_frame(0, 0x364, _pack_364(link_class=1, speed_limit=100), now=t)
+    mgr.feed_frame(0, 0x099, _pack_099(offset=900, path_idx=8, route_state=1, road_class=1, fow=3, seg_lanes=2), now=t)
+    # Real EV4 road_attr=0xA9 (upper nibble 0xA, routed bit 3 = 1)
+    p_chunk = (900 | (8 << 13) | (0 << 21) | (0xA9 << 24) | (0xA9 << 32) | (246 << 40) | (3 << 48) | (2 << 52)).to_bytes(8, "little")
+    b_chunk = (900 | (8 << 13) | (1 << 21) | (0x49 << 24) | (0xA9 << 32) | (15 << 40) | (3 << 48) | (2 << 52)).to_bytes(8, "little")
+    mgr.feed_frame(0, 0x09A, b"\x00" * 8 + p_chunk + b"\xff" * 8, now=t + 0.05)
+    mgr.feed_frame(0, 0x09A, b"\x00" * 8 + b_chunk + b"\xff" * 8, now=t + 0.10)
+
+    snap = mgr.to_dict(t + 0.2)
+    assert len(mgr.adasis.fork_pairs) == 1
+    assert snap["adasis"]["stub_exit_side"] == 1
+    assert snap["tbt"]["active"] is True
+    assert snap["tbt"]["mode"] == "adasis"
+    assert snap["tbt"]["turn_source"] == 2
+    assert snap["tbt"]["direction"] == "fork_left"
+    assert snap["tbt"]["turn_info"] == 3
+    assert abs(snap["tbt"]["dist_m"] - 900.0) < 1.0
+
+    # Explicit 0x2A3 TBT still unconditionally overrides ADASIS highway fork fallback
+    mgr.feed_frame(0, 0x2A3, _pack_2a3(display_type=0x42, side_street=0x0000, dist_u16=600), now=t + 0.3)
+    snap2 = mgr.to_dict(t + 0.3)
+    assert snap2["tbt"]["turn_source"] == 1
+    assert snap2["tbt"]["direction"] == "fork_right"
+    assert snap2["tbt"]["turn_info"] == 4

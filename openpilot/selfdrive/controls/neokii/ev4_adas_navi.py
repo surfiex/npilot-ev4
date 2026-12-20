@@ -90,7 +90,9 @@ ADASIS_REAR_CAMERA_FLAG = 0x321       # (pval >> 9) == 0x321 -> rear-facing came
 ADASIS_SATURATED_OFFSET_M = 1985.0    # ~2 km horizon saturation clamp
 ADASIS_WARNING_LEAD_M_PER_KPH = 6.1   # EV4/HKG empirical warning start (~6.1 m per km/h)
 ADASIS_CAMERA_MATCH_MARGIN_M = 180.0
-ADASIS_ROUTE_TIMEOUT_S = 2.5
+ADASIS_ROUTE_TIMEOUT_S = 300.0
+ADASIS_ROAD_CLASS_IMMEDIATE_OFFSET_M = 120.0
+ADASIS_ROAD_CLASS_PROMOTE_MARGIN_M = 50.0
 ADASIS_BUMP_RECONFIRM_DELTA_M = 15.0
 ADASIS_BUMP_MAX_ROAD_LIMIT_KPH = 60   # >= 60 km/h arterial roads must not accept phantom 30 km/h bumps
 ADASIS_SECTION_DIST_SCALE = 20.0
@@ -617,6 +619,7 @@ class Ev4AdasisDecoder:
     self.route_state: int = 0
     self.path_index: int | None = None
     self.road_class: int = 0
+    self.future_road_classes: list[tuple[float, int]] = []  # (target_dist_m, road_class) for distant >120 m segments
     self.segment_fow: int = 0
     self.segment_lane_count: int = 0
 
@@ -662,6 +665,14 @@ class Ev4AdasisDecoder:
       self.stub_exit_side = 0
     self.fork_pairs = [fp for fp in self.fork_pairs if fp["other"]["target"] >= d - 40.0][-16:]
     self.fork_tapers = [tp for tp in self.fork_tapers if tp["end"] >= d - 40.0][-16:]
+    if self.future_road_classes:
+      remaining_rc: list[tuple[float, int]] = []
+      for tgt_d, rc in self.future_road_classes:
+        if tgt_d <= d + ADASIS_ROAD_CLASS_PROMOTE_MARGIN_M:
+          self.road_class = rc
+        else:
+          remaining_rc.append((tgt_d, rc))
+      self.future_road_classes = remaining_rc[-16:]
 
   def _add_event(
     self,
@@ -827,18 +838,15 @@ class Ev4AdasisDecoder:
       rclass = (raw >> 24) & 0x7
       seg_fow = (raw >> 32) & 0xF
       seg_lanes = (raw >> 36) & 0xF
-      if (raw & 0x1FFF) == 0x1FFF:
+      seg_offset = raw & 0x1FFF
+      if seg_offset == 0x1FFF:
         rstate = 3
       if pidx in (0, 63) and rstate in (0, 1):
         rstate = 3
-      if rclass != 7:
-        self.road_class = rclass
-      if rstate in (0, 1) and pidx not in (0, 63):
-        if seg_fow != 0xF:
-          self.segment_fow = seg_fow
-        if 1 <= seg_lanes <= 14:
-          self.segment_lane_count = seg_lanes
       if rstate in (2, 3):
+        if rclass != 7 and (seg_offset <= ADASIS_ROAD_CLASS_IMMEDIATE_OFFSET_M or self.road_class == 0):
+          self.road_class = rclass
+        self.future_road_classes.clear()
         self.curves.clear()
         self.ramp_curves.clear()
         self.events.clear()
@@ -850,12 +858,32 @@ class Ev4AdasisDecoder:
         self.fork_pairs.clear()
         self.fork_tapers.clear()
       else:
-        seg_offset = raw & 0x1FFF
+        if rstate in (0, 1) and pidx not in (0, 63):
+          if seg_fow != 0xF:
+            self.segment_fow = seg_fow
+          if 1 <= seg_lanes <= 14:
+            self.segment_lane_count = seg_lanes
+        path_changed = self.path_index is not None and self.path_index != pidx
+        left_route = self.route_state == 1 and rstate != 1
+        if path_changed or left_route:
+          self.future_road_classes.clear()
+        if rclass != 7:
+          # Only overwrite current road_class immediately when segment is near (<=120 m) or road_class is unknown.
+          # Distant future segments (e.g. offset=1669 m arterial ahead) are queued until approached so they
+          # never prematurely block speed bumps on the current residential surface road.
+          if seg_offset <= ADASIS_ROAD_CLASS_IMMEDIATE_OFFSET_M or self.road_class == 0:
+            self.road_class = rclass
+          elif seg_offset <= ADASIS_MAX_EVENT_DIST_M:
+            tgt_rc = self.total_dist_m + float(seg_offset)
+            self.future_road_classes = [
+              item for item in self.future_road_classes if abs(item[0] - tgt_rc) >= 25.0
+            ]
+            self.future_road_classes.append((tgt_rc, rclass))
+            self.future_road_classes.sort(key=lambda item: item[0])
+            del self.future_road_classes[16:]
         if rstate == 1 and pidx == 8 and 0 < seg_offset <= ADASIS_MAX_EVENT_DIST_M:
           self.fork_segments.append((t, seg_offset, seg_lanes, seg_fow))
           del self.fork_segments[:-8]
-        path_changed = self.path_index is not None and self.path_index != pidx
-        left_route = self.route_state == 1 and rstate != 1
         if self.route_state != rstate or self.path_index != pidx:
           self.curves.clear()
           self.ramp_curves.clear()
@@ -988,11 +1016,11 @@ class Ev4AdasisDecoder:
       val = int.from_bytes(chunk, "little")
       offset = val & 0x1FFF
       pidx = (val >> 13) & 0x3F
+      sub_flags = (val >> 21) & 0x7
       branch_type = (val >> 24) & 0xFF
       route_flag = bool((val >> 35) & 0x1)
-      sub_flags = (val >> 36) & 0xF
       turn_raw = (val >> 40) & 0xFF
-      turn_angle = float(turn_raw - 256 if turn_raw >= 128 else turn_raw)
+      turn_angle = float(turn_raw - 256 if turn_raw >= 128 else turn_raw) * 1.40625
       fow = (val >> 48) & 0xF
       lanes = (val >> 52) & 0xF
       self.rx_counts["0x09a"] += 1
@@ -1084,6 +1112,37 @@ class Ev4AdasisDecoder:
       return 0.0, 0.0, False
     return round(best_prev, 1), round(best_dist, 1), best_ramp
 
+  def get_selected_highway_fork(self, now: float) -> tuple[int, float] | None:
+    """Return (turn_info: 3=fork_left|4=fork_right, dist_m) for an upcoming selected-route highway fork pair."""
+    fresh_364 = self.last_364_mono > 0.0 and (now - self.last_364_mono) <= 3.0
+    if not (
+      fresh_364
+      and self.route_state == 1
+      and self.link_class in ADASIS_CONTROLLED_ACCESS_LINK_CLASSES
+      and self.fork_pairs
+    ):
+      return None
+    d = self.total_dist_m
+    best: tuple[float, int] | None = None
+    for fp in self.fork_pairs:
+      if not fp.get("selected", False):
+        continue
+      p, other = fp["primary"], fp["other"]
+      if (now - other["mono"]) > 150.0:
+        continue
+      rem = other["target"] - d
+      if not (0.0 < rem <= ADASIS_MAX_EVENT_DIST_M):
+        continue
+      delta = p["angle"] - other["angle"]
+      if not (abs(p["angle"]) <= 60.0 and abs(other["angle"]) <= 60.0 and 5.0 <= abs(delta) <= 80.0):
+        continue
+      ti = 3 if delta < 0.0 else 4
+      if best is None or rem < best[0]:
+        best = (rem, ti)
+    if best is None:
+      return None
+    return best[1], float(best[0])
+
   def resolve_fork_lane(
     self,
     *,
@@ -1174,10 +1233,11 @@ class Ev4AdasisDecoder:
     right_blinker: bool = False,
     fork_exit_armed: bool = False,
   ) -> dict[str, Any]:
-    if self.route_state == 1 and self.last_099_mono > 0.0 and (now - self.last_099_mono) > ADASIS_ROUTE_TIMEOUT_S:
-      self.route_state = 0
-    self._prune()
     fresh_364 = self.last_364_mono > 0.0 and (now - self.last_364_mono) <= 3.0
+    if self.route_state == 1 and self.last_099_mono > 0.0:
+      if (now - self.last_099_mono) > ADASIS_ROUTE_TIMEOUT_S or (self.last_364_mono > 0.0 and (now - self.last_364_mono) > 5.0):
+        self.route_state = 0
+    self._prune()
     hda_cam_active = self._sync_hda_camera_status(now)
     d = self.total_dist_m
 
@@ -1225,7 +1285,6 @@ class Ev4AdasisDecoder:
         break
 
     bump_road_allowed = (
-      cam_speed == 0 and
       not self._on_controlled_access() and
       self.road_class not in (1, 2, 3, 4) and
       not (fresh_364 and self.speed_limit_kph >= ADASIS_BUMP_MAX_ROAD_LIMIT_KPH)
@@ -3047,6 +3106,20 @@ class Ev4AdasNaviManager:
   def to_dict(self, now: float | None = None) -> dict[str, Any]:
     t = time.monotonic() if now is None else float(now)
     tbt_d = self.tbt.to_dict(t)
+    # When explicit 0x2A3 TBT is absent, promote confirmed selected-route ADASIS highway forks (0x099+0x09A 0xA9/0x49)
+    # so vehicles without 0x2A3 on ECAN still get IC/JC fork TBT, 2500m fork-lane prep, ramp arming, and HUD guidance.
+    if tbt_d["turn_source"] == 0 and not self.navi_turn.explicit_tbt_seen:
+      hwy_fork = self.adasis.get_selected_highway_fork(t)
+      if hwy_fork is not None:
+        hf_ti, hf_dist = hwy_fork
+        tbt_d["active"] = True
+        tbt_d["fresh"] = True
+        tbt_d["turn_source"] = 2
+        tbt_d["turn_info"] = hf_ti
+        tbt_d["direction"] = "fork_left" if hf_ti == 3 else "fork_right"
+        tbt_d["label"] = "좌측 분기(경로)" if hf_ti == 3 else "우측 분기(경로)"
+        tbt_d["dist_m"] = round(max(0.0, hf_dist), 1)
+        tbt_d["mode"] = "adasis"
     fork_exit_armed = bool(
       tbt_d.get("active", False)
       and tbt_d.get("direction") in ("fork_left", "fork_right")

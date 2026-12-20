@@ -172,7 +172,7 @@ class CornerLaneCenterGuard:
   MIN_SPEED_MS = 2.2                     # ~8 km/h (covers slow city right/left turns next to curbs)
   CURVE_ACTIVATE_CURV = 0.0030           # 1/m (R <= 333 m)
   CURVE_BLEND_BP = (0.0030, 0.0070)      # smooth continuous blend from straight to genuine curves (ignore mild bends/noise)
-  CURVE_DEADZONE_M = 0.08                # m tighter deadzone on curves so apex-cutting is caught early
+  CURVE_DEADZONE_M = 0.14                # m avoids chasing normal 10-14 cm perspective lane noise in tight corners
   STRAIGHT_DEADZONE_M = 0.15             # m default deadzone on straight E2E (user-tunable 0.05..0.35 m)
   DEADZONE_SOFT_BAND_M = 0.12            # m C1 quadratic ramp past deadzone to eliminate chatter even at 0.05 m
   LINE_PROB_BP = (0.35, 0.70)
@@ -181,30 +181,31 @@ class CornerLaneCenterGuard:
   BARRIER_STD_BP = (0.35, 0.95)
   WIDTH_VALID_BP = (2.2, 2.5, 4.5, 5.2)
   STRAIGHT_LINE_BARRIER_M = 1.12         # m from car center on straights (battle-tested zero-ping-pong on 2.8~3.0 m Korean lanes)
-  LINE_BARRIER_M = 1.25                  # m from car center on curves (~0.32 m outside EV4 0.93 m half-width; auto-narrowed on <=3.0 m lanes)
+  LINE_BARRIER_M = 1.15                  # m from car center on curves (~0.22 m outside EV4 0.93 m half-width; avoids false barrier slams in 3.6 m turns)
   STRAIGHT_EDGE_MARGIN_M = 1.30          # m from car center on straights (~0.37 m outside EV4 tire)
-  EDGE_MARGIN_M = 1.42                   # m from car center on curves (~0.49 m outside EV4 tire; auto-narrowed on tight streets)
+  EDGE_MARGIN_M = 1.38                   # m from car center on curves (~0.45 m outside EV4 tire; auto-narrowed on tight streets)
   EDGE_STD_MAX = 1.4
   CURB_ADJ_LANE_GAP_M = 1.90             # m roadEdge-to-laneLine gap above which an adjacent lane exists (do not block low-speed manual LC)
   CURB_TURN_MIN_CURV = 0.010             # 1/m (R <= 100 m) sharp turn curvature where inside line barrier stays active despite wide roadEdge
   EDGE_MIN_SPAN_M = 2.8
   WHEELBASE_OFFTRACK_COEFF = 0.5 * (2.82 ** 2)  # EV4 2.82 m rear-axle off-tracking: 0.5 * L^2 * |curv|
-  WHEELBASE_OFFTRACK_MAX_M = 0.28        # m max extra inside curb margin on tight turns (0 m on straights)
-  LOOKAHEAD_TIME_S = 0.70                # s proactive lookahead on curves (catches Scarab apex-cutting before tire touches line)
+  WHEELBASE_OFFTRACK_MAX_M = 0.14        # m max extra inside curb margin on tight turns (keeps painted-line barrier calm on wide bends)
+  LOOKAHEAD_TIME_S = 0.50                # s proactive lookahead on curves (catches apex-cutting without far-field curve projection noise)
   LOOKAHEAD_MIN_X_M = 4.0                # m
-  LOOKAHEAD_MAX_X_M = 14.0               # m
-  LOOKAHEAD_WEIGHT = 0.52                # max blend weight of proactive lookahead error (scaled smoothly by curve_blend)
-  LOOKAHEAD_MAX_ERR_M = 1.10             # m clamp on lookahead deviation (covers Scarab 0.8~1.0 m corner apex cut)
+  LOOKAHEAD_MAX_X_M = 12.0               # m
+  LOOKAHEAD_WEIGHT = 0.32                # max blend weight of proactive lookahead error (scaled smoothly by curve_blend)
+  LOOKAHEAD_MAX_ERR_M = 0.95             # m clamp on lookahead deviation
   POST_LC_RAMP_S = 1.5                   # s smooth ramp after lane change to prevent overshoot ping-pong
-  K_P = 1.35                             # (m/s^2)/m curve & physical-barrier centering stiffness
-  K_D = 0.75                             # (m/s^2)/(m/s) curve damping (never reverses sign of P)
+  K_P = 1.05                             # (m/s^2)/m curve & physical-barrier centering stiffness (high phase margin)
+  K_D = 0.95                             # (m/s^2)/(m/s) critically-damped curve return (kills corner sawtooth oscillation)
   STRAIGHT_K_P = 0.45                    # (m/s^2)/m gentle straight-road centering trim (high phase margin, zero ping-pong)
   STRAIGHT_K_D = 0.55                    # (m/s^2)/(m/s) overdamped straight return
   STRAIGHT_V_EFF_MIN = 9.0               # m/s (~32 km/h) prevents 1/v^2 low-speed gain explosion on normal city roads
-  CURVE_V_EFF_MIN = 5.5                  # m/s (~20 km/h) responsive curve centering on urban bends
-  BARRIER_V_EFF_MIN = 3.8                # m/s (~14 km/h) strong curb-saving authority during real low-speed curb cutting
+  CURVE_V_EFF_MIN = 6.0                  # m/s (~22 km/h) responsive curve centering on urban bends
+  BARRIER_V_EFF_MIN = 4.0                # m/s (~14 km/h) strong curb-saving authority during real low-speed curb cutting
   STRAIGHT_MAX_CURV_RATE = 0.0022        # (1/m)/s (~5.0 deg/s EV4) eliminates steering jitter / ping-pong
-  CURVE_MAX_CURV_RATE = 0.0220           # (1/m)/s (~50 deg/s EV4) crisp response on genuine curve/curb intrusion
+  CURVE_MAX_CURV_RATE = 0.0110           # (1/m)/s (~25 deg/s EV4) calm curve tracking without rapid unwind/wind sawing
+  BARRIER_MAX_CURV_RATE = 0.0180         # (1/m)/s (~41 deg/s EV4) crisp response only during genuine curb/line intrusion
   ANTI_REVERSAL_MIN_CURV = 0.0015        # 1/m (~3.4 deg EV4) never fight E2E turn direction unless severe wall intrusion
   MAX_CURV_SPEED_BP = (3.5, 10.0, 15.0, 25.0)
   MAX_CURV_VALS = (0.0052, 0.0045, 0.0036, 0.0020)
@@ -229,9 +230,9 @@ class CornerLaneCenterGuard:
   def __init__(self, dt: float = DT_CTRL):
     self.dt = dt
     self.est_lane_width = FirstOrderFilter(3.4, 5.0, dt)
-    self.err_filter = FirstOrderFilter(0.0, 0.24, dt)
-    self.derr_filter = FirstOrderFilter(0.0, 0.18, dt)
-    self.out_filter = FirstOrderFilter(0.0, 0.14, dt)
+    self.err_filter = FirstOrderFilter(0.0, 0.18, dt)
+    self.derr_filter = FirstOrderFilter(0.0, 0.15, dt)
+    self.out_filter = FirstOrderFilter(0.0, 0.10, dt)
     self._prev_err = 0.0
     self._prev_out = 0.0
     self._lc_ramp = 1.0
@@ -334,9 +335,18 @@ class CornerLaneCenterGuard:
     width_m: float,
     path_y0: float,
     min_prob: float,
+    in_curve: bool = False,
   ) -> bool:
     """Return True when lane geometry is usable; False when a 320 ms camera boundary jump suppresses centering."""
     t = self._sim_t
+    if in_curve:
+      # On genuine curves, perspective lane-width breathing + ego-frame path_y0≈0 causes false 1 Hz
+      # suppression toggles that saw the wheel back and forth. Keep jump suppression for straight/mild roads.
+      self._geom_hist.clear()
+      self._geom_stable_hist.clear()
+      self._geom_suppress_until = 0.0
+      self.geom_suppressed = False
+      return True
     if not both_lines or not (2.2 <= width_m <= 5.2):
       self._geom_stable_hist.clear()
       self.geom_suppressed = t < self._geom_suppress_until
@@ -549,10 +559,11 @@ class CornerLaneCenterGuard:
     # On straights (curve_blend=0), keep exact battle-tested 1.12 m / 1.30 m margins for zero ping-pong;
     # on real curves, widen to 1.25 m / 1.42 m and add EV4 rear-axle off-tracking strictly to the INSIDE margin.
     base_line_target = self.STRAIGHT_LINE_BARRIER_M + curve_blend * (self.LINE_BARRIER_M - self.STRAIGHT_LINE_BARRIER_M)
-    base_line_barrier = min(base_line_target, 0.40 * eff_w_now)
+    base_line_barrier = min(base_line_target, 0.38 * eff_w_now)
     offtrack_m = float(clip(self.WHEELBASE_OFFTRACK_COEFF * abs(e2e_curv), 0.0, self.WHEELBASE_OFFTRACK_MAX_M)) * curve_blend
-    right_barrier_m = base_line_barrier + (offtrack_m if (e2e_curv > 0.0 or curb_side == "right") else 0.0)
-    left_barrier_m = base_line_barrier + (offtrack_m if (e2e_curv < 0.0 or curb_side == "left") else 0.0)
+    line_offtrack_m = 0.5 * offtrack_m
+    right_barrier_m = base_line_barrier + (line_offtrack_m if (e2e_curv > 0.0 or curb_side == "right") else 0.0)
+    left_barrier_m = base_line_barrier + (line_offtrack_m if (e2e_curv < 0.0 or curb_side == "left") else 0.0)
 
     # In blinker/turn inside_curb_only mode, only enforce the painted lane-line barrier if no full adjacent
     # lane exists outside that line (curb lane) or E2E is actively making a sharp turn (|e2e_curv| >= 0.010).
@@ -595,7 +606,7 @@ class CornerLaneCenterGuard:
       center_eff = 0.0
       self.avoidance_active = False
     else:
-      # 1) ej Centering Guard: 320 ms camera boundary-jump geometry suppression (never disables barrier/edge safety)
+      # 1) ej Centering Guard: 320 ms camera boundary-jump geometry suppression (straight/mild bends only; never disables barrier/edge safety)
       path_y0 = float(md_look[1][0]) if (md_look is not None and len(md_look[1]) > 0) else 0.0
       geom_ok = self._update_boundary_jump_guard(
         both_lines=(w_l > 0.25 and w_r > 0.25),
@@ -603,6 +614,7 @@ class CornerLaneCenterGuard:
         width_m=w0,
         path_y0=path_y0,
         min_prob=min(l_p, r_p),
+        in_curve=(curve_blend >= 0.25),
       )
       deadzone = dz_straight + curve_blend * (self.CURVE_DEADZONE_M - dz_straight)
       if abs(self._shyness_eff) > 0.02:
@@ -662,7 +674,7 @@ class CornerLaneCenterGuard:
     )
     inside_cut_blend = (
       max(
-        float(interp(abs(total_err), [0.22, 0.55], [0.0, 1.0])) * curve_blend,
+        float(interp(abs(total_err), [0.75, 1.15], [0.0, 1.0])) * curve_blend,
         safety_blend,
       )
       if is_outward_unwinding
@@ -697,9 +709,9 @@ class CornerLaneCenterGuard:
     raw_delta_curv = float(clip(raw_delta_curv, -max_curv, max_curv))
 
     # Never reverse E2E's steering sign on turns/bends (>= 3.4 deg EV4) unless severe physical wall/curb intrusion.
-    # When unwinding excessive inside apex-cutting, allow up to 75% relaxation of e2e_curv (55% on mild bends).
+    # Bound non-barrier curve unwinding to <= 42-52% of e2e_curv so centering cannot saw the wheel back and forth.
     if curb_side == "none" and abs(e2e_curv) >= self.ANTI_REVERSAL_MIN_CURV and abs(edge_err) < 0.25 and abs(barrier_err) < 0.30:
-      max_unwind_frac = 0.55 + 0.20 * inside_cut_blend
+      max_unwind_frac = 0.42 + 0.18 * safety_blend + 0.10 * inside_cut_blend
       if e2e_curv > 0.0:
         raw_delta_curv = max(raw_delta_curv, -max_unwind_frac * e2e_curv)
       else:
@@ -707,7 +719,8 @@ class CornerLaneCenterGuard:
 
     ramp_eff = 1.0 if curb_side != "none" else self._lc_ramp
     target_out = float(self.out_filter.update(raw_delta_curv * ramp_eff))
-    max_rate = self.STRAIGHT_MAX_CURV_RATE + auth_blend * (self.CURVE_MAX_CURV_RATE - self.STRAIGHT_MAX_CURV_RATE)
+    curve_rate = self.CURVE_MAX_CURV_RATE + safety_blend * (self.BARRIER_MAX_CURV_RATE - self.CURVE_MAX_CURV_RATE)
+    max_rate = self.STRAIGHT_MAX_CURV_RATE + auth_blend * (curve_rate - self.STRAIGHT_MAX_CURV_RATE)
     max_step = max_rate * max(self.dt, 1e-3)
     out = float(clip(target_out, self._prev_out - max_step, self._prev_out + max_step))
     self._prev_out = out

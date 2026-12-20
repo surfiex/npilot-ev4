@@ -78,6 +78,13 @@ class TestSsikssikTop7Upgrades(unittest.TestCase):
     self.assertFalse(sd.active)
     self.assertAlmostEqual(cap, 250.0, places=5)
 
+    # At highway speed (>=60 km/h = 16.7 m/s), shudder damper stays completely off (full 250 authority)
+    for i in range(60):
+      tq = 75.0 * math.sin(2.0 * math.pi * 10.0 * i * DT_CTRL)
+      cap = sd.update(tq, 22.0, True)
+    self.assertFalse(sd.active)
+    self.assertAlmostEqual(cap, 250.0, places=5)
+
   # --- Item 2 & Item 4: EV4 Rollback, Virtual Signal Stop Object & Parked ClearDTC ---
   def test_item2_and_item4_scc2_rollback_and_virtual_signal_stop_object(self):
     captured = {}
@@ -257,6 +264,13 @@ class TestSsikssikTop7Upgrades(unittest.TestCase):
     for _ in range(135):
       g.update(True, 22.0, 0.0002, md_stable, camera_offset=0.0, center_gain=1.0, straight_deadzone=0.15)
     self.assertFalse(g.geom_suppressed)
+
+    # In a genuine curve (e2e_curv=0.015), perspective lane-width breathing must NOT toggle geom_suppressed
+    g_curv = CornerLaneCenterGuard(DT_CTRL)
+    for i in range(40):
+      md_c = _make_model_v2(l_y0=-2.30, r_y0=1.40 + (0.35 if (i // 10) % 2 else 0.0), l_p=0.75, r_p=0.80)
+      g_curv.update(True, 10.0, 0.015, md_c, camera_offset=0.0, center_gain=1.0, straight_deadzone=0.15)
+      self.assertFalse(g_curv.geom_suppressed)
 
     # Obstacle avoidance preservation: obstacle on right (+1), E2E shifts 0.30 m left (raw center = +0.30)
     g2 = CornerLaneCenterGuard(DT_CTRL)

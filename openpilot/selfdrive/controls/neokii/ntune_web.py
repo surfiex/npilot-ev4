@@ -4838,9 +4838,10 @@ function renderHudTab(root){
     : ("외부내비 대기 (" + dualCntTxt + emptyTag + " · 2899/3843·7705/7706 · 탐색 " + ndaIfTxt + ndaGwTxt + ")");
   const ndaRawLine = ns.last_raw_preview ? ("최근 수신 패킷: " + ns.last_raw_preview) : "";
   const fmtSide = (s) => s.far_approach ? "25m+접근!" : (s.receding ? "추월멀어짐" : (s.dist_m > 0 ? s.dist_m + "m" : "안전"));
-  const adasCamTxt = eaAd.cam_speed_kph
+  const adasCamTxt = (eaAd.cam_speed_kph
     ? (" · 카메라 " + eaAd.cam_speed_kph + "km/h " + Math.round(eaAd.cam_dist_m || 0) + "m" + (eaAd.cam_is_rear ? "(후방)" : "") + (eaAd.cam_confirmed ? "(순정확인)" : ""))
-    : (eaAd.bump_dist_m ? (" · 방지턱 " + Math.round(eaAd.bump_dist_m) + "m") : "");
+    : "")
+    + (eaAd.bump_dist_m ? (" · 방지턱 " + Math.round(eaAd.bump_dist_m) + "m") : "");
   const adasSecTxt = eaAd.section_active && eaAd.section_speed_kph
     ? (" · 구간 " + eaAd.section_speed_kph + "km/h"
       + (eaAd.section_avg_kph ? (" 평균" + Math.round(eaAd.section_avg_kph)) : "")

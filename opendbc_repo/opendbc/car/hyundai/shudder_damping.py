@@ -26,20 +26,20 @@ SMOOTH_TAU_V = (0.018, 0.015, 0.0)
 # --- shudder detection on STEERING_COL_TORQUE ---
 HP_TAU = 0.03            # s, high-pass corner ~5.3 Hz removes driver/slow torque
 ENERGY_TAU = 0.10        # s, band-energy smoothing
-FLIP_DEADBAND = 12.0     # torque units, Schmitt deadband for sign flips
+FLIP_DEADBAND = 22.0     # torque units, rejects normal loaded-corner road noise (+/-12..18)
 FLIP_WINDOW = int(0.4 / DT_CTRL)
 FLIP_MIN_INTERVAL = 3    # ticks (<=16.7 Hz)
 FLIP_MAX_INTERVAL = 8    # ticks (>=6.25 Hz)
-FLIP_MIN_COUNT = 5       # qualifying half-periods inside the window
-RMS_ENTER = 30.0         # quiet OP driving 7-11, manual 9, shudder p90 72
-RMS_HOLD = 18.0          # keep damping while still ringing above this
+FLIP_MIN_COUNT = 6       # 3 full alternating cycles inside 0.4 s (real 10 Hz hits 7-8)
+RMS_ENTER = 42.0         # normal EV4 corner/highway road noise 20-40, true 10 Hz shudder 47-75+
+RMS_HOLD = 30.0          # release promptly once ringing subsides (prevents 30 s corner latch)
 
 # --- damping action ---
-DAMP_HOLD = int(0.3 / DT_CTRL)
-DAMP_SPEED_BP = (8.3, 16.7)          # m/s (30, 60 km/h)
-DAMP_TORQUE_V = (150.0, 190.0)
-DAMP_RATE_DOWN = 10.0                # per tick, ~0.1 s from 250 to 150
-DAMP_RATE_UP = 4.0                   # per tick, ~0.25 s back to 250
+DAMP_HOLD = int(0.20 / DT_CTRL)
+DAMP_SPEED_BP = (8.3, 13.9, 16.7)    # m/s (30, 50, 60 km/h): low-speed only, full 250 >= 60 km/h
+DAMP_TORQUE_V = (175.0, 225.0, 250.0)
+DAMP_RATE_DOWN = 6.0                 # per tick, smooth ~0.12 s down to 175
+DAMP_RATE_UP = 6.0                   # per tick, smooth ~0.12 s back to 250
 
 
 def _scalar_interp(x: float, xp: tuple[float, ...], fp: tuple[float, ...]) -> float:
@@ -131,13 +131,20 @@ class ShudderDamper:
     tq = float(column_torque) if math.isfinite(float(column_torque)) else 0.0
     v = float(v_ego) if math.isfinite(float(v_ego)) else 0.0
 
+    if v >= DAMP_SPEED_BP[-1]:
+      self.hold = 0
+      self.active = False
+      self.flips.clear()
+      self.cap = min(self.full_torque, self.cap + DAMP_RATE_UP)
+      return self.cap
+
     if self._detect(tq):
       self.hold = DAMP_HOLD
     elif self.hold > 0:
       self.hold -= 1
 
     self.active = self.hold > 0
-    target = _scalar_interp(v, DAMP_SPEED_BP, DAMP_TORQUE_V) if self.active else self.full_torque
+    target = min(self.full_torque, _scalar_interp(v, DAMP_SPEED_BP, DAMP_TORQUE_V)) if self.active else self.full_torque
     if target < self.cap:
       self.cap = max(target, self.cap - DAMP_RATE_DOWN)
     else:

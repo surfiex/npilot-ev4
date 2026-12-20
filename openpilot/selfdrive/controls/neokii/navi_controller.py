@@ -788,6 +788,26 @@ def _is_camera_tsr_enabled() -> bool:
     return True
 
 
+def _select_adasis_cam_or_bump(
+  cam_speed: int,
+  cam_dist: float,
+  bump_dist: float,
+  is_highway: bool,
+) -> str:
+  """Pick closer actionable ADASIS hazard: never let a distant camera (e.g. 1935 m) hide a close 120 m speed bump."""
+  cam_active = cam_speed > 0 and cam_dist > 0.0
+  bump_active = (not is_highway) and bump_dist > 0.0
+  if cam_active and bump_active:
+    if bump_dist <= 300.0 and cam_dist > (bump_dist + 30.0) and not (cam_speed <= 30 and cam_dist <= (bump_dist + 80.0)):
+      return "bump"
+    return "cam"
+  if cam_active:
+    return "cam"
+  if bump_active:
+    return "bump"
+  return "none"
+
+
 def _adasis_cam_type(cam_kind: int, is_rear: bool = False) -> int:
   """Map EV4 ADASIS camera kind/rear flag to openpilot naviData.camType."""
   if is_rear:
@@ -1652,11 +1672,12 @@ def publish_thread(server):
           road_lim_eff = tsr_lim
       navi.roadLimitSpeed = road_lim_eff
       navi.isHighway = is_highway
-      if cam_speed > 0 and cam_dist > 0:
+      hazard_kind = _select_adasis_cam_or_bump(cam_speed, float(cam_dist), float(bump_dist), is_highway)
+      if hazard_kind == "cam":
         navi.camType = _adasis_cam_type(cam_kind, cam_is_rear)
         navi.camLimitSpeed = cam_speed
         navi.camLimitSpeedLeftDist = cam_dist
-      elif bump_dist > 0 and not is_highway:
+      elif hazard_kind == "bump":
         navi.camType = 22
         navi.camLimitSpeed = 30
         navi.camLimitSpeedLeftDist = bump_dist
@@ -2085,12 +2106,13 @@ class SpeedLimiter:
     sec_allow = float(adasis.get("section_allowance_kph") or 0.0)
 
     cam_type = 0
-    if cam_speed > 0 and cam_dist > 0:
+    hazard_kind = _select_adasis_cam_or_bump(cam_speed, cam_dist, bump_dist, is_highway)
+    if hazard_kind == "cam":
       cam_type = _adasis_cam_type(cam_kind, cam_is_rear)
       limit_kph = cam_speed
       left_dist = cam_dist
       factor = CAMERA_SPEED_FACTOR
-    elif bump_dist > 0 and not is_highway:
+    elif hazard_kind == "bump":
       cam_type = 22
       limit_kph = 30
       left_dist = bump_dist
