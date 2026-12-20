@@ -71,9 +71,47 @@ ATC_CITY_TURN_MAX_SPEED_MS = 60.0 * CV.KPH_TO_MS
 ATC_CITY_TURN_MAX_STEER_DEG = 155.0  # Stay safely below EV4 176.7 deg MDPS ACI Lv2 ceiling
 
 ATC_HIGHWAY_PRE_LANE_FAR_M = 2000.0
+ATC_HIGHWAY_PRE_LANE_MAX_M = 2500.0
 ATC_HIGHWAY_PRE_LANE_UNKNOWN_M = 1200.0
 ATC_CITY_PRE_LANE_MAX_M = 500.0
 ATC_CITY_PRE_LANE_MIN_M = 100.0
+
+
+def compute_atc_prep_start_dist_m(
+  v_ego_ms: float,
+  remaining_changes: int,
+  *,
+  is_freeway: bool,
+  max_dist_m: float,
+  lane_change_delay_s: float = 0.0,
+  road_limit_kph: float = 50.0,
+) -> float:
+  """Speed- and remaining-lane-change-adaptive ATC pre-lane preparation start distance.
+
+  Ported & calibrated from ssikssik-pilot commit 9cbc683e5: prevents excessively early
+  pre-lane changes at low speeds or 1-lane offsets while giving multi-lane highway moves
+  up to 2500 m of smooth preparation horizon.
+  """
+  changes = max(0, int(remaining_changes))
+  if changes == 0:
+    return 0.0
+  v = max(0.0, float(v_ego_ms))
+  delay = max(0.0, float(lane_change_delay_s))
+  cap = max(0.0, float(max_dist_m))
+  if is_freeway:
+    reserve = 450.0
+    move = max(250.0, v * (13.0 + delay))
+    extra = max(move, 500.0)
+    start = reserve + move + float(changes - 1) * extra
+  else:
+    lim = max(30.0, min(100.0, float(road_limit_kph)))
+    if lim <= 50.0:
+      reserve = 160.0 + (lim - 30.0) * (40.0 / 20.0)
+    else:
+      reserve = 200.0 + (lim - 50.0) * (150.0 / 50.0)
+    move = max(100.0, v * (10.0 + delay))
+    start = reserve + move + float(changes - 1) * move
+  return min(cap, start)
 ATC_FORK_MIN_DIST_M = 20.0
 ATC_FORK_MIN_TRIGGER_M = 180.0
 ATC_FORK_MAX_TRIGGER_M = 360.0
@@ -2773,7 +2811,16 @@ class Ev4AtcController:
       return dec
 
     lanes_to_edge = (max(0, lane_cnt - cur_lane) if side == "right" else max(0, cur_lane - 1)) if lane_pos_valid else -1
-    already_edge = lane_pos_valid and (lanes_to_edge == 0)
+    # Honor EV4 native vNAVI 2500 m fork target lane (0x099/0x09A/0x094) when available
+    adasis_dict = ev4_shm.get("adasis") if isinstance(ev4_shm, dict) and isinstance(ev4_shm.get("adasis"), dict) else {}
+    fork_prep_lane = int(adasis_dict.get("fork_prep_lane", 0) or 0)
+    fork_lane_hold = bool(adasis_dict.get("fork_lane_hold", False))
+    if lane_pos_valid and is_fork and 1 <= fork_prep_lane <= lane_cnt:
+      if side == "right":
+        lanes_to_edge = max(0, fork_prep_lane - cur_lane)
+      elif side == "left":
+        lanes_to_edge = max(0, cur_lane - fork_prep_lane)
+    already_edge = lane_pos_valid and ((lanes_to_edge == 0) or (is_fork and fork_lane_hold))
 
     side_style = l_style if side == "left" else r_style
     side_bsd = bool(getattr(carstate, "leftBlindspot" if side == "left" else "rightBlindspot", False))
@@ -2784,11 +2831,18 @@ class Ev4AtcController:
     # ── Branch 1: Highway / Expressway (IC / JC / Fork) ──
     if ctrl_access or is_fork:
       fork_trigger_m = max(ATC_FORK_MIN_TRIGGER_M, min(ATC_FORK_MAX_TRIGGER_M, v_ego * ATC_FORK_TRIGGER_TIME_S))
-      pre_max_m = (
-        ATC_HIGHWAY_PRE_LANE_FAR_M if lanes_to_edge >= 2 else (
-          min(1600.0, max(800.0, v_ego * 48.0)) if lane_pos_valid else ATC_HIGHWAY_PRE_LANE_UNKNOWN_M
+      if lane_pos_valid and lanes_to_edge > 0:
+        max_hwy_cap = ATC_HIGHWAY_PRE_LANE_MAX_M if (fork_prep_lane > 0 or lanes_to_edge >= 3) else ATC_HIGHWAY_PRE_LANE_FAR_M
+        pre_max_m = compute_atc_prep_start_dist_m(
+          v_ego,
+          lanes_to_edge,
+          is_freeway=True,
+          max_dist_m=max_hwy_cap,
         )
-      )
+      elif lane_pos_valid:
+        pre_max_m = min(1600.0, max(800.0, v_ego * 48.0))
+      else:
+        pre_max_m = ATC_HIGHWAY_PRE_LANE_UNKNOWN_M
 
       # Earlier-exit guard: avoid entering outermost exit lane before an earlier unrelated exit stub on the same side
       same_side_stub = (stub_exit_side == 0) or (stub_exit_side == (1 if side == "left" else 2))

@@ -1,8 +1,15 @@
 import os
+import sys
 import hashlib
 import base64
+from pathlib import Path
 import opendbc
 import subprocess
+
+_PANDA_DIR = str(Dir(".").srcnode().abspath)
+if _PANDA_DIR not in sys.path:
+  sys.path.insert(0, _PANDA_DIR)
+from firmware_version import firmware_source_version
 
 PREFIX = "arm-none-eabi-"
 BUILDER = "DEV"
@@ -24,10 +31,16 @@ def objcopy(source, target, env, for_signature):
 
 def get_version(builder, build_type):
   try:
-    git = subprocess.check_output(["git", "rev-parse", "--short=8", "HEAD"], encoding='utf8').strip()
-  except subprocess.CalledProcessError:
-    git = "unknown"
-  return f"{builder}-{git}-{build_type}"
+    panda_root = Path(Dir(".").srcnode().abspath)
+    safety_root = Path(opendbc.INCLUDE_PATH) / "opendbc" / "safety"
+    fw_id = firmware_source_version(panda_root, safety_root)
+    return f"{builder}-{fw_id}-{build_type}"
+  except Exception:
+    try:
+      git = subprocess.check_output(["git", "rev-parse", "--short=8", "HEAD"], encoding='utf8').strip()
+    except subprocess.CalledProcessError:
+      git = "unknown"
+    return f"{builder}-{git}-{build_type}"
 
 def get_key_header(name):
   public_fn = File(f'./board/crypto/certs/{name}.pub').srcnode().get_path()

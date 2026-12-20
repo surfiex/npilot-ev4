@@ -2,10 +2,11 @@ import math
 import time
 import numpy as np
 from opendbc.can import CANPacker
-from opendbc.car import Bus, DT_CTRL, make_tester_present_msg, structs
+from opendbc.car import Bus, CanData, DT_CTRL, make_tester_present_msg, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai import hyundaican, hyundaican_community, hyundaicanfd, spas
 from opendbc.car.hyundai.hyundaicanfd import CanBus
+from opendbc.car.hyundai.shudder_damping import AngleStepSmoother, ShudderDamper
 from opendbc.car.hyundai.values import CAR, SEND_MDPS12_CAR, Buttons, CarControllerParams, HyundaiFlags, HyundaiSafetyFlags
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.lateral import apply_driver_steer_torque_limits, common_fault_avoidance
@@ -365,6 +366,14 @@ class CarController(CarControllerBase):
     self.ldws_opt = self.param.get_bool('IsLdwsCar')
     self.stock_accel_weight = 0.0
     self.ev4_blinker_kick = Ev4BlinkerKickController(CP, self.CAN)
+    # EV4 low-speed steering shudder damping (9-10 Hz column mode mitigation)
+    self._is_ev4 = (CP.carFingerprint == CAR.KIA_EV4)
+    self.ev4_angle_smoother = AngleStepSmoother() if self._is_ev4 else None
+    self.ev4_shudder_damper = ShudderDamper(float(self.params.ANGLE_MAX_TORQUE)) if self._is_ev4 else None
+    # EV4 parked automatic DTC clear for FR_CMR (0x7C4) & ADAS_DRV (0x730) after latActive use
+    self.ev4_park_dtc_clear_enabled = bool(self._is_ev4 and (CP.flags & HyundaiFlags.CANFD_CAMERA_SCC))
+    self.ev4_park_dtc_dirty = False
+    self.ev4_park_dtc_start_frame: int | None = None
 
   def _update_angle_authority(self, CC, CS) -> int:
     torque_threshold = max(float(self.params.STEER_THRESHOLD), 1.0)
@@ -654,6 +663,13 @@ class CarController(CarControllerBase):
                                                                        MAX_ANGLE_CONSECUTIVE_FRAMES)
 
     steering_authority = self._update_angle_authority(CC, CS) if angle_control else 0
+    if angle_control and self.ev4_shudder_damper is not None:
+      shudder_cap = int(round(self.ev4_shudder_damper.update(
+        CS.out.steeringTorque,
+        CS.out.vEgoRaw,
+        bool(CC.latActive and not self.angle_override_yield and steering_authority > 0),
+      )))
+      steering_authority = min(steering_authority, max(0, shudder_cap))
     if angle_control:
       apply_steer_req = bool(CC.latActive and not self.angle_override_yield and steering_authority > 0)
 
@@ -673,6 +689,8 @@ class CarController(CarControllerBase):
       getattr(CS, "model_v2", None),
       angle_rate_scale=angle_rate_scale,
     )
+    if angle_control and self.ev4_angle_smoother is not None:
+      apply_angle = self.ev4_angle_smoother.update(apply_angle, CS.out.vEgoRaw, apply_steer_req)
 
     if not CC.latActive:
       apply_torque = 0
@@ -770,7 +788,51 @@ class CarController(CarControllerBase):
     if self.frame % 50 == 0 and self.CP.openpilotLongitudinalControl and self.CP.sccBus == 0:
       can_sends.append(hyundaican.create_frt_radar_opt(self.packer))
 
+    can_sends.extend(self._ev4_park_dtc_clear_msgs(CC, CS))
     return can_sends
+
+  def _ev4_park_dtc_clear_msgs(self, CC, CS) -> list[CanData]:
+    """Clear EV4 FR_CMR (0x7C4 bus 0) & ADAS_DRV (0x730 bus 2) steering-mismatch DTCs once parked.
+
+    Strictly gated in BOTH software (P gear, standstill, !enabled, !latActive, only after latActive
+    was used) AND Panda hardware safety (!vehicle_moving, !controls_allowed, exact 3 UDS payloads).
+    """
+    if not self.ev4_park_dtc_clear_enabled:
+      return []
+    if CC.latActive:
+      self.ev4_park_dtc_dirty = True
+      self.ev4_park_dtc_start_frame = None
+      return []
+    parked = (
+      CS.out.gearShifter == structs.CarState.GearShifter.park
+      and CS.out.standstill
+      and not CC.enabled
+      and not CC.latActive
+    )
+    if not parked:
+      self.ev4_park_dtc_start_frame = None
+      return []
+    if not self.ev4_park_dtc_dirty:
+      return []
+    if self.ev4_park_dtc_start_frame is None:
+      self.ev4_park_dtc_start_frame = self.frame
+    elapsed = self.frame - self.ev4_park_dtc_start_frame
+    schedule = (
+      (5, b"\x04\x14\xFF\xFF\xFF\x00\x00\x00"),   # +50 ms: ClearDTC (Default session)
+      (11, b"\x02\x10\x03\x00\x00\x00\x00\x00"),  # +110 ms: Extended diagnostic session
+      (16, b"\x04\x14\xFF\xFF\xFF\x00\x00\x00"),  # +160 ms: ClearDTC (Extended session)
+      (21, b"\x02\x10\x01\x00\x00\x00\x00\x00"),  # +210 ms: Return to Default session
+    )
+    msgs: list[CanData] = []
+    for step_frame, payload in schedule:
+      if elapsed == step_frame:
+        msgs.append(CanData(0x7C4, payload, self.CAN.ECAN))
+        msgs.append(CanData(0x730, payload, self.CAN.CAM))
+        if step_frame == schedule[-1][0]:
+          self.ev4_park_dtc_dirty = False
+          self.ev4_park_dtc_start_frame = None
+        break
+    return msgs
 
   def create_canfd_msgs(self, apply_steer_req, apply_torque, apply_angle, steering_authority, angle_control,
                         set_speed_in_units, accel, stopping, hud_control, CS, CC):
@@ -868,7 +930,51 @@ class CarController(CarControllerBase):
               can_sends.append(hyundaicanfd.create_buttons(self.packer, self.CP, self.CAN, CS.buttons_counter + 1, Buttons.RES_ACCEL))
             self.last_button_frame = self.frame
 
+    can_sends.extend(self._ev4_park_dtc_clear_msgs(CC, CS))
     return can_sends
+
+  def _ev4_park_dtc_clear_msgs(self, CC, CS) -> list[CanData]:
+    """Clear EV4 FR_CMR (0x7C4 bus 0) & ADAS_DRV (0x730 bus 2) steering-mismatch DTCs once parked.
+
+    Strictly gated in BOTH software (P gear, standstill, !enabled, !latActive, only after latActive
+    was used) AND Panda hardware safety (!vehicle_moving, !controls_allowed, exact 3 UDS payloads).
+    """
+    if not self.ev4_park_dtc_clear_enabled:
+      return []
+    if CC.latActive:
+      self.ev4_park_dtc_dirty = True
+      self.ev4_park_dtc_start_frame = None
+      return []
+    parked = (
+      CS.out.gearShifter == structs.CarState.GearShifter.park
+      and CS.out.standstill
+      and not CC.enabled
+      and not CC.latActive
+    )
+    if not parked:
+      self.ev4_park_dtc_start_frame = None
+      return []
+    if not self.ev4_park_dtc_dirty:
+      return []
+    if self.ev4_park_dtc_start_frame is None:
+      self.ev4_park_dtc_start_frame = self.frame
+    elapsed = self.frame - self.ev4_park_dtc_start_frame
+    schedule = (
+      (5, b"\x04\x14\xFF\xFF\xFF\x00\x00\x00"),   # +50 ms: ClearDTC (Default session)
+      (11, b"\x02\x10\x03\x00\x00\x00\x00\x00"),  # +110 ms: Extended diagnostic session
+      (16, b"\x04\x14\xFF\xFF\xFF\x00\x00\x00"),  # +160 ms: ClearDTC (Extended session)
+      (21, b"\x02\x10\x01\x00\x00\x00\x00\x00"),  # +210 ms: Return to Default session
+    )
+    msgs: list[CanData] = []
+    for step_frame, payload in schedule:
+      if elapsed == step_frame:
+        msgs.append(CanData(0x7C4, payload, self.CAN.ECAN))
+        msgs.append(CanData(0x730, payload, self.CAN.CAM))
+        if step_frame == schedule[-1][0]:
+          self.ev4_park_dtc_dirty = False
+          self.ev4_park_dtc_start_frame = None
+        break
+    return msgs
 
   def get_stock_cam_accel(self, apply_accel, stock_accel, scc11):
     stock_cam = scc11["Navi_SCC_Camera_Act"] == 2 and scc11["Navi_SCC_Camera_Status"] == 2

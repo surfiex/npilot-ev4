@@ -26,12 +26,43 @@
 
 // ****************************** safety mode ******************************
 
+static uint8_t applied_can_mode = CAN_MODE_NORMAL;
+static uint8_t applied_can_harness_status = HARNESS_STATUS_NC;
+
+static void apply_can_mode(uint8_t mode) {
+  current_board->set_can_mode(mode);
+  applied_can_mode = mode;
+  applied_can_harness_status = harness.status;
+}
+
 // this is the only way to leave silent mode
 void set_safety_mode(uint16_t mode, uint16_t param) {
   uint16_t mode_copy = mode;
   if ((faults & PERMANENT_FAULTS) != 0U) {
     mode_copy = SAFETY_SILENT;
   }
+
+  bool preserve_can = false;
+  bool transition_critical = false;
+  #if defined(STM32H7) && !defined(PANDA_BODY)
+  // On a live ELM327 -> Hyundai/CANFD handoff, keep error-free FDCAN controllers
+  // running instead of busy-waiting through six blocking INIT cycles inside SPI RX.
+  ENTER_CRITICAL();
+  if ((safety_setup.current_safety_mode == SAFETY_ELM327) && (safety_setup.current_safety_param != 0U) &&
+      ((mode_copy == SAFETY_HYUNDAI) || (mode_copy == SAFETY_HYUNDAI_LEGACY) || (mode_copy == SAFETY_HYUNDAI_CANFD)) &&
+      !can_silent && !can_loopback && !power_save_enabled &&
+      (harness.status != HARNESS_STATUS_NC) &&
+      (applied_can_mode == CAN_MODE_NORMAL) && (applied_can_harness_status == harness.status)) {
+    preserve_can = can_preserve_configuration();
+  }
+  if (preserve_can) {
+    transition_critical = true;
+    can_clear_safety_transition_queues();
+  } else {
+    EXIT_CRITICAL();
+  }
+  #endif
+
   mpu_safety_open();
   int err = set_safety_hooks(mode_copy, param);
   if (err == -1) {
@@ -40,6 +71,7 @@ void set_safety_mode(uint16_t mode, uint16_t param) {
     err = set_safety_hooks(mode_copy, 0U);
     // TERMINAL ERROR: we can't continue if SILENT safety mode isn't succesfully set
     assert_fatal(err == 0, "Error: Failed setting SILENT mode. Hanging\n");
+    preserve_can = false;
   }
   mpu_safety_close();
   canfd_hyundai_fwd_reset();
@@ -49,12 +81,12 @@ void set_safety_mode(uint16_t mode, uint16_t param) {
   switch (mode_copy) {
     case SAFETY_SILENT:
       set_intercept_relay(false, false);
-      current_board->set_can_mode(CAN_MODE_NORMAL);
+      apply_can_mode(CAN_MODE_NORMAL);
       can_silent = true;
       break;
     case SAFETY_NOOUTPUT:
       set_intercept_relay(false, false);
-      current_board->set_can_mode(CAN_MODE_NORMAL);
+      apply_can_mode(CAN_MODE_NORMAL);
       can_silent = false;
       break;
     case SAFETY_ELM327:
@@ -66,9 +98,9 @@ void set_safety_mode(uint16_t mode, uint16_t param) {
       // TODO: rewrite using hardware queues rather than fifo to cancel specific messages
       can_clear_send(CANIF_FROM_CAN_NUM(1), 1);
       if (param == 0U) {
-        current_board->set_can_mode(CAN_MODE_OBD_CAN2);
+        apply_can_mode(CAN_MODE_OBD_CAN2);
       } else {
-        current_board->set_can_mode(CAN_MODE_NORMAL);
+        apply_can_mode(CAN_MODE_NORMAL);
       }
       can_silent = false;
       break;
@@ -76,11 +108,18 @@ void set_safety_mode(uint16_t mode, uint16_t param) {
       set_intercept_relay(true, false);
       heartbeat_counter = 0U;
       heartbeat_lost = false;
-      current_board->set_can_mode(CAN_MODE_NORMAL);
+      if (!preserve_can) {
+        apply_can_mode(CAN_MODE_NORMAL);
+      }
       can_silent = false;
       break;
   }
-  can_init_all();
+  if (transition_critical) {
+    EXIT_CRITICAL();
+  }
+  if (!preserve_can) {
+    can_init_all();
+  }
 }
 
 // SILENT clears controls_allowed and opens the relay

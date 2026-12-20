@@ -10,7 +10,25 @@ import time
 from typing import Any
 
 from Crypto.Cipher import DES
+import numpy as np
 from PIL import Image
+
+_TURBOJPEG_CHECKED = False
+_TURBOJPEG_OBJ = None
+
+
+def _get_turbojpeg():
+  """Lazily probe optional PyTurboJPEG / libturbojpeg SIMD encoder (falls back cleanly to Pillow)."""
+  global _TURBOJPEG_CHECKED, _TURBOJPEG_OBJ
+  if _TURBOJPEG_CHECKED:
+    return _TURBOJPEG_OBJ
+  _TURBOJPEG_CHECKED = True
+  try:
+    from turbojpeg import TurboJPEG
+    _TURBOJPEG_OBJ = TurboJPEG()
+  except Exception:
+    _TURBOJPEG_OBJ = None
+  return _TURBOJPEG_OBJ
 
 TURZX_VENDOR_ID = 0x1CBE
 # pid -> (display_name, native_portrait_w, native_portrait_h, visible_portrait_w)
@@ -183,6 +201,19 @@ def encode_portrait_jpeg(
   target = buf if buf is not None else BytesIO()
   q = max(30, min(95, int(quality)))
   sub = 0 if int(subsampling) == 0 else (1 if int(subsampling) == 1 else 2)
+
+  tj = _get_turbojpeg()
+  if tj is not None:
+    try:
+      from turbojpeg import TJPF_RGB, TJSAMP_420, TJSAMP_422, TJSAMP_444
+      rgb_arr = np.asarray(rotated, dtype=np.uint8)
+      samp_map = {0: TJSAMP_444, 1: TJSAMP_422, 2: TJSAMP_420}
+      for try_q, try_sub in ((q, sub), (min(q, 82), sub), (min(q, 72), 2)):
+        data = tj.encode(rgb_arr, quality=try_q, pixel_format=TJPF_RGB, jpeg_subsample=samp_map[try_sub])
+        if max_bytes <= 0 or len(data) <= max_bytes or try_q <= 72:
+          return data
+    except Exception:
+      pass
 
   for try_q, try_sub in ((q, sub), (min(q, 82), sub), (min(q, 72), 2)):
     target.seek(0)

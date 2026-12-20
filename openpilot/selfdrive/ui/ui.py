@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
+import gc
 import os
 import sys
-import threading
 import time
 
 from openpilot.cereal import messaging
+from openpilot.common.display_scheduling import DisplayScheduler, LITTLE_CORES, malloc_trim_now
 from openpilot.common.hardware import COMMA_HARDWARE
-from openpilot.common.realtime import Priority, config_realtime_process
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.selfdrive.ui.layouts.main import MainLayout
 from openpilot.selfdrive.ui.mici.layouts.main import MiciMainLayout
@@ -15,30 +15,22 @@ from openpilot.selfdrive.ui.ui_state import ui_state
 BIG_UI = gui_app.big_ui()
 
 
-def set_core_affinity(cores: set[int]):
-  # every thread follows the renderer: they take the GIL it needs, and on its core they only run while it waits for vsync.
-  # on another core, that core's realtime processes can preempt one holding the GIL, stalling the renderer for a frame
-  os.sched_setaffinity(0, cores)
-  for thread in threading.enumerate():
-    try:
-      if thread.native_id is not None:  # None until it's started
-        os.sched_setaffinity(thread.native_id, cores)
-    except ProcessLookupError:  # it's already gone
-      pass
-
-
 def main():
-  cores = {5, }
-  # the threads it starts don't inherit realtime priority, so they can't hold off the renderer
-  config_realtime_process(0, Priority.CTRL_HIGH)
+  # Disable cyclic GC during UI rendering to prevent frame hitches; collect gently when offroad.
+  gc.disable()
   if COMMA_HARDWARE:
-    os.sched_setscheduler(0, os.SCHED_FIFO | os.SCHED_RESET_ON_FORK, os.sched_param(Priority.CTRL_HIGH))
     try:
-      set_core_affinity(cores)
-    except OSError:  # offline in power save, the render loop moves us once it's back
+      os.sched_setscheduler(0, os.SCHED_OTHER, os.sched_param(0))
+      os.sched_setaffinity(0, set(LITTLE_CORES))
+    except OSError:
       pass
-  # a thread waiting for the GIL takes it from the one holding it after this long
+  # Short GIL switch interval keeps worker threads responsive without holding off the renderer
   sys.setswitchinterval(0.001)
+
+  # Onroad: SCHED_OTHER nice 19 on {0,1,2,3,6} so UI never preempts RT card/controlsd/modeld.
+  # Offroad: returns to little cores {0,1,2,3} cleanly across power-save CPU hotplug.
+  display_sched = DisplayScheduler(onroad_core=6, enabled=COMMA_HARDWARE, include_little=True)
+  display_sched.update(onroad=False, force=True)
 
   gui_app.init_window("UI")
   if BIG_UI:
@@ -47,18 +39,19 @@ def main():
     MiciMainLayout()
 
   pm = messaging.PubMaster(['uiDebug'])
+  last_offroad_gc = time.monotonic()
   for should_render, frame_time, cpu_time in gui_app.render():
     extra_start = time.monotonic()
     ui_state.update()
+    onroad = bool(ui_state.started)
+    display_sched.update(onroad=onroad)
+
+    if not onroad and (extra_start - last_offroad_gc) >= 30.0:
+      gc.collect(0)
+      malloc_trim_now()
+      last_offroad_gc = extra_start
 
     if should_render:
-      # reaffine after power save offlines our core
-      if COMMA_HARDWARE and os.sched_getaffinity(0) != cores:
-        try:
-          set_core_affinity(cores)
-        except OSError:
-          pass
-
       extra_cpu = time.monotonic() - extra_start
       msg = messaging.new_message('uiDebug')
       msg.uiDebug.cpuTimeMillis = (cpu_time + extra_cpu) * 1000

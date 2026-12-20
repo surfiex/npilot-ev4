@@ -1,3 +1,4 @@
+from collections import deque
 import math
 import numpy as np
 from openpilot.cereal import log
@@ -210,6 +211,20 @@ class CornerLaneCenterGuard:
   INSIDE_CUT_MAX_CURV_VALS = (0.0120, 0.0086, 0.0065, 0.0040)
   STRAIGHT_MAX_CURV_BP = (3.5, 10.0, 18.0, 28.0)
   STRAIGHT_MAX_CURV_VALS = (0.0011, 0.0009, 0.0007, 0.0005)
+  # ej Centering Guards (boundary-jump geometry suppression & straight entry hold/ramp)
+  GEOM_JUMP_WINDOW_S = 0.32              # s sliding window for camera lane-boundary jump detection
+  GEOM_SUPPRESS_S = 1.00                 # s non-barrier centering holdoff after a boundary jump
+  GEOM_RECOVER_STABLE_S = 0.20           # s stable width & offset required before resuming centering
+  GEOM_JUMP_CENTER_MIN_M = 0.18          # m minimum center jump to inspect
+  GEOM_JUMP_WIDTH_M = 0.25               # m width jump triggering suppression
+  GEOM_JUMP_LARGE_M = 0.65               # m absolute center jump triggering suppression even at high prob
+  GEOM_JUMP_WEAK_M = 0.40                # m center jump threshold when line prob < 0.80
+  GEOM_JUMP_PATH_MAX_M = 0.18            # m max model-path motion confirming jump is a vision artifact
+  GEOM_STABLE_WIDTH_PTP_M = 0.22         # m max width ptp during recovery window
+  GEOM_STABLE_CENTER_PTP_M = 0.16        # m max center ptp during recovery window
+  STRAIGHT_ENTRY_HOLD_S = 0.20           # s sustained same-side drift required on straight before ramp
+  STRAIGHT_ENTRY_RAMP_S = 0.20           # s smoothstep ramp 0->1 after straight entry hold
+  AVOIDANCE_MIN_SHIFT_M = 0.22           # m model path shift away from obstacle preserving E2E avoidance
 
   def __init__(self, dt: float = DT_CTRL):
     self.dt = dt
@@ -224,6 +239,15 @@ class CornerLaneCenterGuard:
     self._md_obj = None
     self._md_frame = None
     self._md_inputs = None
+    # ej Centering Guard state (boundary jump suppression & straight entry hold)
+    self._sim_t: float = 0.0
+    self._geom_hist: deque[tuple[float, float, float, float, float]] = deque(maxlen=40)  # (t, ctr, w, path_y0, min_p)
+    self._geom_suppress_until: float = 0.0
+    self._geom_stable_hist: deque[tuple[float, float, float]] = deque(maxlen=25)  # (t, ctr, w)
+    self._straight_hold_sign: int = 0
+    self._straight_hold_s: float = 0.0
+    self.geom_suppressed: bool = False
+    self.avoidance_active: bool = False
 
   def _model_inputs(self, model_v2):
     """Parse Cap'n Proto modelV2 once per model frame (20 Hz) instead of every 100 Hz control tick."""
@@ -294,12 +318,112 @@ class CornerLaneCenterGuard:
     self._prev_out = 0.0
     self._lc_ramp = 1.0
     self._shyness_eff = 0.0
+    self._geom_hist.clear()
+    self._geom_suppress_until = 0.0
+    self._geom_stable_hist.clear()
+    self._straight_hold_sign = 0
+    self._straight_hold_s = 0.0
+    self.geom_suppressed = False
+    self.avoidance_active = False
+
+  def _update_boundary_jump_guard(
+    self,
+    *,
+    both_lines: bool,
+    raw_center: float,
+    width_m: float,
+    path_y0: float,
+    min_prob: float,
+  ) -> bool:
+    """Return True when lane geometry is usable; False when a 320 ms camera boundary jump suppresses centering."""
+    t = self._sim_t
+    if not both_lines or not (2.2 <= width_m <= 5.2):
+      self._geom_stable_hist.clear()
+      self.geom_suppressed = t < self._geom_suppress_until
+      return not self.geom_suppressed
+
+    while self._geom_hist and (t - self._geom_hist[0][0]) > self.GEOM_JUMP_WINDOW_S:
+      self._geom_hist.popleft()
+
+    jumped = False
+    for _, prev_ctr, prev_w, prev_py, _ in self._geom_hist:
+      d_ctr = abs(raw_center - prev_ctr)
+      if d_ctr < self.GEOM_JUMP_CENTER_MIN_M:
+        continue
+      d_path = abs(path_y0 - prev_py)
+      if d_path > self.GEOM_JUMP_PATH_MAX_M:
+        continue
+      d_w = abs(width_m - prev_w)
+      if (
+        d_w >= self.GEOM_JUMP_WIDTH_M
+        or d_ctr >= self.GEOM_JUMP_LARGE_M
+        or (min_prob < 0.80 and d_ctr >= self.GEOM_JUMP_WEAK_M)
+      ):
+        jumped = True
+        break
+
+    self._geom_hist.append((t, raw_center, width_m, path_y0, min_prob))
+    if jumped:
+      self._geom_suppress_until = t + self.GEOM_SUPPRESS_S
+      self._geom_stable_hist.clear()
+      self.geom_suppressed = True
+      return False
+
+    if t < self._geom_suppress_until:
+      self._geom_stable_hist.clear()
+      self.geom_suppressed = True
+      return False
+
+    if self.geom_suppressed:
+      if 2.5 <= width_m <= 4.7:
+        self._geom_stable_hist.append((t, raw_center, width_m))
+        while self._geom_stable_hist and (t - self._geom_stable_hist[0][0]) > (self.GEOM_RECOVER_STABLE_S + 0.05):
+          self._geom_stable_hist.popleft()
+        span = self._geom_stable_hist[-1][0] - self._geom_stable_hist[0][0]
+        if span >= self.GEOM_RECOVER_STABLE_S and len(self._geom_stable_hist) >= 3:
+          ctrs = [s[1] for s in self._geom_stable_hist]
+          ws = [s[2] for s in self._geom_stable_hist]
+          if (max(ws) - min(ws)) <= self.GEOM_STABLE_WIDTH_PTP_M and (max(ctrs) - min(ctrs)) <= self.GEOM_STABLE_CENTER_PTP_M:
+            self.geom_suppressed = False
+            self._geom_stable_hist.clear()
+      else:
+        self._geom_stable_hist.clear()
+      return not self.geom_suppressed
+
+    return True
+
+  def _update_straight_entry_scale(self, raw_center: float, deadzone: float, active_straight: bool) -> float:
+    """Require sustained same-side drift on straight roads before smoothly ramping non-barrier centering."""
+    if not active_straight:
+      self._straight_hold_sign = 0
+      self._straight_hold_s = 0.0
+      return 1.0
+    abs_err = abs(raw_center)
+    sign = 1 if raw_center > 0.0 else (-1 if raw_center < 0.0 else 0)
+    if sign == 0 or abs_err < 0.5 * deadzone or (self._straight_hold_sign != 0 and sign != self._straight_hold_sign):
+      self._straight_hold_sign = 0
+      self._straight_hold_s = 0.0
+      return 0.0
+    if abs_err >= deadzone:
+      self._straight_hold_sign = sign
+      self._straight_hold_s += self.dt
+    elif self._straight_hold_sign != 0:
+      self._straight_hold_s += self.dt
+    else:
+      return 0.0
+    if self._straight_hold_s < self.STRAIGHT_ENTRY_HOLD_S:
+      return 0.0
+    u = float(clip((self._straight_hold_s - self.STRAIGHT_ENTRY_HOLD_S) / max(self.STRAIGHT_ENTRY_RAMP_S, 1e-3), 0.0, 1.0))
+    return u * u * (3.0 - 2.0 * u)
 
   def _decay(self) -> float:
     self.err_filter.update(0.0)
     self.derr_filter.update(0.0)
     self._prev_err = float(self.err_filter.x)
     self._shyness_eff = 0.0
+    self._straight_hold_sign = 0
+    self._straight_hold_s = 0.0
+    self.avoidance_active = False
     out = float(self.out_filter.update(0.0))
     self._prev_out = out
     return out
@@ -307,7 +431,9 @@ class CornerLaneCenterGuard:
   def update(self, active: bool, v_ego: float, e2e_curv: float, model_v2,
              lane_changing: bool = False, camera_offset: float | None = None,
              center_gain: float | None = None, straight_deadzone: float | None = None,
-             shyness_offset_m: float = 0.0, inside_curb_only_side: str = "none") -> float:
+             shyness_offset_m: float = 0.0, inside_curb_only_side: str = "none",
+             avoidance_side: int = 0) -> float:
+    self._sim_t += self.dt
     curb_side = inside_curb_only_side if inside_curb_only_side in ("left", "right") else "none"
     if lane_changing and curb_side == "none":
       self._lc_ramp = 0.0
@@ -466,18 +592,56 @@ class CornerLaneCenterGuard:
 
     if curb_side != "none":
       center_eff = 0.0
+      self.avoidance_active = False
     else:
+      # 1) ej Centering Guard: 320 ms camera boundary-jump geometry suppression (never disables barrier/edge safety)
+      path_y0 = float(md_look[1][0]) if (md_look is not None and len(md_look[1]) > 0) else 0.0
+      geom_ok = self._update_boundary_jump_guard(
+        both_lines=(w_l > 0.25 and w_r > 0.25),
+        raw_center=0.5 * (raw_l_y0 + raw_r_y0),
+        width_m=w0,
+        path_y0=path_y0,
+        min_prob=min(l_p, r_p),
+      )
       deadzone = dz_straight + curve_blend * (self.CURVE_DEADZONE_M - dz_straight)
       if abs(self._shyness_eff) > 0.02:
         deadzone = max(0.05, deadzone - min(0.08, 0.45 * abs(self._shyness_eff)))
       raw_center = lane_err * lane_conf
+      # 2) ej Centering Guard: straight-road entry hold + smoothstep ramp (rejects single-frame noise)
+      is_pure_straight = (
+        curve_blend < 0.15
+        and abs(barrier_err) < 1e-3
+        and abs(edge_err) < 1e-3
+        and abs(self._shyness_eff) <= 0.02
+      )
+      entry_scale = self._update_straight_entry_scale(raw_center, deadzone, is_pure_straight)
       excess = abs(raw_center) - deadzone
-      if excess <= 0.0:
+      if not geom_ok or excess <= 0.0 or entry_scale <= 0.0:
         center_eff = 0.0
       else:
         # Smooth C1 quadratic ramp past deadzone kills micro-chatter even at dz_straight=0.05 m
         soft_excess = excess * min(1.0, excess / self.DEADZONE_SOFT_BAND_M)
-        center_eff = math.copysign(soft_excess, raw_center)
+        center_eff = math.copysign(soft_excess * entry_scale, raw_center)
+
+      # 3) In-lane roadside obstacle avoidance preservation (LaneAvoidanceGuard concept):
+      # If an obstacle is on `obs_side` (+1 right / -1 left) and E2E is cleanly giving extra clearance
+      # inside the lane (no barrier/edge intrusion), never let centering push back toward the obstacle.
+      obs_side = int(avoidance_side)
+      if obs_side == 0 and abs(self._shyness_eff) > 0.04:
+        # Positive shyness_offset_m shifts target right (+), meaning obstacle is on left (-1); vice versa
+        obs_side = -1 if self._shyness_eff > 0.0 else 1
+      self.avoidance_active = False
+      if obs_side != 0 and abs(barrier_err) < 1e-3 and abs(edge_err) < 1e-3:
+        # In openpilot model y (right positive): obstacle on right (+1) -> pushing right (+center_eff) approaches it
+        # Wait: lane_err = 0.5*(l_y0 + r_y0) > 0 means car is left of center, so +center_eff steers right (+).
+        raw_ctr_unshifted = 0.5 * (raw_l_y0 + raw_r_y0)
+        shifted_away = (obs_side > 0 and raw_ctr_unshifted >= self.AVOIDANCE_MIN_SHIFT_M) or (
+          obs_side < 0 and raw_ctr_unshifted <= -self.AVOIDANCE_MIN_SHIFT_M
+        )
+        pushing_toward_obs = (obs_side > 0 and center_eff > 0.0) or (obs_side < 0 and center_eff < 0.0)
+        if shifted_away and pushing_toward_obs:
+          center_eff = 0.0
+          self.avoidance_active = True
 
     total_err = float(clip(center_eff + 0.85 * barrier_err + edge_err, -1.8, 1.8))
 

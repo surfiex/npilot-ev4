@@ -10058,6 +10058,13 @@ class TurzxHudController:
     self._frames_sent = 0
     self._last_error = ""
     self._last_onroad_mono = 0.0
+    self._display_sched = None
+    try:
+      from openpilot.common.display_scheduling import DisplayScheduler
+      from openpilot.common.hardware import COMMA_HARDWARE
+      self._display_sched = DisplayScheduler(onroad_core=4, enabled=COMMA_HARDWARE, include_little=True)
+    except Exception:
+      self._display_sched = None
 
   def _read_car_name(self) -> str:
     try:
@@ -10516,6 +10523,9 @@ class TurzxHudController:
           last_ip_mono = frame_start
 
         offroad = cached_offroad
+        if self._display_sched is not None:
+          hud_tids = [t.native_id for t in (self._thread, self._usb_thread) if t is not None and t.native_id]
+          self._display_sched.update(onroad=not offroad, tids=hud_tids)
         offroad_output = bool(cfg.get("offroad_output", False))
         now = frame_start
         if not offroad:
@@ -10553,6 +10563,11 @@ class TurzxHudController:
           sm = None
           can_sock = None
           self._side_tracker.reset()
+          try:
+            from openpilot.common.display_scheduling import malloc_trim_now
+            malloc_trim_now()
+          except Exception:
+            pass
           self._wake_event.wait(1.0)
           self._wake_event.clear()
           continue

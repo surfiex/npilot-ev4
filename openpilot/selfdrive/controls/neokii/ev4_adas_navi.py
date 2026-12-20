@@ -629,6 +629,15 @@ class Ev4AdasisDecoder:
     self.stub_exit_side: int = 0                  # 1=left, 2=right
     self.stub_target_dist_m: float | None = None
     self.last_093_debug: dict[str, Any] | None = None
+    # EV4 native 2500m fork lane inference (0x099 segments + 0x09A paired 0xA9/0x49 legs + 0x094 tapers)
+    self.fork_segments: list[tuple[float, int, int, int]] = []  # (mono, offset, lanes, fow)
+    self.fork_legs: list[dict[str, Any]] = []
+    self.fork_pairs: list[dict[str, Any]] = []
+    self.fork_tapers: list[dict[str, Any]] = []
+    self._fork_lane_state: tuple[int, int, int] | None = None
+    self._fork_lane_since: float = 0.0
+    self._fork_confirmed_key: tuple[float, int, int] | None = None
+    self._fork_prep_key: tuple[float, int, int] | None = None
 
     self.rx_counts: dict[str, int] = {
       "0x093": 0, "0x094": 0, "0x098": 0, "0x099": 0, "0x09a": 0, "0x363": 0, "0x364": 0,
@@ -651,6 +660,8 @@ class Ev4AdasisDecoder:
     if self.stub_target_dist_m is not None and self.stub_target_dist_m < d - 20.0:
       self.stub_target_dist_m = None
       self.stub_exit_side = 0
+    self.fork_pairs = [fp for fp in self.fork_pairs if fp["other"]["target"] >= d - 40.0][-16:]
+    self.fork_tapers = [tp for tp in self.fork_tapers if tp["end"] >= d - 40.0][-16:]
 
   def _add_event(
     self,
@@ -834,7 +845,15 @@ class Ev4AdasisDecoder:
         self.section = None
         self.cam_status_event = None
         self.path_index = None
+        self.fork_segments.clear()
+        self.fork_legs.clear()
+        self.fork_pairs.clear()
+        self.fork_tapers.clear()
       else:
+        seg_offset = raw & 0x1FFF
+        if rstate == 1 and pidx == 8 and 0 < seg_offset <= ADASIS_MAX_EVENT_DIST_M:
+          self.fork_segments.append((t, seg_offset, seg_lanes, seg_fow))
+          del self.fork_segments[:-8]
         path_changed = self.path_index is not None and self.path_index != pidx
         left_route = self.route_state == 1 and rstate != 1
         if self.route_state != rstate or self.path_index != pidx:
@@ -931,6 +950,18 @@ class Ev4AdasisDecoder:
           if 7 < spd_code <= 31 and 0 < offset <= ADASIS_MAX_EVENT_DIST_M and length > 0.0:
             start = self.total_dist_m + float(offset)
             self.section = {"start": start, "end": start + length, "speed": (spd_code - 1) * 5}
+      elif ptype == 16 and pidx == 8 and v0 == 1 and 0 < offset <= ADASIS_MAX_EVENT_DIST_M and 0 < dist_raw < 1023:
+        # EV4 empirical taper profile (type 16, v0=1, even v1 in 2..12 -> lane = v1 // 2)
+        if 2 <= v1 <= 12 and (v1 % 2) == 0:
+          start = self.total_dist_m + float(offset)
+          self.fork_tapers.append({
+            "mono": t,
+            "start": start,
+            "end": start + 2.0 * float(dist_raw),
+            "lane": v1 // 2,
+            "mainline": int(self.map_lane_count),
+          })
+          del self.fork_tapers[:-16]
       return True
 
     if addr == 0x098 and n >= 16:
@@ -952,14 +983,56 @@ class Ev4AdasisDecoder:
 
     if addr == 0x09A and n >= 16:
       chunk = dat[8:16]
-      if _is_ff_padding(chunk):
+      if _is_ff_padding(chunk) or chunk == b"\x00" * 8:
         return False
       val = int.from_bytes(chunk, "little")
       offset = val & 0x1FFF
+      pidx = (val >> 13) & 0x3F
+      branch_type = (val >> 24) & 0xFF
+      route_flag = bool((val >> 35) & 0x1)
+      sub_flags = (val >> 36) & 0xF
+      turn_raw = (val >> 40) & 0xFF
+      turn_angle = float(turn_raw - 256 if turn_raw >= 128 else turn_raw)
+      fow = (val >> 48) & 0xF
+      lanes = (val >> 52) & 0xF
       self.rx_counts["0x09a"] += 1
       self.last_rx_mono = t
       if 0 < offset <= ADASIS_MAX_EVENT_DIST_M:
-        self.stub_target_dist_m = self.total_dist_m + float(offset)
+        target_d = self.total_dist_m + float(offset)
+        self.stub_target_dist_m = target_d
+        if pidx == 8:
+          leg = {
+            "mono": t,
+            "offset": offset,
+            "target": target_d,
+            "angle": turn_angle,
+            "lanes": lanes,
+            "fow": fow,
+            "routed": route_flag,
+          }
+          if branch_type == 0xA9 and sub_flags == 0:
+            self.fork_legs.append(leg)
+            del self.fork_legs[:-8]
+          elif branch_type == 0x49:
+            primaries = [
+              p for p in self.fork_legs
+              if 0.0 <= (t - p["mono"]) <= 0.85
+              and abs(p["offset"] - offset) < 30
+              and abs(p["target"] - target_d) < 30.0
+            ]
+            if len(primaries) == 1:
+              p = primaries[0]
+              seg_matches = [
+                (sl, sf) for ts, off, sl, sf in self.fork_segments
+                if abs(ts - p["mono"]) <= 0.15 and off == p["offset"]
+              ]
+              selected = bool(p["routed"] and leg["routed"] and seg_matches == [(p["lanes"], p["fow"])])
+              self.fork_pairs.append({"primary": p, "other": leg, "selected": selected})
+              del self.fork_pairs[:-16]
+              if p["angle"] > leg["angle"]:
+                self.stub_exit_side = 2  # right fork
+              elif p["angle"] < leg["angle"]:
+                self.stub_exit_side = 1  # left fork
       return True
 
     return False
@@ -1010,6 +1083,88 @@ class Ev4AdasisDecoder:
     if best_prev >= 180.0:
       return 0.0, 0.0, False
     return round(best_prev, 1), round(best_dist, 1), best_ramp
+
+  def resolve_fork_lane(
+    self,
+    *,
+    turn_info: int,
+    remaining_m: float,
+    cur_lane: int,
+    lane_cnt: int,
+    now: float,
+  ) -> dict[str, Any]:
+    """Infer EV4 mainline fork prep lane (<=2500 m) and close-range exit-opening hold (<=700 m)."""
+    out = {"fork_lane": 0, "fork_prep_lane": 0, "fork_lane_hold": False}
+    prev_fork, self._fork_confirmed_key = self._fork_confirmed_key, None
+    prev_prep, self._fork_prep_key = self._fork_prep_key, None
+    base = int(self.map_lane_count)
+    if self._fork_lane_state != (cur_lane, lane_cnt, base):
+      self._fork_lane_state = (cur_lane, lane_cnt, base)
+      self._fork_lane_since = now
+    if not (
+      self.fork_pairs
+      and self.route_state == 1
+      and self.link_class == 1
+      and 1 <= cur_lane <= lane_cnt <= 6
+      and 2 <= base <= 5
+      and lane_cnt in (base, base + 1)
+      and turn_info in (3, 4)
+      and 30.0 <= remaining_m <= ADASIS_MAX_EVENT_DIST_M
+    ):
+      return out
+
+    d = self.total_dist_m
+    ahead = [fp for fp in self.fork_pairs if (now - fp["other"]["mono"]) <= 150.0 and fp["other"]["target"] > d - 40.0]
+    matches = [fp for fp in ahead if abs(fp["other"]["target"] - d - remaining_m) <= 150.0]
+    if len(matches) != 1 or not matches[0]["selected"]:
+      return out
+    p, other = matches[0]["primary"], matches[0]["other"]
+    key = (other["mono"], turn_info, base)
+    stable = (now - self._fork_lane_since) >= 0.25
+    near = remaining_m <= 700.0 and (stable or prev_fork == key)
+    earlier = any(fp["other"]["target"] < other["target"] - 50.0 for fp in ahead)
+    prep = (
+      lane_cnt == base
+      and not earlier
+      and (stable or prev_prep == key)
+      and abs(other["target"] - d - remaining_m) <= 100.0
+    )
+    if not (near or prep):
+      return out
+    delta = p["angle"] - other["angle"]
+    if not (1 <= p["lanes"] <= 5 and 1 <= other["lanes"] <= 5 and abs(p["angle"]) <= 60.0 and abs(other["angle"]) <= 60.0 and 5.0 <= abs(delta) <= 80.0):
+      return out
+
+    if turn_info == 3:
+      # Left mainline split: stay in nearest of the leftmost continuing lanes
+      if delta < 0.0 and p["angle"] <= 0.0 and p["lanes"] < base and (p["lanes"] + other["lanes"]) in (base, base + 1):
+        if prep:
+          out["fork_prep_lane"] = min(cur_lane, p["lanes"])
+          self._fork_prep_key = key
+        if near:
+          out["fork_lane"] = min(cur_lane, p["lanes"])
+          out["fork_lane_hold"] = cur_lane <= p["lanes"]
+          self._fork_confirmed_key = key
+      return out
+
+    if delta <= 0.0 or p["angle"] <= 0.0:
+      return out
+    tapers = [tp for tp in self.fork_tapers if (now - tp["mono"]) <= 150.0 and abs(tp["end"] - other["target"]) <= 50.0]
+    if len(tapers) != 1:
+      return out
+    taper = tapers[0]
+    if taper["lane"] != base + 1 and not (taper["lane"] == base == taper["mainline"] + 1):
+      return out
+    if prep and taper["lane"] == base + 1 and taper["mainline"] == base and abs(taper["end"] - other["target"]) <= 15.0:
+      out["fork_prep_lane"] = base
+      self._fork_prep_key = key
+    if not near:
+      return out
+    out["fork_lane"] = base + 1
+    opening = stable and lane_cnt == base + 1 and not earlier and d >= taper["start"]
+    out["fork_lane_hold"] = cur_lane > base or (cur_lane == base and not opening)
+    self._fork_confirmed_key = key
+    return out
 
   def to_dict(
     self,
@@ -2892,6 +3047,16 @@ class Ev4AdasNaviManager:
     )
     sec_state = self._compute_section_state(t)
     adasis_d.update(sec_state)
+    # EV4 native 2500 m fork target lane & close-range exit-opening veto (0x099 + 0x09A + 0x094)
+    rr_d = self.rear_radar.to_dict(t)
+    fork_info = self.adasis.resolve_fork_lane(
+      turn_info=int(tbt_d.get("turn_info", 0) or 0) if tbt_d.get("active", False) else 0,
+      remaining_m=float(tbt_d.get("dist_m", 0.0) or 0.0) if tbt_d.get("active", False) else 0.0,
+      cur_lane=int(rr_d.get("current_lane", 0) or 0),
+      lane_cnt=int(rr_d.get("lane_count", 0) or 0),
+      now=t,
+    )
+    adasis_d.update(fork_info)
     # Evaluate ADASIS selected-route city turns AFTER section/bump/camera policy (carrot c3e50706f)
     horizon_turn = self.navi_turn.evaluate(
       t, self.adasis.total_dist_m,

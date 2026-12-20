@@ -213,6 +213,14 @@ class CarState(CarStateBase):
     self._ev4_1ea_ts: int | None = None
     self._ev4_161_ts: int | None = None
     self._ev4_162_ts: int | None = None
+    # EV4 0xA0 byte 7 wheel-direction rollback detection (unsigned wheel speeds on grades)
+    self.ev4_wheel_dir: str = "unk"
+    self.ev4_wheel_ts_ns: int = 0
+    self.ev4_wheel_reversing: bool = False
+    self.ev4_wheel_stationary: bool = False
+    self.ev4_wheel_forward: bool = False
+    self._ev4_rev_stamp_ns: int = 0
+    self.ev4_rollback_confirmed: bool = False
 
     # Cache constant CP flag checks as plain bools to avoid per-tick IntFlag.__and__ overhead
     flags = int(CP.flags)
@@ -533,6 +541,39 @@ class CarState(CarStateBase):
                       whl_fr <= STANDSTILL_THRESHOLD and
                       whl_rl <= STANDSTILL_THRESHOLD and
                       whl_rr <= STANDSTILL_THRESHOLD)
+
+    # EV4 0xA0 byte 7 bits 60..63 wheel direction: 0xA=reverse, 0x5=forward, 0x0+ESC_StdStillVal==1=stationary
+    if self.CP.carFingerprint == CAR.KIA_EV4:
+      raw_a0 = cp_dat.get(0xA0)
+      whl_ts_map = cp.ts_nanos.get("WHEEL_SPEEDS")
+      whl_stamp = max(whl_ts_map.values(), default=0) if whl_ts_map else 0
+      if raw_a0 is not None and len(raw_a0) >= 8 and whl_stamp > 0:
+        dirs = (raw_a0[7] >> 4) & 0x0F
+        esc_stdstill = int(tcs_vl.get("ESC_StdStillVal", 0))
+        self.ev4_wheel_ts_ns = whl_stamp
+        self.ev4_wheel_reversing = (dirs == 0xA)
+        self.ev4_wheel_forward = (dirs == 0x5)
+        self.ev4_wheel_stationary = (dirs == 0x0 and esc_stdstill == 1)
+        self.ev4_wheel_dir = (
+          "rev" if self.ev4_wheel_reversing else
+          "fwd" if self.ev4_wheel_forward else
+          "stop" if self.ev4_wheel_stationary else "unk"
+        )
+        if not self.ev4_wheel_reversing:
+          self._ev4_rev_stamp_ns = 0
+          self.ev4_rollback_confirmed = False
+        elif whl_stamp != self._ev4_rev_stamp_ns:
+          self.ev4_rollback_confirmed = (
+            self._ev4_rev_stamp_ns > 0 and 0 < (whl_stamp - self._ev4_rev_stamp_ns) <= 60_000_000
+          )
+          self._ev4_rev_stamp_ns = whl_stamp
+      else:
+        self.ev4_wheel_dir = "unk"
+        self.ev4_wheel_reversing = False
+        self.ev4_wheel_stationary = False
+        self.ev4_wheel_forward = False
+        self._ev4_rev_stamp_ns = 0
+        self.ev4_rollback_confirmed = False
 
     clu_speed = clu_alt["CLU_SPEED"]
     if clu_speed > 0 or ret.standstill:

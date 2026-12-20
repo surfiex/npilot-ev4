@@ -42,6 +42,8 @@
   {0x1AA, 2, 16, .check_relay = false},  /* CRUISE_BUTTONS_ALT */      \
   {0x1CF, 2,  8, .check_relay = false},  /* CRUISE_BUTTONS */          \
   {0x4B9, 2,  8, .check_relay = false},  /* NEW_MSG_4B9 */             \
+  {0x7C4, 0,  8, .check_relay = false},  /* FR_CMR parked ClearDTC */  \
+  {0x730, 2,  8, .check_relay = false},  /* ADAS_DRV parked ClearDTC */\
 
 // *** Addresses checked in rx hook ***
 // EV, ICE, HYBRID: ACCELERATOR (0x35), ACCELERATOR_BRAKE_ALT (0x100), ACCELERATOR_ALT (0x105)
@@ -280,8 +282,25 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
     }
   }
 
-  // UDS: only tester present ("\x02\x3E\x80\x00\x00\x00\x00\x00") allowed on diagnostics address
-  if ((safety_setup.hyundai_canfd_lka_steer_msg && (msg->addr == 0x730U)) || (!safety_setup.hyundai_camera_scc && (msg->addr == 0x7D0U))) {
+  // UDS: TesterPresent ("\x02\x3E\x80\x00\x00\x00\x00\x00") on diagnostic addresses,
+  // plus strictly stationary/disengaged ClearDTC on FR_CMR (0x7C4 bus 0) & ADAS_DRV (0x730 bus 2) for Camera-SCC (EV4).
+  if ((msg->addr == 0x730U) || (msg->addr == 0x7c4U)) {
+    uint64_t uds_qword = GET_BYTES_64_LE(msg, 0, 8);
+    bool is_tester_present = (msg->addr == 0x730U) && safety_setup.hyundai_canfd_lka_steer_msg &&
+                             (msg->bus == 1U) && (uds_qword == 0x0000000000803E02ULL);
+    bool is_clear_dtc_cmd = (uds_qword == 0x0000000000011002ULL) ||  // 02 10 01 Default session
+                            (uds_qword == 0x0000000000031002ULL) ||  // 02 10 03 Extended session
+                            (uds_qword == 0x000000FFFFFF1404ULL);    // 04 14 FF FF FF ClearDTC
+    bool is_parked_clear_dtc = safety_setup.hyundai_camera_scc &&
+                               !safety.vehicle_moving && !safety.controls_allowed &&
+                               is_clear_dtc_cmd &&
+                               (((msg->addr == 0x7c4U) && (msg->bus == 0U)) ||
+                                ((msg->addr == 0x730U) && (msg->bus == 2U)));
+    if (!is_tester_present && !is_parked_clear_dtc) {
+      tx = false;
+    }
+  }
+  if (!safety_setup.hyundai_camera_scc && (msg->addr == 0x7D0U)) {
     if (GET_BYTES_64_LE(msg, 0, 8) != 0x0000000000803E02ULL) {
       tx = false;
     }

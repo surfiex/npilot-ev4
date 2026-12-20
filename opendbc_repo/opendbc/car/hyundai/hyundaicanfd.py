@@ -393,16 +393,25 @@ def create_acc_control_scc2(packer, CAN, enabled, accel_value_last, accel, stopp
 
   blocked = (not CS.out.canValid or CS.out.brakePressed or CS.out.gasPressed or
              CS.out.gearShifter != structs.CarState.GearShifter.drive or interlock)
+  ev4_rollback = bool(getattr(CS, "ev4_rollback_confirmed", False))
   if acc_mode == 1 and not blocked and stopping and not (CS.canfd_scc_hold or CS.out.standstill):
     if CS.out.vEgo >= 0.15:
       # Maintain a firm low-speed stopping deceleration floor so EV4 IEB never creeps past the stop point
       a_raw = min(a_raw, -0.60)
+      a_val = min(0.0, float(np.clip(a_raw, accel_value_last - jerk_l * ACC_CONTROL_DT, accel_value_last + jerk_u * ACC_CONTROL_DT)))
+    elif CS.out.vEgo > 0.05:
+      # Gentle -0.15 m/s^2 final stop taper right before standstill so IEB settles without jolt or creep
+      a_raw = min(a_raw, -0.15)
       a_val = min(0.0, float(np.clip(a_raw, accel_value_last - jerk_l * ACC_CONTROL_DT, accel_value_last + jerk_u * ACC_CONTROL_DT)))
   stop_req = 1 if (acc_mode == 1 and not blocked and stopping and CS.out.vEgo < 0.65 and a_raw <= 0.0) else 0
   if blocked or acc_mode != 1:
     stop_req = 0
     if not acc_enabled or gas_override:
       a_raw, a_val = 0.0, 0.0
+  elif stop_req == 1 and ev4_rollback:
+    # EV4 confirmed 2-sample reverse wheel rollback on a grade: reinforce braking smoothly instead of zeroing aReq
+    a_raw = min(a_raw, -0.50)
+    a_val = min(0.0, float(np.clip(a_raw, accel_value_last - jerk_l * ACC_CONTROL_DT, accel_value_last + min(jerk_u, 0.5) * ACC_CONTROL_DT)))
   elif stop_req == 1 and (CS.canfd_scc_hold or CS.out.standstill):
     a_raw, a_val = 0.0, 0.0
     jerk_u = min(jerk_u, 1.0)
@@ -415,6 +424,26 @@ def create_acc_control_scc2(packer, CAN, enabled, accel_value_last, accel, stopp
     obj_lat = float(np.clip(_display_lead_lateral(lead, model_v2), -45.6, 5.5))
     obj_rel_spd = float(np.clip(lead.vRel, -170.0, 239.3))
     obj_sta = 1 if lead.vRel > 0.3 else 2
+  elif (
+    acc_mode == 1
+    and not decel_assist_active
+    and stop_req == 1
+    and not blocked
+    and not getattr(CS.out, "brakeHoldActive", False)
+    and not getattr(CS.out, "parkingBrake", False)
+  ):
+    # CAN-FD Camera-SCC virtual signal-stop object (strictly outgoing CAN fields; never creates synthetic radar/MPC tracks):
+    # when stopping cleanly at a red light / empty stop point (<=0.7 m/s, all wheels <=0.7 m/s, no lead),
+    # advertise a stationary 3.0 m controllable object so stock IEB/SCC holds firmly without creeping.
+    whls = getattr(CS.out, "wheelSpeeds", None)
+    speed_vals = [float(CS.out.vEgo), float(getattr(CS.out, "vEgoRaw", CS.out.vEgo))]
+    if whls is not None:
+      speed_vals.extend(float(getattr(whls, w, 0.0)) for w in ("fl", "fr", "rl", "rr"))
+    if all(math.isfinite(s) for s in speed_vals) and max(abs(s) for s in speed_vals) <= 0.7:
+      obj_dist = 3.0
+      obj_lat = 0.0
+      obj_rel_spd = -max(0.0, float(CS.out.vEgo))
+      obj_sta = 2
   if stop_req == 1 and acc_mode == 1 and obj_sta in (0, 1):
     obj_sta = 2
 
