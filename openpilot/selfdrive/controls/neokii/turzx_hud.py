@@ -51,6 +51,7 @@ try:
     EV4_CELL_COUNT,
     Ev4BatteryDecoder,
     read_ev4_battery_shm,
+    read_ev4_battery_snapshot,
   )
 except Exception:
   EV4_BATT_CAN_ADDRS = (0x055, 0x150, 0x215, 0x21A, 0x225, 0x235, 0x255, 0x2B5, 0x2FA, 0x320)
@@ -58,6 +59,9 @@ except Exception:
   Ev4BatteryDecoder = None  # type: ignore[assignment]
 
   def read_ev4_battery_shm(*_args: Any, **_kwargs: Any) -> dict[str, Any] | None:  # type: ignore[misc]
+    return None
+
+  def read_ev4_battery_snapshot(*_args: Any, **_kwargs: Any) -> dict[str, Any] | None:  # type: ignore[misc]
     return None
 
 try:
@@ -657,13 +661,46 @@ class Ev4BatteryMonitor:
 
   def get_battery_payload(self, aux_12v: float | None = None) -> dict[str, Any]:
     if self.decoder is None:
-      return {"available": False, "cell_count": EV4_CELL_COUNT, "cells_mv": [0] * EV4_CELL_COUNT}
+      return {"available": False, "live": False, "cached": False, "cell_count": EV4_CELL_COUNT, "cells_mv": [0] * EV4_CELL_COUNT}
     if aux_12v is not None:
       self.decoder.set_aux_12v(aux_12v)
+    live_shm = read_ev4_battery_shm()
+    if live_shm is not None:
+      self.decoder.sync_from_dict(live_shm)
     payload = self.decoder.to_dict()
+    age_s = payload.get("age_s")
+    is_live = bool(live_shm is not None or (payload.get("available") and age_s is not None and float(age_s) <= 15.0))
+    if is_live:
+      payload["live"] = True
+      payload["cached"] = False
+      payload["cache_age_s"] = 0.0
+    else:
+      snap = read_ev4_battery_snapshot()
+      if snap is not None and (
+        payload.get("soc_pct") is None
+        or float(snap.get("updated_wall") or 0.0) >= float(payload.get("updated_wall") or 0.0)
+      ):
+        payload = snap
+        if aux_12v is not None and 5.0 <= float(aux_12v) <= 18.0:
+          payload["aux_12v"] = round(float(aux_12v), 2)
+      elif payload.get("soc_pct") is not None:
+        updated_wall = float(payload.get("updated_wall") or 0.0)
+        cache_age_s = round(max(0.0, time.time() - updated_wall), 1) if updated_wall > 0.0 else age_s
+        payload["available"] = True
+        payload["live"] = False
+        payload["cached"] = True
+        payload["cache_age_s"] = cache_age_s
+        payload["current_a"] = None
+        payload["power_kw"] = None
+        payload["motor_rpm"] = None
+        payload["kw_history"] = []
+      else:
+        payload["live"] = False
+        payload["cached"] = False
+        payload["cache_age_s"] = None
     used = None
-    if self.decoder.start_soc_pct is not None and self.decoder.soc_pct is not None:
-      used = round(self.decoder.start_soc_pct - self.decoder.soc_pct, 1)
+    if payload.get("start_soc_pct") is not None and payload.get("soc_pct") is not None:
+      used = round(float(payload["start_soc_pct"]) - float(payload["soc_pct"]), 1)
     payload["used_soc_pct"] = used
     return payload
 

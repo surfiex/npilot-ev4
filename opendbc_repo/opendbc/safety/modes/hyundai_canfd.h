@@ -367,7 +367,7 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
                             (uds_qword == 0x0000000000031002ULL) ||  // 02 10 03 Extended session
                             (uds_qword == 0x000000FFFFFF1404ULL);    // 04 14 FF FF FF ClearDTC
     bool is_parked_clear_dtc = safety_setup.hyundai_camera_scc &&
-                               !safety.vehicle_moving && !safety.controls_allowed &&
+                               !safety.vehicle_moving && !safety.cruise_engaged_prev &&
                                is_clear_dtc_cmd &&
                                (((msg->addr == 0x7c4U) && (msg->bus == 0U)) ||
                                 ((msg->addr == 0x730U) && (msg->bus == 2U)));

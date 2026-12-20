@@ -20,6 +20,8 @@ from openpilot.selfdrive.controls.neokii.ev4_battery import (
   parse_hkmc_bms_uds_220101,
   parse_hkmc_bms_uds_220105,
   parse_hkmc_bms_uds_charge_counts,
+  read_ev4_battery_snapshot,
+  read_ev4_battery_with_fallback,
   read_ev4_bms_uds_refresh_req,
   request_ev4_bms_uds_refresh,
 )
@@ -254,6 +256,53 @@ class TestEv4BatteryDecoderUdsAndCache(unittest.TestCase):
       ts = read_ev4_bms_uds_refresh_req(p)
       self.assertGreater(ts, 0.0)
 
+  def test_passive_snapshot_persists_soc_for_offroad_parked_fallback(self):
+    with tempfile.TemporaryDirectory() as td:
+      shm_path = os.path.join(td, "ev4_battery.json")
+      snap_path = os.path.join(td, "ev4_battery_snapshot.json")
+      uds_path = os.path.join(td, "ev4_bms_uds_cache.json")
+
+      dec = Ev4BatteryDecoder(uds_cache_path=uds_path, snapshot_path=snap_path)
+      f235 = bytearray(16)
+      f235[10] = int(82.0 * 2)
+      struct.pack_into("<H", f235, 13, int(379.8 * 10))
+      dec.feed_frame(0, 0x235, bytes(f235), now=10.0)
+      f2fa = bytearray(16)
+      struct.pack_into("<h", f2fa, 8, -45)
+      struct.pack_into("<b", f2fa, 10, 10)
+      struct.pack_into("<b", f2fa, 11, 12)
+      f2fa[15] = int(84.0 * 2)
+      dec.feed_frame(0, 0x2FA, bytes(f2fa), now=10.0)
+      f2b5 = bytearray(16)
+      struct.pack_into("<H", f2b5, 8, 483)
+      dec.feed_frame(0, 0x2B5, bytes(f2b5), now=10.0)
+      dec.mark_uds_no_reply()
+
+      self.assertTrue(dec.maybe_write_shm(now=10.5, min_interval=0.0, path=shm_path))
+      self.assertTrue(os.path.isfile(snap_path))
+
+      # Live SHM available -> returns live=True, cached=False
+      live = read_ev4_battery_with_fallback(shm_path=shm_path, max_age_s=15.0, snapshot_path=snap_path, uds_cache_path=uds_path)
+      self.assertIsNotNone(live)
+      self.assertTrue(live["available"])
+      self.assertTrue(live["live"])
+      self.assertFalse(live["cached"])
+      self.assertAlmostEqual(live["soc_pct"], 84.0, places=1)
+
+      # Simulate parked ignition OFF (SHM removed) -> falls back to persisted snapshot
+      os.unlink(shm_path)
+      cached = read_ev4_battery_with_fallback(shm_path=shm_path, max_age_s=15.0, snapshot_path=snap_path, uds_cache_path=uds_path)
+      self.assertIsNotNone(cached)
+      self.assertTrue(cached["available"])
+      self.assertFalse(cached["live"])
+      self.assertTrue(cached["cached"])
+      self.assertAlmostEqual(cached["soc_pct"], 84.0, places=1)
+      self.assertEqual(cached["dte_km"], 483)
+      self.assertAlmostEqual(cached["pack_v"], 379.8, places=1)
+      self.assertIsNone(cached["power_kw"])
+      self.assertEqual(cached["uds_status"], "no_reply")
+      self.assertIsNotNone(read_ev4_battery_snapshot(path=snap_path, uds_cache_path=uds_path))
+
 
 class TestCarControllerParkedBmsUds(unittest.TestCase):
   def _make_controller(self):
@@ -351,6 +400,16 @@ class TestCarControllerParkedBmsUds(unittest.TestCase):
     self.assertEqual(len(sent), len(EV4_BMS_UDS_DIDS))
     self.assertTrue(cc._ev4_bms_uds_done)
     self.assertEqual(batt.uds_status, "no_reply")
+
+  def test_skips_auto_boot_sweep_when_no_reply_cached(self):
+    cc = self._make_controller()
+    batt = Ev4BatteryDecoder(uds_cache_path=None, snapshot_path=None)
+    batt.uds_status = "no_reply"
+    CC, CS = self._make_cc_cs(batt=batt)
+    cc._ev4_bms_uds_park_frames = 200
+    cc.frame = 201
+    self.assertEqual(cc._ev4_park_bms_uds_msgs(CC, CS), [])
+    self.assertTrue(cc._ev4_bms_uds_done)
 
 
 class TestTurzxHudAndWebBatteryUds(unittest.TestCase):

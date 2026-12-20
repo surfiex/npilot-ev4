@@ -588,6 +588,140 @@ class TestHyundaiAngleAuthorityCornerFixes(unittest.TestCase):
     self.assertEqual(_mask_162(fca.hex())[27], 0x09)
     self.assertEqual(_mask_162(fca.hex())[30], 0x40)
 
+  def test_ev4_cluster_red_yellow_wheel_0x162_b23_0x12a_and_visual_unification(self):
+    from opendbc.can import CANPacker, CANParser
+    from opendbc.car import structs
+    from opendbc.car.hyundai import hyundaicanfd
+    from opendbc.car.hyundai.values import CAR, HyundaiFlags
+
+    packer = CANPacker("hyundai_canfd_generated")
+    CAN = SimpleNamespace(ECAN=0, ACAN=1, CAM=2)
+    CP = SimpleNamespace(
+      carFingerprint=CAR.KIA_EV4,
+      flags=HyundaiFlags.CANFD_CAMERA_SCC,
+      pcmCruise=True,
+      openpilotLongitudinalControl=True,
+    )
+
+    # 1. Real EV4 0x12A fault frame from 000000b2--3 (b9=83, b10=10, b12=10) -> clean standby bytes 82 04 04 04
+    raw_12a = bytes.fromhex("97f32600000108f00083100410640000")
+    cp_12a = CANParser("hyundai_canfd_generated", [("LFA", 0)], bus=2)
+    cp_12a.update([(0, [(0x12A, raw_12a, 2)])])
+    cs_steer = SimpleNamespace(
+      out=SimpleNamespace(steerFaultPermanent=False),
+      ccnc_0x161={"ALERTS_1": 0},
+      mdps=None,
+      lfa_alt=None,
+      lfa=dict(cp_12a.vl["LFA"]),
+      lfa_raw=raw_12a,
+    )
+    cc_lat = SimpleNamespace(latActive=True)
+    msgs_steer = hyundaicanfd.create_steering_messages_camera_scc(
+      10, packer, CP, CAN, cc_lat, True, 0, cs_steer, apply_angle=2.5, max_torque=200, angle_control=True,
+    )
+    lfa_msg = [m for m in msgs_steer if m[0] == 0x12A][0]
+    self.assertEqual(lfa_msg[1][9:13].hex(), "82040404")
+    cp_out_12a = CANParser("hyundai_canfd_generated", [("LFA", 0)], bus=0)
+    cp_out_12a.update([(0, [lfa_msg])])
+    self.assertEqual(int(cp_out_12a.vl["LFA"]["LKA_SysIndReq"]), 2)
+    self.assertEqual(int(cp_out_12a.vl["LFA"]["LKA_SysWrn"]), 0)
+
+    # 2. Real EV4 0x162 red-wheel (b23=0x60) & yellow-wheel (b23=0x50) frames + 0x161 MAD blue/green unification
+    raw_161 = bytes.fromhex("edc8d340000000004c21f0c00300004080000000300040403331030003000000")
+    raw_162_red = bytes.fromhex("d7ccd32132000000000000c0ff3f000000000000000000600000000800000000")
+    raw_162_yel = bytearray(raw_162_red)
+    raw_162_yel[23] = 0x50
+    raw_162_yel = bytes(raw_162_yel)
+
+    cp_ccnc = CANParser("hyundai_canfd_generated", [("CCNC_0x161", 0), ("CCNC_0x162", 0)], bus=2)
+    cp_ccnc.update([(0, [(0x161, raw_161, 2), (0x162, raw_162_red, 2)])])
+
+    def _run_ccnc(raw_162: bytes, *, dm_esc: bool = False):
+      cs_out = SimpleNamespace(
+        canValid=True,
+        vEgo=15.0,
+        gearShifter=structs.CarState.GearShifter.drive,
+        brakePressed=False,
+        brakeHoldActive=False,
+        parkingBrake=False,
+        standstill=False,
+        steeringAngleDeg=0.0,
+        steeringPressed=True,
+        steerFaultTemporary=False,
+        steerFaultPermanent=False,
+        leftBlinker=False,
+        rightBlinker=False,
+        leftBlindspot=False,
+        rightBlindspot=False,
+        cruiseState=SimpleNamespace(available=True, enabled=False),
+        exState=SimpleNamespace(navSpeedLimit=0),
+      )
+      cs_obj = SimpleNamespace(
+        out=cs_out,
+        is_metric=True,
+        radar_state=None,
+        model_v2=None,
+        scc_control={"SysFailState": 0},
+        lfahda_cluster={"HDA_CntrlModSta": 0, "HDA_LFA_SymSta": 2},
+        cruise_buttons_alt2=None,
+        canfd_buttons=None,
+        ccnc_0x161=dict(cp_ccnc.vl["CCNC_0x161"]),
+        ccnc_0x161_raw=raw_161,
+        adrv_0x200=None,
+        adrv_0x1ea=None,
+        ccnc_0x162=dict(cp_ccnc.vl["CCNC_0x162"]),
+        ccnc_0x162_raw=raw_162,
+      )
+      cc_obj = SimpleNamespace(enabled=False, latActive=True, driverMonitoringEscalation=dm_esc)
+      hud = SimpleNamespace(
+        setSpeed=15.0, leadDistanceBars=2, leadVisible=False,
+        leftLaneVisible=True, rightLaneVisible=True,
+        leftLaneDepart=False, rightLaneDepart=False,
+      )
+      with patch("opendbc.car.hyundai.hyundaicanfd._ev4_cluster_visual_enabled", return_value=True), \
+           patch("opendbc.car.hyundai.hyundaicanfd._use_lanelines_cached", return_value=False):
+        return hyundaicanfd.create_ccnc_messages(
+          CP, packer, CAN, 5, cc_obj, cs_obj, hud, False, False, False, long_engaged=False,
+        )
+
+    msgs_red = _run_ccnc(raw_162_red, dm_esc=False)
+    m161 = [m for m in msgs_red if m[0] == 0x161][0]
+    m162_red = [m for m in msgs_red if m[0] == 0x162][0]
+    self.assertEqual(m162_red[1][23], 0x00)
+    self.assertEqual(m162_red[1][27], 0x00)
+
+    cp_out = CANParser("hyundai_canfd_generated", [("CCNC_0x161", 0), ("CCNC_0x162", 0)], bus=0)
+    cp_out.update([(0, [m161, m162_red])])
+    # Item 4: MAD lat-only BACKGROUND=1 (BLUE, not 3 ORANGE) & steeringPressed LANE_HIGHLIGHT=1 (GREEN, not 4 ORANGE)
+    self.assertEqual(int(cp_out.vl["CCNC_0x161"]["BACKGROUND"]), 1)
+    self.assertEqual(int(cp_out.vl["CCNC_0x161"]["LANE_HIGHLIGHT"]), 1)
+    self.assertEqual(int(cp_out.vl["CCNC_0x161"]["ALERTS_2"]), 0)
+    self.assertEqual(int(cp_out.vl["CCNC_0x162"]["ZEROS_9"]), 0)
+    self.assertEqual(int(cp_out.vl["CCNC_0x162"]["FAULT_LSS"]), 0)
+
+    # Yellow wheel (0x50) is also masked
+    msgs_yel = _run_ccnc(raw_162_yel, dm_esc=False)
+    m162_yel = [m for m in msgs_yel if m[0] == 0x162][0]
+    self.assertEqual(m162_yel[1][23], 0x00)
+
+    # Openpilot DM escalation preserves 0x162 byte[23]
+    msgs_dm = _run_ccnc(raw_162_red, dm_esc=True)
+    m162_dm = [m for m in msgs_dm if m[0] == 0x162][0]
+    self.assertEqual(m162_dm[1][23], 0x60)
+
+  def test_ev4_panda_safety_and_fallback_headers_cover_mad_dtc_and_hands_off(self):
+    from pathlib import Path
+    repo = Path(__file__).resolve().parents[4]
+    safety_src = (repo / "opendbc_repo" / "opendbc" / "safety" / "modes" / "hyundai_canfd.h").read_text(encoding="utf-8")
+    fwd_src = (repo / "panda" / "board" / "canfd_hyundai_fwd.h").read_text(encoding="utf-8")
+    # Parked ClearDTC must gate on !safety.cruise_engaged_prev (MAD-compatible, not !safety.controls_allowed)
+    self.assertIn("!safety.vehicle_moving && !safety.cruise_engaged_prev &&\n                               is_clear_dtc_cmd", safety_src)
+    # Fallback cluster masking must cover 0x162 byte[23] (0x50/0x60), 0x161 ALERTS_2, 0x1E0, and 0x12A LFA
+    self.assertIn("hod_nibble == 0x50U", fwd_src)
+    self.assertIn("hod_nibble == 0x60U", fwd_src)
+    self.assertIn("canfd_hyundai_mask_fallback_lfa", fwd_src)
+    self.assertIn("pkt->addr == 0x1E0U", fwd_src)
+
 
 
 class TestLaneChangeFinishingAndSteerFaultDebounce(unittest.TestCase):

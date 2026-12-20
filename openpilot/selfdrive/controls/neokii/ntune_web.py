@@ -4664,6 +4664,20 @@ function renderBatteryTab(root){
   grid.className = "grid";
   const b = battData || {};
   const avail = !!b.available;
+  const isCached = !!b.cached && !b.live;
+  const fmtSavedTime = (w) => {
+    if(!w || !(Number(w) > 0)) return "";
+    const d = new Date(Number(w) * 1000);
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    const dd = String(d.getDate()).padStart(2, "0");
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mi = String(d.getMinutes()).padStart(2, "0");
+    return `${mm}/${dd} ${hh}:${mi}`;
+  };
+  const savedLabel = fmtSavedTime(b.updated_wall);
+  const battModeDesc = avail
+    ? (isCached ? `주차(오프로드) 마지막 기록${savedLabel ? " · " + savedLabel + " 기준" : ""}` : "Bus 0 BMS 실시간 디코딩 (수신중)")
+    : "Bus 0 BMS 실시간 디코딩 (신호 대기)";
 
   // Card 1: SOC, DTE, Efficiency
   const socCard = document.createElement("div");
@@ -4674,8 +4688,11 @@ function renderBatteryTab(root){
   const effTxt = b.est_eff_km_per_kwh != null ? Number(b.est_eff_km_per_kwh).toFixed(2) + " km/kWh" : "-";
   const socPct = Math.max(0, Math.min(100, Number(b.soc_pct || 0)));
   const socCol = socPct <= 15 ? "var(--danger)" : (socPct < 30 ? "var(--warn)" : "var(--ok)");
+  const sohInlineTxt = b.soh_pct != null
+    ? Number(b.soh_pct).toFixed(1) + "%"
+    : (b.uds_status === "no_reply" ? "OBD-II(D-CAN) 전용 (E-CAN 미지원)" : "주차 시 자동 조회");
   socCard.innerHTML = `<div class="card-head">
-      <div><div class="card-title">EV4 고전압 SOC · 주행가능거리</div><div class="card-desc">Bus 0 BMS 실시간 디코딩 (${avail ? "수신중" : "신호 대기"})</div></div>
+      <div><div class="card-title">EV4 고전압 SOC · 주행가능거리</div><div class="card-desc">${escHtml(battModeDesc)}</div></div>
       <button class="btn" id="btn-batt-refresh">새로고침</button>
     </div>
     <div style="display:flex;align-items:baseline;gap:14px;margin-top:12px;">
@@ -4690,7 +4707,7 @@ function renderBatteryTab(root){
     </div>
     <div class="tbl-wrap"><table class="tbl"><tbody>
       <tr><td>예상 전비</td><td>${effTxt}</td></tr>
-      <tr><td>배터리 열화상태 (SOH)</td><td><strong style="color:${b.soh_pct != null ? (Number(b.soh_pct) >= 95 ? "var(--ok)" : (Number(b.soh_pct) >= 85 ? "var(--warn)" : "var(--danger)")) : "var(--muted)"};">${b.soh_pct != null ? Number(b.soh_pct).toFixed(1) + "%" : "주차 시 자동 조회"}</strong></td></tr>
+      <tr><td>배터리 열화상태 (SOH)</td><td><strong style="color:${b.soh_pct != null ? (Number(b.soh_pct) >= 95 ? "var(--ok)" : (Number(b.soh_pct) >= 85 ? "var(--warn)" : "var(--danger)")) : "var(--muted)"};">${sohInlineTxt}</strong></td></tr>
       <tr><td>주행 시작 SOC</td><td>${b.start_soc_pct != null ? Number(b.start_soc_pct).toFixed(1) + "%" : "-"}${b.used_soc_pct != null ? " (변화 " + (-Number(b.used_soc_pct)).toFixed(1) + "%)" : ""}</td></tr>
     </tbody></table></div>`;
   socCard.querySelector("#btn-batt-refresh").onclick = () => loadBattery(true);
@@ -4735,7 +4752,7 @@ function renderBatteryTab(root){
   const udsCard = document.createElement("div");
   udsCard.className = "card span-2";
   const sohVal = b.soh_pct != null ? Number(b.soh_pct) : null;
-  const sohBadge = sohVal != null ? sohVal.toFixed(1) + "%" : (b.uds_status === "no_reply" ? "OBD 확인 필요" : "주차 조회 대기");
+  const sohBadge = sohVal != null ? sohVal.toFixed(1) + "%" : (b.uds_status === "no_reply" ? "OBD-II(D-CAN) 전용" : "주차 조회 대기");
   const sohCol = sohVal == null ? "var(--muted)" : (sohVal >= 95 ? "var(--ok)" : (sohVal >= 85 ? "var(--warn)" : "var(--danger)"));
   const opHrTxt = b.op_time_hr != null ? `${Number(b.op_time_hr).toLocaleString(undefined,{maximumFractionDigits:1})} 시간 (${(Number(b.op_time_hr)/24).toFixed(1)}일)` : "-";
   const cecTxt = b.cum_chg_kwh != null ? `${Number(b.cum_chg_kwh).toLocaleString(undefined,{maximumFractionDigits:1})} kWh` + (b.cum_chg_ah != null ? ` (${Number(b.cum_chg_ah).toLocaleString(undefined,{maximumFractionDigits:1})} Ah)` : "") : "-";
@@ -4745,9 +4762,12 @@ function renderBatteryTab(root){
   const detCellTxt = (b.soh_max_det_cell != null || b.soh_min_det_cell != null)
     ? `최대 열화 #${b.soh_max_det_cell || "-"} · 최소 열화 #${b.soh_min_det_cell || "-"}`
     : "-";
-  const didsSeen = Array.isArray(b.uds_dids_seen) && b.uds_dids_seen.length ? b.uds_dids_seen.join(", ") : "대기";
+  const didsSeen = Array.isArray(b.uds_dids_seen) && b.uds_dids_seen.length ? b.uds_dids_seen.join(", ") : (b.uds_status === "no_reply" ? "E-CAN 미응답 (EV4 CGW 격리)" : "대기");
+  const udsDesc = b.uds_status === "no_reply" && sohVal == null
+    ? "EV4 게이트웨이(CGW)가 Bus 0(E-CAN) BMS 진단(0x7E4)을 차단하여 OBD-II(D-CAN) 전용입니다"
+    : `주차(P) 상태 읽기전용 UDS 0x7E4 자동 조회 · 수신 DID: ${didsSeen}`;
   udsCard.innerHTML = `<div class="card-head">
-      <div><div class="card-title">EV4 BMS 생애 진단 · SOH · 누적 충방전 · 충전 횟수</div><div class="card-desc">주차(P) 상태 읽기전용 UDS 0x7E4 자동 조회 · 수신 DID: ${escHtml(didsSeen)}</div></div>
+      <div><div class="card-title">EV4 BMS 생애 진단 · SOH · 누적 충방전 · 충전 횟수</div><div class="card-desc">${escHtml(udsDesc)}</div></div>
       <div style="display:flex;align-items:center;gap:8px;">
         <span class="val-badge" style="color:${sohCol};">SOH ${sohBadge}</span>
         <button class="btn" id="btn-bms-uds-poll">주차 정밀 조회</button>

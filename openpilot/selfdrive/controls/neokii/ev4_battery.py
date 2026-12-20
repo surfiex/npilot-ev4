@@ -13,6 +13,7 @@ EV4_BMS_UDS_RX_ADDR = 0x7EC
 EV4_BMS_UDS_FC_FRAME = b"\x30\x00\x19\x00\x00\x00\x00\x00"  # ISO-TP Flow Control: CTS, BS=0, STmin=25ms
 EV4_BMS_UDS_DIDS = (0x0101, 0x0105, 0x0106, 0x0111, 0x010C, 0x010D, 0x010E)
 EV4_BATT_SHM_PATH = "/dev/shm/ev4_battery.json"
+EV4_BATT_SNAPSHOT_PATH = "/data/community/ev4_battery_snapshot.json"
 EV4_BMS_UDS_CACHE_PATH = "/data/community/ev4_bms_uds_cache.json"
 EV4_BMS_UDS_REQ_SHM_PATH = "/dev/shm/ev4_bms_uds_req.json"
 EV4_USABLE_KWH = 81.4
@@ -20,6 +21,8 @@ EV4_CELL_COUNT = 93
 
 _SHM_CACHE_MTIME: float | None = None
 _SHM_CACHE_DATA: dict[str, Any] | None = None
+_SNAP_CACHE_KEY: tuple[str, float] | None = None
+_SNAP_CACHE_DATA: dict[str, Any] | None = None
 
 
 def build_bms_uds_read_frame(did: int) -> bytes:
@@ -280,7 +283,12 @@ def _valid_cell_mv(mv: int) -> bool:
 class Ev4BatteryDecoder:
   """Pure-Python decoder for verified Kia EV4 Bus 0 CAN-FD BMS frames."""
 
-  def __init__(self, *, uds_cache_path: str | None = EV4_BMS_UDS_CACHE_PATH) -> None:
+  def __init__(
+    self,
+    *,
+    uds_cache_path: str | None = EV4_BMS_UDS_CACHE_PATH,
+    snapshot_path: str | None = EV4_BATT_SNAPSHOT_PATH,
+  ) -> None:
     self.soc_pct: float | None = None
     self.soc_source: str | None = None
     self.bms_soc_pct: float | None = None
@@ -334,6 +342,9 @@ class Ev4BatteryDecoder:
     self._last_power_mono: float = 0.0
     self._last_history_mono: float = 0.0
     self._last_shm_write_mono: float = 0.0
+    self._snapshot_path: str | None = snapshot_path
+    self._last_snapshot_write_mono: float = 0.0
+    self._last_snapshot_key: tuple[Any, ...] | None = None
     self._dirty: bool = False
 
     if self._uds_cache_path:
@@ -805,6 +816,74 @@ class Ev4BatteryDecoder:
       self.last_rx_mono = time.monotonic()
     return True
 
+  def save_passive_snapshot(self, path: str | None = None) -> bool:
+    p = path or self._snapshot_path
+    if not p or self.soc_pct is None:
+      return False
+    parent = os.path.dirname(p)
+    if parent:
+      try:
+        os.makedirs(parent, exist_ok=True)
+      except Exception:
+        return False
+    c_max = self.effective_cell_max_mv
+    c_min = self.effective_cell_min_mv
+    cells_populated = sum(1 for mv in self.cells_mv if mv > 0)
+    payload = {
+      "usable_kwh": EV4_USABLE_KWH,
+      "updated_wall": self.last_rx_wall if self.last_rx_wall > 0.0 else time.time(),
+      "soc_pct": self.soc_pct,
+      "bms_soc_pct": self.bms_soc_pct,
+      "start_soc_pct": self.start_soc_pct,
+      "pack_v": self.pack_v,
+      "dte_km": self.dte_km,
+      "est_eff_km_per_kwh": self.est_eff_km_per_kwh,
+      "temp_min_c": self.temp_min_c,
+      "temp_max_c": self.temp_max_c,
+      "temp_c": self.temp_c,
+      "module_temps_c": list(self.module_temps_c),
+      "cell_max_mv": c_max,
+      "cell_min_mv": c_min,
+      "cell_diff_mv": self.cell_diff_mv,
+      "cell_count": EV4_CELL_COUNT,
+      "cells_populated": cells_populated,
+      "cells_mv": list(self.cells_mv),
+      "aux_12v": self.aux_12v,
+      "odo_km": self.odo_km,
+      "peak_discharge_kw": self.peak_discharge_kw,
+      "peak_regen_kw": self.peak_regen_kw,
+      "kwh_discharged": round(self.kwh_discharged, 4),
+      "kwh_regen": round(self.kwh_regen, 4),
+      "soh_pct": self.soh_pct,
+      "soh_max_det_cell": self.soh_max_det_cell,
+      "soh_min_det_pct": self.soh_min_det_pct,
+      "soh_min_det_cell": self.soh_min_det_cell,
+      "op_time_sec": self.op_time_sec,
+      "op_time_hr": self.op_time_hr,
+      "cum_chg_kwh": self.cum_chg_kwh,
+      "cum_dischg_kwh": self.cum_dischg_kwh,
+      "cum_chg_ah": self.cum_chg_ah,
+      "cum_dischg_ah": self.cum_dischg_ah,
+      "quick_charge_count": self.quick_charge_count,
+      "normal_charge_count": self.normal_charge_count,
+      "uds_updated_wall": self.uds_updated_wall,
+      "uds_status": self.uds_status,
+      "uds_dids_seen": sorted(self.uds_raw_dids.keys()),
+    }
+    tmp = f"{p}.tmp.{os.getpid()}"
+    try:
+      with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps(payload, separators=(",", ":")))
+      os.replace(tmp, p)
+      return True
+    except Exception:
+      try:
+        if os.path.exists(tmp):
+          os.unlink(tmp)
+      except Exception:
+        pass
+      return False
+
   def maybe_write_shm(
     self,
     now: float | None = None,
@@ -827,6 +906,15 @@ class Ev4BatteryDecoder:
       os.replace(tmp_path, path)
       self._last_shm_write_mono = now_mono
       self._dirty = False
+      if self._snapshot_path and self.soc_pct is not None:
+        snap_key = (self.soc_pct, self.dte_km, self.effective_cell_max_mv, self.effective_cell_min_mv, self.temp_c)
+        dt_snap = now_mono - self._last_snapshot_write_mono
+        if (self._last_snapshot_write_mono <= 0.0
+            or (snap_key != self._last_snapshot_key and dt_snap >= 5.0)
+            or dt_snap >= 30.0):
+          if self.save_passive_snapshot():
+            self._last_snapshot_write_mono = now_mono
+            self._last_snapshot_key = snap_key
       return True
     except Exception:
       try:
@@ -860,3 +948,79 @@ def read_ev4_battery_shm(
   except Exception:
     return None
   return None
+
+
+def read_ev4_battery_snapshot(
+  path: str = EV4_BATT_SNAPSHOT_PATH,
+  uds_cache_path: str | None = EV4_BMS_UDS_CACHE_PATH,
+) -> dict[str, Any] | None:
+  """Read last persisted EV4 passive battery snapshot for parked/offroad SOC & health display."""
+  global _SNAP_CACHE_KEY, _SNAP_CACHE_DATA
+  data: dict[str, Any] | None = None
+  try:
+    st = os.stat(path)
+    cache_key = (path, st.st_mtime)
+    if _SNAP_CACHE_KEY == cache_key and _SNAP_CACHE_DATA is not None:
+      data = dict(_SNAP_CACHE_DATA)
+    else:
+      with open(path, "r", encoding="utf-8") as f:
+        loaded = json.load(f)
+      if isinstance(loaded, dict):
+        _SNAP_CACHE_KEY = cache_key
+        _SNAP_CACHE_DATA = loaded
+        data = dict(loaded)
+  except Exception:
+    return None
+
+  if not data or data.get("soc_pct") is None:
+    return None
+
+  if uds_cache_path and os.path.isfile(uds_cache_path):
+    try:
+      with open(uds_cache_path, "r", encoding="utf-8") as f:
+        uds = json.load(f)
+      if isinstance(uds, dict):
+        for k in (
+          "soh_pct", "soh_max_det_cell", "soh_min_det_pct", "soh_min_det_cell",
+          "op_time_sec", "op_time_hr", "cum_chg_kwh", "cum_dischg_kwh",
+          "cum_chg_ah", "cum_dischg_ah", "quick_charge_count", "normal_charge_count",
+          "uds_updated_wall", "uds_status",
+        ):
+          if uds.get(k) is not None:
+            data[k] = uds[k]
+        raw_d = uds.get("uds_raw_dids")
+        if isinstance(raw_d, dict) and raw_d:
+          data["uds_dids_seen"] = sorted(raw_d.keys())
+    except Exception:
+      pass
+
+  updated_wall = float(data.get("updated_wall") or 0.0)
+  cache_age_s = round(max(0.0, time.time() - updated_wall), 1) if updated_wall > 0.0 else None
+  data["available"] = True
+  data["live"] = False
+  data["cached"] = True
+  data["age_s"] = cache_age_s
+  data["cache_age_s"] = cache_age_s
+  data["current_a"] = None
+  data["power_kw"] = None
+  data["motor_rpm"] = None
+  data["peak_motor_rpm"] = 0
+  data["kw_history"] = []
+  return data
+
+
+def read_ev4_battery_with_fallback(
+  shm_path: str = EV4_BATT_SHM_PATH,
+  max_age_s: float = 15.0,
+  snapshot_path: str = EV4_BATT_SNAPSHOT_PATH,
+  uds_cache_path: str | None = EV4_BMS_UDS_CACHE_PATH,
+) -> dict[str, Any] | None:
+  """Return live EV4 battery SHM when onroad/IG-ON, or persisted snapshot when parked offroad."""
+  live = read_ev4_battery_shm(path=shm_path, max_age_s=max_age_s)
+  if live is not None:
+    out = dict(live)
+    out["live"] = True
+    out["cached"] = False
+    out["cache_age_s"] = 0.0
+    return out
+  return read_ev4_battery_snapshot(path=snapshot_path, uds_cache_path=uds_cache_path)

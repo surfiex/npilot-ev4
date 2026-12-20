@@ -329,6 +329,11 @@ static void canfd_hyundai_mask_fallback_cluster(CANPacket_t *pkt, uint32_t now) 
       pkt->data[31] &= (uint8_t)(~0x1U);
       modified = true;
     }
+    const uint8_t hod_nibble = pkt->data[23] & 0xF0U;
+    if ((hod_nibble == 0x50U) || (hod_nibble == 0x60U)) {
+      pkt->data[23] &= 0x0FU;
+      modified = true;
+    }
     if (modified) {
       canfd_hyundai_update_crc(pkt);
     }
@@ -339,12 +344,78 @@ static void canfd_hyundai_mask_fallback_cluster(CANPacket_t *pkt, uint32_t now) 
     const uint8_t fca_alt_icon = (pkt->data[3] >> 3U) & 0x7U;
     const uint8_t lka_icon = (uint8_t)(((pkt->data[3] >> 6U) & 0x3U) | ((pkt->data[4] & 0x1U) << 2U));
     const uint8_t alerts_1 = pkt->data[16] & 0x3FU;
-    if (!real_fault_recent && (fca_icon == 0U) && (fca_alt_icon == 0U) && (alerts_1 == 0U) && (lka_icon == 1U)) {
-      pkt->data[3] &= (uint8_t)(~(0x3U << 6U));
-      pkt->data[4] &= (uint8_t)(~0x1U);
+    const uint8_t alerts_2 = (uint8_t)(((pkt->data[16] >> 6U) & 0x3U) | ((pkt->data[17] & 0x7U) << 2U));
+    if (!real_fault_recent && (fca_icon == 0U) && (fca_alt_icon == 0U) && (alerts_1 == 0U)) {
+      bool modified = false;
+      if (lka_icon == 1U) {
+        pkt->data[3] &= (uint8_t)(~(0x3U << 6U));
+        pkt->data[4] &= (uint8_t)(~0x1U);
+        modified = true;
+      }
+      if ((alerts_2 == 1U) || (alerts_2 == 2U)) {
+        pkt->data[16] &= 0x3FU;
+        pkt->data[17] &= (uint8_t)(~0x7U);
+        pkt->data[20] &= 0x0FU;
+        pkt->data[21] &= (uint8_t)(~(0x7U << 4U));
+        modified = true;
+      }
+      if (modified) {
+        canfd_hyundai_update_crc(pkt);
+      }
+    }
+  } else if ((pkt->addr == 0x1E0U) && (GET_LEN(pkt) == 16U)) {
+    const uint8_t hda_infopu = pkt->data[4] & 0x7U;
+    const uint8_t hda_lfa_sym = (uint8_t)(((pkt->data[5] >> 7U) & 0x1U) | ((pkt->data[6] & 0x1U) << 1U));
+    const uint8_t hda_lfa_snd = (pkt->data[6] >> 1U) & 0x3U;
+    bool modified = false;
+    if ((hda_infopu == 5U) || (hda_infopu == 6U)) {
+      pkt->data[4] &= (uint8_t)(~0x7U);
+      modified = true;
+    }
+    if (hda_lfa_sym == 3U) {
+      pkt->data[5] &= 0x7FU;
+      pkt->data[6] &= 0xFEU;
+      modified = true;
+    }
+    if (hda_lfa_snd != 0U) {
+      pkt->data[6] &= (uint8_t)(~(0x3U << 1U));
+      modified = true;
+    }
+    if (modified) {
       canfd_hyundai_update_crc(pkt);
     }
   } else {
+  }
+}
+
+static void canfd_hyundai_mask_fallback_lfa(CANPacket_t *pkt, uint32_t now) {
+  if ((pkt->addr != 0x12AU) || (GET_LEN(pkt) != 16U) || (pkt->extended != 0U)) {
+    return;
+  }
+  if (hyundai_canfd_get_checksum(pkt) != hyundai_common_canfd_compute_checksum(pkt)) {
+    return;
+  }
+  const bool real_fault_recent = canfd_hyundai_162_real_fault &&
+                                 ((now - canfd_hyundai_162_real_fault_us) < CANFD_HYUNDAI_162_FAULT_HOLD_US);
+  if (real_fault_recent) {
+    return;
+  }
+  const uint8_t lka_ind = (uint8_t)(((pkt->data[4] >> 6U) & 0x3U) | ((pkt->data[5] & 0x1U) << 2U));
+  const uint8_t lka_wrn = (pkt->data[7] >> 4U) & 0xFU;
+  if ((lka_ind == 4U) || (lka_wrn == 15U)) {
+    pkt->data[4] = (uint8_t)((pkt->data[4] & 0x3FU) | (1U << 6U));
+    pkt->data[5] &= 0xFEU;
+    pkt->data[7] &= 0x0FU;
+    if (pkt->data[9] == 0x83U) {
+      pkt->data[9] = 0x82U;
+    }
+    if (pkt->data[10] == 0x10U) {
+      pkt->data[10] = 0x04U;
+    }
+    if (pkt->data[12] == 0x10U) {
+      pkt->data[12] = 0x04U;
+    }
+    canfd_hyundai_update_crc(pkt);
   }
 }
 
@@ -443,6 +514,11 @@ static int canfd_hyundai_fwd_on_rx(CANPacket_t *to_send, int bus_fwd_num) {
         uint8_t stock_counter = hyundai_canfd_get_counter(to_send);
         canfd_hyundai_copy_pkt(to_send, &buffered_pkt);
         canfd_hyundai_set_counter_and_crc(to_send, stock_counter);
+      } else if ((src_bus == 2U) && (bus_fwd_num == 0) && (addr == 0x12AU)) {
+        ENTER_CRITICAL();
+        canfd_hyundai_mask_fallback_lfa(to_send, now);
+        EXIT_CRITICAL();
+      } else {
       }
       return bus_fwd_num;
     }

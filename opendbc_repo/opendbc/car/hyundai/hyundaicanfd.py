@@ -35,6 +35,18 @@ def _set_canfd_raw_bit(msg: tuple[int, bytes, int], bit: int, value: int) -> tup
   return addr, bytes(dat), bus
 
 
+def _set_canfd_raw_byte(msg: tuple[int, bytes, int], byte_idx: int, value: int) -> tuple[int, bytes, int]:
+  addr, raw, bus = msg
+  if len(raw) <= byte_idx or len(raw) < 3:
+    return msg
+  dat = bytearray(raw)
+  dat[byte_idx] = value & 0xFF
+  crc = hkg_can_fd_checksum(addr, None, dat)
+  dat[0] = crc & 0xFF
+  dat[1] = (crc >> 8) & 0xFF
+  return addr, bytes(dat), bus
+
+
 def longitudinal_interlock_active(CS) -> bool:
   return bool(CS.out.brakeHoldActive or CS.out.parkingBrake)
 
@@ -179,6 +191,7 @@ def create_steering_messages_camera_scc(frame, packer, CP, CAN, CC, apply_steer_
 
     if CS.lfa is not None:
       lfa_updates = {}
+      clean_ev4_lfa_fault = False
       if not emergency_steering:
         lfa_updates = {
           "LKA_OptUsmSta": 0,
@@ -189,7 +202,18 @@ def create_steering_messages_camera_scc(frame, packer, CP, CAN, CC, apply_steer_
           "LKA_SysWrn": 0,
           "LKA_UsmMod": 0,
         }
-      ret.append(pack_from_rx_template(packer, "LFA", CAN.ECAN, CS.lfa_raw, lfa_updates))
+        # On EV4 angle-control, FR_CMR latches C2239-86 (LKA_SysIndReq=4, LKA_SysWrn=15) and shifts
+        # residual bytes 9/10/12 (0x82/0x04/0x04 -> 0x83/0x10/0x10); restore clean standby values.
+        if (CP.carFingerprint == CAR.KIA_EV4
+            and not bool(CS.out.steerFaultPermanent)
+            and (int(CS.lfa.get("LKA_SysIndReq", 0)) == 4 or int(CS.lfa.get("LKA_SysWrn", 0)) == 15)):
+          lfa_updates["LKA_OnOffEquip2Sta"] = 2
+          lfa_updates["Info_PedtrnDst"] = 1
+          clean_ev4_lfa_fault = True
+      msg_lfa = pack_from_rx_template(packer, "LFA", CAN.ECAN, CS.lfa_raw, lfa_updates)
+      if clean_ev4_lfa_fault and len(msg_lfa[1]) > 12 and msg_lfa[1][12] == 0x10:
+        msg_lfa = _set_canfd_raw_byte(msg_lfa, 12, 0x04)
+      ret.append(msg_lfa)
   elif CS.lfa is not None:
     lfa_updates = {
       "LKA_OptUsmSta": 2,
@@ -694,7 +718,7 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
         "DISTANCE_SPACING": 1 if cruise_enabled else 0,
         "TARGET": 1 if (lead_visible and cruise_enabled) else 0,
         "TARGET_DISTANCE": lead_distance,
-        "BACKGROUND": 6 if (lat_active and desire in (1, 2)) else (1 if cruise_enabled else (3 if lat_active else 7)),
+        "BACKGROUND": 6 if (lat_active and desire in (1, 2)) else (1 if (cruise_enabled or lat_active) else 7),
         "CENTERLINE": 1 if hda_cntrl_mod > 0 else 0,
         "CAR_CIRCLE": 1 if cruise_enabled else 0,
         "NAV_ICON": 2 if (nav_active and cruise_enabled) else (1 if (show_cruise_standby and nav_active) else 0),
@@ -737,7 +761,7 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
       if ev4_visual:
         if not lat_active:
           u161["LANE_HIGHLIGHT"] = 0
-        elif CS.out.steeringPressed or CS.out.steerFaultTemporary:
+        elif CS.out.steerFaultTemporary:
           u161["LANE_HIGHLIGHT"] = 4
         else:
           u161["LANE_HIGHLIGHT"] = 3 if _use_lanelines_cached() else 1
@@ -847,6 +871,16 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
           service_hidden = True
       if service_hidden and stock_162.get("FAULT_DAS", 0) == 1 and not real_sensor_or_aeb_fault:
         u162["FAULT_DAS"] = 0
+
+      # EV4 ccNC mirrors stock hands-off alerts in 0x162 byte[23] (ZEROS_9):
+      # 0x50 = stage-1 yellow wheel (HDA_InfoPUDis=5 / ALERTS_2=1),
+      # 0x60 = stage-2 red wheel    (HDA_InfoPUDis=6 / ALERTS_2=2).
+      # Suppress unless openpilot itself is escalating driver monitoring.
+      if not getattr(CC, "driverMonitoringEscalation", False):
+        raw_162 = getattr(CS, "ccnc_0x162_raw", None)
+        b23 = int(raw_162[23]) if (raw_162 is not None and len(raw_162) > 23) else int(stock_162.get("ZEROS_9", 0))
+        if (b23 & 0xF0) in (0x50, 0x60):
+          u162["ZEROS_9"] = b23 & 0x0F
 
       ret.append(pack_from_rx_template(packer, "CCNC_0x162", CAN.ECAN, CS.ccnc_0x162_raw, u162))
 

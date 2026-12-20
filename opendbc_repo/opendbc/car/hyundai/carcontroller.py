@@ -1196,7 +1196,7 @@ class CarController(CarControllerBase):
     """Clear EV4 FR_CMR (0x7C4 bus 0) & ADAS_DRV (0x730 bus 2) steering-mismatch DTCs once parked.
 
     Strictly gated in BOTH software (P gear, standstill, !enabled, !latActive, only after latActive
-    was used) AND Panda hardware safety (!vehicle_moving, !controls_allowed, exact 3 UDS payloads).
+    was used) AND Panda hardware safety (!vehicle_moving, !cruise_engaged_prev, exact 3 UDS payloads).
     """
     if not self.ev4_park_dtc_clear_enabled:
       return []
@@ -1253,6 +1253,14 @@ class CarController(CarControllerBase):
       self._ev4_bms_uds_park_frames = 0
       self._ev4_bms_uds_sent_frame = None
       return []
+
+    # Skip automatic boot sweep when previous sweep already confirmed CGW isolates 0x7E4 (OBD-II D-CAN only);
+    # manual web UI refresh (/api/battery/uds_refresh) sets _ev4_bms_uds_req_wall > 0 and still runs on demand.
+    if (not self._ev4_bms_uds_done and self._ev4_bms_uds_idx == 0
+        and self._ev4_bms_uds_sent_frame is None
+        and self._ev4_bms_uds_req_wall == 0.0
+        and getattr(batt, "uds_status", "pending") == "no_reply"):
+      self._ev4_bms_uds_done = True
 
     self._ev4_bms_uds_park_frames += 1
 
