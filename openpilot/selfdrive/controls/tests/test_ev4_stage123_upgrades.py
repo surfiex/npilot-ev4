@@ -172,13 +172,21 @@ class TestEv4Stage123Upgrades(unittest.TestCase):
     self.assertTrue(ci_inner["active"])
     self.assertEqual(ci_inner["side"], "right")
 
-    # Steady normal in-lane lead (y=-0.2m, no inward travel) must NEVER trigger cut-in
+    # Steady normal in-lane lead (y=-0.2m, no inward travel) AND meandering in-lane lead (y: +0.60 -> +0.02m,
+    # never originated outside our lane >= 1.35m) must NEVER trigger false inner_cutin!
     t5 = 230.0
     mgr.update_vehicle_state(v_ego_ms=25.0, left_blinker=False, right_blinker=False, left_bsd_oem=False, right_bsd_oem=False, steer_deg=0.0, gear_str="drive", now=t5)
     for i in range(12):
       ti = t5 + i * 0.05
       mgr.feed_frame(1, 0x3B4, _pack_3a5(18.0, -0.2, -2.0, vcnt=200), now=ti)
     self.assertFalse(mgr.to_dict(t5 + 0.55)["multi_radar"]["cutin"]["active"])
+    t5b = 235.0
+    mgr.update_vehicle_state(v_ego_ms=17.0, left_blinker=False, right_blinker=False, left_bsd_oem=False, right_bsd_oem=False, steer_deg=0.0, gear_str="drive", now=t5b)
+    for i in range(12):
+      ti = t5b + i * 0.05
+      y_meander = max(0.02, 0.60 - i * 0.055)
+      mgr.feed_frame(1, 0x3B9, _pack_3a5(34.0 - i * 0.3, y_meander, -6.0, vcnt=180), now=ti)
+    self.assertFalse(mgr.to_dict(t5b + 0.55)["multi_radar"]["cutin"]["active"])
 
     # Fast-overtaking car pulling away (d=20m, v_rel=+3.8 m/s) merging ahead must NOT trigger phantom braking cut-in
     t6 = 240.0

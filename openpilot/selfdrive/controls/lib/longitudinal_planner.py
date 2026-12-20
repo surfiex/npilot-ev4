@@ -61,6 +61,10 @@ def compute_target_lane_obstacle(
   d_tl = float(mr_t.get("front_slow_dist_m", 0.0) or 0.0)
   v_tl_kph = float(mr_t.get("front_slow_v_kph", 0.0) or 0.0)
   v_rel_tl = float(mr_t.get("front_slow_v_rel_ms", 0.0) or 0.0)
+  abs_y_tl = float(mr_t.get("front_slow_abs_y_m", 0.0) or 0.0)
+  # Reject tracks outside genuine 1-lane-over target lane (> 4.35 m) to prevent 2-lane-over phantom braking
+  if abs_y_tl > 4.35:
+    return None
   if not (5.0 <= d_tl <= 65.0 and v_tl_kph > 0.0 and v_rel_tl <= -2.0):
     return None
   if d_tl > 45.0 and v_rel_tl > -3.0:
@@ -73,10 +77,11 @@ def compute_target_lane_obstacle(
     if math.isfinite(d_lead) and d_lead > 0.0 and d_lead <= d_tl + 1.5:
       return None
   v_tl = max(0.0, v_tl_kph * CV.KPH_TO_MS)
-  buf_m = min(3.0, max(1.0, d_tl * 0.15))
+  buf_m = min(4.0, max(1.5, d_tl * 0.18))
+  tl_comfort_brake = min(float(comfort_brake), 2.0)
   x_t = np.maximum(0.0, (d_tl + buf_m) + v_tl * T_IDXS_MPC)
   v_t = np.full_like(T_IDXS_MPC, v_tl, dtype=np.float64)
-  return x_t + get_stopped_equivalence_factor(v_t, brake=comfort_brake)
+  return x_t + get_stopped_equivalence_factor(v_t, brake=tl_comfort_brake)
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
@@ -478,8 +483,12 @@ class LongitudinalPlanner:
         if isinstance(ci, dict) and bool(ci.get("active")):
           d_ci = float(ci.get("dist_m", 0.0) or 0.0)
           v_ci = max(0.0, float(ci.get("v_abs_ms", 0.0) or 0.0))
+          y_ci_abs = abs(float(ci.get("y_lat_m", 9.9) or 9.9))
           lo = sm['radarState'].leadOne
-          lead_closer = bool(getattr(lo, "present", False) and float(lo.dRel) <= d_ci + 1.5)
+          # Corner/multi-radar reads 2-3.5m shorter than front SCC leadOne on the same in-lane car (|y| < 1.05m):
+          # use 4.5m dedup margin in-lane so we never double-brake behind our own radar-tracked lead car!
+          lead_margin_m = 4.5 if y_ci_abs < 1.05 else 1.5
+          lead_closer = bool(getattr(lo, "present", False) and float(lo.dRel) <= d_ci + lead_margin_m)
           if 1.0 <= d_ci <= 38.0 and not lead_closer:
             # Zero extra buffer at <=8m for immediate bumper-close cut-in protection, gentle buffer at mid-range
             buf_m = min(1.5, max(0.0, (d_ci - 8.0) * 0.12))

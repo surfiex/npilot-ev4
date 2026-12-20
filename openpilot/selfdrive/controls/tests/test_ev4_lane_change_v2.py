@@ -499,6 +499,21 @@ class TestEv4LaneChangeAndSmartOvertakeV2(unittest.TestCase):
       lead_one=SimpleNamespace(present=False, dRel=0.0),
     )
     self.assertIsNone(obs_off)
+    # 2-lanes-over slow truck (y=-5.1m, 000000b2--30 0x3a8) MUST NOT trigger phantom target-lane emergency braking!
+    mr_2lane = {"right_lane": {"front_slow_dist_m": 15.0, "front_slow_v_kph": 64.0, "front_slow_v_rel_ms": -9.4, "front_slow_abs_y_m": 5.1}}
+    obs_2lane = compute_target_lane_obstacle(
+      lc_state=LaneChangeState.laneChangeStarting,
+      lc_dir=LaneChangeDirection.right,
+      v_ego=27.2,
+      multi_radar=mr_2lane,
+      lead_one=SimpleNamespace(present=False, dRel=0.0),
+    )
+    self.assertIsNone(obs_2lane)
+    tr_2l = Ev4MultiRadarTracker()
+    tr_2l._last_rx_mono = 500.0
+    tr_2l._tracks[0x3A8] = [15.0, -5.1, -9.4, 255, 0.0, 20, 500.0, "front", 5.1]
+    ev_2l = tr_2l.evaluate(500.0, v_ego_ms=27.2, steer_deg=0.0, yaw_rate_dps=0.0, left_blinker=False, right_blinker=False)
+    self.assertEqual(ev_2l["right_lane"]["front_slow_dist_m"], 0.0)
 
     # New nTune defaults present
     defs = ntune_defaults(GroupType.COMMON)

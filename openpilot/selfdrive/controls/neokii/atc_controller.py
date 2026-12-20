@@ -2555,6 +2555,16 @@ class Ev4AtcController:
     adasis_dict = ev4_data.get("adasis") if isinstance(ev4_data, dict) and isinstance(ev4_data.get("adasis"), dict) else {}
     multi_radar_dict = ev4_data.get("multi_radar") if isinstance(ev4_data, dict) and isinstance(ev4_data.get("multi_radar"), dict) else {}
     adasis_toll_active = bool(adasis_dict.get("toll_active", False))
+    # Korean expressway multi-lane Hi-Pass / Smart-Tolling (3+ lanes, >= 80 kph limit or mainline expressway):
+    # pass through smoothly at current cruise speed instead of dropping to 55 km/h (fixes 000000b2--23/24!).
+    map_lane_cnt = int(adasis_dict.get("map_lane_count", 0) or 0)
+    eff_toll_lanes = max(int(lane_cnt or 0), map_lane_cnt)
+    adasis_speed_lim = int(adasis_dict.get("speed_limit_kph", 0) or 0)
+    highway_multilane_hipass = bool(
+      ctrl_access
+      and eff_toll_lanes >= 3
+      and (adasis_speed_lim <= 0 or adasis_speed_lim >= 80)
+    )
     stock_tbt_dict = ev4_data.get("tbt") if isinstance(ev4_data, dict) and isinstance(ev4_data.get("tbt"), dict) else {}
     roundabout_exiting = bool(stock_tbt_dict.get("roundabout_exiting", False))
 
@@ -2606,7 +2616,7 @@ class Ev4AtcController:
     if not tbt_active:
       self._last_tbt_dir = "none"
       self._last_tbt_dist_m = 0.0
-      if adasis_toll_active:
+      if adasis_toll_active and not highway_multilane_hipass:
         self._active_blinker_key = None
         self._reset_overtake_timers(clear_return=True)
         dec = AtcDecision(
@@ -2739,20 +2749,25 @@ class Ev4AtcController:
         self.publish_status(dec, "idle", t)
       return dec
 
-    # ── Special Branch B: Hi-Pass / Expressway Tollgate (smooth 55 km/h entry pre-deceleration) ──
+    # ── Special Branch B: Hi-Pass / Expressway Tollgate (55 km/h only for narrow <=2-lane / IC tollgates;
+    #    highway 3+ lane multi-lane Hi-Pass passes smoothly at current cruise speed with no slowdown!) ──
     if tbt_dir == "toll" or (tbt_dir == "straight" and adasis_toll_active):
       if tbt_dir == "toll" and dist_m <= ATC_TOLL_DECEL_MAX_DIST_M:
         dec.active = True
         dec.action = "toll"
         dec.desire_type = "none"
-        env_kph = _compute_approach_speed_kph(dist_m, ATC_TOLL_TARGET_KPH, decel_ms2=0.95, buffer_m=25.0)
-        if mode >= ATC_MODE_HIGHWAY and env_kph < 120.0:
-          dec.target_speed_kph = env_kph
-        dec.hud_badge = "ATC 톨게이트 감속"
+        if highway_multilane_hipass:
+          dec.target_speed_kph = 0.0
+          dec.hud_badge = "다차로 하이패스 통과"
+        else:
+          env_kph = _compute_approach_speed_kph(dist_m, ATC_TOLL_TARGET_KPH, decel_ms2=0.95, buffer_m=25.0)
+          if mode >= ATC_MODE_HIGHWAY and env_kph < 120.0:
+            dec.target_speed_kph = env_kph
+          dec.hud_badge = "ATC 톨게이트 감속"
         if publish_shm:
           self.publish_status(dec, "ready", t)
         return dec
-      if adasis_toll_active:
+      if adasis_toll_active and not highway_multilane_hipass:
         dec.active = True
         dec.action = "toll"
         dec.desire_type = "none"

@@ -2635,6 +2635,7 @@ class Ev4MultiRadarTracker:
     left_slow_d = 0.0
     left_slow_v_kph = 0.0
     left_slow_v_rel = 0.0
+    left_slow_abs_y = 0.0
     left_closest_d = 0.0
     left_closest_v_kph = 0.0
     left_close = False
@@ -2647,6 +2648,7 @@ class Ev4MultiRadarTracker:
     right_slow_d = 0.0
     right_slow_v_kph = 0.0
     right_slow_v_rel = 0.0
+    right_slow_abs_y = 0.0
     right_closest_d = 0.0
     right_closest_v_kph = 0.0
     right_close = False
@@ -2745,10 +2747,15 @@ class Ev4MultiRadarTracker:
           and v_inward >= 1.80
           and (abs_y_lane - v_inward * 1.1) <= 1.20
         )
+        # Inner handover zone (<1.05m): ONLY continue tracking vehicles that genuinely originated outside our
+        # lane (>= 1.35m peak lateral) with real inward travel, so normal in-lane lead cars wobbling near y=0
+        # never trigger false duplicate cut-in alerts or double braking (fixes 000000b2 71x cut-in over-alerting).
+        inner_origin_ok = max(float(lh[0]), float(peak_abs_y)) >= 1.35
         inner_cutin = (
           abs_y_lane < 1.05
-          and inward_travel >= (0.65 if is_curved else 0.45)
-          and (v_inward >= (0.35 if is_curved else 0.20) or d_rel <= 16.0)
+          and inner_origin_ok
+          and inward_travel >= (0.85 if is_curved else 0.70)
+          and (v_inward >= (0.35 if is_curved else 0.20) or (d_rel <= 12.0 and v_inward >= -0.05))
           and closing_or_close
         )
         if std_cutin or fast_dive_cutin or inner_cutin:
@@ -2823,17 +2830,21 @@ class Ev4MultiRadarTracker:
           if 0.5 <= d_rel <= 85.0 and (right_closest_d <= 0.0 or d_rel < right_closest_d):
             right_closest_d = round(d_rel, 1)
             right_closest_v_kph = round(vk, 1)
-        if streak >= 4 and 5.0 <= d_rel <= 85.0:
+        # Narrow target-lane front_slow tracking strictly to 1 adjacent lane (1.65..4.35m) so slow trucks
+        # 1.5-2 lanes away (4.5..5.2m, e.g. 000000b2--30 0x3a8 at y=-5.1m) never trigger target-lane emergency braking!
+        if streak >= 4 and 5.0 <= d_rel <= 85.0 and abs_y_lane <= 4.35:
           if is_left:
             if left_slow_d <= 0.0 or d_rel < left_slow_d:
               left_slow_d = round(d_rel, 1)
               left_slow_v_kph = round(vk, 1)
               left_slow_v_rel = round(v_rel, 2)
+              left_slow_abs_y = round(abs_y_lane, 2)
           else:
             if right_slow_d <= 0.0 or d_rel < right_slow_d:
               right_slow_d = round(d_rel, 1)
               right_slow_v_kph = round(vk, 1)
               right_slow_v_rel = round(v_rel, 2)
+              right_slow_abs_y = round(abs_y_lane, 2)
 
       # 3) 2-Lane-Over Mutual Merge Collision Predictor (5.2..8.5m lateral moving sharply inward >= 0.75 m/s)
       # Suppress when ego is actively yawing/steering (|yaw_rate| >= 1.8 dps or |steer| >= 3.5 deg) so ego's own
@@ -2998,6 +3009,7 @@ class Ev4MultiRadarTracker:
         "front_slow_dist_m": left_slow_d,
         "front_slow_v_kph": left_slow_v_kph,
         "front_slow_v_rel_ms": left_slow_v_rel,
+        "front_slow_abs_y_m": left_slow_abs_y,
         "mutual_merge": left_mutual,
         "pass_through_ready": bool(left_pass_through and not left_close and not left_mutual),
         **left_meta,
@@ -3010,6 +3022,7 @@ class Ev4MultiRadarTracker:
         "front_slow_dist_m": right_slow_d,
         "front_slow_v_kph": right_slow_v_kph,
         "front_slow_v_rel_ms": right_slow_v_rel,
+        "front_slow_abs_y_m": right_slow_abs_y,
         "mutual_merge": right_mutual,
         "pass_through_ready": bool(right_pass_through and not right_close and not right_mutual),
         **right_meta,

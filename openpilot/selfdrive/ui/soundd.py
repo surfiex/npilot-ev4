@@ -299,11 +299,13 @@ class Soundd:
         ci = mr.get("cutin") if isinstance(mr, dict) else None
         if isinstance(ci, dict) and bool(ci.get("active")) and bool(ci.get("alert", True)):
           d_ci = float(ci.get("dist_m", 0.0) or 0.0)
+          y_ci_abs = abs(float(ci.get("y_lat_m", 9.9) or 9.9))
+          lead_margin_m = 4.5 if y_ci_abs < 1.05 else 1.5
           lead_closer = False
           if d_ci > 0.0 and sm.alive.get('radarState', False):
             try:
               lo = sm['radarState'].leadOne
-              lead_closer = bool(getattr(lo, "present", False) and float(lo.dRel) <= d_ci + 1.5)
+              lead_closer = bool(getattr(lo, "present", False) and float(lo.dRel) <= d_ci + lead_margin_m)
             except Exception:
               lead_closer = False
           if not lead_closer:
