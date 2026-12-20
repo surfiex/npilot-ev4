@@ -35,11 +35,10 @@ def _make_ev4_cp(*, with_blinker_kick: bool = True):
 
 def _make_ready_monitor(now: float = 100.0) -> spas.StockMonitor:
   mon = spas.StockMonitor(bus=0)
-  t = now - 0.22
   for i in range(12):
+    t = now - (11 - i) * 0.02
     mon.observe(0x165, 0, spas.frame(0x165, i, None, 0).dat, t)
     mon.observe(0x16A, 0, spas.frame(0x16A, i, None, 0).dat, t)
-    t += 0.02
   return mon
 
 
