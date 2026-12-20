@@ -43,9 +43,11 @@ def _make_ready_monitor(now: float = 100.0) -> spas.StockMonitor:
   return mon
 
 
-def _refresh_monitor(mon: spas.StockMonitor, now: float, counter: int = 20) -> None:
-  mon.observe(0x165, 0, spas.frame(0x165, counter & 0xFF, None, 0).dat, now)
-  mon.observe(0x16A, 0, spas.frame(0x16A, counter & 0xFF, None, 0).dat, now)
+def _refresh_monitor(mon: spas.StockMonitor, now: float) -> None:
+  c165 = mon.next_counter(0x165)
+  c16a = mon.next_counter(0x16A)
+  mon.observe(0x165, 0, spas.frame(0x165, c165, None, 0).dat, now)
+  mon.observe(0x16A, 0, spas.frame(0x16A, c16a, None, 0).dat, now)
 
 
 def _make_mdps_raw(pa_mode: int = 3) -> bytes:
@@ -156,7 +158,8 @@ class TestSpasSteerFrameAndAssist(unittest.TestCase):
     # Enter at 24.5 km/h with actual=155 deg, target=260 deg
     for f in range(SPAS_ASSIST_ASK_FRAMES):
       t = now + f * 0.01
-      _refresh_monitor(mon, t, 20 + f)
+      if f % 2 == 0:
+        _refresh_monitor(mon, t)
       owns, ang, msgs = ctrl.update(f, cc, cs_ok, 260.0, now=t, max_kph_override=25.0)
       self.assertTrue(owns)
       self.assertAlmostEqual(ang, 155.0, places=3)
@@ -166,7 +169,7 @@ class TestSpasSteerFrameAndAssist(unittest.TestCase):
     # Mode 5 ramps smoothly at 1.0 deg/tick beyond 176.7 deg (up to 260 deg)
     f = SPAS_ASSIST_ASK_FRAMES
     t = now + f * 0.01
-    _refresh_monitor(mon, t, 40)
+    _refresh_monitor(mon, t)
     owns, ang, msgs = ctrl.update(f, cc, cs_ok, 260.0, now=t, max_kph_override=25.0)
     self.assertTrue(owns)
     self.assertAlmostEqual(ang, 156.0, places=3)
@@ -179,6 +182,7 @@ class TestSpasSteerFrameAndAssist(unittest.TestCase):
     self.assertAlmostEqual(ang2, 157.0, places=3)
 
     # Unwind preservation: target drops to 40 deg while actual is still 210 deg -> stays in SPAS to unwind smoothly!
+    _refresh_monitor(mon, t + 0.02)
     owns, ang3, msgs3 = ctrl.update(f + 2, cc, cs_hyst, 40.0, now=t + 0.02, max_kph_override=25.0)
     self.assertTrue(owns)
     self.assertAlmostEqual(ang3, 156.0, places=3)
@@ -201,7 +205,8 @@ class TestSpasSteerFrameAndAssist(unittest.TestCase):
 
     for f in range(SPAS_ASSIST_ECHO_WAIT_FRAMES + 1):
       t = now + f * 0.01
-      _refresh_monitor(mon, t, f)
+      if f % 2 == 0:
+        _refresh_monitor(mon, t)
       owns, _, msgs = ctrl.update(f, cc, cs_reject, 220.0, now=t, max_kph_override=25.0)
       self.assertTrue(owns)
       self.assertEqual(len(msgs), 1)
@@ -209,7 +214,7 @@ class TestSpasSteerFrameAndAssist(unittest.TestCase):
     # Frame ECHO_WAIT + 1: MDPS echo still 3 -> immediate abort + mode 3 idle + cooldown
     f_rej = SPAS_ASSIST_ECHO_WAIT_FRAMES + 1
     t_rej = now + f_rej * 0.01
-    _refresh_monitor(mon, t_rej, f_rej)
+    _refresh_monitor(mon, t_rej)
     owns, _, msgs = ctrl.update(f_rej, cc, cs_reject, 220.0, now=t_rej, max_kph_override=25.0)
     self.assertFalse(owns)
     self.assertTrue(ctrl.last_mdps_rejected)
@@ -219,15 +224,16 @@ class TestSpasSteerFrameAndAssist(unittest.TestCase):
     # During 1.0 s cooldown, even with MDPS mode 4 it must NOT re-enter
     cs_ok = _make_cs(v_kph=15.0, angle_deg=160.0, pa_mode=4, monitor=mon)
     f_mid = f_rej + 50
-    _refresh_monitor(mon, now + f_mid * 0.01, f_mid)
-    owns_cd, _, _ = ctrl.update(f_mid, cc, cs_ok, 220.0, now=now + f_mid * 0.01, max_kph_override=25.0)
+    t_mid = now + f_mid * 0.01
+    mon_mid = _make_ready_monitor(t_mid)
+    cs_ok.spas_monitor = mon_mid
+    owns_cd, _, _ = ctrl.update(f_mid, cc, cs_ok, 220.0, now=t_mid, max_kph_override=25.0)
     self.assertFalse(owns_cd)
 
     # After cooldown expires, can re-enter cleanly
     f_after = f_rej + SPAS_ASSIST_REJECT_COOLDOWN_FRAMES + 1
     t_after = now + f_after * 0.01
-    for i in range(12):
-      _refresh_monitor(mon, t_after - (11 - i) * 0.02, i)
+    cs_ok.spas_monitor = _make_ready_monitor(t_after)
     owns_after, _, msgs_after = ctrl.update(f_after, cc, cs_ok, 220.0, now=t_after, max_kph_override=25.0)
     self.assertTrue(owns_after)
     self.assertEqual(msgs_after[0].dat[11], 0x10)
@@ -248,11 +254,12 @@ class TestSpasSteerFrameAndAssist(unittest.TestCase):
     cs_press = _make_cs(v_kph=12.0, angle_deg=160.0, pa_mode=5, steering_pressed=True, monitor=mon)
     for f in range(1, SPAS_ASSIST_OVERRIDE_FRAMES):
       t = now + f * 0.01
-      _refresh_monitor(mon, t, f)
+      if f % 2 == 0:
+        _refresh_monitor(mon, t)
       owns, _, _ = ctrl.update(f, cc, cs_press, 240.0, now=t, max_kph_override=25.0)
       self.assertTrue(owns)
     t_ov = now + SPAS_ASSIST_OVERRIDE_FRAMES * 0.01
-    _refresh_monitor(mon, t_ov, 50)
+    _refresh_monitor(mon, t_ov)
     owns_ov, _, msgs_ov = ctrl.update(SPAS_ASSIST_OVERRIDE_FRAMES, cc, cs_press, 240.0, now=t_ov, max_kph_override=25.0)
     self.assertFalse(owns_ov)
     self.assertEqual(msgs_ov[0].dat[11], 0x0C)
@@ -260,11 +267,11 @@ class TestSpasSteerFrameAndAssist(unittest.TestCase):
     # Gas press cancels immediately (0 frames delay)
     f_re = SPAS_ASSIST_OVERRIDE_FRAMES + 5
     t_re = now + f_re * 0.01
-    _refresh_monitor(mon, t_re, 60)
+    _refresh_monitor(mon, t_re)
     owns_re, _, _ = ctrl.update(f_re, cc, cs_ok, 240.0, now=t_re, max_kph_override=25.0)
     self.assertTrue(owns_re)
     cs_gas = _make_cs(v_kph=12.0, angle_deg=160.0, pa_mode=5, gas_pressed=True, monitor=mon)
-    _refresh_monitor(mon, t_re + 0.01, 61)
+    _refresh_monitor(mon, t_re + 0.01)
     owns_gas, _, msgs_gas = ctrl.update(f_re + 1, cc, cs_gas, 240.0, now=t_re + 0.01, max_kph_override=25.0)
     self.assertFalse(owns_gas)
     self.assertEqual(msgs_gas[0].dat[11], 0x0C)
@@ -338,7 +345,8 @@ class TestEv4ReverseAutoHazard(unittest.TestCase):
 
     for f in range(EV4_REVERSE_HAZARD_DEBOUNCE_FRAMES):
       t = now + f * 0.01
-      _refresh_monitor(mon, t, f)
+      if f % 2 == 0:
+        _refresh_monitor(mon, t)
       h1ea, spas2 = ctrl.update(f, cs_rev, now=t, mode_override=2)
     self.assertFalse(h1ea)
     self.assertEqual(len(spas2), 1)
@@ -348,9 +356,10 @@ class TestEv4ReverseAutoHazard(unittest.TestCase):
     # Shift to Park -> immediately emits off-tail (0x00) for EV4_REVERSE_HAZARD_OFF_TAIL_FRAMES
     off_count = 0
     for step in range(20):
-      f = 100 + step
-      t = now + 1.0 + step * 0.01
-      _refresh_monitor(mon, t, f)
+      f = EV4_REVERSE_HAZARD_DEBOUNCE_FRAMES + step
+      t = now + f * 0.01
+      if f % 2 == 0:
+        _refresh_monitor(mon, t)
       h1ea, spas2 = ctrl.update(f, cs_park, now=t, mode_override=2)
       self.assertFalse(h1ea)
       if spas2:
