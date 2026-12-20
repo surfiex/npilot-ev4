@@ -882,8 +882,18 @@ class Ev4AdasisDecoder:
             self.future_road_classes.sort(key=lambda item: item[0])
             del self.future_road_classes[16:]
         if rstate == 1 and pidx == 8 and 0 < seg_offset <= ADASIS_MAX_EVENT_DIST_M:
-          self.fork_segments.append((t, seg_offset, seg_lanes, seg_fow))
-          del self.fork_segments[:-8]
+          # Real EV4 transmits each 0x099 segment in a 3x redundancy burst (~40ms apart); deduplicate in place.
+          seg_entry = (t, seg_offset, seg_lanes, seg_fow)
+          seg_updated = False
+          for idx in range(len(self.fork_segments) - 1, -1, -1):
+            ts, off, sl, sf = self.fork_segments[idx]
+            if abs(t - ts) <= 0.35 and off == seg_offset and sl == seg_lanes and sf == seg_fow:
+              self.fork_segments[idx] = seg_entry
+              seg_updated = True
+              break
+          if not seg_updated:
+            self.fork_segments.append(seg_entry)
+            del self.fork_segments[:-8]
         if self.route_state != rstate or self.path_index != pidx:
           self.curves.clear()
           self.ramp_curves.clear()
@@ -980,16 +990,30 @@ class Ev4AdasisDecoder:
             self.section = {"start": start, "end": start + length, "speed": (spd_code - 1) * 5}
       elif ptype == 16 and pidx == 8 and v0 == 1 and 0 < offset <= ADASIS_MAX_EVENT_DIST_M and 0 < dist_raw < 1023:
         # EV4 empirical taper profile (type 16, v0=1, even v1 in 2..12 -> lane = v1 // 2)
+        # Real EV4 sends 0x094 taper frames in a 3x redundancy burst (~40ms apart); deduplicate in place.
         if 2 <= v1 <= 12 and (v1 % 2) == 0:
           start = self.total_dist_m + float(offset)
-          self.fork_tapers.append({
-            "mono": t,
-            "start": start,
-            "end": start + 2.0 * float(dist_raw),
-            "lane": v1 // 2,
-            "mainline": int(self.map_lane_count),
-          })
-          del self.fork_tapers[:-16]
+          taper_lane = v1 // 2
+          taper_end = start + 2.0 * float(dist_raw)
+          taper_updated = False
+          for idx in range(len(self.fork_tapers) - 1, -1, -1):
+            tp = self.fork_tapers[idx]
+            if abs(t - tp["mono"]) <= 0.35 and abs(tp["start"] - start) <= 15.0 and tp["lane"] == taper_lane:
+              tp["mono"] = t
+              tp["start"] = start
+              tp["end"] = taper_end
+              tp["mainline"] = int(self.map_lane_count)
+              taper_updated = True
+              break
+          if not taper_updated:
+            self.fork_tapers.append({
+              "mono": t,
+              "start": start,
+              "end": taper_end,
+              "lane": taper_lane,
+              "mainline": int(self.map_lane_count),
+            })
+            del self.fork_tapers[:-16]
       return True
 
     if addr == 0x098 and n >= 16:
@@ -1039,8 +1063,26 @@ class Ev4AdasisDecoder:
             "routed": route_flag,
           }
           if branch_type == 0xA9 and sub_flags == 0:
-            self.fork_legs.append(leg)
-            del self.fork_legs[:-8]
+            # Real EV4 transmits each 0x09A frame in a 3x redundancy burst (~40ms apart); deduplicate in place
+            # so len(primaries) == 1 succeeds when the paired 0x49 diverge branch arrives ~0.5s later.
+            leg_updated = False
+            for idx in range(len(self.fork_legs) - 1, -1, -1):
+              prev_leg = self.fork_legs[idx]
+              if (
+                abs(t - prev_leg["mono"]) <= 0.35
+                and abs(prev_leg["offset"] - offset) <= 10
+                and abs(prev_leg["target"] - target_d) <= 15.0
+                and abs(prev_leg["angle"] - turn_angle) <= 2.0
+                and prev_leg["lanes"] == lanes
+                and prev_leg["fow"] == fow
+                and prev_leg["routed"] == route_flag
+              ):
+                self.fork_legs[idx] = leg
+                leg_updated = True
+                break
+            if not leg_updated:
+              self.fork_legs.append(leg)
+              del self.fork_legs[:-8]
           elif branch_type == 0x49:
             primaries = [
               p for p in self.fork_legs
@@ -1050,13 +1092,29 @@ class Ev4AdasisDecoder:
             ]
             if len(primaries) == 1:
               p = primaries[0]
-              seg_matches = [
+              seg_matches = {
                 (sl, sf) for ts, off, sl, sf in self.fork_segments
-                if abs(ts - p["mono"]) <= 0.15 and off == p["offset"]
-              ]
-              selected = bool(p["routed"] and leg["routed"] and seg_matches == [(p["lanes"], p["fow"])])
-              self.fork_pairs.append({"primary": p, "other": leg, "selected": selected})
-              del self.fork_pairs[:-16]
+                if abs(ts - p["mono"]) <= 0.25 and off == p["offset"]
+              }
+              selected = bool(p["routed"] and leg["routed"] and seg_matches == {(p["lanes"], p["fow"])})
+              pair_updated = False
+              for idx in range(len(self.fork_pairs) - 1, -1, -1):
+                fp = self.fork_pairs[idx]
+                if (
+                  abs(t - fp["other"]["mono"]) <= 0.35
+                  and abs(fp["other"]["target"] - target_d) <= 20.0
+                  and fp["primary"]["offset"] == p["offset"]
+                ):
+                  # Preserve first-seen other['mono'] so resolve_fork_lane key stability does not churn across 3x bursts.
+                  keep_mono = fp["other"]["mono"]
+                  merged_other = dict(leg)
+                  merged_other["mono"] = keep_mono
+                  self.fork_pairs[idx] = {"primary": p, "other": merged_other, "selected": selected}
+                  pair_updated = True
+                  break
+              if not pair_updated:
+                self.fork_pairs.append({"primary": p, "other": leg, "selected": selected})
+                del self.fork_pairs[:-16]
               if p["angle"] > leg["angle"]:
                 self.stub_exit_side = 2  # right fork
               elif p["angle"] < leg["angle"]:
@@ -3049,7 +3107,14 @@ class Ev4AdasNaviManager:
     self.tbt.update_odometry(self.adasis.total_dist_m, self._v_ego_ms)
     self.gps.update_odometry(self._v_ego_ms, t)
     self._compute_section_state(t)
-    if v_ego_ms > 0.1 and (self.adasis.events or self.adasis.cam_status_speed > 0 or self.adasis.section is not None or self.tbt.is_explicit_fresh(t)):
+    if v_ego_ms > 0.1 and (
+      self.adasis.events
+      or self.adasis.cam_status_speed > 0
+      or self.adasis.section is not None
+      or self.adasis.fork_pairs
+      or self.navi_turn.points
+      or self.tbt.is_explicit_fresh(t)
+    ):
       self._dirty = True
     self.rear_radar.update_oem_bsd(left_bsd_oem, right_bsd_oem)
     self.chassis.update_context(steer_deg=steer_deg, icy_warn=self.tsr.icy_warn_1fa, gear_str=gear_str)
@@ -3134,12 +3199,14 @@ class Ev4AdasNaviManager:
     sec_state = self._compute_section_state(t)
     adasis_d.update(sec_state)
     # EV4 native 2500 m fork target lane & close-range exit-opening veto (0x099 + 0x09A + 0x094)
+    # Current lane / lane count come from 0x1EA byte 15 inside lane_cam (NOT rear_radar).
     rr_d = self.rear_radar.to_dict(t)
+    lc_d = self.lane_cam.to_dict(t)
     fork_info = self.adasis.resolve_fork_lane(
       turn_info=int(tbt_d.get("turn_info", 0) or 0) if tbt_d.get("active", False) else 0,
       remaining_m=float(tbt_d.get("dist_m", 0.0) or 0.0) if tbt_d.get("active", False) else 0.0,
-      cur_lane=int(rr_d.get("current_lane", 0) or 0),
-      lane_cnt=int(rr_d.get("lane_count", 0) or 0),
+      cur_lane=int(lc_d.get("current_lane", 0) or 0),
+      lane_cnt=int(lc_d.get("lane_count", 0) or 0),
       now=t,
     )
     adasis_d.update(fork_info)
@@ -3204,11 +3271,11 @@ class Ev4AdasNaviManager:
         multi_radar_d["cutin"] = fc_ci
     return {
       "updated_wall": time.time(),
-      "rear_radar": self.rear_radar.to_dict(t),
+      "rear_radar": rr_d,
       "multi_radar": multi_radar_d,
       "adasis": adasis_d,
       "tbt": tbt_d,
-      "lane_cam": self.lane_cam.to_dict(t),
+      "lane_cam": lc_d,
       "tsr": tsr_d,
       "gps": self.gps.to_dict(t),
       "chassis": chassis_d,

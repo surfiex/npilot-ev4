@@ -596,3 +596,58 @@ class TestEv4StockNavi:
     assert snap2["tbt"]["turn_source"] == 1
     assert snap2["tbt"]["direction"] == "fork_right"
     assert snap2["tbt"]["turn_info"] == 4
+
+  def test_ev4_adasis_3x_burst_dedup_and_manager_fork_prep_lane_from_lane_cam(self):
+    # Regression for real Kia EV4 CAN behavior (verified on 000000ac--9 and 0000003c--10):
+    # 1) EV4 sends every 0x099 / 0x09A / 0x094 frame in a 3x redundancy burst (~40ms apart).
+    #    Without deduplication, len(primaries)==3, len(seg_matches)==3, len(fork_pairs)==3, len(tapers)==3 break pairing.
+    # 2) Ev4AdasNaviManager.to_dict() must read current_lane/lane_count from lane_cam (0x1EA b15), NOT rear_radar.
+    mgr = Ev4AdasNaviManager()
+    t = 300.0
+    mgr.feed_frame(0, 0x363, _pack_363(pos_offset=100, range_avg=0, map_lanes=4), now=t)
+    mgr.feed_frame(0, 0x364, _pack_364(link_class=1, speed_limit=100), now=t)
+
+    # 3x burst of 0x094 taper (ptype=16, pidx=8, v0=1, v1=8 -> lane=4, dist_raw=100 -> len=200m)
+    taper_chunk = (1300 | (8 << 13) | (100 << 23) | (1 << 33) | (8 << 43) | (16 << 53)).to_bytes(8, "little")
+    taper_frame = b"\x00" * 8 + taper_chunk + b"\xff" * 8
+    for i in range(3):
+      mgr.feed_frame(0, 0x094, taper_frame, now=t + i * 0.04)
+
+    # 3x burst of 0x099 segment + 0x09A 0xA9 primary (offset=1500, left 2-of-4 mainline split)
+    seg_frame = _pack_099(offset=1500, path_idx=8, route_state=1, road_class=1, fow=3, seg_lanes=2)
+    p_chunk = (1500 | (8 << 13) | (0 << 21) | (0xA9 << 24) | (0xA9 << 32) | (246 << 40) | (3 << 48) | (2 << 52)).to_bytes(8, "little")
+    p_frame = b"\x00" * 8 + p_chunk + b"\xff" * 8
+    for i in range(3):
+      mgr.feed_frame(0, 0x099, seg_frame, now=t + 0.20 + i * 0.04)
+      mgr.feed_frame(0, 0x09A, p_frame, now=t + 0.21 + i * 0.04)
+
+    # 3x burst of 0x09A 0x49 diverge branch ~0.50s later (offset=1494)
+    b_chunk = (1494 | (8 << 13) | (1 << 21) | (0x49 << 24) | (0xA9 << 32) | (15 << 40) | (3 << 48) | (2 << 52)).to_bytes(8, "little")
+    b_frame = b"\x00" * 8 + b_chunk + b"\xff" * 8
+    for i in range(3):
+      mgr.feed_frame(0, 0x09A, b_frame, now=t + 0.71 + i * 0.04)
+
+    # Feed 0x1EA 32-byte frame with lane_pos = 2/4차로 (byte 15 = 0x24)
+    raw_1ea = bytearray(32)
+    raw_1ea[15] = (2 << 4) | 4
+    mgr.feed_frame(0, 0x1EA, bytes(raw_1ea), now=t + 0.85)
+    mgr.feed_frame(0, 0x363, _pack_363(pos_offset=110, range_avg=0, map_lanes=4), now=t + 0.85)
+    mgr.feed_frame(0, 0x364, _pack_364(link_class=1, speed_limit=100), now=t + 0.85)
+
+    assert len(mgr.adasis.fork_segments) == 1
+    assert len(mgr.adasis.fork_legs) == 1
+    assert len(mgr.adasis.fork_pairs) == 1
+    assert mgr.adasis.fork_pairs[0]["selected"] is True
+    assert len(mgr.adasis.fork_tapers) == 1
+
+    # First snapshot latches _fork_lane_since; 0.30s later stable -> fork_prep_lane == 2 via lane_cam
+    snap1 = mgr.to_dict(t + 0.90)
+    assert snap1["tbt"]["active"] is True
+    assert snap1["tbt"]["direction"] == "fork_left"
+    assert snap1["tbt"]["turn_source"] == 2
+    assert snap1["lane_cam"]["current_lane"] == 2
+    assert snap1["lane_cam"]["lane_count"] == 4
+
+    mgr.feed_frame(0, 0x1EA, bytes(raw_1ea), now=t + 1.20)
+    snap2 = mgr.to_dict(t + 1.25)
+    assert snap2["adasis"]["fork_prep_lane"] == 2
