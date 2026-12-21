@@ -638,9 +638,9 @@ class TestEv4BatteryCcncAndObdEngine(unittest.TestCase):
         self.assertEqual(dump_insp["kind"], "dump")
         self.assertEqual(dump_insp["dump"]["ecus_found"], 4)
 
-        # Verify DriveSession records OBD SOH, remaining kWh, TPMS, HVAC & charge counts cleanly
-        from openpilot.selfdrive.controls.neokii.drive_summary import DriveSession
-        sess = DriveSession(car_name="KIA_EV4", git_info={"branch": "hkg_mici", "commit": "test"}, ntune_snapshot={})
+        # Verify DriveSessionAccumulator records OBD SOH, remaining kWh, TPMS, HVAC & charge counts cleanly
+        from openpilot.selfdrive.controls.neokii.drive_summary import DriveSessionAccumulator
+        sess = DriveSessionAccumulator(car="KIA_EV4", git_commit="test", ntune_snapshot={})
         cs_stub = NS(
           vEgo=15.0, steeringAngleDeg=0.0, steeringTorque=0.0, steeringPressed=False,
           brakePressed=False, gasPressed=False, standStill=False, aEgo=0.0,
@@ -656,9 +656,9 @@ class TestEv4BatteryCcncAndObdEngine(unittest.TestCase):
           "obd_tpms": [{"pos": "FL", "psi": 36.0, "temp_c": 24}],
           "obd_hvac_indoor_c": 22.5, "obd_hvac_outdoor_c": 11.0,
         }
-        sess.update(0.1, car_state=cs_stub, batt_data=batt_sample)
+        sess.feed(0.1, car_state=cs_stub, batt_data=batt_sample)
         batt_sample2 = dict(batt_sample, soc_pct=74.0, remaining_kwh=59.7, obd_tpms=[{"pos": "FL", "psi": 36.6, "temp_c": 27}])
-        sess.update(0.1, car_state=cs_stub, batt_data=batt_sample2)
+        sess.feed(0.1, car_state=cs_stub, batt_data=batt_sample2)
         ds_out = sess.to_dict(live=False)
         bo = ds_out["battery"]
         self.assertAlmostEqual(bo["soh_pct"], 99.4, places=1)
