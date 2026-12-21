@@ -183,7 +183,8 @@ def _usb_vid_pid_for_tty(dev_path: str) -> tuple[str, str]:
     pp = os.path.join(cur, "idProduct")
     if os.path.isfile(vp) and os.path.isfile(pp):
       try:
-        return open(vp, "r", encoding="utf-8").read().strip().lower(), open(pp, "r", encoding="utf-8").read().strip().lower()
+        with open(vp, "r", encoding="utf-8") as fv, open(pp, "r", encoding="utf-8") as fp:
+          return fv.read().strip().lower(), fp.read().strip().lower()
       except OSError:
         return "", ""
     cur = os.path.dirname(cur)
