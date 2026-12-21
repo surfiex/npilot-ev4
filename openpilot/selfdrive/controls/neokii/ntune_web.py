@@ -3175,8 +3175,7 @@ function makeFieldCard(group, spec, opts){
           if(v === 2) return ["chime_cutin_left", "chime_cutin_right"];
           if(v === 3) return ["voice_cutin_left", "voice_cutin_right"];
           if(v === 4) return ["hkmc_cutin_left", "hkmc_cutin_right"];
-          if(v === 5) return ["hkmc_cutin_left", "hkmc_cutin_right"];
-          if(v === 6) return ["hkmc_cutin_left", "voice_cutin_left"];
+          if(v === 5) return ["hkmc_voice_cutin_left", "hkmc_voice_cutin_right"];
           return [];
         }
         if(v === 1) return ["chime_overtake_start", "chime_atc_left"];
@@ -6649,6 +6648,8 @@ _ALLOWED_PREVIEW_WAVS: frozenset[str] = frozenset({
   "voice_cutin_right",
   "hkmc_cutin_left",
   "hkmc_cutin_right",
+  "hkmc_voice_cutin_left",
+  "hkmc_voice_cutin_right",
   "chime_atc_left",
   "chime_atc_right",
   "chime_overtake_start",

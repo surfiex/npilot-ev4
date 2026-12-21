@@ -249,6 +249,7 @@ class TestEv4Stage123Upgrades(unittest.TestCase):
       "chime_cutin_left", "chime_cutin_right",
       "voice_cutin_left", "voice_cutin_right",
       "hkmc_cutin_left", "hkmc_cutin_right",
+      "hkmc_voice_cutin_left", "hkmc_voice_cutin_right",
     ):
       self.assertIn(key, s.loaded_nav_cues, f"missing WAV asset: {key}")
 
@@ -263,15 +264,14 @@ class TestEv4Stage123Upgrades(unittest.TestCase):
       {"selfdriveState": SimpleNamespace(enabled=False, active=True)},
       {"selfdriveState": True, "naviData": False},
     )
-    # Test all 7 user modes: 0=off, 1=beep, 2=chime, 3=voice, 4=hkmc ccNC, 5=EV4 car speaker only, 6=car speaker + voice
-    for mode, expected_prefix, expect_car_shm in (
-      (0, None, False),
-      (1, "beep", False),
-      (2, "chime", False),
-      (3, "voice", False),
-      (4, "hkmc", False),
-      (5, None, True),
-      (6, "voice", True),
+    # Test all 6 pure comma 4 speaker modes: 0=off, 1=beep, 2=chime, 3=voice, 4=hkmc ccNC, 5=hkmc+voice
+    for mode, expected_prefix in (
+      (0, None),
+      (1, "beep"),
+      (2, "chime"),
+      (3, "voice"),
+      (4, "hkmc"),
+      (5, "hkmc_voice"),
     ):
       s.cutin_alert_sound = mode
       s._cue_sound_key = None
@@ -282,23 +282,18 @@ class TestEv4Stage123Upgrades(unittest.TestCase):
       shm_payload = {"multi_radar": {"cutin": {"active": True, "alert": True, "side": side, "dist_m": 14.0}}}
       with patch("openpilot.selfdrive.ui.soundd.read_ev4_adas_navi_shm", return_value=shm_payload), \
            patch("openpilot.selfdrive.ui.soundd.read_ev4_atc_status_shm", return_value=None), \
-           patch("openpilot.selfdrive.ui.soundd.read_cits_stop_status_shm", return_value=None), \
-           patch("openpilot.selfdrive.ui.soundd._write_ev4_cutin_car_chime_shm") as mock_car_shm:
+           patch("openpilot.selfdrive.ui.soundd.read_cits_stop_status_shm", return_value=None):
         s.poll_nav_cues(sm_mad, now=100.0 + mode * 10.0)
       if expected_prefix is None:
         self.assertIsNone(s._cue_sound_key)
       else:
         self.assertEqual(s._cue_sound_key, f"{expected_prefix}_cutin_{side}")
-      if expect_car_shm:
-        mock_car_shm.assert_called_once()
-      else:
-        mock_car_shm.assert_not_called()
 
-    # Cooldown prevents rapid re-fire within 4.5s on same side (mode=6 just played "right" at t=160.0), then allows after 5.0s
+    # Cooldown prevents rapid re-fire within 4.5s on same side (mode=5 just played "left" at t=150.0), then allows after 5.0s
     s.cutin_alert_sound = 1
     s._cue_sound_key = None
-    self.assertFalse(s.trigger_cutin_cue("right", now=162.0))
-    self.assertTrue(s.trigger_cutin_cue("right", now=166.0))
+    self.assertFalse(s.trigger_cutin_cue("left", now=152.0))
+    self.assertTrue(s.trigger_cutin_cue("left", now=156.0))
 
     # Independent playback fix: nav_sound_mode == 0 must NOT silence cutinAlertSound audio in get_sound_data!
     import numpy as np
@@ -387,6 +382,8 @@ class TestEv4Stage123Upgrades(unittest.TestCase):
     self.assertIsNotNone(_resolve_preview_wav_path("voice_cutin_right"))
     self.assertIsNotNone(_resolve_preview_wav_path("hkmc_cutin_left"))
     self.assertIsNotNone(_resolve_preview_wav_path("hkmc_cutin_right"))
+    self.assertIsNotNone(_resolve_preview_wav_path("hkmc_voice_cutin_left"))
+    self.assertIsNotNone(_resolve_preview_wav_path("hkmc_voice_cutin_right"))
     self.assertIsNone(_resolve_preview_wav_path("../engage"))
     self.assertIsNone(_resolve_preview_wav_path("nonexistent"))
 
