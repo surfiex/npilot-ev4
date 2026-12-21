@@ -142,6 +142,7 @@ ATC_TOLL_TARGET_KPH = 55.0
 
 # Auto Overtake v2 (5-stage: lock target -> lane change left -> passing speed boost -> physical pass verify -> safe right return)
 OVERTAKE_PRE_BLINK_S = 1.2
+OVERTAKE_LEFT_CLEAR_CONFIRM_S = 0.8  # Continuous left-lane clear confirmation before latching EV4 overtake (ssikssik 3a18125d4)
 OVERTAKE_FAST_CONFIRM_S = 1.5
 OVERTAKE_FAST_MIN_DIST_M = 25.0
 OVERTAKE_FAST_MAX_DIST_M = 100.0
@@ -556,6 +557,7 @@ class Ev4AtcController:
     # Auto Overtake v2/v3 state machine (target lock -> left LC -> passing boost -> physical pass verify -> safe right return)
     self._ot_slow_timer: float = 0.0
     self._ot_fast_timer: float = 0.0
+    self._ot_left_clear_timer: float = 0.0
     self._ot_blocked_timer: float = 0.0
     self._ot_cooldown_until: float = 0.0
     self._ot_manual_suppress_until: float = 0.0
@@ -620,6 +622,7 @@ class Ev4AtcController:
   def _reset_overtake_timers(self, *, clear_return: bool = False) -> None:
     self._ot_slow_timer = 0.0
     self._ot_fast_timer = 0.0
+    self._ot_left_clear_timer = 0.0
     self._ot_blocked_timer = 0.0
     self._ot_latch_action = "none"
     self._ot_latch_until = 0.0
@@ -673,6 +676,7 @@ class Ev4AtcController:
       self._ot_epoch += 1
       self._ot_slow_timer = 0.0
       self._ot_fast_timer = 0.0
+      self._ot_left_clear_timer = 0.0
       self._ot_blocked_timer = 0.0
       self._ot_cooldown_until = max(self._ot_cooldown_until, t + 5.0)
     elif action in ("keep_right_return", "merge_yield_left"):
@@ -689,6 +693,7 @@ class Ev4AtcController:
       self._ot_epoch += 1
       self._ot_slow_timer = 0.0
       self._ot_fast_timer = 0.0
+      self._ot_left_clear_timer = 0.0
       self._ot_blocked_timer = 0.0
       self._ot_latch_action = "none"
       self._ot_latch_until = 0.0
@@ -1063,8 +1068,10 @@ class Ev4AtcController:
       if strict_rear_dist and 0.1 <= rr_d < 24.9:
         if not (allow_receding_rear and rr_rec and rr_d >= OVERTAKE_RETURN_RECEDING_MIN_DIST_M and rr_close <= 0.2):
           return False, "후측방 근접"
-      if far_bsd_block and bool(sd.get("far_approach", False)):
+      if (far_bsd_block or (strict_rear_dist and is_overtake)) and bool(sd.get("far_approach", False)):
         return False, "후방접근 대기"
+      if strict_rear_dist and is_overtake and rr_d >= 24.9 and not rr_rec:
+        return False, "후방포화 대기"
 
     # ── Korean Road Traffic Act Rules (Solid, Bus Lane, Centerline, Tunnel/Bridge/No-Cutin/Intersection) ──
     lc_dict = dict(lane_cam) if isinstance(lane_cam, dict) else {"available": lane_cam_avail}
@@ -1418,6 +1425,8 @@ class Ev4AtcController:
         return True, "후측방 근접"
       if far_bsd_guard and bool(rr.get("far_approach", False)):
         return True, "후방접근 대기"
+      if rr_d >= 24.9 and not bool(rr.get("receding", False)):
+        return True, "후방포화 대기"
     return False, ""
 
   def _update_gap_seek(self, desired_mode: str, desired_kph: float, dt: float, t: float) -> tuple[str, float]:
@@ -2263,12 +2272,6 @@ class Ev4AtcController:
 
     want_fast = self._ot_fast_timer >= float(prof["fast_confirm_s"])
     want_slow = self._ot_slow_timer >= ot_cfg.slow_time_s
-    if not (ot_latched or want_fast or want_slow):
-      self._ot_blocked_timer = 0.0
-      self._update_gap_seek("none", 0.0, dt, t)
-      if publish_shm:
-        self.publish_status(dec, "idle" if mode > ATC_MODE_OFF else "off", t)
-      return dec
 
     l_clear, l_reason = self._side_gates(
       side="left",
@@ -2312,6 +2315,30 @@ class Ev4AtcController:
           l_clear, l_reason = False, "좌차로제동여유부족"
         elif lf_flow > 0.0 and int(mr_l.get("density", 0) or 0) >= 2 and lf_flow < lead_v_kph + 5.0:
           l_clear, l_reason = False, "좌차로정체(헛추월방지)"
+
+    # Track continuous left-lane clear duration concurrently with overtake trigger timers (EV4 0.8s guard)
+    if l_clear and (fast_cond or slow_cond or want_fast or want_slow or ot_latched):
+      self._ot_left_clear_timer = min(10.0, self._ot_left_clear_timer + dt)
+    else:
+      self._ot_left_clear_timer = 0.0
+
+    if not (ot_latched or want_fast or want_slow):
+      self._ot_blocked_timer = 0.0
+      self._update_gap_seek("none", 0.0, dt, t)
+      if publish_shm:
+        self.publish_status(dec, "idle" if mode > ATC_MODE_OFF else "off", t)
+      return dec
+
+    if l_clear and not ot_latched and (self._ot_left_clear_timer + 1e-6) < OVERTAKE_LEFT_CLEAR_CONFIRM_S:
+      self._ot_blocked_timer = 0.0
+      self._update_gap_seek("none", 0.0, dt, t)
+      dec.gates_clear = False
+      dec.blocked_reason = "좌측안전 확인중"
+      dec.overtake_stage = "waiting_left"
+      dec.hud_badge = "추월 대기 · 좌측안전 확인중"
+      if publish_shm:
+        self.publish_status(dec, "waiting", t)
+      return dec
 
     l_pass_through = bool(isinstance(mr_l, dict) and mr_l.get("pass_through_ready", False))
     gs_mode, gs_kph = "none", 0.0

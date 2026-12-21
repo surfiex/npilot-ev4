@@ -6,6 +6,7 @@ from opendbc.car import Bus, CanData, DT_CTRL, make_tester_present_msg, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai import hyundaican, hyundaican_community, hyundaicanfd, spas
 from opendbc.car.hyundai.hyundaicanfd import CanBus
+from opendbc.car.hyundai.pass_recovery import PassRecovery
 from opendbc.car.hyundai.shudder_damping import AngleStepSmoother, ShudderDamper
 from opendbc.car.hyundai.values import CAR, SEND_MDPS12_CAR, Buttons, CarControllerParams, HyundaiFlags, HyundaiSafetyFlags
 from opendbc.car.interfaces import CarControllerBase
@@ -631,10 +632,11 @@ class CarController(CarControllerBase):
     self.ev4_blinker_kick = Ev4BlinkerKickController(CP, self.CAN)
     self.ev4_spas_steer = Ev4SpasSteerAssist(CP, self.CAN)
     self.ev4_reverse_hazard = Ev4ReverseHazardController(CP, self.CAN)
-    # EV4 low-speed steering shudder damping (9-10 Hz column mode mitigation)
+    # EV4 low-speed steering shudder damping (9-10 Hz column mode mitigation) & aborted auto-pass recovery
     self._is_ev4 = (CP.carFingerprint == CAR.KIA_EV4)
     self.ev4_angle_smoother = AngleStepSmoother() if self._is_ev4 else None
     self.ev4_shudder_damper = ShudderDamper(float(self.params.ANGLE_MAX_TORQUE)) if self._is_ev4 else None
+    self.ev4_pass_recovery = PassRecovery() if self._is_ev4 else None
     # EV4 parked automatic DTC clear for FR_CMR (0x7C4) & ADAS_DRV (0x730) after latActive use
     self.ev4_park_dtc_clear_enabled = bool(self._is_ev4 and (CP.flags & HyundaiFlags.CANFD_CAMERA_SCC))
     self.ev4_park_dtc_dirty = False
@@ -945,6 +947,30 @@ class CarController(CarControllerBase):
         bool(CC.latActive and not self.angle_override_yield and steering_authority > 0),
       )))
       steering_authority = min(steering_authority, max(0, shudder_cap))
+
+    desired_angle = actuators.steeringAngleDeg
+    if angle_control and self.ev4_pass_recovery is not None:
+      meta = getattr(getattr(CS, "model_v2", None), "meta", None)
+      auto_side = ""
+      if meta is not None and str(getattr(meta, "laneChangeState", "")) == "laneChangeStarting":
+        atc_st = spas.read_ev4_atc_status_shm(max_age_s=EV4_ATC_STATUS_MAX_AGE_SEC)
+        if isinstance(atc_st, dict) and bool(atc_st.get("active", False)):
+          act_name = str(atc_st.get("action") or "")
+          if act_name in ("overtake_left", "merge_yield_left", "pre_lane_left", "fork_left"):
+            auto_side = "left"
+          elif act_name in ("overtake_return_right", "keep_right_return", "pre_lane_right", "fork_right"):
+            auto_side = "right"
+      desired_angle, pass_cap = self.ev4_pass_recovery.update(
+        int(now_nanos),
+        bool(CC.latActive and not self.angle_override_yield and steering_authority > 0),
+        meta,
+        CS.out,
+        desired_angle,
+        auto_side=auto_side,
+      )
+      if pass_cap < steering_authority:
+        steering_authority = min(steering_authority, int(round(pass_cap)))
+
     if angle_control:
       apply_steer_req = bool(CC.latActive and not self.angle_override_yield and steering_authority > 0)
 
@@ -953,7 +979,7 @@ class CarController(CarControllerBase):
       angle_rate_scale = min(angle_rate_scale, OVERRIDE_RECOVERY_RATE_SCALE_CAP)
 
     apply_angle = apply_steer_angle_limits_physics(
-      actuators.steeringAngleDeg,
+      desired_angle,
       self.apply_angle_last,
       CS.out.vEgoRaw,
       CS.out.steeringAngleDeg,

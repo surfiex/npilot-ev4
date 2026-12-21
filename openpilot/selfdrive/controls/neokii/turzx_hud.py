@@ -611,10 +611,11 @@ class Ev4BatteryMonitor:
     if (now - self._last_shm_sync_mono) < min_interval:
       return False
     self._last_shm_sync_mono = now
+    uds_updated = self.decoder.load_uds_cache(only_if_newer=True)
     data = read_ev4_battery_shm()
     if data is None:
-      return False
-    return self.decoder.sync_from_dict(data)
+      return bool(uds_updated)
+    return bool(self.decoder.sync_from_dict(data) or uds_updated)
 
   def apply_to_telemetry(self, st: HudTelemetryState) -> None:
     d = self.decoder
@@ -654,6 +655,11 @@ class Ev4BatteryMonitor:
     st.batt_quick_charge_count = d.quick_charge_count
     st.batt_normal_charge_count = d.normal_charge_count
     st.batt_uds_status = d.uds_status
+    st.batt_remaining_kwh = getattr(d, "remaining_kwh", None)
+    st.batt_avail_dischg_kw = getattr(d, "avail_dischg_kw", None)
+    st.batt_heater_temp_c = getattr(d, "batt_heater_temp_c", None)
+    st.batt_obd_source = str(getattr(d, "obd_source", "") or "")
+    st.batt_obd_tpms = list(getattr(d, "obd_tpms", ()) or ())
     if not st.trace_batt_kw and d.kw_history:
       for _, kw in d.kw_history:
         st.trace_batt_kw.append(kw)
@@ -665,6 +671,7 @@ class Ev4BatteryMonitor:
       return {"available": False, "live": False, "cached": False, "cell_count": EV4_CELL_COUNT, "cells_mv": [0] * EV4_CELL_COUNT}
     if aux_12v is not None:
       self.decoder.set_aux_12v(aux_12v)
+    self.decoder.load_uds_cache(only_if_newer=True)
     live_shm = read_ev4_battery_shm()
     if live_shm is not None:
       self.decoder.sync_from_dict(live_shm)
@@ -880,6 +887,11 @@ class HudTelemetryState:
     self.batt_quick_charge_count: int | None = None
     self.batt_normal_charge_count: int | None = None
     self.batt_uds_status: str = "pending"
+    self.batt_remaining_kwh: float | None = None
+    self.batt_avail_dischg_kw: float | None = None
+    self.batt_heater_temp_c: float | None = None
+    self.batt_obd_source: str = ""
+    self.batt_obd_tpms: list[dict[str, Any]] = []
     self.trace_batt_kw: deque[float] = deque(maxlen=300)
     self.aux_12v: float | None = None
 
@@ -9622,7 +9634,10 @@ class TurzxHudRenderer:
 
       if st.batt_start_soc_pct is not None:
         dsoc = soc_c - st.batt_start_soc_pct
-        trip_s = f"주행 시작 {st.batt_start_soc_pct:.1f}% → {soc_c:.1f}% ({dsoc:+.1f}%)"
+        rem_tag = f" · 잔여 {st.batt_remaining_kwh:.1f}kWh" if st.batt_remaining_kwh is not None else ""
+        trip_s = f"주행 시작 {st.batt_start_soc_pct:.1f}% → {soc_c:.1f}% ({dsoc:+.1f}%){rem_tag}"
+      elif st.batt_remaining_kwh is not None:
+        trip_s = f"표시 SOC {soc_c:.1f}% · 잔여 {st.batt_remaining_kwh:.1f} / 81.4 kWh"
       else:
         trip_s = f"표시 SOC {soc_c:.1f}% · 가용 81.4 kWh"
       self._text(d, (32, bar_y0 + 25), trip_s, fill=pal["sub"], size=18 if compact else 21, bold=True)
@@ -9799,9 +9814,10 @@ class TurzxHudRenderer:
     else:
       self._text(d, (1640, (cb_y0 + cb_y1) // 2), "93셀 개별 전압 프레임(0x215) 수신 대기 중", fill=pal["muted"], size=21, bold=True, anchor="mm")
 
+    obd_tag = f" · OBD({st.batt_obd_source.upper()})" if st.batt_obd_source else ""
     p5_foot = (
-      f"5/6 · EV4 BMS · SOH {st.batt_soh_pct:.1f}%"
-      if st.batt_soh_pct is not None else "5/6 · EV4 BMS"
+      f"5/6 · EV4 BMS{obd_tag} · SOH {st.batt_soh_pct:.1f}%"
+      if st.batt_soh_pct is not None else f"5/6 · EV4 BMS{obd_tag}"
     )
     self._text(d, (1410, bot - 30), p5_foot, fill=pal["sub"], size=19 if compact else 21, bold=True, anchor="lm")
     return im
@@ -10557,6 +10573,12 @@ class TurzxHudController:
         "navi_source": self._build_navi_source_status(adas_data),
         "stream_clients": self._stream_clients,
       }
+
+  def notify_obd_update(self) -> None:
+    with self._lock:
+      if self._batt_monitor.decoder is not None:
+        self._batt_monitor.decoder.load_uds_cache(only_if_newer=True)
+        self._batt_monitor.apply_to_telemetry(self.telemetry)
 
   def get_battery_payload(self) -> dict[str, Any]:
     with self._lock:

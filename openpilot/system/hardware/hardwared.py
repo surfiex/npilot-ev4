@@ -469,7 +469,7 @@ def hardware_thread(end_event, hw_queue) -> None:
   in_car = False
   engaged_prev = False
   pwrsave = False
-  network_metered_prev: bool | None = None
+  check_metered = True
   offroad_cycle_count = 0
 
   params = Params()
@@ -549,6 +549,7 @@ def hardware_thread(end_event, hw_queue) -> None:
 
     try:
       last_hw_state = hw_queue.get_nowait()
+      check_metered = True
     except queue.Empty:
       pass
 
@@ -738,10 +739,12 @@ def hardware_thread(end_event, hw_queue) -> None:
         except Exception:
           cloudlog.exception("failed to save offroad status")
 
-    # a param write is a file write and two fsyncs, which keep the storage from going idle. only write on change
-    if msg.deviceState.networkMetered != network_metered_prev:
-      params.put_bool("NetworkMetered", msg.deviceState.networkMetered, block=False)
-      network_metered_prev = msg.deviceState.networkMetered
+    # Recheck storage at startup and on each hardware sample so a dropped write or
+    # restored parameter self-heals without rewriting unchanged values.
+    if check_metered:
+      if params.get("NetworkMetered") != msg.deviceState.networkMetered:
+        params.put_bool("NetworkMetered", msg.deviceState.networkMetered)
+      check_metered = False
 
     now_ts = time.monotonic()
     if off_ts:

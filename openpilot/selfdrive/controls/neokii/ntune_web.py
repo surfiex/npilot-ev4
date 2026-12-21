@@ -33,7 +33,9 @@ from openpilot.selfdrive.controls.neokii.drive_summary import (
   read_summary,
   validate_summary_name,
 )
+from openpilot.selfdrive.controls.neokii.ev4_battery import EV4_BMS_UDS_CACHE_PATH
 from openpilot.selfdrive.controls.neokii.ev4_can_catalog import Ev4CanLabController
+from openpilot.selfdrive.controls.neokii.ev4_obd import Ev4ObdController, scan_bluetooth_devices
 from openpilot.selfdrive.controls.neokii.turzx_hud import TurzxHudController
 from openpilot.selfdrive.controls.ntune import (
   CONF_PATH,
@@ -4528,6 +4530,9 @@ function renderReportTab(root){
 }
 
 let battData = null;
+let obdStatus = null;
+let obdScanResults = null;
+let obdScanning = false;
 let battInFlight = false;
 let battLastFetchMs = 0;
 let battTimer = null;
@@ -4536,10 +4541,15 @@ async function loadBattery(reRender){
   if(battInFlight) return;
   battInFlight = true;
   try{
-    const r = await api("/api/battery");
+    const [r, obd] = await Promise.all([
+      api("/api/battery"),
+      api("/api/obd/status").catch(() => null),
+    ]);
     battData = r;
+    if(obd && obd.ok) obdStatus = obd;
     battLastFetchMs = Date.now();
-    if(reRender && activeTab === "battery") renderBody();
+    const editingObd = document.activeElement && document.activeElement.closest && document.activeElement.closest("#obd-config-card");
+    if(reRender && activeTab === "battery" && !editingObd) renderBody();
   }catch(_){
   }finally{
     battInFlight = false;
@@ -4770,12 +4780,31 @@ function renderBatteryTab(root){
   const detCellTxt = (b.soh_max_det_cell != null || b.soh_min_det_cell != null)
     ? `최대 열화 #${b.soh_max_det_cell || "-"} · 최소 열화 #${b.soh_min_det_cell || "-"}`
     : "-";
-  const didsSeen = Array.isArray(b.uds_dids_seen) && b.uds_dids_seen.length ? b.uds_dids_seen.join(", ") : (b.uds_status === "no_reply" && b.uds_bus1_tried ? "Bus 0/1 미응답 (OBD-II 전용)" : "Bus 1 주차 자동 조회 대기");
+  const remKwhTxt = b.remaining_kwh != null ? `${Number(b.remaining_kwh).toFixed(2)} kWh` : "-";
+  const availPwrTxt = (b.avail_chg_kw != null || b.avail_dischg_kw != null)
+    ? `충전 ${b.avail_chg_kw != null ? Number(b.avail_chg_kw).toFixed(1) + " kW" : "-"} · 방전 ${b.avail_dischg_kw != null ? Number(b.avail_dischg_kw).toFixed(1) + " kW" : "-"}`
+    : "-";
+  const heaterIsoTxt = (b.batt_heater_temp_c != null || b.isolation_kohm != null)
+    ? `히터 ${b.batt_heater_temp_c != null ? Number(b.batt_heater_temp_c).toFixed(1) + "°C" : "-"} · 절연 ${b.isolation_kohm != null ? Number(b.isolation_kohm).toLocaleString() + " kΩ" : "-"}`
+    : "-";
+  const modDetArr = Array.isArray(b.module_det_pct) && b.module_det_pct.length ? b.module_det_pct : [];
+  const modDetTxt = modDetArr.length
+    ? `${Math.min(...modDetArr).toFixed(1)} ~ ${Math.max(...modDetArr).toFixed(1)}% (${modDetArr.length}모듈)`
+    : "-";
+  const tpmsArr = Array.isArray(b.obd_tpms) && b.obd_tpms.length ? b.obd_tpms : [];
+  const tpmsTxt = tpmsArr.length
+    ? tpmsArr.map(w => `${w.pos}: ${w.psi != null ? Number(w.psi).toFixed(1) + " PSI" : "-"}${w.temp_c != null ? " (" + w.temp_c + "°C)" : ""}`).join(" · ")
+    : "-";
+  const hvacTxt = (b.obd_hvac_indoor_c != null || b.obd_hvac_outdoor_c != null)
+    ? `실내 ${b.obd_hvac_indoor_c != null ? Number(b.obd_hvac_indoor_c).toFixed(1) + "°C" : "-"} · 외기 ${b.obd_hvac_outdoor_c != null ? Number(b.obd_hvac_outdoor_c).toFixed(1) + "°C" : "-"}`
+    : "-";
+  const obdSrcTag = b.obd_source ? ` · 소스: OBD(${String(b.obd_source).toUpperCase()})` : "";
+  const didsSeen = Array.isArray(b.uds_dids_seen) && b.uds_dids_seen.length ? b.uds_dids_seen.join(", ") : (b.uds_status === "no_reply" && b.uds_bus1_tried ? "Bus 0/1 미응답 (OBD-II 동글 연동 필요)" : "Bus 1 주차 자동 조회 대기");
   const udsDesc = b.uds_status === "no_reply" && b.uds_bus1_tried && sohVal == null
-    ? "EV4 게이트웨이(CGW)가 Bus 0/1 BMS 진단(0x7E4)을 차단하여 OBD-II(D-CAN) 전용입니다"
-    : `주차(P) 상태 읽기전용 UDS 0x7E4 자동 조회${b.uds_bus != null ? " (Bus " + b.uds_bus + ")" : " (Bus 1→0)"} · 수신 DID: ${didsSeen}`;
+    ? "EV4 게이트웨이(CGW)가 Bus 0/1 BMS 진단(0x7E4)을 차단하여 아래 OBD-II 동글 연동을 통해 SOH·93셀·TPMS를 수신합니다"
+    : `읽기전용 UDS 진단${b.uds_bus != null ? " (Bus " + b.uds_bus + ")" : ""}${obdSrcTag} · 수신 DID: ${didsSeen}`;
   udsCard.innerHTML = `<div class="card-head">
-      <div><div class="card-title">EV4 BMS 생애 진단 · SOH · 누적 충방전 · 충전 횟수</div><div class="card-desc">${escHtml(udsDesc)}</div></div>
+      <div><div class="card-title">EV4 BMS 생애 진단 · SOH · 잔여 에너지 · 충전 횟수 · TPMS</div><div class="card-desc">${escHtml(udsDesc)}</div></div>
       <div style="display:flex;align-items:center;gap:8px;">
         <span class="val-badge" style="color:${sohCol};">SOH ${sohBadge}</span>
         <button class="btn" id="btn-bms-uds-poll">주차 정밀 조회</button>
@@ -4783,10 +4812,15 @@ function renderBatteryTab(root){
     </div>
     <div class="tbl-wrap"><table class="tbl"><tbody>
       <tr><td>배터리 열화상태 (SOH)</td><td><strong style="color:${sohCol};">${sohBadge}</strong> (${detCellTxt})</td></tr>
+      <tr><td>잔여 에너지 · 가용 출력</td><td><strong>${remKwhTxt}</strong> · ${availPwrTxt}</td></tr>
       <tr><td>총 배터리 동작시간</td><td>${opHrTxt}</td></tr>
       <tr><td>누적 충전량 (CEC / CCC)</td><td>${cecTxt}</td></tr>
       <tr><td>누적 방전량 (CED / CDC)</td><td>${cedTxt}</td></tr>
       <tr><td>급속(DC) / 완속(AC) 충전 횟수</td><td>급속 <strong>${qcTxt}</strong> · 완속 <strong>${ncTxt}</strong></td></tr>
+      <tr><td>배터리 히터 · 절연저항</td><td>${heaterIsoTxt}</td></tr>
+      <tr><td>모듈별 열화도 (22 01 35/36)</td><td>${escHtml(modDetTxt)}</td></tr>
+      <tr><td>OBD TPMS 타이어 공기압 · 온도</td><td>${escHtml(tpmsTxt)}</td></tr>
+      <tr><td>OBD 공조 실내 / 외기 온도</td><td>${escHtml(hvacTxt)}</td></tr>
     </tbody></table></div>`;
   udsCard.querySelector("#btn-bms-uds-poll").onclick = async () => {
     try {
@@ -4796,6 +4830,107 @@ function renderBatteryTab(root){
     } catch(e) { toast("조회 요청 실패: " + e.message); }
   };
   grid.appendChild(udsCard);
+
+  // Card 3C: EV4 Read-Only OBD-II Dongle Integration (Bluetooth BLE/SPP, Wi-Fi/TCP Bridge, USB-Serial, HTTP Ingest)
+  const obdCard = document.createElement("div");
+  obdCard.className = "card span-2";
+  obdCard.id = "obd-config-card";
+  const osObj = obdStatus || {};
+  const ocfg = osObj.config || {enabled: false, transport: "auto", ble_mac: "", tcp_host: "192.168.0.10", tcp_port: 35000, serial_port: "", serial_baud: 38400, poll_interval_s: 2.0};
+  const ost = osObj.state || "off";
+  const ostMap = {connected: ["연결됨", "var(--ok)"], connecting: ["연결중", "var(--warn)"], error: ["오류", "var(--danger)"], disconnected: ["재연결 대기", "var(--warn)"], off: ["꺼짐", "var(--muted)"]};
+  const [ostLbl, ostCol] = ostMap[ost] || [ost, "var(--muted)"];
+  const btNote = osObj.kernel_bt_ok && osObj.bluez_available
+    ? `<div style="padding:8px 12px;border-radius:8px;background:rgba(22,163,74,.10);border:1px solid rgba(22,163,74,.30);font-size:12px;margin-top:8px;">✅ <strong>BlueZ 블루투스 어댑터 활성</strong> — BLE(FFF0/FFE0) 및 Classic SPP ELM327 동글에 직접 연결할 수 있습니다.</div>`
+    : `<div style="padding:8px 12px;border-radius:8px;background:rgba(217,119,6,.10);border:1px solid rgba(217,119,6,.32);font-size:12px;margin-top:8px;">ℹ️ <strong>순정 AGNOS 20.8 커널은 블루투스 드라이버(CONFIG_BT)가 미포함입니다.</strong><br/>블루투스 OBD 동글은 ① <strong>휴대폰 BT→TCP ELM327 브릿지(Wi-Fi TCP 모드)</strong> 또는 ② <strong>USB 시리얼 ELM327</strong>로 지금 바로 연동되며, BlueZ 포함 OS(Carrot-AGNOS) 설치 시 네이티브 BLE/SPP로 자동 전환됩니다. (HTTP 푸시 <code>POST /api/battery/obd_ingest</code> 상시 지원)</div>`;
+  const serPorts = Array.isArray(osObj.serial_ports) && osObj.serial_ports.length ? osObj.serial_ports.join(", ") : "감지된 USB 시리얼 없음";
+  const scanHtml = Array.isArray(obdScanResults)
+    ? (obdScanResults.length
+        ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;">${obdScanResults.map(d => `<button type="button" class="btn obd-pick-mac" data-mac="${escHtml(d.mac)}" style="font-size:11px;padding:4px 8px;">${escHtml(d.name)} (${escHtml(d.mac)})${d.paired ? " ★" : ""}</button>`).join("")}</div>`
+        : `<div class="card-desc" style="margin-top:6px;">주변 블루투스 기기를 찾지 못했습니다.</div>`)
+    : "";
+  obdCard.innerHTML = `<div class="card-head">
+      <div><div class="card-title">EV4 OBD-II 동글 연동 (읽기전용 · SOH · 전체 93셀 · TPMS)</div><div class="card-desc">UDS 0x22 읽기전용 화이트리스트 · ${osObj.active_transport ? "활성: " + escHtml(osObj.active_transport.toUpperCase()) + (osObj.device_name ? " (" + escHtml(osObj.device_name) + ")" : "") : "동글 설정 후 자동 백그라운드 폴링"} · 성공 ${osObj.poll_ok_count || 0}회</div></div>
+      <span class="val-badge" style="color:${ostCol};">${escHtml(ostLbl)}</span>
+    </div>
+    ${btNote}
+    ${osObj.last_error ? `<div style="margin-top:8px;font-size:12px;color:var(--danger);">최근 오류: ${escHtml(osObj.last_error)}</div>` : ""}
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin-top:12px;">
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>연동 활성화</span>
+        <select id="obd-enabled" style="padding:7px 9px;border-radius:8px;border:1px solid var(--border);background:var(--surface2);color:var(--text);">
+          <option value="0" ${!ocfg.enabled ? "selected" : ""}>OFF (비활성)</option>
+          <option value="1" ${ocfg.enabled ? "selected" : ""}>ON (자동 연결)</option>
+        </select>
+      </label>
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>연결 방식</span>
+        <select id="obd-transport" style="padding:7px 9px;border-radius:8px;border:1px solid var(--border);background:var(--surface2);color:var(--text);">
+          <option value="auto" ${ocfg.transport === "auto" ? "selected" : ""}>자동 (BLE → USB → TCP)</option>
+          <option value="tcp" ${ocfg.transport === "tcp" ? "selected" : ""}>Wi-Fi / 폰 BT→TCP 브릿지</option>
+          <option value="ble" ${ocfg.transport === "ble" ? "selected" : ""}>블루투스 직접 (BLE / SPP)</option>
+          <option value="serial" ${ocfg.transport === "serial" ? "selected" : ""}>USB 시리얼 ELM327</option>
+        </select>
+      </label>
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>블루투스 MAC 주소</span>
+        <input id="obd-ble-mac" type="text" placeholder="AA:BB:CC:DD:EE:FF" value="${escHtml(ocfg.ble_mac || "")}" style="padding:7px 9px;border-radius:8px;border:1px solid var(--border);background:var(--surface2);color:var(--text);"/>
+      </label>
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>TCP 호스트 IP</span>
+        <input id="obd-tcp-host" type="text" placeholder="192.168.0.10" value="${escHtml(ocfg.tcp_host || "")}" style="padding:7px 9px;border-radius:8px;border:1px solid var(--border);background:var(--surface2);color:var(--text);"/>
+      </label>
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>TCP 포트</span>
+        <input id="obd-tcp-port" type="number" min="1" max="65535" value="${Number(ocfg.tcp_port || 35000)}" style="padding:7px 9px;border-radius:8px;border:1px solid var(--border);background:var(--surface2);color:var(--text);"/>
+      </label>
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>USB 시리얼 포트 (${escHtml(serPorts)})</span>
+        <input id="obd-serial-port" type="text" placeholder="/dev/ttyUSB0 (비우면 자동)" value="${escHtml(ocfg.serial_port || "")}" style="padding:7px 9px;border-radius:8px;border:1px solid var(--border);background:var(--surface2);color:var(--text);"/>
+      </label>
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;">
+      <button class="btn primary" id="btn-obd-save">설정 저장</button>
+      <button class="btn" id="btn-obd-reconnect">즉시 재연결</button>
+      <button class="btn" id="btn-obd-scan" ${obdScanning ? "disabled" : ""}>${obdScanning ? "스캔중..." : "BT · 포트 스캔"}</button>
+    </div>
+    ${scanHtml}`;
+  obdCard.querySelector("#btn-obd-save").onclick = async () => {
+    try {
+      const payload = {
+        enabled: obdCard.querySelector("#obd-enabled").value === "1",
+        transport: obdCard.querySelector("#obd-transport").value,
+        ble_mac: obdCard.querySelector("#obd-ble-mac").value.trim(),
+        tcp_host: obdCard.querySelector("#obd-tcp-host").value.trim(),
+        tcp_port: Number(obdCard.querySelector("#obd-tcp-port").value || 35000),
+        serial_port: obdCard.querySelector("#obd-serial-port").value.trim(),
+      };
+      const r = await api("/api/obd/config", {method: "POST", body: JSON.stringify(payload)});
+      if(r && r.ok){ obdStatus = r; toast("OBD 설정이 저장되었습니다"); renderBody(); }
+      else toast((r && r.error) || "저장 실패");
+    } catch(e) { toast("OBD 저장 실패: " + e.message); }
+  };
+  obdCard.querySelector("#btn-obd-reconnect").onclick = async () => {
+    try {
+      const r = await api("/api/obd/reconnect", {method: "POST", body: "{}"});
+      toast(r && r.ok ? "OBD 동글 재연결을 시도합니다" : "재연결 실패");
+      setTimeout(() => loadBattery(true), 1200);
+    } catch(e) { toast("재연결 실패: " + e.message); }
+  };
+  obdCard.querySelector("#btn-obd-scan").onclick = async () => {
+    obdScanning = true;
+    renderBody();
+    try {
+      const r = await api("/api/obd/scan", {method: "POST", body: "{}"});
+      if(r && r.ok){
+        obdScanResults = r.devices || [];
+        if(r.status) obdStatus = r.status;
+        toast(r.bluez_available ? `블루투스 기기 ${obdScanResults.length}개 스캔 완료` : `USB 포트 ${(r.serial_ports || []).length}개 확인 (순정 AGNOS는 BT 커널 미포함)`);
+      }
+    } catch(e) { toast("스캔 실패: " + e.message); }
+    finally { obdScanning = false; renderBody(); }
+  };
+  obdCard.querySelectorAll(".obd-pick-mac").forEach(btn => {
+    btn.onclick = () => {
+      const inp = obdCard.querySelector("#obd-ble-mac");
+      if(inp) inp.value = btn.getAttribute("data-mac") || "";
+    };
+  });
+  grid.appendChild(obdCard);
 
   // Card 4: 93-Cell Voltage Bar Chart
   const cellCard = document.createElement("div");
@@ -5728,6 +5863,15 @@ class NTuneWebServer(ThreadingHTTPServer):
       repo_path=self.repo_path,
       conf_path=self.conf_path,
     )
+    obd_uds_cache = (
+      os.path.join(os.path.dirname(os.path.abspath(self.conf_path)), "ev4_bms_uds_cache.json")
+      if self.conf_path else EV4_BMS_UDS_CACHE_PATH
+    )
+    self.obd_controller = Ev4ObdController(
+      conf_path=self.conf_path,
+      uds_cache_path=obd_uds_cache,
+      on_update=lambda _snap: self.hud_controller.notify_obd_update(),
+    )
     self.git_updater = GitAutoUpdater(
       conf_path=self.conf_path,
       params=self.params,
@@ -5742,6 +5886,7 @@ class NTuneWebServer(ThreadingHTTPServer):
     if start_collector:
       self.summary_collector.start()
       self.hud_controller.start()
+      self.obd_controller.start()
       self.git_updater.start()
 
 
@@ -5973,6 +6118,10 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
     if path == "/api/battery":
       self._send_json(200, {"ok": True, **self.server.hud_controller.get_battery_payload()})
       return
+    if path == "/api/obd/status":
+      refresh_p = (query.get("refresh") or [""])[0] in ("1", "true", "yes")
+      self._send_json(200, {"ok": True, **self.server.obd_controller.get_status(refresh_probe=refresh_p)})
+      return
     if path == "/api/sound/wav":
       wav_key = (query.get("key") or [""])[0]
       wav_path = _resolve_preview_wav_path(wav_key)
@@ -6073,6 +6222,23 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       from openpilot.selfdrive.controls.neokii.ev4_battery import request_ev4_bms_uds_refresh
       ok_req = request_ev4_bms_uds_refresh()
       self._send_json(200, {"ok": bool(ok_req)})
+      return
+    if path == "/api/battery/obd_ingest":
+      res = self.server.obd_controller.ingest_http(body)
+      self._send_json(200, {"ok": True, **res})
+      return
+    if path == "/api/obd/config":
+      self.server.obd_controller.update_config(body)
+      self._send_json(200, {"ok": True, **self.server.obd_controller.get_status(refresh_probe=False)})
+      return
+    if path == "/api/obd/reconnect":
+      self.server.obd_controller.trigger_reconnect()
+      self._send_json(200, {"ok": True, **self.server.obd_controller.get_status(refresh_probe=False)})
+      return
+    if path == "/api/obd/scan":
+      st = self.server.obd_controller.get_status(refresh_probe=True)
+      devs = scan_bluetooth_devices(timeout_s=4.0) if st.get("bluez_available") else []
+      self._send_json(200, {"ok": True, "devices": devs, "bluez_available": bool(st.get("bluez_available")), "serial_ports": st.get("serial_ports", []), "status": st})
       return
     if path == "/api/agy/config":
       self._handle_agy_config_update(body)
@@ -6833,6 +6999,7 @@ def main() -> None:
   finally:
     discovery.stop()
     server.git_updater.stop()
+    server.obd_controller.stop()
     server.can_lab.stop()
     server.hud_controller.stop()
     server.summary_collector.stop()
