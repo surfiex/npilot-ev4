@@ -33,6 +33,7 @@ from openpilot.selfdrive.controls.neokii.ev4_obd import (
   Elm327Protocol,
   Ev4ObdController,
   TcpElmLink,
+  is_obd_serial_port,
   parse_elm327_uds_reply,
   probe_bluetooth_support,
 )
@@ -463,10 +464,13 @@ class TestEv4BatteryCcncAndObdEngine(unittest.TestCase):
         self.assertAlmostEqual(st["hvac_indoor_c"], 22.5, places=1)
         self.assertTrue(os.path.isfile(uds_p))
 
-        # Verify probe_bluetooth_support never throws on any OS
+        # Verify probe_bluetooth_support never throws and never exposes Quectel LTE modem ports
         probe = probe_bluetooth_support()
         self.assertIn("kernel_bt_ok", probe)
         self.assertIn("bluez_available", probe)
+        self.assertTrue(is_obd_serial_port("/dev/rfcomm0"))
+        for sp in probe["serial_ports"]:
+          self.assertTrue(is_obd_serial_port(sp))
 
         # Verify TURZX HUD Page 5 & Page 6 render cleanly with OBD 93-cell + remaining_kwh
         from openpilot.selfdrive.controls.neokii.turzx_hud import HudTelemetryState, TurzxHudRenderer

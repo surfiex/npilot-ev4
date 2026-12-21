@@ -161,10 +161,52 @@ def save_obd_config(updates: dict[str, Any], conf_path: str | None = None) -> di
   return nxt
 
 
+# Known USB-Serial ELM327 bridge chipsets (FTDI, Silicon Labs CP210x, Prolific PL2303, WCH CH340/CH341).
+# Explicitly excludes comma 4's Quectel LTE modem (2c7c:*) and TURZX USB HUD (1a86:5722 / 0483:*).
+_OBD_SERIAL_ALLOWED_VIDS: frozenset[str] = frozenset({"0403", "10c4", "067b"})
+_OBD_SERIAL_ALLOWED_VID_PIDS: frozenset[tuple[str, str]] = frozenset({
+  ("1a86", "7523"),  # WCH CH340
+  ("1a86", "5523"),  # WCH CH341
+  ("1a86", "55d4"),  # WCH CH9102
+})
+_BLOCKED_MODEM_VIDS: frozenset[str] = frozenset({"2c7c", "05c6"})  # Quectel / Qualcomm cellular modems
+
+
+def _usb_vid_pid_for_tty(dev_path: str) -> tuple[str, str]:
+  name = os.path.basename(str(dev_path))
+  sys_dev = os.path.join("/sys/class/tty", name, "device")
+  if not os.path.exists(sys_dev):
+    return "", ""
+  cur = os.path.realpath(sys_dev)
+  for _ in range(6):
+    vp = os.path.join(cur, "idVendor")
+    pp = os.path.join(cur, "idProduct")
+    if os.path.isfile(vp) and os.path.isfile(pp):
+      try:
+        return open(vp, "r", encoding="utf-8").read().strip().lower(), open(pp, "r", encoding="utf-8").read().strip().lower()
+      except OSError:
+        return "", ""
+    cur = os.path.dirname(cur)
+  return "", ""
+
+
+def is_obd_serial_port(dev_path: str) -> bool:
+  """Return True if dev_path is an RFCOMM TTY or whitelisted USB-Serial ELM327 bridge (never LTE modem)."""
+  name = os.path.basename(str(dev_path))
+  if name.startswith("rfcomm"):
+    return True
+  vid, pid = _usb_vid_pid_for_tty(dev_path)
+  if not vid or vid in _BLOCKED_MODEM_VIDS:
+    return False
+  return (vid in _OBD_SERIAL_ALLOWED_VIDS) or ((vid, pid) in _OBD_SERIAL_ALLOWED_VID_PIDS)
+
+
 def list_serial_ports() -> list[str]:
   ports: list[str] = []
-  for pat in ("/dev/ttyUSB*", "/dev/ttyACM*", "/dev/rfcomm*"):
-    ports.extend(sorted(glob.glob(pat)))
+  for pat in ("/dev/rfcomm*", "/dev/ttyUSB*", "/dev/ttyACM*"):
+    for p in sorted(glob.glob(pat)):
+      if is_obd_serial_port(p):
+        ports.append(p)
   return ports
 
 
@@ -404,6 +446,10 @@ class SerialElmLink:
         raise FileNotFoundError("No USB-Serial / RFCOMM ELM327 port found")
       self.port = ports[0]
       self.name = f"serial://{self.port}@{self.baudrate}"
+    else:
+      vid, _pid = _usb_vid_pid_for_tty(self.port)
+      if vid in _BLOCKED_MODEM_VIDS:
+        raise ValueError(f"Refusing to open cellular modem port {self.port} (VID {vid})")
     self.ser = serial.Serial(self.port, baudrate=self.baudrate, timeout=0.1, write_timeout=1.5)
     self.ser.reset_input_buffer()
 
