@@ -435,11 +435,14 @@ class TestEv4Stage123Upgrades(unittest.TestCase):
     self.assertFalse(dec.gates_clear)
     self.assertIn("헛추월", dec.blocked_reason)
 
-    # Clear left lane -> overtake allowed!
+    # Clear left lane -> overtake allowed after continuous 0.8s left-clear confirmation!
     ev4_futile["multi_radar"]["left_lane"]["front_slow_dist_m"] = 0.0
     ev4_futile["multi_radar"]["left_lane"]["front_slow_v_kph"] = 0.0
-    t += 0.2
-    dec2 = atc.update(cs, True, now=t, ev4_shm=ev4_futile, nda_shm={}, cits_shm={}, radar_state=lead, v_cruise_kph=100.0, cruise_enabled=True, atc_mode=ATC_MODE_OFF, overtake_cfg=ot_cfg, publish_shm=False)
+    dec2 = None
+    for _ in range(5):
+      t += 0.2
+      dec2 = atc.update(cs, True, now=t, ev4_shm=ev4_futile, nda_shm={}, cits_shm={}, radar_state=lead, v_cruise_kph=100.0, cruise_enabled=True, atc_mode=ATC_MODE_OFF, overtake_cfg=ot_cfg, publish_shm=False)
+    self.assertIsNotNone(dec2)
     self.assertTrue(dec2.active)
     self.assertTrue(dec2.gates_clear)
     self.assertEqual(dec2.action, "overtake_left")
