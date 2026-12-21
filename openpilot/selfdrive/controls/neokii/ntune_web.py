@@ -1920,20 +1920,50 @@ header{position:sticky;top:0;z-index:30;background:rgba(255,255,255,.94);backdro
 .btn.ok{background:var(--ok);border-color:var(--ok);color:#fff;}
 .btn.warn{background:var(--warn-soft);border-color:var(--warn-border);color:#92400e;}
 .btn.danger{background:var(--danger-soft);border-color:var(--danger-border);color:var(--danger);}
-.layout{max-width:1140px;margin:0 auto;padding:0 14px;}
-.nav-wrap{position:sticky;top:calc(86px + env(safe-area-inset-top,0px));z-index:20;background:var(--bg);padding:10px 0 8px;}
-.nav-list{display:flex;gap:6px;overflow-x:auto;scrollbar-width:none;padding-bottom:2px;}
-.nav-list::-webkit-scrollbar{display:none;}
-.nav-btn{flex:0 0 auto;display:flex;align-items:center;gap:8px;padding:9px 14px;border-radius:11px;background:var(--surface);border:1px solid var(--border);color:var(--text-sub);font-weight:700;font-size:13px;cursor:pointer;box-shadow:var(--shadow);white-space:nowrap;}
-.nav-btn.active{background:var(--accent);border-color:var(--accent);color:#fff;box-shadow:0 2px 8px rgba(37,99,235,.22);}
-.content{padding-top:4px;}
+.layout{max-width:1180px;margin:0 auto;padding:12px 14px 20px;}
+.nav-wrap{background:transparent;padding:0;}
+.vmenu-search-wrap{margin-bottom:12px;}
+.vmenu-search{width:100%;background:var(--surface);color:var(--text);border:1px solid var(--border-strong);border-radius:12px;padding:10px 13px;font-size:14px;font-family:inherit;box-shadow:var(--shadow);}
+.vmenu-search:focus{outline:none;border-color:var(--accent);}
+.vmenu-groups{display:flex;flex-direction:column;gap:14px;}
+.vmenu-group-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:0 4px 5px;}
+.vmenu-group-title{font-size:12.5px;font-weight:800;color:var(--text-sub);letter-spacing:-.1px;}
+.vmenu-group-sub{font-size:11.5px;color:var(--muted);}
+.vmenu-card{background:var(--surface);border:1px solid var(--border);border-radius:15px;box-shadow:var(--shadow);overflow:hidden;}
+.vmenu-item{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 14px;border:none;border-bottom:1px solid var(--border);background:var(--surface);color:var(--text);text-align:left;cursor:pointer;transition:background .12s;touch-action:manipulation;}
+.vmenu-item:last-child{border-bottom:none;}
+.vmenu-item:hover{background:var(--surface2);}
+.vmenu-item.active{background:var(--accent);color:#fff;}
+.vmenu-left{display:flex;align-items:center;gap:11px;min-width:0;flex:1;}
+.vmenu-ico{font-size:18px;line-height:1;flex-shrink:0;width:24px;text-align:center;}
+.vmenu-txt{min-width:0;flex:1;}
+.vmenu-lbl{font-size:14px;font-weight:800;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.vmenu-sub{font-size:11.5px;color:var(--muted);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.vmenu-item.active .vmenu-sub{color:rgba(255,255,255,.88);}
+.vmenu-right{display:flex;align-items:center;gap:6px;flex-shrink:0;}
+.vmenu-badge{padding:2px 7px;border-radius:999px;font-size:11px;font-weight:800;background:var(--accent);color:#fff;}
+.vmenu-item.active .vmenu-badge{background:#fff;color:var(--accent);}
+.vmenu-dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:5px;vertical-align:middle;}
+.vmenu-chev{font-size:16px;font-weight:800;color:var(--muted);}
+.vmenu-item.active .vmenu-chev{color:rgba(255,255,255,.9);}
+.mobile-back-bar{position:sticky;top:calc(82px + env(safe-area-inset-top,0px));z-index:22;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;margin-bottom:12px;border-radius:14px;background:rgba(255,255,255,.96);backdrop-filter:blur(8px);border:1px solid var(--border);box-shadow:var(--shadow);}
+.mobile-back-btn{display:inline-flex;align-items:center;gap:5px;padding:7px 12px;border-radius:10px;border:1px solid var(--border-strong);background:var(--surface2);color:var(--text);font-size:13px;font-weight:800;cursor:pointer;min-height:36px;flex-shrink:0;}
+.mobile-back-meta{min-width:0;flex:1;text-align:center;}
+.mobile-back-title{font-size:14px;font-weight:800;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.mobile-back-group{font-size:11px;color:var(--muted);}
+.content{padding-top:0;min-width:0;}
 .grid{display:grid;grid-template-columns:1fr;gap:12px;}
 .span-2{grid-column:1 / -1;}
+@media (max-width:899px){
+  body.mobile-menu-open .nav-wrap{display:block;}
+  body.mobile-menu-open .content{display:none;}
+  body:not(.mobile-menu-open) .nav-wrap{display:none;}
+  body:not(.mobile-menu-open) .content{display:block;}
+}
 @media (min-width:900px){
-  .layout{display:grid;grid-template-columns:228px minmax(0,1fr);gap:22px;padding:18px 20px;align-items:start;}
-  .nav-wrap{position:sticky;top:98px;padding:0;background:transparent;}
-  .nav-list{flex-direction:column;overflow:visible;gap:6px;}
-  .nav-btn{width:100%;justify-content:flex-start;padding:11px 14px;font-size:14px;}
+  .layout{display:grid;grid-template-columns:284px minmax(0,1fr);gap:22px;padding:18px 20px;align-items:start;}
+  .nav-wrap{position:sticky;top:96px;max-height:calc(100vh - 112px);overflow-y:auto;padding-right:2px;}
+  .mobile-back-bar{display:none !important;}
   .content{padding-top:0;}
   .grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;}
 }
@@ -2079,15 +2109,31 @@ select{min-height:44px;font-weight:600;}
 #toast.show{transform:translateX(-50%) translateY(0);opacity:1;}
 #toast.err{background:var(--danger);}
 #toast.ok{background:var(--ok);}
-.agy-chips{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0;}
-.agy-chip{padding:7px 11px;border-radius:999px;border:1px solid var(--border-strong);background:var(--surface2);color:var(--text);font-size:12px;font-weight:700;cursor:pointer;}
+.agy-seg-bar{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;padding:4px;border-radius:12px;background:var(--surface2);border:1px solid var(--border);margin-top:10px;}
+.agy-seg-btn{padding:9px 6px;border-radius:9px;border:1px solid transparent;background:transparent;color:var(--text-sub);font-size:12.5px;font-weight:800;cursor:pointer;touch-action:manipulation;}
+.agy-seg-btn.active{background:var(--accent);color:#fff;box-shadow:0 1px 4px rgba(37,99,235,.22);}
+.agy-chips{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin:10px 0;}
+@media (min-width:640px){.agy-chips{display:flex;flex-wrap:wrap;}}
+.agy-chip{padding:8px 10px;border-radius:10px;border:1px solid var(--border-strong);background:var(--surface2);color:var(--text);font-size:12px;font-weight:700;cursor:pointer;text-align:left;}
 .agy-chip.accent{border-color:var(--accent-border, rgba(37,99,235,.35));color:var(--accent);background:var(--accent-soft, rgba(37,99,235,.07));}
-.agy-chat-box{display:flex;flex-direction:column;gap:8px;max-height:420px;overflow-y:auto;padding:10px;border-radius:12px;border:1px solid var(--border);background:var(--surface2);margin-top:8px;}
-.agy-msg{max-width:92%;padding:10px 12px;border-radius:13px;font-size:13px;line-height:1.52;white-space:pre-wrap;word-break:break-word;}
-.agy-msg.user{align-self:flex-end;background:var(--accent);color:#fff;}
-.agy-msg.assistant{align-self:flex-start;background:var(--surface);border:1px solid var(--border);color:var(--text);}
-.agy-msg.status{align-self:flex-start;background:var(--accent-soft, rgba(37,99,235,.08));border:1px dashed var(--accent);color:var(--accent);font-size:12px;}
-.agy-msg code{background:rgba(15,23,42,.08);padding:1px 5px;border-radius:5px;font-family:ui-monospace,Consolas,monospace;font-size:12px;}
+.agy-chat-box{display:flex;flex-direction:column;gap:8px;max-height:440px;overflow-y:auto;padding:10px;border-radius:12px;border:1px solid var(--border);background:var(--surface2);margin-top:8px;}
+.agy-msg{max-width:95%;padding:10px 12px;border-radius:13px;font-size:13px;line-height:1.52;word-break:break-word;}
+.agy-msg.user{align-self:flex-end;background:var(--accent);color:#fff;white-space:pre-wrap;}
+.agy-msg.assistant{align-self:flex-start;background:var(--surface);border:1px solid var(--border);color:var(--text);width:100%;}
+.agy-msg.status{align-self:flex-start;background:var(--accent-soft, rgba(37,99,235,.08));border:1px dashed var(--accent);color:var(--accent);font-size:12px;font-weight:700;}
+.agy-msg code{background:rgba(15,23,42,.08);padding:1px 5px;border-radius:5px;font-family:ui-monospace,Consolas,monospace;font-size:11.5px;}
+.agy-md-h{font-weight:800;font-size:13.5px;color:var(--text);margin:8px 0 4px;}
+.agy-md-h:first-child{margin-top:0;}
+.agy-md-p{margin:4px 0;}
+.agy-md-ul{margin:4px 0;padding-left:18px;}
+.agy-md-ul li{margin:2px 0;}
+.agy-md-bq{margin:6px 0;padding:5px 10px;border-left:3px solid var(--accent);background:var(--surface2);border-radius:0 8px 8px 0;font-size:12px;color:var(--text-sub);}
+.agy-md-hr{border:none;border-top:1px solid var(--border);margin:8px 0;}
+.agy-md-tbl-wrap{overflow-x:auto;margin:6px 0;border:1px solid var(--border);border-radius:9px;}
+.agy-md-tbl{width:100%;border-collapse:collapse;font-size:12px;}
+.agy-md-tbl th,.agy-md-tbl td{padding:6px 8px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top;}
+.agy-md-tbl th{background:var(--surface2);font-weight:800;white-space:nowrap;}
+.agy-md-tbl tr:last-child td{border-bottom:none;}
 .agy-tune-card{padding:11px 12px;border-radius:12px;border:1px solid var(--border-strong);background:var(--surface);margin-top:8px;}
 .agy-tune-card.pending{border-color:var(--accent);}
 .agy-tune-row{padding:8px 9px;border-radius:9px;background:var(--surface2);border:1px solid var(--border);margin-top:6px;}
@@ -2119,8 +2165,21 @@ select{min-height:44px;font-weight:600;}
   </div>
 </header>
 <div class="layout">
-  <nav class="nav-wrap"><div class="nav-list" id="tabs"></div></nav>
+  <nav class="nav-wrap">
+    <div class="vmenu-search-wrap">
+      <input type="search" id="v-menu-search" class="vmenu-search" placeholder="🔍 전체 메뉴 · 설정 빠르게 찾기 (예: 추월, 비상등, OBD, SOH...)" oninput="onMenuSearch(this.value)">
+    </div>
+    <div class="vmenu-groups" id="tabs"></div>
+  </nav>
   <main class="content">
+    <div class="mobile-back-bar" id="mobile-back-bar">
+      <button type="button" class="mobile-back-btn" onclick="openMobileMenu()">← 메뉴</button>
+      <div class="mobile-back-meta">
+        <div class="mobile-back-title" id="mobile-back-title">-</div>
+        <div class="mobile-back-group" id="mobile-back-group">-</div>
+      </div>
+      <span style="width:62px;flex-shrink:0"></span>
+    </div>
     <div class="search-row" id="search-row" style="display:none">
       <input type="search" id="setting-search" placeholder="설정 빠르게 찾기 (예: 추월, 실선, 복귀, 볼륨, 정차, 커브...)" oninput="onSettingSearch(this.value)">
     </div>
@@ -2129,21 +2188,47 @@ select{min-height:44px;font-weight:600;}
 </div>
 <div id="toast"></div>
 <script>
-const TABS = [
-  {id:"lane_ot", label:"차선변경 · 추월 · ATC"},
-  {id:"scc_v3", label:"가감속 · 안전"},
-  {id:"steer_ui", label:"조향 · 화면 · 소리"},
-  {id:"report", label:"주행 리포트"},
-  {id:"agy_live", label:"AGY 튜닝·채팅"},
-  {id:"battery", label:"EV4 배터리"},
-  {id:"hud", label:"외부 HUD"},
-  {id:"can_lab", label:"CAN 분석"},
-  {id:"settings", label:"주행·nPilot 설정"},
-  {id:"device", label:"장치·업데이트"},
-  {id:"lat_extra", label:"토크 조향"},
-  {id:"backup", label:"백업/초기화"}
+const NAV_GROUPS = [
+  {
+    id: "drive",
+    title: "🚗 주행 설정",
+    desc: "차가 달리고 알리는 방식",
+    tabs: [
+      {id:"lane_ot", icon:"🛣️", label:"차선 · 추월 · ATC"},
+      {id:"scc_v3", icon:"🚦", label:"가감속 · 안전"},
+      {id:"steer", icon:"🛞", label:"조향 · 차선중앙"},
+      {id:"sound_ui", icon:"🔊", label:"소리 · 화면 · 편의"},
+    ],
+  },
+  {
+    id: "status",
+    title: "📊 차량 · 현황",
+    desc: "배터리 · HUD · 리포트 · AI",
+    tabs: [
+      {id:"battery", icon:"🔋", label:"EV4 배터리"},
+      {id:"hud", icon:"🖥️", label:"외부 HUD (TURZX)"},
+      {id:"report", icon:"📈", label:"주행 리포트"},
+      {id:"agy_live", icon:"🤖", label:"AGY 튜닝 · 채팅"},
+    ],
+  },
+  {
+    id: "device",
+    title: "⚙️ 장치 · 연결 · 진단",
+    desc: "OBD · 블루투스 · CAN · 관리",
+    tabs: [
+      {id:"obd_bt", icon:"📡", label:"OBD · 블루투스"},
+      {id:"can_lab", icon:"🔬", label:"CAN 분석"},
+      {id:"device", icon:"⚡", label:"장치 · 업데이트"},
+      {id:"base_backup", icon:"💾", label:"기본설정 · 백업"},
+    ],
+  },
 ];
+const TABS = NAV_GROUPS.flatMap(g => g.tabs.map(t => ({...t, groupId: g.id, groupTitle: g.title})));
 let activeTab = "lane_ot";
+let mobileMenuOpen = window.innerWidth < 900;
+let menuQuery = "";
+let showLegacyTorque = false;
+document.body.classList.toggle("mobile-menu-open", mobileMenuOpen);
 let showDevKeys = (function(){ try{ return localStorage.getItem("npilot_dev_keys") === "1"; }catch(_e){ return false; } })();
 let settingQuery = "";
 const openAdvSections = {};
@@ -2159,9 +2244,19 @@ function toggleDevKeys(){
   if(dkBtn) dkBtn.textContent = "개발자 키: " + (showDevKeys ? "ON" : "OFF");
   try{ localStorage.setItem("npilot_dev_keys", showDevKeys ? "1" : "0"); }catch(_e){}
 }
+function openMobileMenu(){
+  mobileMenuOpen = true;
+  document.body.classList.add("mobile-menu-open");
+  renderTabs();
+  window.scrollTo({top: 0, behavior: "instant"});
+}
+function onMenuSearch(val){
+  menuQuery = String(val || "");
+  renderTabs();
+}
 function onSettingSearch(val){
   settingQuery = String(val || "");
-  if(["lane_ot","scc_v3","steer_ui","lat_extra"].includes(activeTab) || settingQuery.trim()){
+  if(["lane_ot","scc_v3","steer","sound_ui","lat_extra"].includes(activeTab) || settingQuery.trim()){
     renderBody();
   }
 }
@@ -2195,6 +2290,8 @@ const agyUi = {
   activeSession: null,
   chatDraft: "",
   tuneScope: "live",
+  subTab: "chat",
+  pollFailCount: 0,
   livePollStatus: "",
   livePollText: "",
 };
@@ -2354,6 +2451,30 @@ async function api(path, body){
   return data;
 }
 
+let initialPreloadDone = false;
+
+async function preloadMenuSummaries(){
+  if(initialPreloadDone) return;
+  initialPreloadDone = true;
+  const tasks = [
+    api("/api/battery").then(r => { if(r && r.ok) battData = r; }).catch(() => {}),
+    api("/api/obd/status").then(r => { if(r && r.ok) obdStatus = r; }).catch(() => {}),
+  ];
+  if(state && state.system && state.system.agy_live && state.system.agy_live.enabled){
+    tasks.push(
+      api("/api/agy/status").then(r => {
+        if(r && r.ok){
+          agyUi.reachable = Boolean(r.reachable);
+          agyUi.liveStatus = r.live_status || null;
+          agyUi.proposals = r.proposals || [];
+        }
+      }).catch(() => {})
+    );
+  }
+  await Promise.all(tasks);
+  renderTabs();
+}
+
 async function loadState(notify){
   try{
     state = await api("/api/state");
@@ -2365,10 +2486,19 @@ async function loadState(notify){
       await loadAgyLive(false);
     }else if(activeTab === "hud"){
       await loadHud();
+    }else if(activeTab === "can_lab"){
+      await loadCanLab();
+    }else if(activeTab === "battery"){
+      renderBody();
+      await loadBattery(true);
+    }else if(activeTab === "obd_bt"){
+      renderBody();
+      await loadObdStatus(true);
     }else{
       renderBody();
       loadAdvisor(advisorScope, true);
     }
+    preloadMenuSummaries();
     if(notify) showToast("최신 상태를 불러왔습니다", "ok");
   }catch(e){
     showToast("불러오기 실패: " + e.message, "err");
@@ -2505,9 +2635,7 @@ function buildAdvisorHomeCard(){
     </div>${previewHtml}`;
 
   card.querySelector("#btn-home-adv-open").onclick = () => {
-    activeTab = "report";
-    renderTabs();
-    loadReports();
+    navigateToTab("report");
   };
   if(recs.length){
     card.querySelector("#btn-home-adv-all").onclick = () => applyAdvisorItems(recs, `권장값 ${recs.length}건`);
@@ -2759,68 +2887,217 @@ function renderHeader(){
   document.getElementById("url-text").textContent = d.url || window.location.origin;
 }
 
+function getTabSummary(tabId){
+  const c = (state && state.ntune && state.ntune.common) || {};
+  const s = (state && state.ntune && state.ntune.scc_v3) || {};
+  if(tabId === "lane_ot"){
+    const ot = Number(c.autoOvertakeEnabled || 0) >= 0.5 ? "추월 ON" : "추월 OFF";
+    const am = Number(c.atcMode || 0);
+    const atcLbl = am >= 3 ? "ATC 전체" : (am >= 2 ? "ATC 고속도로" : (am >= 1 ? "ATC 안내" : "ATC OFF"));
+    return `${ot} · ${atcLbl}`;
+  }
+  if(tabId === "scc_v3"){
+    return `정차 ${Number(s.stopDistance != null ? s.stopDistance : 5.9).toFixed(1)}m · 감속 ${Number(s.comportBrake != null ? s.comportBrake : 2.6).toFixed(2)}`;
+  }
+  if(tabId === "steer"){
+    return `중앙 ${Number(c.e2eLaneCenterGain != null ? c.e2eLaneCenterGain : 0.7).toFixed(2)} · 반응 ${Number(c.angleRateScale != null ? c.angleRateScale : 0.92).toFixed(2)}x`;
+  }
+  if(tabId === "sound_ui"){
+    const rh = Number(c.ev4ReverseAutoHazard || 0) >= 0.5 ? "후진비상등 ON" : "후진비상등 OFF";
+    return `${rh} · 볼륨 ${Math.round(Number(c.soundVolume != null ? c.soundVolume : 70))}%`;
+  }
+  if(tabId === "battery"){
+    if(battData && battData.soc_pct != null){
+      const soh = battData.soh_pct != null ? ` · SOH ${Number(battData.soh_pct).toFixed(1)}%` : "";
+      return `${Number(battData.soc_pct).toFixed(1)}%${battData.dte_km != null ? " · " + battData.dte_km + "km" : ""}${soh}`;
+    }
+    return "EV4 고전압 SOC · SOH · 93셀";
+  }
+  if(tabId === "hud"){
+    const p = hudData && hudData.config ? hudData.config.page : null;
+    const conn = hudData && hudData.status && hudData.status.connected;
+    return p ? `${p}페이지 · ${conn ? "USB 연결됨" : "미리보기"}` : "TURZX 9.2\" 페이지 · 밝기 · 미리보기";
+  }
+  if(tabId === "report"){
+    const n = reportData && Array.isArray(reportData.summaries) ? reportData.summaries.length : null;
+    return n != null ? `저장된 주행 ${n}건 · AI 튜닝 추천` : "주행 요약 · 속도대별 분석 · 추천";
+  }
+  if(tabId === "agy_live"){
+    const pend = (agyUi.liveStatus && Number(agyUi.liveStatus.pending_proposals || 0)) || (agyUi.proposals || []).filter(p => p.status === "proposed").length;
+    if(agyUi.reachable) return pend ? `연결됨 · 승인 대기 제안 ${pend}건` : "연결됨 · 실시간 AI 채팅/튜닝";
+    return "실시간 AI 주행 분석 · 통합 채팅";
+  }
+  if(tabId === "obd_bt"){
+    if(obdStatus){
+      if(obdStatus.connected) return `연결됨 (${obdStatus.device_name || obdStatus.active_transport || "OBD"})`;
+      if(obdStatus.os_bt_capable) return `${obdStatus.agnos_version || "BT OS"} 활성 · 동글 연결 대기`;
+      return "TCP 브릿지 · USB 시리얼 연동";
+    }
+    return "블루투스 스캔 · 페어링 · 동글 연결";
+  }
+  if(tabId === "can_lab") return "EV4 7대 카테고리 · Bit-Diff 탐지";
+  if(tabId === "device"){
+    const g = state && state.system && state.system.git;
+    return g && g.commit ? `${g.branch || "hkg_mici"} (${g.commit}) · 업데이트/재부팅` : "시스템 상태 · Git 업데이트 · 전원";
+  }
+  if(tabId === "base_backup") return "차량/전원 기본설정 · JSON 백업/초기화";
+  return "";
+}
+
+function updateMobileBackBar(){
+  const tMeta = TABS.find(t => t.id === activeTab) || TABS[0];
+  const tt = document.getElementById("mobile-back-title");
+  const tg = document.getElementById("mobile-back-group");
+  if(tt && tMeta) tt.textContent = `${tMeta.icon} ${tMeta.label}`;
+  if(tg && tMeta) tg.textContent = tMeta.groupTitle || "";
+}
+
+function navigateToTab(tabId, opts){
+  activeTab = tabId;
+  mobileMenuOpen = false;
+  document.body.classList.remove("mobile-menu-open");
+  if(!(opts && opts.keepSearch)){
+    if(settingQuery){
+      settingQuery = "";
+      const inp = document.getElementById("setting-search");
+      if(inp) inp.value = "";
+    }
+    if(menuQuery){
+      menuQuery = "";
+      const minp = document.getElementById("v-menu-search");
+      if(minp) minp.value = "";
+    }
+  }
+  if(activeTab !== "hud" && timers._hudAuto){ clearInterval(timers._hudAuto); timers._hudAuto = null; }
+  if(activeTab !== "device" && timers._devAuto){ clearInterval(timers._devAuto); timers._devAuto = null; }
+  if(activeTab !== "report" && timers._advAuto){ clearInterval(timers._advAuto); timers._advAuto = null; }
+  if(activeTab !== "can_lab" && timers._canPoll){ clearInterval(timers._canPoll); timers._canPoll = null; }
+  if(activeTab !== "agy_live" && timers._agyPoll){ clearInterval(timers._agyPoll); timers._agyPoll = null; }
+  renderTabs();
+  updateMobileBackBar();
+  window.scrollTo({top: 0, behavior: "instant"});
+  if(tabId === "report"){
+    loadReports();
+  }else if(tabId === "agy_live"){
+    loadAgyLive(false);
+  }else if(tabId === "hud"){
+    loadHud();
+  }else if(tabId === "can_lab"){
+    loadCanLab();
+  }else if(tabId === "battery"){
+    loadBattery(true);
+    renderBody();
+  }else if(tabId === "obd_bt"){
+    loadObdStatus(true);
+    renderBody();
+  }else if(tabId === "device"){
+    loadState(false);
+    if(!timers._devAuto){
+      timers._devAuto = setInterval(() => {
+        if(activeTab !== "device"){ clearInterval(timers._devAuto); timers._devAuto = null; return; }
+        if(!gitBusy) loadState(false);
+      }, 5000);
+    }
+  }else{
+    renderBody();
+  }
+}
+
 function renderTabs(){
   const root = document.getElementById("tabs");
+  if(!root) return;
   root.innerHTML = "";
-  const isEv4 = Boolean(state && state.device && state.device.car_is_ev4);
   const agyEnabled = Boolean(state && state.system && state.system.agy_live && state.system.agy_live.enabled);
-  const visibleTabs = TABS.filter(t => !(t.id === "lat_extra" && isEv4) && !(t.id === "agy_live" && !agyEnabled));
-  if(!visibleTabs.some(t => t.id === activeTab)){
+  const visibleIds = new Set(TABS.filter(t => !(t.id === "agy_live" && !agyEnabled)).map(t => t.id));
+  if(!visibleIds.has(activeTab)){
     activeTab = "lane_ot";
   }
-  visibleTabs.forEach(t => {
-    const b = document.createElement("button");
-    b.className = "nav-btn" + (t.id === activeTab ? " active" : "");
-    b.textContent = t.label;
-    b.onclick = () => {
-      activeTab = t.id;
-      if(settingQuery){
-        settingQuery = "";
-        const inp = document.getElementById("setting-search");
-        if(inp) inp.value = "";
+  updateMobileBackBar();
+
+  const q = menuQuery.trim().toLowerCase();
+  if(q){
+    // Cross-category quick search over both menu screens AND individual nTune settings
+    const card = document.createElement("div");
+    card.className = "vmenu-card";
+    let hitCount = 0;
+    TABS.filter(t => visibleIds.has(t.id)).forEach(t => {
+      const sub = getTabSummary(t.id);
+      if((t.label + " " + t.groupTitle + " " + sub).toLowerCase().includes(q)){
+        hitCount++;
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "vmenu-item";
+        b.innerHTML = `<div class="vmenu-left"><span class="vmenu-ico">${t.icon}</span><div class="vmenu-txt"><div class="vmenu-lbl">${escHtml(t.label)}</div><div class="vmenu-sub">${escHtml(t.groupTitle)} · ${escHtml(sub)}</div></div></div><div class="vmenu-right"><span class="vmenu-chev">›</span></div>`;
+        b.onclick = () => navigateToTab(t.id);
+        card.appendChild(b);
       }
-      if(activeTab !== "hud" && timers._hudAuto){
-        clearInterval(timers._hudAuto);
-        timers._hudAuto = null;
+    });
+    // Also search all nTune setting labels/descriptions and jump straight to their tab
+    const keyToTab = {};
+    Object.keys(TAB_SECTIONS).forEach(tid => {
+      (TAB_SECTIONS[tid] || []).forEach(sec => {
+        sec.basic.concat(sec.advanced).forEach(k => { keyToTab[k] = tid; });
+      });
+    });
+    if(state && state.schema){
+      ["common", "scc_v3"].forEach(g => {
+        (state.schema[g] || []).forEach(spec => {
+          if(hitCount >= 18) return;
+          if(((spec.label || "") + " " + (spec.desc || "") + " " + (spec.key || "")).toLowerCase().includes(q)){
+            const tid = keyToTab[spec.key] || (g === "scc_v3" ? "scc_v3" : "steer");
+            const tMeta = TABS.find(x => x.id === tid);
+            hitCount++;
+            const b = document.createElement("button");
+            b.type = "button";
+            b.className = "vmenu-item";
+            b.innerHTML = `<div class="vmenu-left"><span class="vmenu-ico">🔎</span><div class="vmenu-txt"><div class="vmenu-lbl">${escHtml(spec.label)}</div><div class="vmenu-sub">${escHtml(tMeta ? tMeta.label : tid)} · ${escHtml((spec.desc || "").slice(0, 48))}</div></div></div><div class="vmenu-right"><span class="vmenu-chev">›</span></div>`;
+            b.onclick = () => {
+              settingQuery = menuQuery.trim();
+              const sinp = document.getElementById("setting-search");
+              if(sinp) sinp.value = settingQuery;
+              navigateToTab(tid, {keepSearch: true});
+            };
+            card.appendChild(b);
+          }
+        });
+      });
+    }
+    if(hitCount === 0){
+      card.innerHTML = `<div style="padding:14px;font-size:13px;color:var(--muted);text-align:center;">"${escHtml(menuQuery.trim())}"에 일치하는 항목이 없습니다.</div>`;
+    }
+    root.appendChild(card);
+    return;
+  }
+
+  NAV_GROUPS.forEach(g => {
+    const gTabs = g.tabs.filter(t => visibleIds.has(t.id));
+    if(!gTabs.length) return;
+    const sec = document.createElement("section");
+    sec.className = "vmenu-group";
+    sec.innerHTML = `<div class="vmenu-group-head"><span class="vmenu-group-title">${g.title}</span><span class="vmenu-group-sub">${g.desc}</span></div>`;
+    const card = document.createElement("div");
+    card.className = "vmenu-card";
+    gTabs.forEach(t => {
+      const b = document.createElement("button");
+      b.type = "button";
+      const isAct = (t.id === activeTab) && !mobileMenuOpen;
+      b.className = "vmenu-item" + (isAct ? " active" : "");
+      let dotHtml = "";
+      if(t.id === "obd_bt" && obdStatus){
+        const dc = obdStatus.connected ? "var(--ok)" : (obdStatus.os_bt_capable ? "var(--warn)" : "var(--muted)");
+        dotHtml = `<span class="vmenu-dot" style="background:${dc}"></span>`;
       }
-      if(activeTab !== "device" && timers._devAuto){
-        clearInterval(timers._devAuto);
-        timers._devAuto = null;
+      let badgeHtml = "";
+      if(t.id === "agy_live"){
+        const pend = (agyUi.liveStatus && Number(agyUi.liveStatus.pending_proposals || 0)) || (agyUi.proposals || []).filter(p => p.status === "proposed").length;
+        if(pend > 0) badgeHtml = `<span class="vmenu-badge">${pend}</span>`;
       }
-      if(activeTab !== "report" && timers._advAuto){
-        clearInterval(timers._advAuto);
-        timers._advAuto = null;
-      }
-      if(activeTab !== "can_lab" && timers._canPoll){
-        clearInterval(timers._canPoll);
-        timers._canPoll = null;
-      }
-      if(activeTab !== "agy_live" && timers._agyPoll){
-        clearInterval(timers._agyPoll);
-        timers._agyPoll = null;
-      }
-      renderTabs();
-      if(t.id === "report"){
-        loadReports();
-      }else if(t.id === "agy_live"){
-        loadAgyLive(false);
-      }else if(t.id === "hud"){
-        loadHud();
-      }else if(t.id === "can_lab"){
-        loadCanLab();
-      }else if(t.id === "device"){
-        loadState(false);
-        if(!timers._devAuto){
-          timers._devAuto = setInterval(() => {
-            if(activeTab !== "device"){ clearInterval(timers._devAuto); timers._devAuto = null; return; }
-            if(!gitBusy) loadState(false);
-          }, 5000);
-        }
-      }else{
-        renderBody();
-      }
-    };
-    root.appendChild(b);
+      b.innerHTML = `<div class="vmenu-left"><span class="vmenu-ico">${t.icon}</span><div class="vmenu-txt"><div class="vmenu-lbl">${escHtml(t.label)}</div><div class="vmenu-sub">${dotHtml}${escHtml(getTabSummary(t.id))}</div></div></div><div class="vmenu-right">${badgeHtml}<span class="vmenu-chev">›</span></div>`;
+      b.onclick = () => navigateToTab(t.id);
+      card.appendChild(b);
+    });
+    sec.appendChild(card);
+    root.appendChild(sec);
   });
 }
 
@@ -2831,6 +3108,7 @@ function scheduleSave(group, key, val){
     try{
       const r = await api("/api/ntune", {group, values: {[key]: val}});
       state.ntune[group] = r.values;
+      renderTabs();
       showToast("실시간 반영됨 (" + key + ")", "ok");
     }catch(e){
       showToast("저장 실패: " + e.message, "err");
@@ -2936,10 +3214,10 @@ function makeFieldCard(group, spec, opts){
         if(!keys.length){ showToast("알림음이 '끄기' 상태입니다"); return; }
         bDev.disabled = true;
         try {
-          const r = await api("/api/sound/preview", { method: "POST", body: JSON.stringify({ keys }) });
-          showToast(r.message || "콤마4 스피커로 테스트 재생 중");
+          const r = await api("/api/sound/preview", { keys });
+          showToast(r.message || "콤마4 스피커로 테스트 재생 중", "ok");
         } catch(e) {
-          showToast(e.message || "주행 중에는 폰/PC 미리듣기를 이용해 주세요");
+          showToast(e.message || "주행 중에는 폰/PC 미리듣기를 이용해 주세요", "err");
         } finally {
           setTimeout(() => { bDev.disabled = false; }, 1200);
         }
@@ -3095,7 +3373,7 @@ const TAB_SECTIONS = {
       advanced: ["cruiseLongPressSec", "madDecelAssist", "madAutoEngage", "madAutoGasTok"],
     },
   ],
-  steer_ui: [
+  steer: [
     {
       id: "sec_e2e_center",
       group: "common",
@@ -3105,20 +3383,22 @@ const TAB_SECTIONS = {
       advanced: ["e2eStraightDeadzone", "cameraYawTrimDeg"],
     },
     {
-      id: "sec_sound_disp",
-      group: "common",
-      title: "콤마4 소리 · 화면 · 편의 · 계기판",
-      subtitle: "안내음·끼어들기 경고음, 볼륨, 화면 밝기, 후진 자동 비상등 및 EV4 계기판 설정입니다",
-      basic: ["ev4ReverseAutoHazard", "soundVolume", "navSoundMode", "cutinAlertSound", "screenBrightness", "screenOffOnroad"],
-      advanced: ["soundMuteNonCriticalOnly", "ev4ClusterVisual"],
-    },
-    {
       id: "sec_steer_adv",
       group: "common",
       title: "EV4 조향 감각 · 저속 광각 보조",
       subtitle: "저속 급회전·유턴 SPAS1 광각 보조(최대 25~27 km/h) 및 조향 반응 튜닝입니다",
       basic: ["ev4SpasSteerMaxKph", "angleRateScale", "angleMinTorque"],
       advanced: ["useLiveSteerRatio", "steerRatio", "pathFactor", "angleMaxTorque", "latSuspendAngleDeg"],
+    },
+  ],
+  sound_ui: [
+    {
+      id: "sec_sound_disp",
+      group: "common",
+      title: "콤마4 소리 · 화면 · 편의 · 계기판",
+      subtitle: "안내음·끼어들기 경고음, 볼륨, 화면 밝기, 후진 자동 비상등 및 EV4 계기판 설정입니다",
+      basic: ["ev4ReverseAutoHazard", "soundVolume", "navSoundMode", "cutinAlertSound", "screenBrightness", "screenOffOnroad"],
+      advanced: ["soundMuteNonCriticalOnly", "ev4ClusterVisual"],
     },
   ],
 };
@@ -3241,7 +3521,7 @@ function renderStructuredTab(root, tabId, title){
   });
 
   // Safety fallback: show any unmapped keys in the group so nothing is ever hidden
-  if(tabId === "scc_v3" || tabId === "steer_ui"){
+  if(tabId === "scc_v3" || tabId === "steer"){
     const g = tabId === "scc_v3" ? "scc_v3" : "common";
     const mapped = new Set();
     Object.values(TAB_SECTIONS).flat().filter(s => s.group === g).forEach(s => {
@@ -3457,7 +3737,7 @@ function makeParamCard(spec, disabled){
   return card;
 }
 
-function renderSettingsTab(root){
+function renderBaseBackupTab(root){
   const onroad = state.device.onroad;
   const live = state.params_schema.filter(p => !p.requires_reboot && p.section !== "device");
   const locked = state.params_schema.filter(p => p.requires_reboot && p.section === "vehicle");
@@ -3467,16 +3747,13 @@ function renderSettingsTab(root){
 
   const l1 = document.createElement("div");
   l1.className = "sec-label span-2";
-  l1.textContent = "실시간 변경 가능한 주행 · 전원 설정";
+  l1.textContent = "실시간 변경 가능한 주행 · 전원 기본설정";
   grid.appendChild(l1);
   live.forEach(spec => grid.appendChild(makeParamCard(spec, false)));
-  const cruiseLiveKeys = new Set(["cruiseStepShort", "cruiseStepLong", "cruiseLongPressSec"]);
-  (state.schema.scc_v3 || []).filter(spec => cruiseLiveKeys.has(spec.key)).forEach(spec => {
-    grid.appendChild(makeFieldCard("scc_v3", spec));
-  });
 
   const l2 = document.createElement("div");
   l2.className = "sec-label span-2";
+  l2.style.marginTop = "4px";
   l2.textContent = "차량 · 제어 핵심 설정 (변경 후 재부팅 필요)";
   grid.appendChild(l2);
 
@@ -3487,7 +3764,93 @@ function renderSettingsTab(root){
     grid.appendChild(b);
   }
   locked.forEach(spec => grid.appendChild(makeParamCard(spec, onroad)));
+
+  const l3 = document.createElement("div");
+  l3.className = "sec-label span-2";
+  l3.style.marginTop = "6px";
+  l3.textContent = "nTune 설정 백업 · 복원 · 초기화";
+  grid.appendChild(l3);
+
+  const jsonStr = JSON.stringify({ntune: state.ntune}, null, 2);
+  const c1 = document.createElement("div");
+  c1.className = "card span-2";
+  c1.innerHTML = `<div class="card-title">nTune 설정 백업 및 복원 (JSON)</div>
+    <div class="card-desc">현재 콤마4에 저장된 튜닝 값을 복사하거나 수정 후 가져오기로 일괄 반영할 수 있습니다.</div>
+    <div style="margin-top:10px"><textarea id="backup-txt"></textarea></div>
+    <div class="row-btns">
+      <button type="button" class="btn primary" id="btn-copy">JSON 복사</button>
+      <button type="button" class="btn" id="btn-dl">파일 다운로드</button>
+      <button type="button" class="btn" id="btn-import">JSON 가져오기 적용</button>
+      <button type="button" class="btn danger" id="btn-reset-all">nTune 전체 기본값 초기화</button>
+    </div>`;
+  c1.querySelector("#backup-txt").value = jsonStr;
+  c1.querySelector("#btn-copy").onclick = async () => {
+    try{
+      await navigator.clipboard.writeText(c1.querySelector("#backup-txt").value);
+      showToast("클립보드에 복사되었습니다", "ok");
+    }catch(_){
+      c1.querySelector("#backup-txt").select();
+      document.execCommand("copy");
+      showToast("복사되었습니다", "ok");
+    }
+  };
+  c1.querySelector("#btn-dl").onclick = () => {
+    const blob = new Blob([c1.querySelector("#backup-txt").value], {type:"application/json"});
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "npilot_ntune_backup.json";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
+  c1.querySelector("#btn-import").onclick = async () => {
+    try{
+      const parsed = JSON.parse(c1.querySelector("#backup-txt").value);
+      const payload = parsed.ntune ? parsed : {ntune: parsed};
+      const r = await api("/api/ntune/import", payload);
+      state.ntune = r.ntune;
+      renderTabs();
+      renderBody();
+      showToast("JSON 설정이 일괄 적용되었습니다", "ok");
+    }catch(e){
+      showToast("가져오기 실패: " + e.message, "err");
+    }
+  };
+  c1.querySelector("#btn-reset-all").onclick = async () => {
+    if(!confirm("모든 nTune 파라미터를 기본값으로 초기화할까요?")) return;
+    try{
+      const r = await api("/api/ntune/reset", {group: "all"});
+      state.ntune = r.ntune;
+      renderTabs();
+      renderBody();
+      showToast("전체 nTune 기본값으로 초기화되었습니다", "ok");
+    }catch(e){
+      showToast("초기화 실패: " + e.message, "err");
+    }
+  };
+  grid.appendChild(c1);
+
+  const legacyCard = document.createElement("div");
+  legacyCard.className = "card span-2";
+  legacyCard.innerHTML = `<div class="switch-row">
+    <div>
+      <div class="card-title">레거시 '토크 조향 (lat_torque_v4)' 설정 보기</div>
+      <div class="card-desc">EV4는 각도제어(Angle) 차량으로 [조향 · 차선중앙] 탭을 사용합니다. 타 토크제어 차량을 사용할 때만 켜세요.</div>
+    </div>
+    <button type="button" class="toggle ${showLegacyTorque ? "on" : ""}" id="btn-toggle-legacy-tq"></button>
+  </div>`;
+  legacyCard.querySelector("#btn-toggle-legacy-tq").onclick = () => {
+    showLegacyTorque = !showLegacyTorque;
+    renderBody();
+  };
+  grid.appendChild(legacyCard);
+
   root.appendChild(grid);
+  if(showLegacyTorque){
+    const wrap = document.createElement("div");
+    wrap.style.marginTop = "12px";
+    renderGroupGrid(wrap, "lat_torque_v4", "토크 조향 (lat_torque_v4 · 타 차종 전용)");
+    root.appendChild(wrap);
+  }
 }
 
 async function runAction(action, confirmMsg){
@@ -3544,10 +3907,11 @@ async function saveAgyConfig(updates, toastMsg){
       state.system.agy_live = r.config;
     }
     if(!r.config.enabled && activeTab === "agy_live"){
-      activeTab = "device";
+      navigateToTab("device");
+    }else{
+      renderTabs();
+      renderBody();
     }
-    renderTabs();
-    renderBody();
     if(toastMsg){
       const extra = r.synced_to_server ? " (AGY 서버 동기화됨)" : (r.config.enabled ? " (로컬 저장됨 · AGY 서버 오프라인)" : "");
       showToast(toastMsg + extra, "ok");
@@ -3557,11 +3921,98 @@ async function saveAgyConfig(updates, toastMsg){
   }
 }
 
-function renderAgyMd(txt){
-  let s = escHtml(txt || "");
+function _agyInlineMd(raw){
+  let s = escHtml(raw || "");
   s = s.replace(/`([^`\n]+)`/g, "<code>$1</code>");
   s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
   return s;
+}
+
+function renderAgyMd(txt){
+  const lines = String(txt || "").replace(/\r\n/g, "\n").split("\n");
+  const out = [];
+  let i = 0;
+  const isTblSep = (l) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(l);
+  const splitRow = (l) => l.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
+
+  while(i < lines.length){
+    const line = lines[i];
+    const trimmed = line.trim();
+    if(!trimmed){
+      i++;
+      continue;
+    }
+    // Fenced code block
+    if(trimmed.startsWith("```")){
+      const codeLines = [];
+      i++;
+      while(i < lines.length && !lines[i].trim().startsWith("```")){
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if(i < lines.length) i++;
+      out.push(`<pre class="log-box" style="margin:6px 0;max-height:220px;">${escHtml(codeLines.join("\n"))}</pre>`);
+      continue;
+    }
+    // Markdown table
+    if(trimmed.includes("|") && i + 1 < lines.length && isTblSep(lines[i + 1])){
+      const headers = splitRow(line);
+      i += 2;
+      const bodyRows = [];
+      while(i < lines.length && lines[i].trim().includes("|") && !lines[i].trim().startsWith("```")){
+        bodyRows.push(splitRow(lines[i]));
+        i++;
+      }
+      const thHtml = headers.map(h => `<th>${_agyInlineMd(h)}</th>`).join("");
+      const tbHtml = bodyRows.map(r => `<tr>${headers.map((_, ci) => `<td>${_agyInlineMd(r[ci] || "")}</td>`).join("")}</tr>`).join("");
+      out.push(`<div class="agy-md-tbl-wrap"><table class="agy-md-tbl"><thead><tr>${thHtml}</tr></thead><tbody>${tbHtml}</tbody></table></div>`);
+      continue;
+    }
+    // Horizontal rule
+    if(/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)){
+      out.push('<hr class="agy-md-hr">');
+      i++;
+      continue;
+    }
+    // Heading
+    const hm = trimmed.match(/^#{1,4}\s+(.+)$/);
+    if(hm){
+      out.push(`<div class="agy-md-h">${_agyInlineMd(hm[1])}</div>`);
+      i++;
+      continue;
+    }
+    // Blockquote
+    if(trimmed.startsWith(">")){
+      const bq = [];
+      while(i < lines.length && lines[i].trim().startsWith(">")){
+        bq.push(_agyInlineMd(lines[i].trim().replace(/^>\s?/, "")));
+        i++;
+      }
+      out.push(`<div class="agy-md-bq">${bq.join("<br>")}</div>`);
+      continue;
+    }
+    // Bullet / numbered list
+    if(/^([-*•]|\d+\.)\s+/.test(trimmed)){
+      const items = [];
+      while(i < lines.length && /^([-*•]|\d+\.)\s+/.test(lines[i].trim())){
+        items.push(`<li>${_agyInlineMd(lines[i].trim().replace(/^([-*•]|\d+\.)\s+/, ""))}</li>`);
+        i++;
+      }
+      out.push(`<ul class="agy-md-ul">${items.join("")}</ul>`);
+      continue;
+    }
+    // Paragraph
+    const pLines = [];
+    while(i < lines.length){
+      const t = lines[i].trim();
+      if(!t || t.startsWith("```") || /^#{1,4}\s+/.test(t) || /^(-{3,}|\*{3,}|_{3,})$/.test(t) || t.startsWith(">") || /^([-*•]|\d+\.)\s+/.test(t)) break;
+      if(t.includes("|") && i + 1 < lines.length && isTblSep(lines[i + 1])) break;
+      pLines.push(_agyInlineMd(lines[i]));
+      i++;
+    }
+    out.push(`<div class="agy-md-p">${pLines.join("<br>")}</div>`);
+  }
+  return out.join("");
 }
 
 function stopAgyPoll(){
@@ -3574,6 +4025,7 @@ function stopAgyPoll(){
 function startAgyPoll(sid){
   stopAgyPoll();
   if(!sid) return;
+  agyUi.pollFailCount = 0;
   timers._agyPoll = setInterval(async () => {
     if(activeTab !== "agy_live"){
       stopAgyPoll();
@@ -3581,6 +4033,7 @@ function startAgyPoll(sid){
     }
     try{
       const r = await api("/api/agy/session?id=" + encodeURIComponent(sid));
+      agyUi.pollFailCount = 0;
       agyUi.activeSession = r.session || agyUi.activeSession;
       agyUi.busy = Boolean(r.running);
       agyUi.livePollStatus = r.live_status || "";
@@ -3588,12 +4041,19 @@ function startAgyPoll(sid){
       if(!r.running){
         stopAgyPoll();
         await loadAgyLive(true);
-      }else{
+      }else if(agyUi.subTab === "chat"){
         renderBody();
       }
     }catch(_e){
+      agyUi.pollFailCount = (agyUi.pollFailCount || 0) + 1;
+      if(agyUi.pollFailCount < 4){
+        agyUi.livePollStatus = `통신 일시 오류 — 자동 재시도 중 (${agyUi.pollFailCount}/4)...`;
+        if(agyUi.subTab === "chat") renderBody();
+        return;
+      }
       stopAgyPoll();
       agyUi.busy = false;
+      showToast("AGY 응답 폴링 연결이 끊어졌습니다. 새로고침해 주세요.", "err");
       renderBody();
     }
   }, 1200);
@@ -3630,7 +4090,8 @@ async function loadAgyLive(silent){
     agyUi.error = e.message;
   }finally{
     agyUi.loading = false;
-    renderBody();
+    renderTabs();
+    if(activeTab === "agy_live") renderBody();
   }
 }
 
@@ -3718,6 +4179,7 @@ async function agyCancelChat(){
 async function agyRunAnalyze(scope){
   if(agyUi.busy) return;
   try{
+    agyUi.subTab = "chat";
     agyUi.busy = true;
     agyUi.livePollStatus = "실시간 주행튜닝 분석 시작 중...";
     agyUi.livePollText = "";
@@ -3834,166 +4296,210 @@ function renderAgyLiveTab(root){
   const onroadOnly = ls.onroad_only != null ? Boolean(ls.onroad_only) : Boolean(cfg.onroad_only);
   const curModel = ls.agy_model || "gemini-4-neon-xhigh";
   const modelLabelMap = {"gemini-4-neon-xhigh":"네온 최고성능", "gemini-4-neon-high":"네온 고속", "gemini-4-neon-medium":"네온 표준"};
+  const props = agyUi.proposals || [];
+  const pendingCnt = props.filter(p => p.status === "proposed").length || Number(ls.pending_proposals || 0);
   const grid = document.createElement("div");
   grid.className = "grid";
 
+  // Compact top connection strip + 3-segment internal switcher
   const ctrlCard = document.createElement("div");
   ctrlCard.className = "card span-2 advisor-card";
   ctrlCard.innerHTML = `
     <div class="card-head">
       <div>
-        <div class="card-title">실시간 AGY 채팅 · 주행튜닝 분석 (별도 옵션 켜짐)</div>
-        <div class="card-desc">외부 AGY 서버: <code>${escHtml(cfg.server_url || "-")}</code> · ${agyUi.reachable ? "연결됨 (" + escHtml(modelLabelMap[curModel] || curModel) + ")" : (agyUi.loading ? "연결 확인 중..." : "연결 불가")}</div>
+        <div class="card-title">🤖 실시간 AGY 튜닝 · 채팅</div>
+        <div class="card-desc">
+          <span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${agyUi.reachable ? "var(--ok)" : "var(--danger)"};margin-right:4px;vertical-align:middle;"></span>
+          ${agyUi.reachable
+            ? `연결됨 · ${escHtml(modelLabelMap[curModel] || curModel)} · ${ls.onroad ? "주행 중" : "주차 대기"}`
+            : (agyUi.loading ? "AGY 서버 연결 확인 중..." : "AGY 서버 오프라인")}
+          · <code>${escHtml(cfg.server_url || "-")}</code>
+        </div>
       </div>
       <div class="row-btns" style="margin-top:0">
-        <button class="btn" id="btn-agy-ref">새로고침</button>
-        <button class="btn danger" id="btn-agy-off">옵션 끄기</button>
+        ${agyUi.reachable ? `<button type="button" class="btn ok" id="btn-agy-quick-analyze" ${agyUi.busy ? "disabled" : ""} style="min-height:36px;padding:6px 11px;font-size:12.5px;">${agyUi.busy ? "분석 중..." : "지금 분석"}</button>` : ""}
+        <button type="button" class="btn" id="btn-agy-ref" style="min-height:36px;padding:6px 10px;font-size:12.5px;">새로고침</button>
+        <button type="button" class="btn danger" id="btn-agy-off" style="min-height:36px;padding:6px 10px;font-size:12px;">끄기</button>
       </div>
     </div>
-    ${!agyUi.reachable && !agyUi.loading ? `<div class="banner warn" style="margin-top:10px">${escHtml(agyUi.error || "외부 AGY 서버에 연결할 수 없습니다. 장치·업데이트 탭에서 서버 주소를 확인해 주세요.")}</div>` : ""}
+    ${!agyUi.reachable && !agyUi.loading ? `<div class="banner warn" style="margin-top:10px">${escHtml(agyUi.error || "외부 AGY 서버에 연결할 수 없습니다. [장치 · 업데이트]에서 서버 주소를 확인해 주세요.")}</div>` : ""}
     ${agyUi.reachable ? `
-      <div class="stat-grid" style="margin-top:10px">
-        <div class="stat-box">
-          <div class="stat-k">차량 · 실시간 주행</div>
-          <div class="stat-v">${ls.onroad ? "주행 중" : "주차 대기"} · ${ls.live_active ? (Math.round(ls.live_duration_s || 0) + "초 / " + Number(ls.live_distance_km || 0).toFixed(1) + "km") : "수집 대기"}</div>
-          <div class="stat-sub">기기 내 어드바이저 준비도 ${(ls.advisor && ls.advisor.readiness_pct) || 0}%</div>
-        </div>
-        <div class="stat-box">
-          <div class="stat-k">자동 주행튜닝 분석</div>
-          <div class="stat-v">${autoMin ? (autoMin + "분 간격") : "수동 전용"}</div>
-          <div class="stat-sub">상태: ${escHtml(fmtAgyAutoStatus(ls.last_auto_status))} · 적용은 항상 수동 승인</div>
-        </div>
-        <div class="stat-box">
-          <div class="stat-k">승인 대기 튜닝 제안</div>
-          <div class="stat-v">${Number(ls.pending_proposals || 0)}건</div>
-          <div class="stat-sub">적용 후 1초 내 즉시 반영 · 언제든 되돌리기 가능</div>
-        </div>
-      </div>
-      <div class="mini-lbl" style="margin-top:12px">AGY 응답 모델 · 자동 주행튜닝 주기</div>
-      <div class="choices" id="agy-model-choices"></div>
-      <div class="choices" id="agy-auto-choices" style="margin-top:8px"></div>
-      <div class="switch-row" style="margin-top:10px">
-        <div>
-          <div class="card-title" style="font-size:13.5px">주행 중(60초 이상)일 때만 자동 분석</div>
-          <div class="card-desc">주차 상태나 중복 주행 구간에서는 불필요한 자동 AGY 호출을 막습니다.</div>
-        </div>
-        <button class="toggle ${onroadOnly ? "on" : ""}" id="agy-onroad-only-btn"></button>
-      </div>
-      <div class="row-btns" style="margin-top:12px">
-        <button class="btn ${agyUi.tuneScope === "live" ? "primary" : ""}" id="btn-agy-scope-live">실시간 주행 기준</button>
-        <button class="btn ${agyUi.tuneScope === "multi" ? "primary" : ""}" id="btn-agy-scope-multi">최근 누적 (5회)</button>
-        <button class="btn ok" id="btn-agy-analyze" ${agyUi.busy ? "disabled" : ""}>${agyUi.busy ? "AGY 분석 진행 중..." : "지금 실시간 주행튜닝 분석"}</button>
-      </div>
-    ` : ""}`;
+      <div class="agy-seg-bar">
+        <button type="button" class="agy-seg-btn ${agyUi.subTab === "chat" ? "active" : ""}" data-agy-sub="chat">💬 실시간 채팅</button>
+        <button type="button" class="agy-seg-btn ${agyUi.subTab === "proposals" ? "active" : ""}" data-agy-sub="proposals">✨ 튜닝 제안${pendingCnt ? ` (${pendingCnt})` : (props.length ? ` (${props.length})` : "")}</button>
+        <button type="button" class="agy-seg-btn ${agyUi.subTab === "config" ? "active" : ""}" data-agy-sub="config">⚙️ 분석 설정</button>
+      </div>` : ""}`;
   ctrlCard.querySelector("#btn-agy-ref").onclick = () => loadAgyLive(false);
   ctrlCard.querySelector("#btn-agy-off").onclick = () => saveAgyConfig({enabled: false}, "실시간 AGY 옵션이 꺼졌습니다");
-  if(agyUi.reachable){
-    const mBox = ctrlCard.querySelector("#agy-model-choices");
-    [["gemini-4-neon-xhigh","네온 최고성능"],["gemini-4-neon-high","네온 고속"],["gemini-4-neon-medium","네온 표준"]].forEach(([mv, ml]) => {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "choice-btn" + (curModel === mv ? " active" : "");
-      b.textContent = ml;
-      b.onclick = () => agySaveServerSettings({agy_model: mv}, "AGY 모델 변경: " + ml);
-      mBox.appendChild(b);
-    });
-    const aBox = ctrlCard.querySelector("#agy-auto-choices");
-    [[0,"수동만(기본)"],[3,"3분 자동"],[5,"5분 자동"],[10,"10분 자동"]].forEach(([av, al]) => {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "choice-btn" + (autoMin === av ? " active" : "");
-      b.textContent = al;
-      b.onclick = () => agySaveServerSettings({live_tune_auto_min: String(av)}, av ? ("자동 주행튜닝 " + av + "분 설정됨") : "수동 요청 전용으로 변경됨");
-      aBox.appendChild(b);
-    });
-    ctrlCard.querySelector("#agy-onroad-only-btn").onclick = () => agySaveServerSettings(
-      {live_tune_onroad_only: onroadOnly ? "0" : "1"},
-      onroadOnly ? "주차 중에도 자동 분석 허용" : "주행 중 전용으로 설정됨"
-    );
-    ctrlCard.querySelector("#btn-agy-scope-live").onclick = () => { agyUi.tuneScope = "live"; renderBody(); };
-    ctrlCard.querySelector("#btn-agy-scope-multi").onclick = () => { agyUi.tuneScope = "multi"; renderBody(); };
-    ctrlCard.querySelector("#btn-agy-analyze").onclick = () => agyRunAnalyze(agyUi.tuneScope);
-  }
+  const qAn = ctrlCard.querySelector("#btn-agy-quick-analyze");
+  if(qAn) qAn.onclick = () => agyRunAnalyze(agyUi.tuneScope);
+  ctrlCard.querySelectorAll("[data-agy-sub]").forEach(btn => {
+    btn.onclick = () => {
+      agyUi.subTab = btn.getAttribute("data-agy-sub") || "chat";
+      renderBody();
+    };
+  });
   grid.appendChild(ctrlCard);
 
   if(agyUi.reachable){
-    // Proposal list card
-    const propCard = document.createElement("div");
-    propCard.className = "card span-2";
-    const props = agyUi.proposals || [];
-    propCard.innerHTML = `<div class="card-head">
-        <div>
-          <div class="card-title">AGY 주행튜닝 권장안 (${props.length}건)</div>
-          <div class="card-desc">AI가 주행 데이터를 분석해 제안한 안전한 보정값입니다. 승인 시 1초 내 반영되며 언제든 되돌릴 수 있습니다.</div>
+    // SUB-TAB 1 (DEFAULT): Real-time Integrated Chat immediately at top!
+    if(agyUi.subTab === "chat"){
+      const chatCard = document.createElement("div");
+      chatCard.className = "card span-2";
+      const sess = agyUi.activeSession;
+      const msgs = (sess && sess.messages) || [];
+      const propMap = {};
+      props.forEach(p => { propMap[p.id] = p; });
+      const pendingBanner = pendingCnt > 0
+        ? `<div class="banner" style="margin-top:8px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span>✨ 승인 대기 중인 AGY 튜닝 제안 <strong>${pendingCnt}건</strong>이 있습니다 (적용 시 1초 반영)</span>
+            <button type="button" class="btn primary" id="btn-agy-go-props" style="min-height:32px;padding:4px 10px;font-size:12px;">제안 확인 →</button>
+          </div>`
+        : "";
+      chatCard.innerHTML = `<div class="card-head">
+          <div>
+            <div class="card-title">실시간 AGY 통합 채팅</div>
+            <div class="card-desc">질문 · 에러 분석 · 실시간 주행튜닝 · 코드 수정안을 한 대화에서 바로 요청합니다.</div>
+          </div>
+          <div class="row-btns" style="margin-top:0">
+            <button type="button" class="btn" id="btn-agy-new" style="min-height:36px;padding:6px 11px;font-size:12.5px;">+ 새 대화</button>
+          </div>
         </div>
-      </div>
-      <div id="agy-prop-list">${props.length ? props.slice(0, 8).map(tp => buildAgyProposalHtml(tp, false)).join("") : '<div class="card-desc" style="margin-top:8px">아직 생성된 AGY 튜닝 권장안이 없습니다. 위 [지금 실시간 주행튜닝 분석]을 눌러 보세요.</div>'}</div>`;
-    wireAgyProposalButtons(propCard);
-    grid.appendChild(propCard);
-
-    // Real-time AGY chat card
-    const chatCard = document.createElement("div");
-    chatCard.className = "card span-2";
-    const sess = agyUi.activeSession;
-    const msgs = (sess && sess.messages) || [];
-    const propMap = {};
-    props.forEach(p => { propMap[p.id] = p; });
-    chatCard.innerHTML = `<div class="card-head">
-        <div>
-          <div class="card-title">실시간 AGY 통합 채팅</div>
-          <div class="card-desc">모드 구분 없이 질문·에러 분석·실시간 주행튜닝·코드 수정안 생성을 한 번에 요청할 수 있습니다.</div>
+        ${pendingBanner}
+        <div style="margin-top:8px">
+          <select id="agy-sess-sel">${(agyUi.sessions || []).length ? agyUi.sessions.map(s => `<option value="${escHtml(s.id)}" ${s.id === agyUi.activeSessionId ? "selected" : ""}>${escHtml(s.title || s.id)} (${s.message_count || 0})</option>`).join("") : '<option value="">새 대화를 시작해 주세요</option>'}</select>
         </div>
-        <div class="row-btns" style="margin-top:0">
-          <button class="btn" id="btn-agy-new">+ 새 대화</button>
+        <div class="agy-chips">
+          <button type="button" class="agy-chip accent" data-q="현재 실시간 주행 데이터를 보고 조향 안정성과 가감속 튜닝 권장안을 알려줘">실시간 주행 튜닝 추천</button>
+          <button type="button" class="agy-chip" data-q="방금 코너 안쪽 쏠림이나 핸들 좌우 흔들림 원인을 분석하고 보수적 보정값을 제안해줘">코너 쏠림·흔들림 진단</button>
+          <button type="button" class="agy-chip" data-q="정차 시 앞차 거리와 브레이크 저크를 부드럽게 다듬을 nTune 추천값을 알려줘">정차·가감속 부드럽게</button>
+          <button type="button" class="agy-chip" data-q="현재 콤마4 상태와 에러 로그에 이상이 있는지 점검해줘">상태·에러 점검</button>
         </div>
-      </div>
-      <div style="margin-top:8px">
-        <select id="agy-sess-sel">${(agyUi.sessions || []).length ? agyUi.sessions.map(s => `<option value="${escHtml(s.id)}" ${s.id === agyUi.activeSessionId ? "selected" : ""}>${escHtml(s.title || s.id)} (${s.message_count || 0})</option>`).join("") : '<option value="">새 대화를 시작해 주세요</option>'}</select>
-      </div>
-      <div class="agy-chips">
-        <button type="button" class="agy-chip accent" data-q="현재 실시간 주행 데이터를 보고 조향 안정성과 가감속 튜닝 권장안을 알려줘">실시간 주행 튜닝 추천</button>
-        <button type="button" class="agy-chip" data-q="방금 코너 안쪽 쏠림이나 핸들 좌우 흔들림 원인을 분석하고 보수적 보정값을 제안해줘">코너 쏠림·흔들림 진단</button>
-        <button type="button" class="agy-chip" data-q="정차 시 앞차 거리와 브레이크 저크를 부드럽게 다듬을 nTune 추천값을 알려줘">정차·가감속 부드럽게</button>
-        <button type="button" class="agy-chip" data-q="현재 콤마4 상태와 에러 로그에 이상이 있는지 점검해줘">상태·에러 점검</button>
-      </div>
-      <div class="agy-chat-box" id="agy-chat-box">
-        ${msgs.length ? msgs.map(m => {
-          const tp = m.tuning_proposal_id ? propMap[m.tuning_proposal_id] : null;
-          return `<div class="agy-msg ${m.role === "user" ? "user" : "assistant"}"><div>${m.role === "assistant" ? renderAgyMd(m.content) : escHtml(m.content)}</div>${tp ? buildAgyProposalHtml(tp, true) : ""}</div>`;
-        }).join("") : '<div class="card-desc">실시간 주행 중 느낀 점·튜닝 요청·코드 수정을 입력하면 AGY가 현재 텔레메트리와 설정을 분석해 답변합니다.</div>'}
-        ${agyUi.busy ? `<div class="agy-msg status">⏳ ${escHtml(agyUi.livePollStatus || "AGY 분석 중...")}</div>` : ""}
-        ${agyUi.busy && agyUi.livePollText ? `<div class="agy-msg assistant">${renderAgyMd(agyUi.livePollText)}</div>` : ""}
-      </div>
-      <div class="agy-composer">
-        <textarea id="agy-chat-input" rows="2" placeholder="예: 60km/h 커브에서 안쪽으로 조금 쏠려요. 보수적으로 튜닝 추천해줘">${escHtml(agyUi.chatDraft || "")}</textarea>
-        ${agyUi.busy
-          ? '<button class="btn danger" id="btn-agy-cancel" style="flex-shrink:0">중지</button>'
-          : '<button class="btn primary" id="btn-agy-send" style="flex-shrink:0">전송</button>'}
-      </div>`;
-    wireAgyProposalButtons(chatCard);
-    chatCard.querySelector("#btn-agy-new").onclick = () => agyCreateSession();
-    const sel = chatCard.querySelector("#agy-sess-sel");
-    if(sel) sel.onchange = () => { if(sel.value) agySelectSession(sel.value); };
-    chatCard.querySelectorAll("[data-q]").forEach(b => {
-      b.onclick = () => agySendChat(b.getAttribute("data-q"));
-    });
-    const sendBtn = chatCard.querySelector("#btn-agy-send");
-    if(sendBtn) sendBtn.onclick = () => agySendChat();
-    const cancelBtn = chatCard.querySelector("#btn-agy-cancel");
-    if(cancelBtn) cancelBtn.onclick = () => agyCancelChat();
-    const inp = chatCard.querySelector("#agy-chat-input");
-    if(inp){
-      inp.oninput = () => { agyUi.chatDraft = inp.value; };
-      inp.onkeydown = (ev) => {
-        if(ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && ev.keyCode !== 229){
-          ev.preventDefault();
-          agySendChat();
-        }
-      };
+        <div class="agy-chat-box" id="agy-chat-box">
+          ${msgs.length ? msgs.map(m => {
+            const tp = m.tuning_proposal_id ? propMap[m.tuning_proposal_id] : null;
+            return `<div class="agy-msg ${m.role === "user" ? "user" : "assistant"}"><div>${m.role === "assistant" ? renderAgyMd(m.content) : escHtml(m.content)}</div>${tp ? buildAgyProposalHtml(tp, true) : ""}</div>`;
+          }).join("") : '<div class="card-desc">실시간 주행 중 느낀 점·튜닝 요청·에러 진단을 입력하면 AGY가 현재 텔레메트리와 설정을 분석해 답변합니다.</div>'}
+          ${agyUi.busy ? `<div class="agy-msg status">⏳ ${escHtml(agyUi.livePollStatus || "AGY 분석 중...")}</div>` : ""}
+          ${agyUi.busy && agyUi.livePollText ? `<div class="agy-msg assistant">${renderAgyMd(agyUi.livePollText)}</div>` : ""}
+        </div>
+        <div class="agy-composer">
+          <textarea id="agy-chat-input" rows="2" placeholder="예: 60km/h 커브에서 안쪽으로 조금 쏠려요. 보수적으로 튜닝 추천해줘">${escHtml(agyUi.chatDraft || "")}</textarea>
+          ${agyUi.busy
+            ? '<button type="button" class="btn danger" id="btn-agy-cancel" style="flex-shrink:0">중지</button>'
+            : '<button type="button" class="btn primary" id="btn-agy-send" style="flex-shrink:0">전송</button>'}
+        </div>`;
+      wireAgyProposalButtons(chatCard);
+      const goPropsBtn = chatCard.querySelector("#btn-agy-go-props");
+      if(goPropsBtn) goPropsBtn.onclick = () => { agyUi.subTab = "proposals"; renderBody(); };
+      chatCard.querySelector("#btn-agy-new").onclick = () => agyCreateSession();
+      const sel = chatCard.querySelector("#agy-sess-sel");
+      if(sel) sel.onchange = () => { if(sel.value) agySelectSession(sel.value); };
+      chatCard.querySelectorAll("[data-q]").forEach(b => {
+        b.onclick = () => agySendChat(b.getAttribute("data-q"));
+      });
+      const sendBtn = chatCard.querySelector("#btn-agy-send");
+      if(sendBtn) sendBtn.onclick = () => agySendChat();
+      const cancelBtn = chatCard.querySelector("#btn-agy-cancel");
+      if(cancelBtn) cancelBtn.onclick = () => agyCancelChat();
+      const inp = chatCard.querySelector("#agy-chat-input");
+      if(inp){
+        inp.oninput = () => { agyUi.chatDraft = inp.value; };
+        inp.onkeydown = (ev) => {
+          if(ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && ev.keyCode !== 229){
+            ev.preventDefault();
+            agySendChat();
+          }
+        };
+      }
+      const cbox = chatCard.querySelector("#agy-chat-box");
+      if(cbox) cbox.scrollTop = cbox.scrollHeight;
+      grid.appendChild(chatCard);
     }
-    const cbox = chatCard.querySelector("#agy-chat-box");
-    if(cbox) cbox.scrollTop = cbox.scrollHeight;
-    grid.appendChild(chatCard);
+
+    // SUB-TAB 2: Tuning Proposals
+    if(agyUi.subTab === "proposals"){
+      const propCard = document.createElement("div");
+      propCard.className = "card span-2";
+      propCard.innerHTML = `<div class="card-head">
+          <div>
+            <div class="card-title">AGY 주행튜닝 권장안 (${props.length}건 · 대기 ${pendingCnt}건)</div>
+            <div class="card-desc">AI가 주행 데이터를 분석해 제안한 안전 범위 보정값입니다. 승인 시 1초 내 핫-리로드되며 언제든 되돌릴 수 있습니다.</div>
+          </div>
+          <button type="button" class="btn ok" id="btn-agy-prop-analyze" ${agyUi.busy ? "disabled" : ""} style="min-height:36px;padding:6px 11px;font-size:12.5px;">${agyUi.busy ? "분석 중..." : "새 권장안 생성"}</button>
+        </div>
+        <div id="agy-prop-list">${props.length ? props.slice(0, 10).map(tp => buildAgyProposalHtml(tp, false)).join("") : '<div class="card-desc" style="margin-top:8px">아직 생성된 AGY 튜닝 권장안이 없습니다. 위 [새 권장안 생성]을 눌러 보세요.</div>'}</div>`;
+      propCard.querySelector("#btn-agy-prop-analyze").onclick = () => agyRunAnalyze(agyUi.tuneScope);
+      wireAgyProposalButtons(propCard);
+      grid.appendChild(propCard);
+    }
+
+    // SUB-TAB 3: Model & Auto-Analysis Config
+    if(agyUi.subTab === "config"){
+      const cfgCard = document.createElement("div");
+      cfgCard.className = "card span-2";
+      cfgCard.innerHTML = `
+        <div class="card-title">AGY 모델 · 자동 주행튜닝 분석 설정</div>
+        <div class="stat-grid" style="margin-top:10px">
+          <div class="stat-box">
+            <div class="stat-k">차량 · 실시간 주행</div>
+            <div class="stat-v">${ls.onroad ? "주행 중" : "주차 대기"} · ${ls.live_active ? (Math.round(ls.live_duration_s || 0) + "초 / " + Number(ls.live_distance_km || 0).toFixed(1) + "km") : "수집 대기"}</div>
+            <div class="stat-sub">기기 내 어드바이저 준비도 ${(ls.advisor && ls.advisor.readiness_pct) || 0}%</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-k">자동 주행튜닝 분석</div>
+            <div class="stat-v">${autoMin ? (autoMin + "분 간격") : "수동 전용"}</div>
+            <div class="stat-sub">상태: ${escHtml(fmtAgyAutoStatus(ls.last_auto_status))} · 적용은 항상 수동 승인</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-k">승인 대기 튜닝 제안</div>
+            <div class="stat-v">${pendingCnt}건</div>
+            <div class="stat-sub">적용 후 1초 내 즉시 반영 · 언제든 되돌리기 가능</div>
+          </div>
+        </div>
+        <div class="mini-lbl" style="margin-top:12px">AGY 응답 모델</div>
+        <div class="choices" id="agy-model-choices"></div>
+        <div class="mini-lbl" style="margin-top:12px">자동 주행튜닝 주기</div>
+        <div class="choices" id="agy-auto-choices"></div>
+        <div class="switch-row" style="margin-top:12px">
+          <div>
+            <div class="card-title" style="font-size:13.5px">주행 중(60초 이상)일 때만 자동 분석</div>
+            <div class="card-desc">주차 상태나 중복 주행 구간에서는 불필요한 자동 AGY 호출을 막습니다.</div>
+          </div>
+          <button type="button" class="toggle ${onroadOnly ? "on" : ""}" id="agy-onroad-only-btn"></button>
+        </div>
+        <div class="row-btns" style="margin-top:12px">
+          <button type="button" class="btn ${agyUi.tuneScope === "live" ? "primary" : ""}" id="btn-agy-scope-live">실시간 주행 기준</button>
+          <button type="button" class="btn ${agyUi.tuneScope === "multi" ? "primary" : ""}" id="btn-agy-scope-multi">최근 누적 (5회)</button>
+          <button type="button" class="btn ok" id="btn-agy-analyze" ${agyUi.busy ? "disabled" : ""}>${agyUi.busy ? "AGY 분석 진행 중..." : "지금 실시간 주행튜닝 분석"}</button>
+        </div>`;
+      const mBox = cfgCard.querySelector("#agy-model-choices");
+      [["gemini-4-neon-xhigh","네온 최고성능"],["gemini-4-neon-high","네온 고속"],["gemini-4-neon-medium","네온 표준"]].forEach(([mv, ml]) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "choice-btn" + (curModel === mv ? " active" : "");
+        b.textContent = ml;
+        b.onclick = () => agySaveServerSettings({agy_model: mv}, "AGY 모델 변경: " + ml);
+        mBox.appendChild(b);
+      });
+      const aBox = cfgCard.querySelector("#agy-auto-choices");
+      [[0,"수동만(기본)"],[3,"3분 자동"],[5,"5분 자동"],[10,"10분 자동"]].forEach(([av, al]) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "choice-btn" + (autoMin === av ? " active" : "");
+        b.textContent = al;
+        b.onclick = () => agySaveServerSettings({live_tune_auto_min: String(av)}, av ? ("자동 주행튜닝 " + av + "분 설정됨") : "수동 요청 전용으로 변경됨");
+        aBox.appendChild(b);
+      });
+      cfgCard.querySelector("#agy-onroad-only-btn").onclick = () => agySaveServerSettings(
+        {live_tune_onroad_only: onroadOnly ? "0" : "1"},
+        onroadOnly ? "주차 중에도 자동 분석 허용" : "주행 중 전용으로 설정됨"
+      );
+      cfgCard.querySelector("#btn-agy-scope-live").onclick = () => { agyUi.tuneScope = "live"; renderBody(); };
+      cfgCard.querySelector("#btn-agy-scope-multi").onclick = () => { agyUi.tuneScope = "multi"; renderBody(); };
+      cfgCard.querySelector("#btn-agy-analyze").onclick = () => agyRunAnalyze(agyUi.tuneScope);
+      grid.appendChild(cfgCard);
+    }
   }
   root.appendChild(grid);
 }
@@ -4219,11 +4725,7 @@ function renderDeviceTab(root){
   );
   const openBtn = agyCard.querySelector("#agy-open-tab-btn");
   if(openBtn){
-    openBtn.onclick = () => {
-      activeTab = "agy_live";
-      renderTabs();
-      loadAgyLive(false);
-    };
+    openBtn.onclick = () => navigateToTab("agy_live");
   }
   grid.appendChild(agyCard);
 
@@ -4251,67 +4753,6 @@ function renderDeviceTab(root){
     grid.appendChild(makeParamCard(spec, Boolean(spec.requires_reboot && onroad)));
   });
 
-  root.appendChild(grid);
-}
-
-function renderBackupTab(root){
-  const grid = document.createElement("div");
-  grid.className = "grid";
-  const jsonStr = JSON.stringify({ntune: state.ntune}, null, 2);
-  const c1 = document.createElement("div");
-  c1.className = "card span-2";
-  c1.innerHTML = `<div class="card-title">nTune 설정 백업 및 복원 (JSON)</div>
-    <div class="card-desc">현재 콤마4에 저장된 튜닝 값을 복사하거나 수정 후 가져오기로 일괄 반영할 수 있습니다.</div>
-    <div style="margin-top:10px"><textarea id="backup-txt"></textarea></div>
-    <div class="row-btns">
-      <button class="btn primary" id="btn-copy">JSON 복사</button>
-      <button class="btn" id="btn-dl">파일 다운로드</button>
-      <button class="btn" id="btn-import">JSON 가져오기 적용</button>
-      <button class="btn danger" id="btn-reset-all">nTune 전체 기본값 초기화</button>
-    </div>`;
-  c1.querySelector("#backup-txt").value = jsonStr;
-  c1.querySelector("#btn-copy").onclick = async () => {
-    try{
-      await navigator.clipboard.writeText(c1.querySelector("#backup-txt").value);
-      showToast("클립보드에 복사되었습니다", "ok");
-    }catch(_){
-      c1.querySelector("#backup-txt").select();
-      document.execCommand("copy");
-      showToast("복사되었습니다", "ok");
-    }
-  };
-  c1.querySelector("#btn-dl").onclick = () => {
-    const blob = new Blob([c1.querySelector("#backup-txt").value], {type:"application/json"});
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = "npilot_ntune_backup.json";
-    a.click();
-    URL.revokeObjectURL(a.href);
-  };
-  c1.querySelector("#btn-import").onclick = async () => {
-    try{
-      const parsed = JSON.parse(c1.querySelector("#backup-txt").value);
-      const payload = parsed.ntune ? parsed : {ntune: parsed};
-      const r = await api("/api/ntune/import", payload);
-      state.ntune = r.ntune;
-      renderBody();
-      showToast("JSON 설정이 일괄 적용되었습니다", "ok");
-    }catch(e){
-      showToast("가져오기 실패: " + e.message, "err");
-    }
-  };
-  c1.querySelector("#btn-reset-all").onclick = async () => {
-    if(!confirm("모든 nTune 파라미터를 기본값으로 초기화할까요?")) return;
-    try{
-      const r = await api("/api/ntune/reset", {group: "all"});
-      state.ntune = r.ntune;
-      renderBody();
-      showToast("전체 nTune 기본값으로 초기화되었습니다", "ok");
-    }catch(e){
-      showToast("초기화 실패: " + e.message, "err");
-    }
-  };
-  grid.appendChild(c1);
   root.appendChild(grid);
 }
 
@@ -4538,9 +4979,13 @@ let battData = null;
 let obdStatus = null;
 let obdScanResults = null;
 let obdScanning = false;
+let obdRadioBusy = false;
 let battInFlight = false;
 let battLastFetchMs = 0;
 let battTimer = null;
+let obdInFlight = false;
+let obdLastFetchMs = 0;
+let obdTimer = null;
 
 async function loadBattery(reRender){
   if(battInFlight) return;
@@ -4553,11 +4998,29 @@ async function loadBattery(reRender){
     battData = r;
     if(obd && obd.ok) obdStatus = obd;
     battLastFetchMs = Date.now();
-    const editingObd = document.activeElement && document.activeElement.closest && document.activeElement.closest("#obd-config-card");
-    if(reRender && activeTab === "battery" && !editingObd) renderBody();
+    renderTabs();
+    if(reRender && activeTab === "battery") renderBody();
   }catch(_){
   }finally{
     battInFlight = false;
+  }
+}
+
+async function loadObdStatus(reRender, forceRefresh){
+  if(obdInFlight) return;
+  obdInFlight = true;
+  try{
+    const url = forceRefresh ? "/api/obd/status?refresh=1" : "/api/obd/status";
+    const obd = await api(url);
+    if(obd && obd.ok) obdStatus = obd;
+    obdLastFetchMs = Date.now();
+    renderTabs();
+    const ae = document.activeElement;
+    const editingObd = Boolean(ae && (ae.tagName === "INPUT" || ae.tagName === "SELECT") && ae.closest && ae.closest("#obd-config-card"));
+    if(reRender && activeTab === "obd_bt" && !editingObd) renderBody();
+  }catch(_){
+  }finally{
+    obdInFlight = false;
   }
 }
 
@@ -4806,13 +5269,18 @@ function renderBatteryTab(root){
   const obdSrcTag = b.obd_source ? ` · 소스: OBD(${String(b.obd_source).toUpperCase()})` : "";
   const didsSeen = Array.isArray(b.uds_dids_seen) && b.uds_dids_seen.length ? b.uds_dids_seen.join(", ") : (b.uds_status === "no_reply" && b.uds_bus1_tried ? "Bus 0/1 미응답 (OBD-II 동글 연동 필요)" : "Bus 1 주차 자동 조회 대기");
   const udsDesc = b.uds_status === "no_reply" && b.uds_bus1_tried && sohVal == null
-    ? "EV4 게이트웨이(CGW)가 Bus 0/1 BMS 진단(0x7E4)을 차단하여 아래 OBD-II 동글 연동을 통해 SOH·93셀·TPMS를 수신합니다"
+    ? "EV4 게이트웨이(CGW)가 Bus 0/1 BMS 진단(0x7E4)을 차단하여 [OBD · 블루투스] 동글 연동을 통해 SOH·93셀·TPMS를 수신합니다"
     : `읽기전용 UDS 진단${b.uds_bus != null ? " (Bus " + b.uds_bus + ")" : ""}${obdSrcTag} · 수신 DID: ${didsSeen}`;
+  const obdConnected = Boolean(obdStatus && obdStatus.connected);
+  const obdLinkLbl = obdConnected
+    ? `● OBD 연결됨 (${obdStatus.device_name || obdStatus.active_transport || "OBD"}) →`
+    : "📡 OBD · 블루투스 연결 설정 →";
   udsCard.innerHTML = `<div class="card-head">
       <div><div class="card-title">EV4 BMS 생애 진단 · SOH · 잔여 에너지 · 충전 횟수 · TPMS</div><div class="card-desc">${escHtml(udsDesc)}</div></div>
-      <div style="display:flex;align-items:center;gap:8px;">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         <span class="val-badge" style="color:${sohCol};">SOH ${sohBadge}</span>
-        <button class="btn" id="btn-bms-uds-poll">주차 정밀 조회</button>
+        <button type="button" class="btn" id="btn-bms-uds-poll">주차 정밀 조회</button>
+        <button type="button" class="btn ${obdConnected ? "ok" : "primary"}" id="btn-batt-go-obd">${escHtml(obdLinkLbl)}</button>
       </div>
     </div>
     <div class="tbl-wrap"><table class="tbl"><tbody>
@@ -4829,135 +5297,13 @@ function renderBatteryTab(root){
     </tbody></table></div>`;
   udsCard.querySelector("#btn-bms-uds-poll").onclick = async () => {
     try {
-      const r = await api("/api/battery/uds_refresh", {method: "POST", body: "{}"});
-      toast(r.ok ? "주차(P) 상태일 때 BMS 정밀 조회(SOH/누적/충전횟수)를 시작합니다" : (r.error || "요청 실패"));
+      const r = await api("/api/battery/uds_refresh", {});
+      showToast(r.ok ? "주차(P) 상태일 때 BMS 정밀 조회(SOH/누적/충전횟수)를 시작합니다" : (r.error || "요청 실패"), r.ok ? "ok" : "err");
       setTimeout(() => loadBattery(true), 2200);
-    } catch(e) { toast("조회 요청 실패: " + e.message); }
+    } catch(e) { showToast("조회 요청 실패: " + e.message, "err"); }
   };
+  udsCard.querySelector("#btn-batt-go-obd").onclick = () => navigateToTab("obd_bt");
   grid.appendChild(udsCard);
-
-  // Card 3C: EV4 Read-Only OBD-II Dongle Integration (Bluetooth BLE/SPP, Wi-Fi/TCP Bridge, USB-Serial, HTTP Ingest)
-  const obdCard = document.createElement("div");
-  obdCard.className = "card span-2";
-  obdCard.id = "obd-config-card";
-  const osObj = obdStatus || {};
-  const ocfg = osObj.config || {enabled: false, transport: "auto", ble_mac: "", tcp_host: "192.168.0.10", tcp_port: 35000, serial_port: "", serial_baud: 38400, poll_interval_s: 2.0};
-  const ost = osObj.state || "off";
-  const ostMap = {connected: ["연결됨", "var(--ok)"], connecting: ["연결중", "var(--warn)"], error: ["오류", "var(--danger)"], disconnected: ["재연결 대기", "var(--warn)"], off: ["꺼짐", "var(--muted)"]};
-  const [ostLbl, ostCol] = ostMap[ost] || [ost, "var(--muted)"];
-  const btNote = osObj.os_bt_capable
-    ? `<div style="padding:8px 12px;border-radius:8px;background:rgba(22,163,74,.10);border:1px solid rgba(22,163,74,.30);font-size:12px;margin-top:8px;">✅ <strong>콤마4 네이티브 블루투스 OS 활성</strong> (${escHtml(osObj.agnos_version || "BT")}) — <strong>Vgate iCar Pro (BLE 무페어링)</strong> 및 <strong>OBDLink (BLE/SPP 페어링)</strong> 직결 지원 · 라디오: <strong>${osObj.bluez_available ? "ON (" + (osObj.bt_adapters || []).length + " 어댑터)" : (osObj.radio_enabled ? "기동중" : "대기(스캔/연결 시 자동 ON)")}</strong></div>`
-    : `<div style="padding:8px 12px;border-radius:8px;background:rgba(217,119,6,.10);border:1px solid rgba(217,119,6,.32);font-size:12px;margin-top:8px;">ℹ️ <strong>순정 AGNOS 20.8 커널은 블루투스 드라이버(CONFIG_BT)가 미포함입니다.</strong><br/>블루투스 OBD 동글은 ① <strong>휴대폰 BT→TCP ELM327 브릿지(Wi-Fi TCP 모드)</strong> 또는 ② <strong>USB 시리얼 ELM327</strong>로 연동되며, BlueZ 포함 OS(20.8-carrot-bt1) 설치 시 네이티브 BLE/SPP로 자동 전환됩니다.</div>`;
-  const serPorts = Array.isArray(osObj.serial_ports) && osObj.serial_ports.length ? osObj.serial_ports.join(", ") : "감지된 USB 시리얼 없음";
-  const scanHtml = Array.isArray(obdScanResults)
-    ? (obdScanResults.length
-        ? `<div style="display:flex;flex-direction:column;gap:6px;margin-top:10px;">${obdScanResults.map(d => `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:8px;background:var(--surface2);border:1px solid var(--border);font-size:12px;">
-            <div><strong>${escHtml(d.name)}</strong> <span style="color:var(--muted);">(${escHtml(d.mac)})</span>${d.paired ? ' <span style="color:var(--ok);">★페어링됨</span>' : ""}${d.rssi != null ? ' <span style="color:var(--muted);">' + d.rssi + 'dBm</span>' : ""}</div>
-            <div style="display:flex;gap:6px;">
-              <button type="button" class="btn primary obd-pick-connect" data-mac="${escHtml(d.mac)}" style="font-size:11px;padding:4px 9px;">선택·연결</button>
-              ${!d.paired ? `<button type="button" class="btn obd-pair-mac" data-mac="${escHtml(d.mac)}" style="font-size:11px;padding:4px 9px;">페어링(SPP)</button>` : ""}
-            </div>
-          </div>`).join("")}</div>`
-        : `<div class="card-desc" style="margin-top:6px;">주변 블루투스 기기를 찾지 못했습니다. (OBD 동글 전원/차량 시동 확인 후 다시 스캔하세요)</div>`)
-    : "";
-  obdCard.innerHTML = `<div class="card-head">
-      <div><div class="card-title">EV4 OBD-II 동글 연동 (읽기전용 · SOH · 전체 93셀 · TPMS)</div><div class="card-desc">UDS 0x22 읽기전용 화이트리스트 · ${osObj.active_transport ? "활성: " + escHtml(osObj.active_transport.toUpperCase()) + (osObj.device_name ? " (" + escHtml(osObj.device_name) + ")" : "") : "동글 설정 후 자동 백그라운드 폴링"} · 성공 ${osObj.poll_ok_count || 0}회</div></div>
-      <span class="val-badge" style="color:${ostCol};">${escHtml(ostLbl)}</span>
-    </div>
-    ${btNote}
-    ${osObj.last_error ? `<div style="margin-top:8px;font-size:12px;color:var(--danger);">최근 오류: ${escHtml(osObj.last_error)}</div>` : ""}
-    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin-top:12px;">
-      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>연동 활성화</span>
-        <select id="obd-enabled" style="padding:7px 9px;border-radius:8px;border:1px solid var(--border);background:var(--surface2);color:var(--text);">
-          <option value="0" ${!ocfg.enabled ? "selected" : ""}>OFF (비활성)</option>
-          <option value="1" ${ocfg.enabled ? "selected" : ""}>ON (자동 연결)</option>
-        </select>
-      </label>
-      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>연결 방식</span>
-        <select id="obd-transport" style="padding:7px 9px;border-radius:8px;border:1px solid var(--border);background:var(--surface2);color:var(--text);">
-          <option value="auto" ${ocfg.transport === "auto" ? "selected" : ""}>자동 (BLE → USB → TCP)</option>
-          <option value="tcp" ${ocfg.transport === "tcp" ? "selected" : ""}>Wi-Fi / 폰 BT→TCP 브릿지</option>
-          <option value="ble" ${ocfg.transport === "ble" ? "selected" : ""}>블루투스 직접 (BLE / SPP)</option>
-          <option value="serial" ${ocfg.transport === "serial" ? "selected" : ""}>USB 시리얼 ELM327</option>
-        </select>
-      </label>
-      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>블루투스 MAC 주소</span>
-        <input id="obd-ble-mac" type="text" placeholder="AA:BB:CC:DD:EE:FF" value="${escHtml(ocfg.ble_mac || "")}" style="padding:7px 9px;border-radius:8px;border:1px solid var(--border);background:var(--surface2);color:var(--text);"/>
-      </label>
-      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>TCP 호스트 IP</span>
-        <input id="obd-tcp-host" type="text" placeholder="192.168.0.10" value="${escHtml(ocfg.tcp_host || "")}" style="padding:7px 9px;border-radius:8px;border:1px solid var(--border);background:var(--surface2);color:var(--text);"/>
-      </label>
-      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>TCP 포트</span>
-        <input id="obd-tcp-port" type="number" min="1" max="65535" value="${Number(ocfg.tcp_port || 35000)}" style="padding:7px 9px;border-radius:8px;border:1px solid var(--border);background:var(--surface2);color:var(--text);"/>
-      </label>
-      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>USB 시리얼 포트 (${escHtml(serPorts)})</span>
-        <input id="obd-serial-port" type="text" placeholder="/dev/ttyUSB0 (비우면 자동)" value="${escHtml(ocfg.serial_port || "")}" style="padding:7px 9px;border-radius:8px;border:1px solid var(--border);background:var(--surface2);color:var(--text);"/>
-      </label>
-    </div>
-    <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;">
-      <button class="btn primary" id="btn-obd-save">설정 저장</button>
-      <button class="btn" id="btn-obd-reconnect">즉시 재연결</button>
-      <button class="btn" id="btn-obd-scan" ${obdScanning ? "disabled" : ""}>${obdScanning ? "스캔중..." : "BT · 포트 스캔"}</button>
-    </div>
-    ${scanHtml}`;
-  obdCard.querySelector("#btn-obd-save").onclick = async () => {
-    try {
-      const payload = {
-        enabled: obdCard.querySelector("#obd-enabled").value === "1",
-        transport: obdCard.querySelector("#obd-transport").value,
-        ble_mac: obdCard.querySelector("#obd-ble-mac").value.trim(),
-        tcp_host: obdCard.querySelector("#obd-tcp-host").value.trim(),
-        tcp_port: Number(obdCard.querySelector("#obd-tcp-port").value || 35000),
-        serial_port: obdCard.querySelector("#obd-serial-port").value.trim(),
-      };
-      const r = await api("/api/obd/config", {method: "POST", body: JSON.stringify(payload)});
-      if(r && r.ok){ obdStatus = r; toast("OBD 설정이 저장되었습니다"); renderBody(); }
-      else toast((r && r.error) || "저장 실패");
-    } catch(e) { toast("OBD 저장 실패: " + e.message); }
-  };
-  obdCard.querySelector("#btn-obd-reconnect").onclick = async () => {
-    try {
-      const r = await api("/api/obd/reconnect", {method: "POST", body: "{}"});
-      toast(r && r.ok ? "OBD 동글 재연결을 시도합니다" : "재연결 실패");
-      setTimeout(() => loadBattery(true), 1200);
-    } catch(e) { toast("재연결 실패: " + e.message); }
-  };
-  obdCard.querySelector("#btn-obd-scan").onclick = async () => {
-    obdScanning = true;
-    renderBody();
-    try {
-      const r = await api("/api/obd/scan", {method: "POST", body: "{}"});
-      if(r && r.ok){
-        obdScanResults = r.devices || [];
-        if(r.status) obdStatus = r.status;
-        toast(r.os_bt_capable ? `블루투스 기기 ${obdScanResults.length}개 스캔 완료` : `USB 포트 ${(r.serial_ports || []).length}개 확인 (순정 AGNOS는 BT 커널 미포함)`);
-      }
-    } catch(e) { toast("스캔 실패: " + e.message); }
-    finally { obdScanning = false; renderBody(); }
-  };
-  obdCard.querySelectorAll(".obd-pick-connect").forEach(btn => {
-    btn.onclick = async () => {
-      const mac = btn.getAttribute("data-mac") || "";
-      if(!mac) return;
-      try {
-        const r = await api("/api/obd/config", {method: "POST", body: JSON.stringify({enabled: true, transport: "ble", ble_mac: mac})});
-        if(r && r.ok){ obdStatus = r; toast(`블루투스 동글(${mac}) 저장 및 연결을 시작합니다`); renderBody(); }
-      } catch(e) { toast("연결 설정 실패: " + e.message); }
-    };
-  });
-  obdCard.querySelectorAll(".obd-pair-mac").forEach(btn => {
-    btn.onclick = async () => {
-      const mac = btn.getAttribute("data-mac") || "";
-      if(!mac) return;
-      toast(`${mac} 페어링 시도중... (OBDLink 버튼이 있으면 눌러주세요)`);
-      try {
-        const r = await api("/api/obd/pair", {method: "POST", body: JSON.stringify({mac, pin: "1234"})});
-        toast(r && r.paired ? `${mac} 페어링 완료! 이제 선택·연결을 누르세요` : ("페어링 미완료: " + ((r && r.error) || "OBDLink 페어링 버튼/전원 확인")));
-        setTimeout(() => loadBattery(true), 1000);
-      } catch(e) { toast("페어링 실패: " + e.message); }
-    };
-  });
-  grid.appendChild(obdCard);
 
   // Card 4: 93-Cell Voltage Bar Chart
   const cellCard = document.createElement("div");
@@ -4971,6 +5317,195 @@ function renderBatteryTab(root){
     ${buildCellsSvg(b.cells_mv)}
     ${buildCellsDetailGrid(b.cells_mv)}`;
   grid.appendChild(cellCard);
+
+  root.appendChild(grid);
+}
+
+function renderObdTab(root){
+  if(!obdTimer){
+    obdTimer = setInterval(() => {
+      if(activeTab === "obd_bt") loadObdStatus(true, false);
+    }, 2500);
+  }
+  if(!obdStatus || (Date.now() - obdLastFetchMs) > 2200){
+    loadObdStatus(true, false);
+  }
+  const grid = document.createElement("div");
+  grid.className = "grid";
+
+  const obdCard = document.createElement("div");
+  obdCard.className = "card span-2";
+  obdCard.id = "obd-config-card";
+  const osObj = obdStatus || {};
+  const ocfg = osObj.config || {enabled: false, transport: "auto", ble_mac: "", tcp_host: "192.168.0.10", tcp_port: 35000, serial_port: "", serial_baud: 38400, poll_interval_s: 2.0};
+  const ost = osObj.state || "off";
+  const ostMap = {connected: ["연결됨", "var(--ok)"], connecting: ["연결중", "var(--warn)"], error: ["오류", "var(--danger)"], disconnected: ["재연결 대기", "var(--warn)"], off: ["꺼짐", "var(--muted)"]};
+  const [ostLbl, ostCol] = ostMap[ost] || [ost, "var(--muted)"];
+  const radioOn = Boolean(osObj.bluez_available || osObj.radio_enabled);
+  const btNote = osObj.os_bt_capable
+    ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px 12px;border-radius:10px;background:rgba(22,163,74,.10);border:1px solid rgba(22,163,74,.30);font-size:12px;margin-top:10px;">
+        <div>✅ <strong>콤마4 네이티브 블루투스 OS 활성</strong> (${escHtml(osObj.agnos_version || "BT")}) — <strong>Vgate iCar Pro (BLE 무페어링)</strong> · <strong>OBDLink (BLE/SPP)</strong> 직결 지원 · 라디오: <strong>${osObj.bluez_available ? "ON (" + (osObj.bt_adapters || []).length + " 어댑터)" : (osObj.radio_enabled ? "기동중" : "대기(스캔 시 자동 ON)")}</strong></div>
+        <button type="button" class="btn" id="btn-obd-radio" ${obdRadioBusy ? "disabled" : ""} style="min-height:34px;padding:4px 10px;font-size:12px;">${obdRadioBusy ? "전환중..." : (radioOn ? "BT 라디오 끄기" : "BT 라디오 켜기")}</button>
+      </div>`
+    : `<div style="padding:9px 12px;border-radius:10px;background:rgba(217,119,6,.10);border:1px solid rgba(217,119,6,.32);font-size:12px;margin-top:10px;">ℹ️ <strong>순정 AGNOS 20.8 커널은 블루투스 드라이버(CONFIG_BT)가 미포함입니다.</strong><br/>블루투스 OBD 동글은 ① <strong>휴대폰 BT→TCP ELM327 브릿지(Wi-Fi TCP 모드)</strong> 또는 ② <strong>USB 시리얼 ELM327</strong>로 연동되며, BlueZ 포함 OS(20.8-carrot-bt1) 설치 시 네이티브 BLE/SPP로 자동 전환됩니다.</div>`;
+  const serPorts = Array.isArray(osObj.serial_ports) && osObj.serial_ports.length ? osObj.serial_ports.join(", ") : "감지된 USB 시리얼 없음";
+  const scanHtml = Array.isArray(obdScanResults)
+    ? (obdScanResults.length
+        ? `<div style="display:flex;flex-direction:column;gap:7px;margin-top:10px;">${obdScanResults.map(d => `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 10px;border-radius:9px;background:var(--surface2);border:1px solid var(--border);font-size:12.5px;">
+            <div><strong>${escHtml(d.name)}</strong> <span style="color:var(--muted);font-family:ui-monospace,monospace;">(${escHtml(d.mac)})</span>${d.paired ? ' <span style="color:var(--ok);font-weight:700;">★페어링됨</span>' : ""}${d.rssi != null ? ' <span style="color:var(--muted);">' + d.rssi + 'dBm</span>' : ""}</div>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="btn primary obd-pick-connect" data-mac="${escHtml(d.mac)}" style="min-height:34px;font-size:12px;padding:4px 10px;">선택·연결</button>
+              ${!d.paired ? `<button type="button" class="btn obd-pair-mac" data-mac="${escHtml(d.mac)}" style="min-height:34px;font-size:12px;padding:4px 10px;">페어링(SPP)</button>` : ""}
+            </div>
+          </div>`).join("")}</div>`
+        : `<div class="card-desc" style="margin-top:8px;">주변 블루투스 기기를 찾지 못했습니다. (OBD 동글 전원·차량 IG-ON 확인 후 다시 스캔하세요)</div>`)
+    : "";
+  obdCard.innerHTML = `<div class="card-head">
+      <div>
+        <div class="card-title">📡 EV4 OBD-II 동글 · 블루투스 연결 관리</div>
+        <div class="card-desc">읽기전용 UDS 0x22 화이트리스트 · ${osObj.active_transport ? "활성: " + escHtml(osObj.active_transport.toUpperCase()) + (osObj.device_name ? " (" + escHtml(osObj.device_name) + ")" : "") : "동글 연결 후 SOH · 93셀 · TPMS 자동 수신"} · 성공 ${osObj.poll_ok_count || 0}회</div>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span class="val-badge" style="color:${ostCol};">${escHtml(ostLbl)}</span>
+        <button type="button" class="btn ok" id="btn-obd-go-batt" style="min-height:36px;padding:6px 11px;font-size:12.5px;">🔋 EV4 배터리 결과 보기 →</button>
+      </div>
+    </div>
+    ${btNote}
+    ${osObj.last_error ? `<div style="margin-top:8px;font-size:12px;color:var(--danger);font-weight:700;">최근 오류: ${escHtml(osObj.last_error)}</div>` : ""}
+    <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;">
+      <button type="button" class="btn primary" id="btn-obd-scan" ${obdScanning ? "disabled" : ""}>${obdScanning ? "주변 블루투스 스캔 중..." : "🔍 BT · 포트 스캔"}</button>
+      <button type="button" class="btn" id="btn-obd-reconnect">🔄 즉시 재연결</button>
+      <button type="button" class="btn" id="btn-obd-refresh">상태 새로고침</button>
+    </div>
+    ${scanHtml}
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin-top:14px;padding-top:12px;border-top:1px dashed var(--border);">
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>연동 활성화</span>
+        <select id="obd-enabled">
+          <option value="0" ${!ocfg.enabled ? "selected" : ""}>OFF (비활성)</option>
+          <option value="1" ${ocfg.enabled ? "selected" : ""}>ON (자동 연결)</option>
+        </select>
+      </label>
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>연결 방식</span>
+        <select id="obd-transport">
+          <option value="auto" ${ocfg.transport === "auto" ? "selected" : ""}>자동 (BLE → USB → TCP)</option>
+          <option value="ble" ${ocfg.transport === "ble" ? "selected" : ""}>블루투스 직접 (BLE / SPP)</option>
+          <option value="tcp" ${ocfg.transport === "tcp" ? "selected" : ""}>Wi-Fi / 폰 BT→TCP 브릿지</option>
+          <option value="serial" ${ocfg.transport === "serial" ? "selected" : ""}>USB 시리얼 ELM327</option>
+        </select>
+      </label>
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>블루투스 MAC 주소</span>
+        <input id="obd-ble-mac" type="text" placeholder="AA:BB:CC:DD:EE:FF" value="${escHtml(ocfg.ble_mac || "")}"/>
+      </label>
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>TCP 호스트 IP</span>
+        <input id="obd-tcp-host" type="text" placeholder="192.168.0.10" value="${escHtml(ocfg.tcp_host || "")}"/>
+      </label>
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>TCP 포트</span>
+        <input id="obd-tcp-port" type="number" min="1" max="65535" value="${Number(ocfg.tcp_port || 35000)}" style="width:100%;background:var(--surface2);color:var(--text);border:1px solid var(--border-strong);border-radius:10px;padding:10px 12px;font-size:14px;"/>
+      </label>
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>USB 시리얼 포트 (${escHtml(serPorts)})</span>
+        <input id="obd-serial-port" type="text" placeholder="/dev/ttyUSB0 (비우면 자동)" value="${escHtml(ocfg.serial_port || "")}"/>
+      </label>
+    </div>
+    <div class="row-btns">
+      <button type="button" class="btn primary" id="btn-obd-save">설정 저장</button>
+    </div>`;
+
+  obdCard.querySelector("#btn-obd-go-batt").onclick = () => navigateToTab("battery");
+  obdCard.querySelector("#btn-obd-refresh").onclick = () => loadObdStatus(true, true);
+  const radioBtn = obdCard.querySelector("#btn-obd-radio");
+  if(radioBtn){
+    radioBtn.onclick = async () => {
+      obdRadioBusy = true;
+      renderBody();
+      try {
+        const r = await api("/api/obd/radio", {enabled: !radioOn});
+        if(r && r.status) obdStatus = r.status;
+        showToast(r && r.ok ? (!radioOn ? "블루투스 라디오를 켰습니다" : "블루투스 라디오를 껐습니다") : ((r && r.error) || "라디오 전환 실패"), r && r.ok ? "ok" : "err");
+      } catch(e) {
+        showToast("라디오 전환 실패: " + e.message, "err");
+      } finally {
+        obdRadioBusy = false;
+        renderTabs();
+        renderBody();
+      }
+    };
+  }
+  obdCard.querySelector("#btn-obd-save").onclick = async () => {
+    try {
+      const payload = {
+        enabled: obdCard.querySelector("#obd-enabled").value === "1",
+        transport: obdCard.querySelector("#obd-transport").value,
+        ble_mac: obdCard.querySelector("#obd-ble-mac").value.trim(),
+        tcp_host: obdCard.querySelector("#obd-tcp-host").value.trim(),
+        tcp_port: Number(obdCard.querySelector("#obd-tcp-port").value || 35000),
+        serial_port: obdCard.querySelector("#obd-serial-port").value.trim(),
+      };
+      const r = await api("/api/obd/config", payload);
+      if(r && r.ok){ obdStatus = r; showToast("OBD 설정이 저장되었습니다", "ok"); renderTabs(); renderBody(); }
+      else showToast((r && r.error) || "저장 실패", "err");
+    } catch(e) { showToast("OBD 저장 실패: " + e.message, "err"); }
+  };
+  obdCard.querySelector("#btn-obd-reconnect").onclick = async () => {
+    try {
+      const r = await api("/api/obd/reconnect", {});
+      showToast(r && r.ok ? "OBD 동글 재연결을 시도합니다" : "재연결 실패", r && r.ok ? "ok" : "err");
+      setTimeout(() => loadObdStatus(true, false), 1200);
+    } catch(e) { showToast("재연결 실패: " + e.message, "err"); }
+  };
+  obdCard.querySelector("#btn-obd-scan").onclick = async () => {
+    obdScanning = true;
+    renderBody();
+    try {
+      const r = await api("/api/obd/scan", {});
+      if(r && r.ok){
+        obdScanResults = r.devices || [];
+        if(r.status) obdStatus = r.status;
+        showToast(r.os_bt_capable ? `블루투스 기기 ${obdScanResults.length}개 스캔 완료` : `USB 포트 ${(r.serial_ports || []).length}개 확인 (순정 AGNOS는 BT 커널 미포함)`, "ok");
+      }
+    } catch(e) { showToast("스캔 실패: " + e.message, "err"); }
+    finally { obdScanning = false; renderTabs(); renderBody(); }
+  };
+  obdCard.querySelectorAll(".obd-pick-connect").forEach(btn => {
+    btn.onclick = async () => {
+      const mac = btn.getAttribute("data-mac") || "";
+      if(!mac) return;
+      try {
+        const r = await api("/api/obd/config", {enabled: true, transport: "ble", ble_mac: mac});
+        if(r && r.ok){ obdStatus = r; showToast(`블루투스 동글(${mac}) 저장 및 연결을 시작합니다`, "ok"); renderTabs(); renderBody(); }
+      } catch(e) { showToast("연결 설정 실패: " + e.message, "err"); }
+    };
+  });
+  obdCard.querySelectorAll(".obd-pair-mac").forEach(btn => {
+    btn.onclick = async () => {
+      const mac = btn.getAttribute("data-mac") || "";
+      if(!mac) return;
+      showToast(`${mac} 페어링 시도중... (OBDLink 버튼이 있으면 눌러주세요)`, "ok");
+      try {
+        const r = await api("/api/obd/pair", {mac, pin: "1234"});
+        showToast(r && r.paired ? `${mac} 페어링 완료! 이제 선택·연결을 누르세요` : ("페어링 미완료: " + ((r && r.error) || "OBDLink 페어링 버튼/전원 확인")), r && r.paired ? "ok" : "err");
+        setTimeout(() => loadObdStatus(true, true), 1000);
+      } catch(e) { showToast("페어링 실패: " + e.message, "err"); }
+    };
+  });
+  grid.appendChild(obdCard);
+
+  // Card 2: Quick Pairing & Safety Guide
+  const guideCard = document.createElement("div");
+  guideCard.className = "card span-2";
+  guideCard.innerHTML = `<div class="card-head">
+      <div>
+        <div class="card-title">동글별 연결 안내 · 안전 정책</div>
+        <div class="card-desc">OBD-II 데이터는 수신 즉시 [EV4 배터리] 탭과 TURZX 외부 HUD 5~6페이지에 실시간 반영됩니다.</div>
+      </div>
+      <button type="button" class="btn" id="btn-obd-go-can">🔬 CAN 분석으로 이동 →</button>
+    </div>
+    <div class="tbl-wrap"><table class="tbl"><tbody>
+      <tr><td>Vgate iCar Pro (BLE 4.0)</td><td style="white-space:normal;text-align:left;">별도 페어링 없이 <b>[BT · 포트 스캔] → [선택·연결]</b> 클릭만으로 자동 BLE 직결</td></tr>
+      <tr><td>OBDLink CX (BLE) / LX·MX+ (SPP)</td><td style="white-space:normal;text-align:left;">CX는 바로 <b>[선택·연결]</b> · LX/MX+는 동글 페어링 버튼을 누른 뒤 <b>[페어링(SPP)] → [선택·연결]</b></td></tr>
+      <tr><td>안전 화이트리스트</td><td style="white-space:normal;text-align:left;">UDS <code>0x22</code> 읽기전용만 허용 (DTC 삭제·쓰기·리셋 원천 차단, 콤마4 LTE 모뎀 포트 자동 보호)</td></tr>
+    </tbody></table></div>`;
+  guideCard.querySelector("#btn-obd-go-can").onclick = () => navigateToTab("can_lab");
+  grid.appendChild(guideCard);
 
   root.appendChild(grid);
 }
@@ -5766,7 +6301,7 @@ function renderBody(){
   root.innerHTML = "";
   if(!state) return;
   const sr = document.getElementById("search-row");
-  const isTuningTab = ["lane_ot","scc_v3","steer_ui","lat_extra"].includes(activeTab);
+  const isTuningTab = ["lane_ot","scc_v3","steer","sound_ui","lat_extra"].includes(activeTab);
   if(sr) sr.style.display = (isTuningTab || settingQuery.trim()) ? "flex" : "none";
   if(settingQuery.trim()){
     renderSearchResults(root);
@@ -5776,8 +6311,10 @@ function renderBody(){
     renderStructuredTab(root, "lane_ot", "차선변경 · 스마트 추월 · IC 진출 (EV4)");
   }else if(activeTab === "scc_v3"){
     renderStructuredTab(root, "scc_v3", "가감속 · 차간거리 · 신호등 안전 (EV4)");
-  }else if(activeTab === "steer_ui"){
-    renderStructuredTab(root, "steer_ui", "E2E 차선 중앙 · 소리 · 화면 · 조향");
+  }else if(activeTab === "steer" || activeTab === "steer_ui"){
+    renderStructuredTab(root, "steer", "조향 감각 · E2E 차선 중앙 (EV4)");
+  }else if(activeTab === "sound_ui"){
+    renderStructuredTab(root, "sound_ui", "콤마4 소리 · 화면 · 편의 · 계기판");
   }else if(activeTab === "report"){
     renderReportTab(root);
   }else if(activeTab === "agy_live"){
@@ -5793,23 +6330,23 @@ function renderBody(){
     }
   }else if(activeTab === "battery"){
     renderBatteryTab(root);
+  }else if(activeTab === "obd_bt"){
+    renderObdTab(root);
   }else if(activeTab === "hud"){
     renderHudTab(root);
   }else if(activeTab === "can_lab"){
     renderCanLabTab(root);
-  }else if(activeTab === "settings"){
-    renderSettingsTab(root);
+  }else if(activeTab === "base_backup" || activeTab === "settings" || activeTab === "backup"){
+    renderBaseBackupTab(root);
   }else if(activeTab === "device"){
     renderDeviceTab(root);
   }else if(activeTab === "lat_extra"){
     const b = document.createElement("div");
     b.className = "banner";
     b.style.marginBottom = "12px";
-    b.textContent = "안내: 토크 조향 차량 전용 설정입니다. (EV4는 각도제어 차량으로 공통·조향 탭을 사용합니다)";
+    b.textContent = "안내: 토크 조향 차량 전용 설정입니다. (EV4는 각도제어 차량으로 조향·차선중앙 탭을 사용합니다)";
     root.appendChild(b);
     renderGroupGrid(root, "lat_torque_v4", "토크 조향 (lat_torque_v4)");
-  }else if(activeTab === "backup"){
-    renderBackupTab(root);
   }
 }
 
@@ -6170,9 +6707,6 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       return
     if path == "/api/can_lab/status":
       self._send_json(200, {"ok": True, **self.server.can_lab.get_status()})
-      return
-    if path == "/api/sound/preview":
-      self._handle_sound_preview(body)
       return
     if path == "/api/agy/config":
       self._send_json(200, {"ok": True, "config": self.server.agy_bridge.get_config()})

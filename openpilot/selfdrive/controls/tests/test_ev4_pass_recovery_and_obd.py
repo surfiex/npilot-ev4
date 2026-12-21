@@ -541,6 +541,28 @@ class TestEv4BatteryCcncAndObdEngine(unittest.TestCase):
             cfg_res = json.loads(r.read().decode("utf-8"))
           self.assertTrue(cfg_res["ok"])
           self.assertEqual(cfg_res["config"]["tcp_host"], "192.168.77.1")
+
+          # Verify redesigned vertical-base Web UI shell, OBD tab separation, AGY chat/MD/retry & zero bad API/toast calls
+          with urlopen(f"{base}/", timeout=3.0) as r:
+            html = r.read().decode("utf-8")
+          for marker in (
+            "v-menu-search",
+            "mobile-back-bar",
+            "const NAV_GROUPS",
+            'id:"obd_bt"',
+            'id:"sound_ui"',
+            'id:"base_backup"',
+            "function renderObdTab(",
+            "function renderBaseBackupTab(",
+            "agy-seg-bar",
+            "agy-md-tbl",
+            "pollFailCount",
+            "/api/obd/radio",
+          ):
+            self.assertIn(marker, html)
+          import re
+          self.assertEqual(re.findall(r"(?<![A-Za-z0-9_])toast\s*\(", html), [])
+          self.assertEqual(re.findall(r"api\([^\n]*\{\s*method\s*:", html), [])
         finally:
           srv.shutdown()
           srv.obd_controller.stop()
