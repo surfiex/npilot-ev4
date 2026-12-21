@@ -32,10 +32,14 @@ from openpilot.selfdrive.controls.neokii.ev4_battery import (
 from openpilot.selfdrive.controls.neokii.ev4_obd import (
   Elm327Protocol,
   Ev4ObdController,
+  Ev4ObdSessionLogger,
   TcpElmLink,
+  inspect_obd_log,
   is_obd_serial_port,
+  list_obd_logs,
   parse_elm327_uds_reply,
   probe_bluetooth_support,
+  run_ecu_discovery_scan,
 )
 
 
@@ -454,6 +458,7 @@ class TestEv4BatteryCcncAndObdEngine(unittest.TestCase):
           got = ctrl.poll_once(elm, "tcp", include_med=True, include_slow=True)
         finally:
           link.close()
+        ctrl._logger.close()
 
         self.assertGreaterEqual(got, 9)
         st = ctrl.get_status()
@@ -558,15 +563,115 @@ class TestEv4BatteryCcncAndObdEngine(unittest.TestCase):
             "agy-md-tbl",
             "pollFailCount",
             "/api/obd/radio",
+            "/api/obd/logs",
+            "/api/obd/ecu_scan",
+            "obd-ecu-scan-card",
+            "obd-logs-card",
           ):
             self.assertIn(marker, html)
           import re
           self.assertEqual(re.findall(r"(?<![A-Za-z0-9_])toast\s*\(", html), [])
           self.assertEqual(re.findall(r"api\([^\n]*\{\s*method\s*:", html), [])
+
+          # Verify OBD session logger & ECU dump APIs end-to-end
+          with urlopen(f"{base}/api/obd/logs", timeout=3.0) as r:
+            logs_js = json.loads(r.read().decode("utf-8"))
+          self.assertTrue(logs_js["ok"])
+          self.assertGreaterEqual(len(logs_js["sessions"]), 1)
+          active_sess = logs_js["sessions"][0]["name"]
+
+          # Close active logger before download/inspect/delete checks
+          srv.obd_controller._logger.close()
+          with urlopen(f"{base}/api/obd/logs/inspect?name={active_sess}", timeout=3.0) as r:
+            insp = json.loads(r.read().decode("utf-8"))
+          self.assertTrue(insp["ok"])
+          self.assertEqual(insp["kind"], "session")
+          self.assertGreaterEqual(insp["records"], 1)
+          self.assertIn("7e4:0105", insp["dids_seen"])
+          self.assertAlmostEqual(insp["end"]["soh_pct"], 99.4, places=1)
+
+          with urlopen(f"{base}/api/obd/logs/download?name={active_sess}", timeout=3.0) as r:
+            gz_bytes = r.read()
+          self.assertEqual(gz_bytes[:2], b"\x1f\x8b")  # Valid gzip magic header!
+
+          req_del = Request(
+            f"{base}/api/obd/logs/delete",
+            data=json.dumps({"name": active_sess}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+          )
+          with urlopen(req_del, timeout=3.0) as r:
+            del_res = json.loads(r.read().decode("utf-8"))
+          self.assertTrue(del_res["ok"])
+          self.assertEqual(del_res["deleted"], active_sess)
         finally:
           srv.shutdown()
           srv.obd_controller.stop()
           srv.server_close()
+
+        # Verify read-only EV4 Full ECU Discovery Scanner (ICCU 0x7E5 + BMS 0x7E4 + TPMS + HVAC + fast-skip dead ECUs)
+        iccu_part = b"\x62\xF1\x87" + b"36400-1X000-EV4"
+        responses[(0x7E5, "22F187")] = _format_isotp_elm(iccu_part)
+        responses[(0x7E5, "220100")] = _format_isotp_elm(b"\x62\x01\x00\x11\x22\x33\x44")
+        link2 = TcpElmLink("127.0.0.1", port)
+        link2.open()
+        try:
+          elm2 = Elm327Protocol(link2)
+          elm2.init()
+          scan_res = run_ecu_discovery_scan(
+            elm2,
+            log_dir=ctrl.log_dir,
+            source="tcp",
+            device="mock-ev4",
+          )
+        finally:
+          link2.close()
+        dump = scan_res["dump"]
+        self.assertTrue(dump["readonly_only"])
+        self.assertEqual(dump["ecus_found"], 4)  # BMS 7E4, ICCU 7E5, TPMS 7A0, HVAC 7B3
+        ecu_ids = {e["ecu"] for e in dump["ecus"]}
+        self.assertEqual(ecu_ids, {"0x7E4", "0x7E5", "0x7A0", "0x7B3"})
+        iccu_rec = next(e for e in dump["ecus"] if e["ecu"] == "0x7E5")
+        f187_hit = next(d for d in iccu_rec["dids"] if d["did"] == "0xF187")
+        self.assertEqual(f187_hit["ascii"], "36400-1X000-EV4")
+        dump_insp = inspect_obd_log(ctrl.log_dir, scan_res["filename"])
+        self.assertEqual(dump_insp["kind"], "dump")
+        self.assertEqual(dump_insp["dump"]["ecus_found"], 4)
+
+        # Verify DriveSession records OBD SOH, remaining kWh, TPMS, HVAC & charge counts cleanly
+        from openpilot.selfdrive.controls.neokii.drive_summary import DriveSession
+        sess = DriveSession(car_name="KIA_EV4", git_info={"branch": "hkg_mici", "commit": "test"}, ntune_snapshot={})
+        cs_stub = NS(
+          vEgo=15.0, steeringAngleDeg=0.0, steeringTorque=0.0, steeringPressed=False,
+          brakePressed=False, gasPressed=False, standStill=False, aEgo=0.0,
+          steerFaultTemporary=False, steerFaultPermanent=False,
+        )
+        batt_sample = {
+          "available": True, "soc_pct": 75.0, "bms_soc_pct": 72.5, "pack_v": 368.4,
+          "temp_min_c": 22.0, "temp_max_c": 24.0, "cell_diff_mv": 14, "cells_populated": 93,
+          "soh_pct": 99.4, "remaining_kwh": 60.5, "op_time_hr": 412.5,
+          "cum_chg_kwh": 2480.6, "cum_dischg_kwh": 2310.4,
+          "quick_charge_count": 12, "normal_charge_count": 48,
+          "isolation_kohm": 1000, "batt_heater_temp_c": 26.0, "obd_source": "ble",
+          "obd_tpms": [{"pos": "FL", "psi": 36.0, "temp_c": 24}],
+          "obd_hvac_indoor_c": 22.5, "obd_hvac_outdoor_c": 11.0,
+        }
+        sess.update(0.1, car_state=cs_stub, batt_data=batt_sample)
+        batt_sample2 = dict(batt_sample, soc_pct=74.0, remaining_kwh=59.7, obd_tpms=[{"pos": "FL", "psi": 36.6, "temp_c": 27}])
+        sess.update(0.1, car_state=cs_stub, batt_data=batt_sample2)
+        ds_out = sess.to_dict(live=False)
+        bo = ds_out["battery"]
+        self.assertAlmostEqual(bo["soh_pct"], 99.4, places=1)
+        self.assertAlmostEqual(bo["start_remaining_kwh"], 60.5, places=2)
+        self.assertAlmostEqual(bo["end_remaining_kwh"], 59.7, places=2)
+        self.assertAlmostEqual(bo["used_remaining_kwh"], 0.8, places=2)
+        self.assertEqual(bo["quick_charge_count"], 12)
+        self.assertEqual(bo["normal_charge_count"], 48)
+        self.assertEqual(bo["cells_populated"], 93)
+        self.assertEqual(bo["obd_source"], "ble")
+        self.assertEqual(bo["tpms_start"][0]["psi"], 36.0)
+        self.assertEqual(bo["tpms_end"][0]["psi"], 36.6)
+        self.assertAlmostEqual(bo["hvac_indoor_c"], 22.5, places=1)
     finally:
       stop_srv.set()
       t.join(timeout=2.0)

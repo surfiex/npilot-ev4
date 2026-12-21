@@ -4977,6 +4977,9 @@ function renderReportTab(root){
 
 let battData = null;
 let obdStatus = null;
+let obdLogsData = null;
+let obdInspectData = null;
+let obdInspectName = "";
 let obdScanResults = null;
 let obdScanning = false;
 let obdRadioBusy = false;
@@ -5011,8 +5014,12 @@ async function loadObdStatus(reRender, forceRefresh){
   obdInFlight = true;
   try{
     const url = forceRefresh ? "/api/obd/status?refresh=1" : "/api/obd/status";
-    const obd = await api(url);
+    const [obd, logs] = await Promise.all([
+      api(url),
+      api("/api/obd/logs").catch(() => null),
+    ]);
     if(obd && obd.ok) obdStatus = obd;
+    if(logs && logs.ok) obdLogsData = logs;
     obdLastFetchMs = Date.now();
     renderTabs();
     const ae = document.activeElement;
@@ -5022,6 +5029,47 @@ async function loadObdStatus(reRender, forceRefresh){
   }finally{
     obdInFlight = false;
   }
+}
+
+async function inspectObdLogFile(name){
+  if(obdInspectName === name && obdInspectData){
+    obdInspectName = "";
+    obdInspectData = null;
+    renderBody();
+    return;
+  }
+  try{
+    const r = await api("/api/obd/logs/inspect?name=" + encodeURIComponent(name));
+    if(r && r.ok){
+      obdInspectName = name;
+      obdInspectData = r;
+      renderBody();
+    }
+  }catch(e){
+    showToast("로그 미리보기 실패: " + e.message, "err");
+  }
+}
+
+async function deleteObdLogFile(name){
+  if(!confirm("선택한 OBD 로그(" + name + ")를 삭제할까요?")) return;
+  try{
+    await api("/api/obd/logs/delete", {name});
+    if(obdInspectName === name){
+      obdInspectName = "";
+      obdInspectData = null;
+    }
+    showToast("삭제되었습니다", "ok");
+    await loadObdStatus(true, false);
+  }catch(e){
+    showToast("삭제 실패: " + e.message, "err");
+  }
+}
+
+function fmtBytes(n){
+  const v = Number(n || 0);
+  if(v >= 1024 * 1024) return (v / (1024 * 1024)).toFixed(2) + " MB";
+  if(v >= 1024) return (v / 1024).toFixed(1) + " KB";
+  return v + " B";
 }
 
 function buildKwSvg(hist){
@@ -5405,6 +5453,12 @@ function renderObdTab(root){
       <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>USB 시리얼 포트 (${escHtml(serPorts)})</span>
         <input id="obd-serial-port" type="text" placeholder="/dev/ttyUSB0 (비우면 자동)" value="${escHtml(ocfg.serial_port || "")}"/>
       </label>
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>원본 · 해독 자동 로깅</span>
+        <select id="obd-logging">
+          <option value="1" ${ocfg.logging_enabled !== false ? "selected" : ""}>ON (세션별 원본 HEX + 해독값 자동 저장)</option>
+          <option value="0" ${ocfg.logging_enabled === false ? "selected" : ""}>OFF (저장 안 함)</option>
+        </select>
+      </label>
     </div>
     <div class="row-btns">
       <button type="button" class="btn primary" id="btn-obd-save">설정 저장</button>
@@ -5439,6 +5493,7 @@ function renderObdTab(root){
         tcp_host: obdCard.querySelector("#obd-tcp-host").value.trim(),
         tcp_port: Number(obdCard.querySelector("#obd-tcp-port").value || 35000),
         serial_port: obdCard.querySelector("#obd-serial-port").value.trim(),
+        logging_enabled: obdCard.querySelector("#obd-logging").value === "1",
       };
       const r = await api("/api/obd/config", payload);
       if(r && r.ok){ obdStatus = r; showToast("OBD 설정이 저장되었습니다", "ok"); renderTabs(); renderBody(); }
@@ -5489,7 +5544,134 @@ function renderObdTab(root){
   });
   grid.appendChild(obdCard);
 
-  // Card 2: Quick Pairing & Safety Guide
+  // Card 2: EV4 Full ECU Read-Only Raw Discovery Scanner
+  const ecuScan = (obdLogsData && obdLogsData.ecu_scan) || osObj.ecu_scan || {};
+  const dumpList = (obdLogsData && obdLogsData.dumps) || [];
+  const ecuCard = document.createElement("div");
+  ecuCard.className = "card span-2";
+  ecuCard.id = "obd-ecu-scan-card";
+  const scanRunning = Boolean(ecuScan.running);
+  const scanPct = Math.max(0, Math.min(100, Number(ecuScan.progress_pct || 0)));
+  const dumpRowsHtml = dumpList.length
+    ? dumpList.slice(0, 8).map(d => `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 10px;border-radius:9px;background:var(--surface2);border:1px solid ${obdInspectName === d.name ? "var(--accent)" : "var(--border)"};font-size:12.5px;">
+        <div>
+          <strong>${escHtml(d.name)}</strong>
+          <div class="card-desc" style="margin-top:2px;">ECU ${d.ecus_found || 0}종 · DID ${d.dids_found || 0}개 발견 · ${fmtBytes(d.size_bytes)} · ${escHtml((d.modified_at || "").replace("T", " "))}</div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="btn obd-log-inspect" data-name="${escHtml(d.name)}" style="min-height:32px;padding:4px 9px;font-size:12px;">${obdInspectName === d.name ? "닫기" : "결과 보기"}</button>
+          <a class="btn primary" href="/api/obd/logs/download?name=${encodeURIComponent(d.name)}" style="min-height:32px;padding:4px 9px;font-size:12px;text-decoration:none;display:inline-flex;align-items:center;">다운로드</a>
+          <button type="button" class="btn danger obd-log-del" data-name="${escHtml(d.name)}" style="min-height:32px;padding:4px 9px;font-size:12px;">삭제</button>
+        </div>
+      </div>`).join("")
+    : `<div class="card-desc" style="margin-top:8px;">아직 저장된 ECU 원본 덤프가 없습니다. 정차 시동 ON 상태에서 위 스캔 버튼을 1회 실행하면 EV4의 모든 응답 ECU/DID 원본 HEX가 저장됩니다.</div>`;
+  let dumpInspectHtml = "";
+  if(obdInspectData && obdInspectData.kind === "dump" && obdInspectData.dump){
+    const dm = obdInspectData.dump;
+    const ecus = dm.ecus || [];
+    dumpInspectHtml = `<div style="margin-top:10px;padding:10px;border-radius:10px;border:1px solid var(--accent-border);background:var(--surface2);">
+      <div style="font-weight:800;font-size:13px;">덤프 분석: ${escHtml(obdInspectData.name)} (ECU ${dm.ecus_found || 0}종 · DID ${dm.dids_found || 0}개 · ${dm.duration_s || 0}초)</div>
+      ${ecus.length ? `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>ECU</th><th>DID</th><th>길이</th><th>ASCII / 원본 HEX</th></tr></thead><tbody>
+        ${ecus.map(e => (e.dids || []).map((dd, di) => `<tr>
+          <td>${di === 0 ? `<strong>${escHtml(e.ecu)}</strong> ${escHtml(e.name)}` : ""}</td>
+          <td style="font-family:ui-monospace,monospace;">${escHtml(dd.did)}</td>
+          <td>${dd.len}B</td>
+          <td style="text-align:left;font-family:ui-monospace,monospace;font-size:11px;white-space:normal;word-break:break-all;">${dd.ascii ? `<span style="color:var(--ok);font-weight:700;">[${escHtml(dd.ascii)}]</span> ` : ""}${escHtml((dd.hex || "").slice(0, 64))}${(dd.hex || "").length > 64 ? "…" : ""}</td>
+        </tr>`).join("")).join("")}
+      </tbody></table></div>` : `<div class="card-desc" style="margin-top:6px;">응답한 ECU가 없습니다. 차량 시동(IG-ON)과 동글 연결을 확인해 주세요.</div>`}
+    </div>`;
+  }
+  ecuCard.innerHTML = `<div class="card-head">
+      <div>
+        <div class="card-title">🔎 EV4 전체 ECU 읽기전용 원본 스캔 (ICCU · OBC · VCU · 공조 · BMS)</div>
+        <div class="card-desc">100% 읽기전용(UDS 0x22)으로 EV4 14개 ECU의 응답 가능한 모든 DID 원본 HEX를 덤프 저장합니다 (약 15~30초 · 추후 숨은 신호 해독용).</div>
+      </div>
+      ${scanRunning
+        ? `<button type="button" class="btn danger" id="btn-obd-ecu-cancel">⏹ 스캔 중지</button>`
+        : `<button type="button" class="btn primary" id="btn-obd-ecu-scan">🔎 전체 ECU 원본 스캔</button>`}
+    </div>
+    ${scanRunning || ecuScan.error || ecuScan.last_file ? `<div style="margin-top:10px;padding:9px 11px;border-radius:10px;border:1px solid var(--border);background:var(--surface2);">
+      <div style="display:flex;justify-content:space-between;gap:8px;font-size:12.5px;font-weight:700;">
+        <span>${scanRunning ? `스캔 진행중: ${escHtml(ecuScan.current_ecu || "-")} (${ecuScan.ecu_index || 0}/${ecuScan.ecu_total || 14})` : (ecuScan.error ? `오류: ${escHtml(ecuScan.error)}` : `최근 완료: ${escHtml(ecuScan.last_file)} (ECU ${ecuScan.last_ecus_found || 0}종 · DID ${ecuScan.last_dids_found || 0}개)`)}</span>
+        <span style="color:var(--accent);">${scanRunning ? `${scanPct}% · 발견 ${ecuScan.found || 0}` : ""}</span>
+      </div>
+      ${scanRunning ? `<div style="height:7px;background:var(--surface);border-radius:999px;overflow:hidden;margin-top:7px;border:1px solid var(--border);"><div style="height:100%;width:${scanPct}%;background:var(--accent);transition:width .25s;"></div></div>` : ""}
+    </div>` : ""}
+    <div style="display:flex;flex-direction:column;gap:7px;margin-top:10px;">${dumpRowsHtml}</div>
+    ${dumpInspectHtml}`;
+  const btnScanStart = ecuCard.querySelector("#btn-obd-ecu-scan");
+  if(btnScanStart){
+    btnScanStart.onclick = async () => {
+      try {
+        const r = await api("/api/obd/ecu_scan", {action: "start"});
+        showToast(r && r.ok ? "EV4 전체 ECU 읽기전용 원본 스캔을 시작했습니다" : ((r && r.error) || "스캔 시작 실패"), r && r.ok ? "ok" : "err");
+        setTimeout(() => loadObdStatus(true, false), 600);
+      } catch(e) { showToast("스캔 시작 실패: " + e.message, "err"); }
+    };
+  }
+  const btnScanCancel = ecuCard.querySelector("#btn-obd-ecu-cancel");
+  if(btnScanCancel){
+    btnScanCancel.onclick = async () => {
+      try {
+        await api("/api/obd/ecu_scan", {action: "cancel"});
+        showToast("스캔 중지를 요청했습니다", "ok");
+        setTimeout(() => loadObdStatus(true, false), 600);
+      } catch(e) { showToast("중지 실패: " + e.message, "err"); }
+    };
+  }
+  ecuCard.querySelectorAll(".obd-log-inspect").forEach(b => { b.onclick = () => inspectObdLogFile(b.getAttribute("data-name")); });
+  ecuCard.querySelectorAll(".obd-log-del").forEach(b => { b.onclick = () => deleteObdLogFile(b.getAttribute("data-name")); });
+  grid.appendChild(ecuCard);
+
+  // Card 3: OBD Session Time-Series Logger (Raw HEX + Decoded JSONL.GZ)
+  const lgInfo = (obdLogsData && obdLogsData.logger) || osObj.logger || {};
+  const sessList = (obdLogsData && obdLogsData.sessions) || [];
+  const logCard = document.createElement("div");
+  logCard.className = "card span-2";
+  logCard.id = "obd-logs-card";
+  const sessRowsHtml = sessList.length
+    ? sessList.slice(0, 15).map(s => `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 10px;border-radius:9px;background:var(--surface2);border:1px solid ${obdInspectName === s.name ? "var(--accent)" : "var(--border)"};font-size:12.5px;">
+        <div>
+          <strong>${escHtml(s.name)}</strong>${s.active ? ' <span style="color:var(--ok);font-weight:800;">● 녹화중</span>' : ""}
+          <div class="card-desc" style="margin-top:2px;">${fmtBytes(s.size_bytes)} · ${escHtml((s.modified_at || "").replace("T", " "))}</div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="btn obd-log-inspect" data-name="${escHtml(s.name)}" style="min-height:32px;padding:4px 9px;font-size:12px;">${obdInspectName === s.name ? "닫기" : "요약 보기"}</button>
+          <a class="btn primary" href="/api/obd/logs/download?name=${encodeURIComponent(s.name)}" style="min-height:32px;padding:4px 9px;font-size:12px;text-decoration:none;display:inline-flex;align-items:center;">다운로드</a>
+          ${!s.active ? `<button type="button" class="btn danger obd-log-del" data-name="${escHtml(s.name)}" style="min-height:32px;padding:4px 9px;font-size:12px;">삭제</button>` : ""}
+        </div>
+      </div>`).join("")
+    : `<div class="card-desc" style="margin-top:8px;">아직 저장된 OBD 시계열 세션 로그가 없습니다. 동글이 연결되면 주행·충전 원본 HEX + 해독값이 <code>.jsonl.gz</code>로 자동 누적 기록됩니다.</div>`;
+  let sessInspectHtml = "";
+  if(obdInspectData && obdInspectData.kind === "session"){
+    const si = obdInspectData;
+    const stD = si.start || {};
+    const enD = si.end || {};
+    sessInspectHtml = `<div style="margin-top:10px;padding:10px;border-radius:10px;border:1px solid var(--accent-border);background:var(--surface2);">
+      <div style="font-weight:800;font-size:13px;">세션 요약: ${escHtml(si.name)} (${si.records || 0}레코드 · 원본 ${si.raw_frames || 0}프레임 · ${escHtml(fmtDur(si.duration_s || 0))})</div>
+      <div class="tbl-wrap"><table class="tbl"><tbody>
+        <tr><td>SOC · 잔여 에너지</td><td>${stD.soc_pct != null ? stD.soc_pct + "%" : "-"} → ${enD.soc_pct != null ? enD.soc_pct + "%" : "-"} · 잔여 ${enD.remaining_kwh != null ? enD.remaining_kwh + " kWh" : "-"}</td></tr>
+        <tr><td>SOH · 셀 최대 편차</td><td>${enD.soh_pct != null ? enD.soh_pct + "%" : "-"} · 최대 Δ ${si.max_cell_diff_mv || 0} mV (${enD.cells_populated || 0}셀)</td></tr>
+        <tr><td>온도 범위 · 절연저항</td><td>${si.temp_min_c != null ? si.temp_min_c + "°C" : "-"} ~ ${si.temp_max_c != null ? si.temp_max_c + "°C" : "-"} · 절연 ${enD.isolation_kohm != null ? enD.isolation_kohm + " kΩ" : "-"}</td></tr>
+        <tr><td>수신 원본 DID</td><td style="font-family:ui-monospace,monospace;font-size:11.5px;white-space:normal;text-align:left;">${escHtml((si.dids_seen || []).join(", ") || "-")}</td></tr>
+      </tbody></table></div>
+    </div>`;
+  }
+  logCard.innerHTML = `<div class="card-head">
+      <div>
+        <div class="card-title">💾 OBD 시계열 원본 · 해독 로거 (${sessList.length}/${(obdLogsData && obdLogsData.max_sessions) || 60}세션 · ${fmtBytes(obdLogsData && obdLogsData.total_bytes)})</div>
+        <div class="card-desc">동글 수신 시 원본 UDS HEX + 해독값을 <code>/data/community/obd_logs/*.jsonl.gz</code>로 자동 저장하고, 주행 리포트에도 SOH·TPMS 요약을 결합합니다.</div>
+      </div>
+      <span class="val-badge" style="color:${lgInfo.recording ? "var(--ok)" : "var(--muted)"};">${lgInfo.recording ? `● 녹화중 (${lgInfo.records || 0})` : "대기중"}</span>
+    </div>
+    ${lgInfo.recording ? `<div class="banner" style="margin-top:8px;">녹화 중: <code>${escHtml(lgInfo.filename || "")}</code> · ${lgInfo.records || 0}레코드 / 원본 ${lgInfo.raw_frames || 0}프레임 (${fmtBytes(lgInfo.size_bytes)})</div>` : ""}
+    <div style="display:flex;flex-direction:column;gap:7px;margin-top:10px;">${sessRowsHtml}</div>
+    ${sessInspectHtml}`;
+  logCard.querySelectorAll(".obd-log-inspect").forEach(b => { b.onclick = () => inspectObdLogFile(b.getAttribute("data-name")); });
+  logCard.querySelectorAll(".obd-log-del").forEach(b => { b.onclick = () => deleteObdLogFile(b.getAttribute("data-name")); });
+  grid.appendChild(logCard);
+
+  // Card 4: Quick Pairing & Safety Guide
   const guideCard = document.createElement("div");
   guideCard.className = "card span-2";
   guideCard.innerHTML = `<div class="card-head">
@@ -6686,6 +6868,38 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       refresh_p = (query.get("refresh") or [""])[0] in ("1", "true", "yes")
       self._send_json(200, {"ok": True, **self.server.obd_controller.get_status(refresh_probe=refresh_p)})
       return
+    if path == "/api/obd/logs":
+      self._send_json(200, {"ok": True, **self.server.obd_controller.list_logs()})
+      return
+    if path == "/api/obd/logs/inspect":
+      name = (query.get("name") or [""])[0]
+      try:
+        self._send_json(200, {"ok": True, **self.server.obd_controller.inspect_log(name)})
+      except ValueError as exc:
+        self._send_json(400, {"ok": False, "error": str(exc)})
+      except FileNotFoundError:
+        self._send_json(404, {"ok": False, "error": "OBD log not found"})
+      except Exception as exc:
+        self._send_json(500, {"ok": False, "error": str(exc)})
+      return
+    if path == "/api/obd/logs/download":
+      name = (query.get("name") or [""])[0]
+      try:
+        raw_bytes, ctype = self.server.obd_controller.read_log_bytes(name)
+        safe_fn = os.path.basename(name)
+        self._send_bytes(
+          200,
+          ctype,
+          raw_bytes,
+          extra_headers={"Content-Disposition": f'attachment; filename="{safe_fn}"'},
+        )
+      except ValueError as exc:
+        self._send_json(400, {"ok": False, "error": str(exc)})
+      except FileNotFoundError:
+        self._send_json(404, {"ok": False, "error": "OBD log not found"})
+      except Exception as exc:
+        self._send_json(500, {"ok": False, "error": str(exc)})
+      return
     if path == "/api/sound/wav":
       wav_key = (query.get("key") or [""])[0]
       wav_path = _resolve_preview_wav_path(wav_key)
@@ -6810,6 +7024,25 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       res = set_bluetooth_radio(bool(body.get("enabled", True)))
       st = self.server.obd_controller.get_status(refresh_probe=True)
       self._send_json(200, {**res, "status": st})
+      return
+    if path == "/api/obd/logs/delete":
+      name = str(body.get("name") or "")
+      try:
+        deleted = self.server.obd_controller.delete_log(name)
+        if not deleted:
+          self._send_json(404, {"ok": False, "error": "OBD log not found"})
+          return
+        self._send_json(200, {"ok": True, "deleted": name})
+      except ValueError as exc:
+        self._send_json(400, {"ok": False, "error": str(exc)})
+      return
+    if path == "/api/obd/ecu_scan":
+      act = str(body.get("action") or "start").strip().lower()
+      if act == "cancel":
+        st_scan = self.server.obd_controller.cancel_ecu_dump()
+      else:
+        st_scan = self.server.obd_controller.request_ecu_dump()
+      self._send_json(200, {"ok": True, "ecu_scan": st_scan})
       return
     if path == "/api/agy/config":
       self._handle_agy_config_update(body)

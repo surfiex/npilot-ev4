@@ -17,7 +17,9 @@ Hardware note for comma 4 (AGNOS 20.8):
 from __future__ import annotations
 
 from contextlib import suppress
+from datetime import datetime
 import glob
+import gzip
 import json
 import os
 import re
@@ -74,7 +76,81 @@ EV4_OBD_CONFIG_DEFAULTS: dict[str, Any] = {
   "serial_port": "",
   "serial_baud": 38400,
   "poll_interval_s": 2.0,
+  "logging_enabled": True,
 }
+
+EV4_OBD_LOG_DIR = "/data/community/obd_logs"
+OBD_LOG_MAX_SESSIONS = 60
+OBD_DUMP_MAX_FILES = 20
+OBD_LOG_MAX_TOTAL_BYTES = 50 * 1024 * 1024
+OBD_LOG_CHECKPOINT_S = 30.0
+OBD_LOG_IDLE_ROTATE_S = 300.0
+_OBD_LOG_NAME_RE = re.compile(r"^(obd|ecu_dump)_[0-9]{8}_[0-9]{6}(?:_[0-9]{2})?\.(jsonl\.gz|json)$")
+
+# Curated Kia EV4 / Hyundai-Kia ccNC / E-GMP Read-Only (UDS 0x22) ECU discovery table.
+# Every request passes through Elm327Protocol.read_did() which strictly enforces 0x700..0x7F7 & 0x22 read-only!
+EV4_ECU_DISCOVERY_PROFILES: tuple[dict[str, Any], ...] = (
+  {
+    "ecu": 0x7E4, "name": "BMS (고전압 배터리)",
+    "dids": (
+      0x0101, 0x0105, 0x0102, 0x0103, 0x0104, 0x0106, 0x010A, 0x010B, 0x010C,
+      0x010D, 0x010E, 0x0110, 0x0111, 0x0112, 0x0135, 0x0136,
+      0xF187, 0xF190, 0xF191, 0xF195,
+    ),
+  },
+  {
+    "ecu": 0x7E5, "name": "ICCU / OBC (통합충전제어)",
+    "dids": (0x0100, 0x0101, 0x0102, 0x0103, 0x0104, 0x0105, 0xE001, 0xE002, 0xE003, 0xE004, 0xF187, 0xF191, 0xF195),
+  },
+  {
+    "ecu": 0x7E6, "name": "ICCU / LDC 보조",
+    "dids": (0x0100, 0x0101, 0x0102, 0xE001, 0xE002, 0xF187, 0xF195),
+  },
+  {
+    "ecu": 0x744, "name": "OBC / 충전모듈 (0x744)",
+    "dids": (0x0100, 0x0101, 0x0102, 0xE001, 0xF187, 0xF195),
+  },
+  {
+    "ecu": 0x7E2, "name": "VCU (차량통합제어)",
+    "dids": (0x0100, 0x0101, 0x0102, 0x0103, 0xE001, 0xE002, 0xE003, 0xF187, 0xF191, 0xF195),
+  },
+  {
+    "ecu": 0x7E0, "name": "MCU / 인버터 (전륜 구동)",
+    "dids": (0x0100, 0x0101, 0x0102, 0x0103, 0xE001, 0xE002, 0xF187, 0xF195),
+  },
+  {
+    "ecu": 0x7E3, "name": "MCU2 / 인버터 (보조)",
+    "dids": (0x0100, 0x0101, 0xE001, 0xF187, 0xF195),
+  },
+  {
+    "ecu": 0x7A0, "name": "TPMS (타이어 공기압)",
+    "dids": (0xC00B, 0xC00C, 0xC00D, 0x0100, 0xF187, 0xF195),
+  },
+  {
+    "ecu": 0x7B3, "name": "HVAC (공조 · 히트펌프)",
+    "dids": (0x0100, 0x0101, 0x0102, 0x0103, 0x0104, 0x0105, 0xF187, 0xF195),
+  },
+  {
+    "ecu": 0x7C6, "name": "CLU (계기판)",
+    "dids": (0xB001, 0xB002, 0x0100, 0xF187, 0xF195),
+  },
+  {
+    "ecu": 0x7D1, "name": "IEB / ABS (브레이크)",
+    "dids": (0x0100, 0x0101, 0xC001, 0xF187, 0xF195),
+  },
+  {
+    "ecu": 0x770, "name": "BCM / IBU (바디제어)",
+    "dids": (0x0100, 0xB001, 0xB002, 0xF187, 0xF195),
+  },
+  {
+    "ecu": 0x7D4, "name": "MDPS (전동 조향)",
+    "dids": (0x0100, 0x0101, 0xF187, 0xF195),
+  },
+  {
+    "ecu": 0x7C4, "name": "ADAS / 전방센서",
+    "dids": (0x0100, 0x0101, 0xF187, 0xF195),
+  },
+)
 
 # EV4 ccNC / E-GMP read-only poll tiers: (ecu, did)
 EV4_OBD_FAST_QUERIES: tuple[tuple[int, int], ...] = (
@@ -143,6 +219,8 @@ def normalize_obd_config(updates: dict[str, Any] | None, base: dict[str, Any] | 
         out["poll_interval_s"] = round(max(1.0, min(30.0, pi)), 1)
       except Exception:
         pass
+    if "logging_enabled" in updates:
+      out["logging_enabled"] = bool(updates["logging_enabled"])
   return out
 
 
@@ -836,25 +914,588 @@ class BluezElmLink:
       self._bredr_disabled_adapter = None
 
 
+def get_obd_log_dir(uds_cache_path: str | None = None) -> str:
+  if uds_cache_path and os.path.abspath(uds_cache_path) != os.path.abspath(EV4_BMS_UDS_CACHE_PATH):
+    return os.path.join(os.path.dirname(os.path.abspath(uds_cache_path)), "obd_logs")
+  return EV4_OBD_LOG_DIR
+
+
+def validate_obd_log_name(name: str) -> str:
+  s = str(name or "").strip()
+  if not _OBD_LOG_NAME_RE.fullmatch(s):
+    raise ValueError(f"Invalid OBD log filename: {s!r}")
+  return s
+
+
+def _unique_obd_filename(log_dir: str, prefix: str, ext: str, now_wall: float | None = None) -> str:
+  ts_str = datetime.fromtimestamp(time.time() if now_wall is None else now_wall).strftime("%Y%m%d_%H%M%S")
+  cand = f"{prefix}_{ts_str}.{ext}"
+  if not os.path.exists(os.path.join(log_dir, cand)):
+    return cand
+  for idx in range(1, 100):
+    c2 = f"{prefix}_{ts_str}_{idx:02d}.{ext}"
+    if not os.path.exists(os.path.join(log_dir, c2)):
+      return c2
+  return cand
+
+
+def _try_decode_ascii(raw_body: bytes) -> str:
+  if not raw_body:
+    return ""
+  printable = [b for b in raw_body if 32 <= b <= 126]
+  if len(printable) >= max(4, int(len(raw_body) * 0.7)):
+    txt = bytes(b if 32 <= b <= 126 else 32 for b in raw_body).decode("ascii", errors="ignore").strip()
+    txt = re.sub(r"\s{2,}", " ", txt)
+    return txt[:80]
+  return ""
+
+
+def prune_obd_logs(log_dir: str, *, active_name: str = "") -> int:
+  """Enforce file count and 50 MB total size cap on OBD logs, never removing the active file."""
+  if not log_dir or not os.path.isdir(log_dir):
+    return 0
+  sessions: list[tuple[float, int, str]] = []
+  dumps: list[tuple[float, int, str]] = []
+  for fn in os.listdir(log_dir):
+    if not _OBD_LOG_NAME_RE.fullmatch(fn):
+      continue
+    fp = os.path.join(log_dir, fn)
+    try:
+      st = os.stat(fp)
+    except OSError:
+      continue
+    item = (st.st_mtime, st.st_size, fn)
+    if fn.startswith("obd_") and fn.endswith(".jsonl.gz"):
+      sessions.append(item)
+    elif fn.startswith("ecu_dump_") and fn.endswith(".json"):
+      dumps.append(item)
+
+  sessions.sort(key=lambda x: (x[0], x[2]), reverse=True)
+  dumps.sort(key=lambda x: (x[0], x[2]), reverse=True)
+  removed = 0
+
+  def _unlink(fn: str) -> bool:
+    if fn == active_name:
+      return False
+    try:
+      os.unlink(os.path.join(log_dir, fn))
+      return True
+    except OSError:
+      return False
+
+  kept_sessions: list[tuple[float, int, str]] = []
+  for idx, it in enumerate(sessions):
+    if idx >= OBD_LOG_MAX_SESSIONS and _unlink(it[2]):
+      removed += 1
+    else:
+      kept_sessions.append(it)
+
+  kept_dumps: list[tuple[float, int, str]] = []
+  for idx, it in enumerate(dumps):
+    if idx >= OBD_DUMP_MAX_FILES and _unlink(it[2]):
+      removed += 1
+    else:
+      kept_dumps.append(it)
+
+  total_bytes = sum(x[1] for x in kept_sessions) + sum(x[1] for x in kept_dumps)
+  for it in reversed(kept_sessions):
+    if total_bytes <= OBD_LOG_MAX_TOTAL_BYTES:
+      break
+    if _unlink(it[2]):
+      total_bytes -= it[1]
+      removed += 1
+  return removed
+
+
+def list_obd_logs(log_dir: str, *, active_name: str = "") -> dict[str, Any]:
+  sessions: list[dict[str, Any]] = []
+  dumps: list[dict[str, Any]] = []
+  total_bytes = 0
+  if log_dir and os.path.isdir(log_dir):
+    for fn in os.listdir(log_dir):
+      if not _OBD_LOG_NAME_RE.fullmatch(fn):
+        continue
+      fp = os.path.join(log_dir, fn)
+      try:
+        st = os.stat(fp)
+      except OSError:
+        continue
+      total_bytes += st.st_size
+      entry = {
+        "name": fn,
+        "kind": "dump" if fn.startswith("ecu_dump_") else "session",
+        "size_bytes": int(st.st_size),
+        "mtime": round(st.st_mtime, 1),
+        "modified_at": datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds"),
+        "active": fn == active_name,
+      }
+      if entry["kind"] == "dump":
+        with suppress(Exception):
+          with open(fp, "r", encoding="utf-8") as f:
+            dj = json.load(f)
+          entry["ecus_found"] = int(dj.get("ecus_found", 0))
+          entry["dids_found"] = int(dj.get("dids_found", 0))
+          entry["device"] = str(dj.get("device") or "")
+        dumps.append(entry)
+      else:
+        sessions.append(entry)
+  sessions.sort(key=lambda x: (x["mtime"], x["name"]), reverse=True)
+  dumps.sort(key=lambda x: (x["mtime"], x["name"]), reverse=True)
+  return {
+    "log_dir": log_dir,
+    "sessions": sessions,
+    "dumps": dumps,
+    "total_bytes": total_bytes,
+    "max_sessions": OBD_LOG_MAX_SESSIONS,
+    "max_dumps": OBD_DUMP_MAX_FILES,
+    "max_total_mb": int(OBD_LOG_MAX_TOTAL_BYTES // (1024 * 1024)),
+  }
+
+
+def read_obd_log_bytes(log_dir: str, name: str) -> tuple[bytes, str]:
+  valid = validate_obd_log_name(name)
+  fp = os.path.join(log_dir, valid)
+  if not os.path.isfile(fp):
+    raise FileNotFoundError(valid)
+  with open(fp, "rb") as f:
+    data = f.read()
+  ctype = "application/gzip" if valid.endswith(".gz") else "application/json; charset=utf-8"
+  return data, ctype
+
+
+def delete_obd_log(log_dir: str, name: str, *, active_name: str = "") -> bool:
+  valid = validate_obd_log_name(name)
+  if active_name and valid == active_name:
+    raise ValueError("현재 녹화 중인 OBD 세션 파일은 삭제할 수 없습니다.")
+  fp = os.path.join(log_dir, valid)
+  if not os.path.isfile(fp):
+    return False
+  os.unlink(fp)
+  return True
+
+
+def inspect_obd_log(log_dir: str, name: str) -> dict[str, Any]:
+  valid = validate_obd_log_name(name)
+  fp = os.path.join(log_dir, valid)
+  if not os.path.isfile(fp):
+    raise FileNotFoundError(valid)
+  if valid.endswith(".json"):
+    with open(fp, "r", encoding="utf-8") as f:
+      data = json.load(f)
+    return {"kind": "dump", "name": valid, "size_bytes": os.path.getsize(fp), "dump": data}
+
+  header: dict[str, Any] = {}
+  footer: dict[str, Any] = {}
+  records = 0
+  raw_frame_count = 0
+  dids_seen: set[str] = set()
+  first_dec: dict[str, Any] = {}
+  last_dec: dict[str, Any] = {}
+  first_wall: float | None = None
+  last_wall: float | None = None
+  max_cell_diff_mv = 0
+  temp_min: float | None = None
+  temp_max: float | None = None
+  with gzip.open(fp, "rt", encoding="utf-8", errors="replace") as gf:
+    for line in gf:
+      s = line.strip()
+      if not s:
+        continue
+      try:
+        obj = json.loads(s)
+      except Exception:
+        continue
+      tp = obj.get("type")
+      if tp == "header":
+        header = obj
+      elif tp == "footer":
+        footer = obj
+      elif tp == "frame":
+        records += 1
+        w = obj.get("wall")
+        if isinstance(w, (int, float)):
+          if first_wall is None:
+            first_wall = float(w)
+          last_wall = float(w)
+        raw_d = obj.get("raw")
+        if isinstance(raw_d, dict):
+          raw_frame_count += len(raw_d)
+          dids_seen.update(str(k) for k in raw_d.keys())
+        dec = obj.get("dec")
+        if isinstance(dec, dict):
+          if not first_dec:
+            first_dec = dict(dec)
+          last_dec = dict(dec)
+          cd = dec.get("cell_diff_mv")
+          if isinstance(cd, (int, float)) and int(cd) > max_cell_diff_mv:
+            max_cell_diff_mv = int(cd)
+          tmin = dec.get("temp_min_c")
+          if isinstance(tmin, (int, float)) and (temp_min is None or float(tmin) < temp_min):
+            temp_min = float(tmin)
+          tmax = dec.get("temp_max_c")
+          if isinstance(tmax, (int, float)) and (temp_max is None or float(tmax) > temp_max):
+            temp_max = float(tmax)
+  dur_s = round(max(0.0, (last_wall - first_wall)), 1) if (first_wall is not None and last_wall is not None) else float(footer.get("duration_s", 0.0) or 0.0)
+  return {
+    "kind": "session",
+    "name": valid,
+    "size_bytes": os.path.getsize(fp),
+    "header": header,
+    "footer": footer,
+    "records": records,
+    "raw_frames": raw_frame_count,
+    "duration_s": dur_s,
+    "dids_seen": sorted(dids_seen),
+    "start": {k: first_dec.get(k) for k in ("soc_pct", "soh_pct", "remaining_kwh", "pack_v", "cell_diff_mv", "tpms") if first_dec.get(k) is not None},
+    "end": {k: last_dec.get(k) for k in ("soc_pct", "soh_pct", "remaining_kwh", "pack_v", "cell_diff_mv", "cells_populated", "op_time_hr", "cum_chg_kwh", "cum_dischg_kwh", "quick_charge_count", "normal_charge_count", "isolation_kohm", "tpms", "hvac_indoor_c", "hvac_outdoor_c") if last_dec.get(k) is not None},
+    "max_cell_diff_mv": max_cell_diff_mv,
+    "temp_min_c": temp_min,
+    "temp_max_c": temp_max,
+  }
+
+
+def _compact_decoded_for_log(snap: dict[str, Any], *, full: bool = False) -> dict[str, Any]:
+  keys = (
+    "soc_pct", "bms_soc_pct", "pack_v", "current_a", "power_kw",
+    "soh_pct", "remaining_kwh", "avail_chg_kw", "avail_dischg_kw",
+    "temp_min_c", "temp_max_c", "batt_heater_temp_c", "isolation_kohm",
+    "cell_min_mv", "cell_max_mv", "cell_diff_mv", "cells_populated",
+    "aux_12v", "op_time_hr", "cum_chg_kwh", "cum_dischg_kwh",
+    "quick_charge_count", "normal_charge_count",
+    "obd_tpms", "obd_hvac_indoor_c", "obd_hvac_outdoor_c",
+  )
+  out: dict[str, Any] = {}
+  for k in keys:
+    v = snap.get(k)
+    if v is not None and v != [] and v != 0:
+      out_k = "tpms" if k == "obd_tpms" else ("hvac_indoor_c" if k == "obd_hvac_indoor_c" else ("hvac_outdoor_c" if k == "obd_hvac_outdoor_c" else k))
+      out[out_k] = v
+    elif k == "cell_diff_mv" and snap.get("cell_max_mv"):
+      out[k] = int(v or 0)
+  if full:
+    cells = snap.get("cells_mv")
+    if isinstance(cells, list) and any(cells):
+      out["cells_mv"] = list(cells)
+    mdet = snap.get("module_det_pct")
+    if isinstance(mdet, list) and mdet:
+      out["module_det_pct"] = list(mdet)
+  return out
+
+
+class Ev4ObdSessionLogger:
+  """Crash-safe gzip JSONL session logger storing BOTH raw UDS hex frames and decoded EV4 telemetry."""
+
+  def __init__(self, log_dir: str = EV4_OBD_LOG_DIR) -> None:
+    self.log_dir = log_dir
+    self._lock = threading.Lock()
+    self._raw_f: Any = None
+    self._gz_f: gzip.GzipFile | None = None
+    self._filename: str = ""
+    self._filepath: str = ""
+    self._started_wall: float = 0.0
+    self._last_wall: float = 0.0
+    self._last_checkpoint_wall: float = 0.0
+    self._last_flush_wall: float = 0.0
+    self._records: int = 0
+    self._raw_frame_total: int = 0
+    self._last_raw_hex: dict[str, str] = {}
+    self._source: str = ""
+    self._device: str = ""
+
+  def _open_new_locked(self, now_wall: float, source: str, device: str, elm_version: str) -> None:
+    os.makedirs(self.log_dir, exist_ok=True)
+    fn = _unique_obd_filename(self.log_dir, "obd", "jsonl.gz", now_wall)
+    fp = os.path.join(self.log_dir, fn)
+    raw_f = open(fp, "wb")
+    gz_f = gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, compresslevel=6)
+    self._raw_f = raw_f
+    self._gz_f = gz_f
+    self._filename = fn
+    self._filepath = fp
+    self._started_wall = now_wall
+    self._last_wall = now_wall
+    self._last_checkpoint_wall = 0.0
+    self._last_flush_wall = now_wall
+    self._records = 0
+    self._raw_frame_total = 0
+    self._last_raw_hex = {}
+    self._source = source
+    self._device = device
+    hdr = {
+      "type": "header",
+      "schema": 1,
+      "started_at": datetime.fromtimestamp(now_wall).isoformat(timespec="seconds"),
+      "started_wall": round(now_wall, 3),
+      "source": source,
+      "device": device,
+      "elm": elm_version,
+    }
+    self._write_line_locked(hdr, flush=True)
+
+  def _write_line_locked(self, obj: dict[str, Any], *, flush: bool = False) -> None:
+    if self._gz_f is None:
+      return
+    line = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    self._gz_f.write(line)
+    if flush:
+      self._gz_f.flush()
+      if self._raw_f is not None:
+        self._raw_f.flush()
+
+  def record(
+    self,
+    raw_frames: dict[str, str],
+    decoded_snap: dict[str, Any],
+    *,
+    source: str,
+    device: str = "",
+    elm_version: str = "",
+    now_wall: float | None = None,
+  ) -> bool:
+    wall = time.time() if now_wall is None else float(now_wall)
+    with self._lock:
+      if self._gz_f is not None and (wall - self._last_wall) > OBD_LOG_IDLE_ROTATE_S:
+        self._close_locked(wall)
+      if self._gz_f is None:
+        try:
+          self._open_new_locked(wall, source, device, elm_version)
+        except Exception:
+          return False
+
+      is_checkpoint = (self._records == 0) or ((wall - self._last_checkpoint_wall) >= OBD_LOG_CHECKPOINT_S)
+      changed_raw: dict[str, str] = {}
+      for k, hx in raw_frames.items():
+        if hx and (is_checkpoint or self._last_raw_hex.get(k) != hx):
+          changed_raw[k] = hx
+        if hx:
+          self._last_raw_hex[k] = hx
+
+      if not changed_raw and not is_checkpoint:
+        return False
+
+      rec = {
+        "type": "frame",
+        "t": round(max(0.0, wall - self._started_wall), 2),
+        "wall": round(wall, 3),
+        "src": source,
+        "full": is_checkpoint,
+        "raw": dict(self._last_raw_hex) if is_checkpoint else changed_raw,
+        "dec": _compact_decoded_for_log(decoded_snap, full=is_checkpoint),
+      }
+      self._records += 1
+      self._raw_frame_total += len(rec["raw"])
+      self._last_wall = wall
+      if is_checkpoint:
+        self._last_checkpoint_wall = wall
+      need_flush = is_checkpoint or (self._records % 5 == 0) or ((wall - self._last_flush_wall) >= 10.0)
+      try:
+        self._write_line_locked(rec, flush=need_flush)
+        if need_flush:
+          self._last_flush_wall = wall
+        return True
+      except Exception:
+        return False
+
+  def _close_locked(self, now_wall: float | None = None) -> None:
+    if self._gz_f is None and self._raw_f is None:
+      return
+    wall = time.time() if now_wall is None else float(now_wall)
+    with suppress(Exception):
+      if self._gz_f is not None:
+        self._write_line_locked({
+          "type": "footer",
+          "ended_at": datetime.fromtimestamp(wall).isoformat(timespec="seconds"),
+          "ended_wall": round(wall, 3),
+          "duration_s": round(max(0.0, wall - self._started_wall), 1),
+          "records": self._records,
+          "raw_frames": self._raw_frame_total,
+        }, flush=True)
+        self._gz_f.close()
+    with suppress(Exception):
+      if self._raw_f is not None:
+        self._raw_f.close()
+    self._gz_f = None
+    self._raw_f = None
+    self._filename = ""
+    self._filepath = ""
+    self._last_raw_hex = {}
+    with suppress(Exception):
+      prune_obd_logs(self.log_dir)
+
+  def close(self) -> None:
+    with self._lock:
+      self._close_locked()
+
+  def get_active_filename(self) -> str:
+    with self._lock:
+      return self._filename
+
+  def get_state(self) -> dict[str, Any]:
+    with self._lock:
+      size_b = 0
+      if self._filepath and os.path.isfile(self._filepath):
+        with suppress(OSError):
+          size_b = int(os.path.getsize(self._filepath))
+      return {
+        "recording": self._gz_f is not None,
+        "filename": self._filename,
+        "records": self._records,
+        "raw_frames": self._raw_frame_total,
+        "size_bytes": size_b,
+        "started_wall": round(self._started_wall, 1) if self._started_wall else 0.0,
+        "last_wall": round(self._last_wall, 1) if self._last_wall else 0.0,
+        "log_dir": self.log_dir,
+      }
+
+
+def run_ecu_discovery_scan(
+  elm: Elm327Protocol,
+  *,
+  log_dir: str = EV4_OBD_LOG_DIR,
+  source: str = "obd",
+  device: str = "",
+  profiles: tuple[dict[str, Any], ...] = EV4_ECU_DISCOVERY_PROFILES,
+  cancel_ev: threading.Event | None = None,
+  on_progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+  """Run a 100% read-only (UDS 0x22) EV4 ECU discovery sweep and persist raw HEX dump JSON."""
+  started_wall = time.time()
+  total_ecus = len(profiles)
+  ecus_out: list[dict[str, Any]] = []
+  probed_total = 0
+  found_total = 0
+  cancelled = False
+
+  for idx, prof in enumerate(profiles):
+    if cancel_ev is not None and cancel_ev.is_set():
+      cancelled = True
+      break
+    ecu = int(prof["ecu"])
+    name = str(prof.get("name") or f"0x{ecu:03X}")
+    dids = [int(d) for d in prof.get("dids", ())]
+    if not dids:
+      continue
+
+    if on_progress is not None:
+      on_progress({
+        "running": True,
+        "progress_pct": int(round((idx / max(1, total_ecus)) * 100)),
+        "current_ecu": f"0x{ecu:03X} {name}",
+        "ecu_index": idx + 1,
+        "ecu_total": total_ecus,
+        "probed": probed_total,
+        "found": found_total,
+      })
+
+    probe_order: list[int] = [dids[0]]
+    if 0xF187 in dids and 0xF187 != dids[0]:
+      probe_order.append(0xF187)
+
+    hits: list[dict[str, Any]] = []
+    seen_dids: set[int] = set()
+    alive = False
+    for pdid in probe_order:
+      if cancel_ev is not None and cancel_ev.is_set():
+        cancelled = True
+        break
+      seen_dids.add(pdid)
+      probed_total += 1
+      raw = elm.read_did(ecu, pdid, wait_s=1.0)
+      if raw:
+        alive = True
+        found_total += 1
+        body = raw[3:] if len(raw) > 3 else b""
+        hits.append({
+          "did": f"0x{pdid:04X}",
+          "len": len(raw),
+          "hex": raw.hex(),
+          "ascii": _try_decode_ascii(body),
+        })
+
+    if cancelled:
+      break
+
+    if alive:
+      for did in dids:
+        if did in seen_dids:
+          continue
+        if cancel_ev is not None and cancel_ev.is_set():
+          cancelled = True
+          break
+        seen_dids.add(did)
+        probed_total += 1
+        raw = elm.read_did(ecu, did, wait_s=1.4)
+        if raw:
+          found_total += 1
+          body = raw[3:] if len(raw) > 3 else b""
+          hits.append({
+            "did": f"0x{did:04X}",
+            "len": len(raw),
+            "hex": raw.hex(),
+            "ascii": _try_decode_ascii(body),
+          })
+      if hits:
+        hits.sort(key=lambda h: h["did"])
+        ecus_out.append({
+          "ecu": f"0x{ecu:03X}",
+          "rx": f"0x{ecu + 8:03X}",
+          "name": name,
+          "dids_found": len(hits),
+          "dids": hits,
+        })
+
+  ended_wall = time.time()
+  dump = {
+    "schema": 1,
+    "readonly_only": True,
+    "started_at": datetime.fromtimestamp(started_wall).isoformat(timespec="seconds"),
+    "ended_at": datetime.fromtimestamp(ended_wall).isoformat(timespec="seconds"),
+    "duration_s": round(max(0.0, ended_wall - started_wall), 1),
+    "cancelled": cancelled,
+    "source": source,
+    "device": device,
+    "elm": elm.elm_version,
+    "ecus_probed": total_ecus,
+    "dids_probed": probed_total,
+    "ecus_found": len(ecus_out),
+    "dids_found": found_total,
+    "ecus": ecus_out,
+  }
+  os.makedirs(log_dir, exist_ok=True)
+  fn = _unique_obd_filename(log_dir, "ecu_dump", "json", ended_wall)
+  fp = os.path.join(log_dir, fn)
+  tmp = f"{fp}.tmp.{os.getpid()}"
+  with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(dump, f, ensure_ascii=False, indent=2)
+  os.replace(tmp, fp)
+  prune_obd_logs(log_dir)
+  return {"filename": fn, "filepath": fp, "dump": dump}
+
+
 class Ev4ObdController:
-  """Background read-only EV4 ELM327 OBD-II polling controller (BLE/SPP, TCP, USB-Serial)."""
+  """Background read-only EV4 ELM327 OBD-II polling, session logging, and ECU discovery controller."""
 
   def __init__(
     self,
     *,
     conf_path: str | None = None,
     uds_cache_path: str = EV4_BMS_UDS_CACHE_PATH,
+    log_dir: str | None = None,
     on_update: Callable[[dict[str, Any]], None] | None = None,
   ) -> None:
     self.conf_path = conf_path
     self.uds_cache_path = uds_cache_path
+    self.log_dir = log_dir or get_obd_log_dir(uds_cache_path)
     self.on_update = on_update
     self._lock = threading.Lock()
     self._config: dict[str, Any] = load_obd_config(conf_path)
     self._stop_ev = threading.Event()
     self._wake_ev = threading.Event()
+    self._ecu_scan_req_ev = threading.Event()
+    self._ecu_scan_cancel_ev = threading.Event()
     self._thread: threading.Thread | None = None
     self._decoder = Ev4BatteryDecoder(uds_cache_path=uds_cache_path, snapshot_path=None)
+    self._logger = Ev4ObdSessionLogger(log_dir=self.log_dir)
 
     self._state: str = "off"
     self._active_transport: str = ""
@@ -866,6 +1507,19 @@ class Ev4ObdController:
     self._poll_err_count: int = 0
     self._last_probe_mono: float = 0.0
     self._probe_cache: dict[str, Any] = {}
+    self._ecu_scan_status: dict[str, Any] = {
+      "running": False,
+      "progress_pct": 0,
+      "current_ecu": "",
+      "ecu_index": 0,
+      "ecu_total": len(EV4_ECU_DISCOVERY_PROFILES),
+      "probed": 0,
+      "found": 0,
+      "last_file": "",
+      "last_ecus_found": 0,
+      "last_dids_found": 0,
+      "error": "",
+    }
 
   def start(self) -> None:
     with self._lock:
@@ -878,11 +1532,13 @@ class Ev4ObdController:
 
   def stop(self) -> None:
     self._stop_ev.set()
+    self._ecu_scan_cancel_ev.set()
     self._wake_ev.set()
     t = self._thread
     if t is not None and t.is_alive():
       t.join(timeout=3.0)
     self._thread = None
+    self._logger.close()
 
   def get_config(self) -> dict[str, Any]:
     with self._lock:
@@ -893,6 +1549,8 @@ class Ev4ObdController:
     with self._lock:
       self._config = dict(nxt)
       self._last_error = ""
+    if not nxt.get("logging_enabled", True):
+      self._logger.close()
     self._wake_ev.set()
     if nxt.get("enabled"):
       self.start()
@@ -905,19 +1563,82 @@ class Ev4ObdController:
     if self.get_config().get("enabled"):
       self.start()
 
-  def ingest_http(self, data: dict[str, Any]) -> dict[str, Any]:
+  def request_ecu_dump(self) -> dict[str, Any]:
     with self._lock:
+      if self._ecu_scan_status.get("running"):
+        return dict(self._ecu_scan_status)
+      self._ecu_scan_status.update({
+        "running": True,
+        "progress_pct": 0,
+        "current_ecu": "연결 준비중...",
+        "ecu_index": 0,
+        "ecu_total": len(EV4_ECU_DISCOVERY_PROFILES),
+        "probed": 0,
+        "found": 0,
+        "error": "",
+      })
+    self._ecu_scan_cancel_ev.clear()
+    self._ecu_scan_req_ev.set()
+    self._wake_ev.set()
+    self.start()
+    return self.get_ecu_scan_status()
+
+  def cancel_ecu_dump(self) -> dict[str, Any]:
+    self._ecu_scan_cancel_ev.set()
+    self._ecu_scan_req_ev.clear()
+    return self.get_ecu_scan_status()
+
+  def get_ecu_scan_status(self) -> dict[str, Any]:
+    with self._lock:
+      return dict(self._ecu_scan_status)
+
+  def list_logs(self) -> dict[str, Any]:
+    active_fn = self._logger.get_active_filename()
+    info = list_obd_logs(self.log_dir, active_name=active_fn)
+    info["logger"] = self._logger.get_state()
+    info["ecu_scan"] = self.get_ecu_scan_status()
+    return info
+
+  def read_log_bytes(self, name: str) -> tuple[bytes, str]:
+    return read_obd_log_bytes(self.log_dir, name)
+
+  def inspect_log(self, name: str) -> dict[str, Any]:
+    return inspect_obd_log(self.log_dir, name)
+
+  def delete_log(self, name: str) -> bool:
+    return delete_obd_log(self.log_dir, name, active_name=self._logger.get_active_filename())
+
+  def ingest_http(self, data: dict[str, Any]) -> dict[str, Any]:
+    src = str(data.get("source") or "http")
+    raw_frames: dict[str, str] = {}
+    frames = data.get("frames") if isinstance(data, dict) else None
+    if isinstance(frames, list):
+      for fr in frames:
+        if isinstance(fr, dict) and fr.get("hex"):
+          with suppress(Exception):
+            ecu_v = fr.get("ecu", EV4_BMS_UDS_TX_ADDR)
+            ecu = int(str(ecu_v), 16) if isinstance(ecu_v, str) else int(ecu_v)
+            did_v = fr.get("did", 0)
+            did = int(str(did_v), 16) if isinstance(did_v, str) else int(did_v)
+            hx = str(fr.get("hex") or "").replace(" ", "").replace("\n", "").strip().lower()
+            if hx:
+              raw_frames[f"{ecu:03x}:{did:04x}"] = hx
+    with self._lock:
+      log_on = bool(self._config.get("logging_enabled", True))
       self._decoder.load_uds_cache(only_if_newer=True)
-      res = self._decoder.ingest_obd_payload(data, source=str(data.get("source") or "http"))
+      res = self._decoder.ingest_obd_payload(data, source=src)
       if res.get("ingested", 0) > 0:
         self._last_poll_wall = time.time()
         self._poll_ok_count += 1
         snap = self._decoder.to_dict()
       else:
         snap = None
-    if snap is not None and self.on_update is not None:
-      with suppress(Exception):
-        self.on_update(snap)
+    if snap is not None:
+      if log_on:
+        self._logger.record(raw_frames or {"http:direct": "decoded"}, snap, source=src, device="http_ingest")
+      if self.on_update is not None:
+        with suppress(Exception):
+          self.on_update(snap)
     return res
 
   def _get_probe(self, force: bool = False) -> dict[str, Any]:
@@ -950,6 +1671,8 @@ class Ev4ObdController:
         "tpms": list(self._decoder.obd_tpms),
         "hvac_indoor_c": self._decoder.obd_hvac_indoor_c,
         "hvac_outdoor_c": self._decoder.obd_hvac_outdoor_c,
+        "logger": self._logger.get_state(),
+        "ecu_scan": dict(self._ecu_scan_status),
         **probe,
       }
 
@@ -978,13 +1701,17 @@ class Ev4ObdController:
     if include_slow:
       queries.extend(EV4_OBD_SLOW_QUERIES)
     got = 0
+    raw_frames: dict[str, str] = {}
     with self._lock:
+      log_on = bool(self._config.get("logging_enabled", True))
+      dev_name = self._device_name or source
       self._decoder.load_uds_cache(only_if_newer=True)
     for ecu, did in queries:
       if self._stop_ev.is_set():
         break
       raw = elm.read_did(ecu, did, wait_s=2.0)
       if raw:
+        raw_frames[f"{ecu:03x}:{did:04x}"] = raw.hex()
         with self._lock:
           if self._decoder.ingest_uds_reply(ecu, did, raw, source=source, save=False):
             got += 1
@@ -994,16 +1721,55 @@ class Ev4ObdController:
         self._last_poll_wall = time.time()
         self._poll_ok_count += 1
         snap = self._decoder.to_dict()
+      if log_on:
+        self._logger.record(raw_frames, snap, source=source, device=dev_name, elm_version=elm.elm_version)
       if self.on_update is not None:
         with suppress(Exception):
           self.on_update(snap)
     return got
 
+  def _execute_ecu_dump_on_link(self, elm: Elm327Protocol, source: str, device: str) -> None:
+    self._ecu_scan_req_ev.clear()
+    def _cb(prog: dict[str, Any]) -> None:
+      with self._lock:
+        self._ecu_scan_status.update(prog)
+    try:
+      res = run_ecu_discovery_scan(
+        elm,
+        log_dir=self.log_dir,
+        source=source,
+        device=device,
+        cancel_ev=self._ecu_scan_cancel_ev,
+        on_progress=_cb,
+      )
+      dump = res["dump"]
+      with self._lock:
+        self._ecu_scan_status.update({
+          "running": False,
+          "progress_pct": 100,
+          "current_ecu": "완료" if not dump.get("cancelled") else "중지됨",
+          "probed": int(dump.get("dids_probed", 0)),
+          "found": int(dump.get("dids_found", 0)),
+          "last_file": res["filename"],
+          "last_ecus_found": int(dump.get("ecus_found", 0)),
+          "last_dids_found": int(dump.get("dids_found", 0)),
+          "error": "",
+        })
+    except Exception as exc:
+      with self._lock:
+        self._ecu_scan_status.update({
+          "running": False,
+          "current_ecu": "오류",
+          "error": str(exc)[:180],
+        })
+
   def _run_loop(self) -> None:
     attempt = 0
     while not self._stop_ev.is_set():
       cfg = self.get_config()
-      if not cfg.get("enabled"):
+      want_dump = self._ecu_scan_req_ev.is_set()
+      if not cfg.get("enabled") and not want_dump:
+        self._logger.close()
         with self._lock:
           self._state = "off"
           self._active_transport = ""
@@ -1021,20 +1787,31 @@ class Ev4ObdController:
         elm = Elm327Protocol(link)
         elm.init()
         actual_tr = getattr(link, "transport_used", tr_name)
+        dev_name = str(getattr(link, "name", actual_tr))
         with self._lock:
           self._state = "connected"
           self._active_transport = actual_tr
-          self._device_name = str(getattr(link, "name", actual_tr))
+          self._device_name = dev_name
           self._elm_version = elm.elm_version
           self._last_error = ""
         attempt = 0
 
+        if not cfg.get("enabled") and self._ecu_scan_req_ev.is_set():
+          self._execute_ecu_dump_on_link(elm, actual_tr, dev_name)
+          continue
+
         last_med = 0.0
         last_slow = 0.0
         while not self._stop_ev.is_set():
+          if self._ecu_scan_req_ev.is_set():
+            self._execute_ecu_dump_on_link(elm, actual_tr, dev_name)
+            self._wake_ev.clear()
+            continue
           cur_cfg = self.get_config()
           if not cur_cfg.get("enabled") or self._wake_ev.is_set():
             self._wake_ev.clear()
+            if self._ecu_scan_req_ev.is_set():
+              continue
             break
           now = time.monotonic()
           do_med = (last_med <= 0.0) or ((now - last_med) >= 10.0)
@@ -1047,8 +1824,18 @@ class Ev4ObdController:
           wait_s = max(1.0, float(cur_cfg.get("poll_interval_s", 2.0)))
           if self._wake_ev.wait(timeout=wait_s):
             self._wake_ev.clear()
+            if self._ecu_scan_req_ev.is_set():
+              continue
             break
       except Exception as exc:
+        if self._ecu_scan_req_ev.is_set():
+          self._ecu_scan_req_ev.clear()
+          with self._lock:
+            self._ecu_scan_status.update({
+              "running": False,
+              "current_ecu": "연결 실패",
+              "error": str(exc)[:180],
+            })
         with self._lock:
           self._state = "error"
           self._last_error = str(exc)[:180]
@@ -1061,6 +1848,7 @@ class Ev4ObdController:
         if link is not None:
           with suppress(Exception):
             link.close()
+        self._logger.close()
         with self._lock:
           if self._state == "connected":
-            self._state = "disconnected"
+            self._state = "disconnected" if self._config.get("enabled") else "off"
