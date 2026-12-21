@@ -1,3 +1,4 @@
+import json
 import math
 import os
 import numpy as np
@@ -122,7 +123,31 @@ CUTIN_MODE_PREFIX: dict[int, str] = {
   1: "beep",
   2: "chime",
   3: "voice",
+  4: "hkmc",
+  6: "voice",
 }
+EV4_CUTIN_CAR_CHIME_MODES: frozenset[int] = frozenset({5, 6})
+EV4_CUTIN_CAR_CHIME_SHM_PATH = "/dev/shm/ev4_cutin_car_chime.json"
+NPILOT_SOUND_PREVIEW_SHM_PATH = "/dev/shm/npilot_sound_preview.json"
+
+
+def _write_ev4_cutin_car_chime_shm(side: str, mode: int, now_mono: float) -> bool:
+  parent = os.path.dirname(EV4_CUTIN_CAR_CHIME_SHM_PATH)
+  if not parent or not os.path.isdir(parent):
+    return False
+  tmp = f"{EV4_CUTIN_CAR_CHIME_SHM_PATH}.tmp.{os.getpid()}"
+  try:
+    with open(tmp, "w", encoding="utf-8") as f:
+      f.write(json.dumps({"mono": round(float(now_mono), 3), "wall": round(time.time(), 3), "side": str(side), "mode": int(mode)}))
+    os.replace(tmp, EV4_CUTIN_CAR_CHIME_SHM_PATH)
+    return True
+  except Exception:
+    try:
+      if os.path.exists(tmp):
+        os.unlink(tmp)
+    except Exception:
+      pass
+    return False
 
 def check_selfdrive_timeout_alert(sm):
   ss_missing = time.monotonic() - sm.recv_time['selfdriveState']
@@ -165,6 +190,8 @@ class Soundd:
     self._prev_cits_active_state: str = ""
     self._prev_bump_near: bool = False
     self._prev_cutin_side: str = ""
+    self._last_preview_wall: float = 0.0
+    self._preview_queue: list[str] = []
 
     self.spl_filter_weighted = FirstOrderFilter(0, 2.5, FILTER_DT, initialized=False)
     self.refresh_user_volume_prefs(force=True)
@@ -216,7 +243,7 @@ class Soundd:
     self.loaded_nav_cues: dict[str, np.ndarray] = {}
     npilot_dir = os.path.join(BASEDIR, "openpilot/selfdrive/assets/sounds/npilot")
     cue_specs = [(p, c) for p in ("chime", "voice") for c in NAV_CUE_KEYS] + [
-      (p, c) for p in ("beep", "chime", "voice") for c in CUTIN_CUE_KEYS
+      (p, c) for p in ("beep", "chime", "voice", "hkmc") for c in CUTIN_CUE_KEYS
     ]
     for prefix, cue in cue_specs:
       key = f"{prefix}_{cue}"
@@ -232,25 +259,33 @@ class Soundd:
         pass
 
   def trigger_cutin_cue(self, side: str, now: float | None = None) -> bool:
-    prefix = CUTIN_MODE_PREFIX.get(self.cutin_alert_sound)
-    if not prefix or self.user_volume_scale <= 0.0:
+    mode = int(self.cutin_alert_sound)
+    prefix = CUTIN_MODE_PREFIX.get(mode)
+    want_car_chime = mode in EV4_CUTIN_CAR_CHIME_MODES
+    if not prefix and not want_car_chime:
       return False
     if self.current_alert != AudibleAlert.none:
       return False
     cue_name = "cutin_left" if side == "left" else ("cutin_right" if side == "right" else "")
     if not cue_name:
       return False
-    asset_key = f"{prefix}_{cue_name}"
-    if asset_key not in self.loaded_nav_cues:
-      return False
     t_now = time.monotonic() if now is None else float(now)
     cd = NAV_CUE_COOLDOWN_S.get(cue_name, 4.5)
     if (t_now - self._cue_last_played.get(cue_name, -1e9)) < cd:
       return False
-    self._cue_last_played[cue_name] = t_now
-    self._cue_sound_key = asset_key
-    self._cue_frame = 0
-    return True
+    triggered = False
+    if want_car_chime:
+      _write_ev4_cutin_car_chime_shm(side, mode, t_now)
+      triggered = True
+    if prefix and self.user_volume_scale > 0.0:
+      asset_key = f"{prefix}_{cue_name}"
+      if asset_key in self.loaded_nav_cues:
+        self._cue_sound_key = asset_key
+        self._cue_frame = 0
+        triggered = True
+    if triggered:
+      self._cue_last_played[cue_name] = t_now
+    return triggered
 
   def trigger_nav_cue(self, cue_name: str, now: float | None = None) -> bool:
     if self.nav_sound_mode <= 0 or self.user_volume_scale <= 0.0:
@@ -279,6 +314,31 @@ class Soundd:
     ss = sm['selfdriveState'] if sm.alive.get('selfdriveState', False) else None
     engaged = bool(ss.enabled) if ss is not None else False
     active = bool(ss.active) if ss is not None else False
+
+    # Parked web UI preview playback via soundd (avoids ALSA conflict when soundd owns audio stream)
+    if not engaged and self.current_alert == AudibleAlert.none:
+      v_parked = True
+      if sm.alive.get('carState', False):
+        try:
+          v_parked = abs(float(sm['carState'].vEgo)) < 0.3
+        except Exception:
+          v_parked = False
+      if v_parked:
+        if os.path.isfile(NPILOT_SOUND_PREVIEW_SHM_PATH):
+          try:
+            st = os.stat(NPILOT_SOUND_PREVIEW_SHM_PATH)
+            if st.st_mtime > self._last_preview_wall and (time.time() - st.st_mtime) <= 10.0:
+              with open(NPILOT_SOUND_PREVIEW_SHM_PATH, "r", encoding="utf-8") as pf:
+                pdata = json.load(pf)
+              self._last_preview_wall = st.st_mtime
+              req_keys = pdata.get("keys") if isinstance(pdata, dict) else None
+              if isinstance(req_keys, list):
+                self._preview_queue = [str(k) for k in req_keys[:2] if str(k) in self.loaded_nav_cues]
+          except Exception:
+            pass
+        if self._cue_sound_key is None and self._preview_queue:
+          self._cue_sound_key = self._preview_queue.pop(0)
+          self._cue_frame = 0
 
     # 0) EV4 Multi-Radar Cut-in Warning (highest priority among non-critical cues; works in Cruise & MAD)
     cutin_side_now = ""
@@ -409,6 +469,8 @@ class Soundd:
     if cue_key is not None and self.user_volume_scale > 0.0:
       is_cutin_cue = cue_key.endswith("_cutin_left") or cue_key.endswith("_cutin_right")
       cue_enabled = (self.cutin_alert_sound > 0) if is_cutin_cue else (self.nav_sound_mode > 0)
+      if self._last_preview_wall > 0.0 and (time.time() - self._last_preview_wall) <= 8.0:
+        cue_enabled = True
       if cue_enabled:
         cue_data = self.loaded_nav_cues.get(cue_key)
         if cue_data is not None and self._cue_frame < len(cue_data):

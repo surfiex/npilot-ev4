@@ -3174,6 +3174,9 @@ function makeFieldCard(group, spec, opts){
           if(v === 1) return ["beep_cutin_left", "beep_cutin_right"];
           if(v === 2) return ["chime_cutin_left", "chime_cutin_right"];
           if(v === 3) return ["voice_cutin_left", "voice_cutin_right"];
+          if(v === 4) return ["hkmc_cutin_left", "hkmc_cutin_right"];
+          if(v === 5) return ["hkmc_cutin_left", "hkmc_cutin_right"];
+          if(v === 6) return ["hkmc_cutin_left", "voice_cutin_left"];
           return [];
         }
         if(v === 1) return ["chime_overtake_start", "chime_atc_left"];
@@ -6644,6 +6647,8 @@ _ALLOWED_PREVIEW_WAVS: frozenset[str] = frozenset({
   "chime_cutin_right",
   "voice_cutin_left",
   "voice_cutin_right",
+  "hkmc_cutin_left",
+  "hkmc_cutin_right",
   "chime_atc_left",
   "chime_atc_right",
   "chime_overtake_start",
@@ -7450,7 +7455,26 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       self._send_json(404, {"ok": False, "error": "요청한 알림음 파일을 찾을 수 없습니다."})
       return
     if not _is_preview_offroad():
-      self._send_json(409, {"ok": False, "error": "주행 중에는 안전상 콤마4 스피커 테스트가 비활성화됩니다. 폰/PC 미리듣기를 이용해 주세요."})
+      # Allow parked onroad preview (gear P, 0 km/h, not engaged) via soundd SHM so ALSA never conflicts!
+      live_st = self.server.summary_collector.get_live_device_state()
+      is_parked_safe = (
+        isinstance(live_st, dict)
+        and str(live_st.get("gear") or "") == "P"
+        and float(live_st.get("v_kph", 99.0) or 0.0) < 1.0
+        and not bool(live_st.get("engaged", False))
+      )
+      if is_parked_safe:
+        shm_p = "/dev/shm/npilot_sound_preview.json"
+        tmp_p = f"{shm_p}.tmp.{os.getpid()}"
+        try:
+          with open(tmp_p, "w", encoding="utf-8") as pf:
+            pf.write(json.dumps({"keys": valid_keys, "wall": round(time.time(), 3)}))
+          os.replace(tmp_p, shm_p)
+          self._send_json(200, {"ok": True, "keys": valid_keys, "message": "정차(P단) 상태 — 콤마4 스피커(soundd)로 테스트 재생 중입니다."})
+          return
+        except Exception:
+          pass
+      self._send_json(409, {"ok": False, "error": "주행 중에는 안전상 콤마4 스피커 테스트가 비활성화됩니다. 정차(P단) 또는 폰/PC 미리듣기를 이용해 주세요."})
       return
     try:
       common_vals = ntune_read_group("common")

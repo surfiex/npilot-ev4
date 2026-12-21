@@ -31,7 +31,10 @@ CUTIN_ALERT_SOUND_OPTIONS: list[tuple[str, int]] = [
   ("끄기(화면만)", 0),
   ("짧은 경고음", 1),
   ("차임음", 2),
-  ("한국어 음성", 3),
+  ("아나운서 음성", 3),
+  ("현대·기아 ccNC", 4),
+  ("EV4 순정 스피커", 5),
+  ("순정+음성 함께", 6),
 ]
 SCREEN_BRIGHTNESS_OPTIONS: list[tuple[str, int]] = [
   ("자동", 0),
@@ -214,14 +217,14 @@ class NavSoundModeToggleMici(BigMultiToggle):
 
 
 class CutinAlertSoundToggleMici(BigMultiToggle):
-  """Multi-state toggle bound to ntune common.cutinAlertSound (0=Off, 1=Short Beep, 2=Chime, 3=Korean Voice)."""
+  """Multi-state toggle bound to ntune common.cutinAlertSound (0=Off..6=EV4 OEM + Voice)."""
 
   def __init__(self):
     super().__init__(
       "끼어들기 경고 알림음",
       [label for label, _ in CUTIN_ALERT_SOUND_OPTIONS],
       select_callback=self._on_select,
-      description="옆 차로 끼어들기 차량 감지 시 짧은 경고음, 차임음, 한국어 음성('좌측/우측 끼어들기 주의') 중 원하는 알림 방식을 선택합니다.",
+      description="짧은 경고음 · 차임음 · 아나운서 음성 · 현대·기아 ccNC 톤 · EV4 차량 순정 스피커 · 동시 재생 중 원하는 방식을 선택합니다.",
     )
     self._label_to_val = dict(CUTIN_ALERT_SOUND_OPTIONS)
     self.refresh()

@@ -1,5 +1,7 @@
 import copy
+import json
 import math
+import os
 import time
 from collections.abc import Mapping
 from typing import Any
@@ -16,6 +18,32 @@ BLINK_HOLD_CROSS_NEAR_M = 1.0
 BLINK_HOLD_CROSS_JUMP_M = 1.5
 BLINK_HOLD_RELEASE_PROGRESS = 0.6
 HAZARD_REQUEST_BIT_1EA = 104  # ADRV_0x1ea byte 13 bit 0 (ccNC / EV4 exterior hazard request)
+EV4_CUTIN_CAR_CHIME_SHM_PATH = "/dev/shm/ev4_cutin_car_chime.json"
+_CUTIN_CHIME_CACHE_MONO = 0.0
+_CUTIN_CHIME_ACTIVE = False
+
+
+def _read_ev4_cutin_car_chime_active(max_age_s: float = 0.65) -> bool:
+  """Return True while a fresh EV4 OEM car-speaker cut-in chime pulse (mode 5/6) is active."""
+  global _CUTIN_CHIME_CACHE_MONO, _CUTIN_CHIME_ACTIVE
+  now = time.monotonic()
+  if (now - _CUTIN_CHIME_CACHE_MONO) < 0.05:
+    return _CUTIN_CHIME_ACTIVE
+  _CUTIN_CHIME_CACHE_MONO = now
+  active = False
+  try:
+    st = os.stat(EV4_CUTIN_CAR_CHIME_SHM_PATH)
+    if (time.time() - st.st_mtime) <= max_age_s:
+      with open(EV4_CUTIN_CAR_CHIME_SHM_PATH, "r", encoding="utf-8") as f:
+        d = json.load(f)
+      if isinstance(d, dict) and int(d.get("mode", 0)) in (5, 6):
+        wall = float(d.get("wall", 0.0) or 0.0)
+        if wall > 0.0 and 0.0 <= (time.time() - wall) <= max_age_s:
+          active = True
+  except Exception:
+    active = False
+  _CUTIN_CHIME_ACTIVE = active
+  return active
 
 
 def _set_canfd_raw_bit(msg: tuple[int, bytes, int], bit: int, value: int) -> tuple[int, bytes, int]:
@@ -644,7 +672,8 @@ def _encode_ccnc_0x161_curvature(steering_angle_deg: float, lat_active: bool, de
 
 
 def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_warning, right_lane_warning, stopping,
-                         long_engaged=None, reverse_hazard: bool = False):
+                         long_engaged=None, reverse_hazard: bool = False,
+                         cutin_car_chime_active: bool | None = None):
   ret = []
   if not (CP.flags & HyundaiFlags.CANFD_CAMERA_SCC):
     return ret
@@ -772,7 +801,9 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
         u161["ALERTS_2"] = 0
         u161["DAW_ICON"] = 0
       if stock_161.get("ALERTS_1", 0) == 0:
-        u161["SOUNDS_1"] = 0
+        car_chime = _read_ev4_cutin_car_chime_active() if cutin_car_chime_active is None else bool(cutin_car_chime_active)
+        # Mode 5/6: pulse EV4 OEM car-speaker FAST BEEP (SOUNDS_1=3) on cut-in without touching ALERTS_1 emergency bits
+        u161["SOUNDS_1"] = 3 if (ev4_visual and car_chime) else 0
         u161["SOUNDS_2"] = 0
         u161["SOUNDS_4"] = 0
       if stock_161.get("ALERTS_3", 0) in (3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 17, 19, 20, 26, 27, 28):
