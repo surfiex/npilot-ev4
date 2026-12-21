@@ -468,9 +468,19 @@ class TestEv4BatteryCcncAndObdEngine(unittest.TestCase):
         probe = probe_bluetooth_support()
         self.assertIn("kernel_bt_ok", probe)
         self.assertIn("bluez_available", probe)
+        self.assertIn("os_bt_capable", probe)
+        self.assertIn("agnos_version", probe)
         self.assertTrue(is_obd_serial_port("/dev/rfcomm0"))
         for sp in probe["serial_ports"]:
           self.assertTrue(is_obd_serial_port(sp))
+
+        # Verify launch_chffrplus.sh accepts 20.8-carrot-bt1 and agnos-bt.json is valid
+        repo_root = Path(__file__).resolve().parents[4]
+        lsh = (repo_root / "launch_chffrplus.sh").read_text(encoding="utf-8")
+        self.assertIn("-carrot-bt1", lsh)
+        bt_manifest = json.loads((repo_root / "openpilot/system/hardware/comma/agnos-bt.json").read_text(encoding="utf-8"))
+        self.assertEqual([p["name"] for p in bt_manifest], ["xbl", "xbl_config", "abl", "aop", "devcfg", "boot", "system"])
+        self.assertIn("agnos-20.8-carrot-bt1", bt_manifest[-1]["url"])
 
         # Verify TURZX HUD Page 5 & Page 6 render cleanly with OBD 93-cell + remaining_kwh
         from openpilot.selfdrive.controls.neokii.turzx_hud import HudTelemetryState, TurzxHudRenderer

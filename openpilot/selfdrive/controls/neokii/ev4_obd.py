@@ -38,15 +38,26 @@ from openpilot.selfdrive.controls.neokii.ev4_battery import (
   Ev4BatteryDecoder,
 )
 
-# ELM327 BLE GATT UUID pairs: standard Infocar/Veepeak/Vgate (FFF0) + HM-10 clones (FFE0)
+# ELM327 BLE GATT UUID pairs:
+# 1) Standard FFF0 (Vgate iCar Pro BLE 4.0, Infocar, Veepeak, OBDLink CX)
+# 2) HM-10 FFE0 clones
+# 3) Nordic UART Service (NUS) used by select BLE ELM327/OBDLink adapters
 BLE_UUID_PAIRS: tuple[tuple[str, str], ...] = (
   ("0000fff2-0000-1000-8000-00805f9b34fb", "0000fff1-0000-1000-8000-00805f9b34fb"),
   ("0000ffe1-0000-1000-8000-00805f9b34fb", "0000ffe1-0000-1000-8000-00805f9b34fb"),
+  ("6e400002-b5a3-f393-e0a9-e50e24dcca9e", "6e400003-b5a3-f393-e0a9-e50e24dcca9e"),
 )
 SPP_UUID = "00001101-0000-1000-8000-00805f9b34fb"
 BLUEZ_DEVICE = "org.bluez.Device1"
 BLUEZ_ADAPTER = "org.bluez.Adapter1"
 BLUEZ_GATT = "org.bluez.GattCharacteristic1"
+CARROT_BT_ENABLED_FLAG = "/data/bluetooth/ENABLED"
+CARROT_BT_SERVICE_PATHS = (
+  "/usr/lib/systemd/system/carrot-bluetooth-radio.service",
+  "/lib/systemd/system/carrot-bluetooth-radio.service",
+  "/etc/systemd/system/carrot-bluetooth-radio.service",
+)
+_OBD_NAME_HINTS = ("vgate", "icar", "obd", "elm", "vlink", "veepeak", "infocar", "konnwei", "carista", "ios-vlink", "android-vlink")
 
 ELM_INIT_CMDS: tuple[str, ...] = ("ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP6", "ATCAF1")
 _READ_REQ_RE = re.compile(r"^22[0-9A-F]{4}$")
@@ -211,8 +222,73 @@ def list_serial_ports() -> list[str]:
   return ports
 
 
+def _sudo_run(*args: str, timeout: float = 12.0) -> subprocess.CompletedProcess:
+  return subprocess.run(("sudo", "-n", *args), capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def has_carrot_bt_service() -> bool:
+  return any(os.path.isfile(p) for p in CARROT_BT_SERVICE_PATHS)
+
+
+def is_bt_radio_enabled() -> bool:
+  if has_carrot_bt_service():
+    with suppress(Exception):
+      return _sudo_run("test", "-f", CARROT_BT_ENABLED_FLAG, timeout=3.0).returncode == 0
+  return False
+
+
+def set_bluetooth_radio(enable: bool) -> dict[str, Any]:
+  """Start or stop AGNOS 20.8-carrot-bt1 Bluetooth radio service cleanly."""
+  if not has_carrot_bt_service():
+    return {"ok": False, "error": "carrot-bluetooth-radio service not present on this OS"}
+  if enable:
+    for cmd in (
+      ("mkdir", "-p", "/data/bluetooth"),
+      ("touch", CARROT_BT_ENABLED_FLAG),
+      ("systemctl", "start", "carrot-bluetooth-radio"),
+    ):
+      r = _sudo_run(*cmd, timeout=20.0)
+      if r.returncode != 0:
+        return {"ok": False, "error": (r.stderr or r.stdout or "radio start failed").strip()[:120]}
+    # Wait up to 8s for BlueZ adapter hci0 to attach
+    end = time.monotonic() + 8.0
+    while time.monotonic() < end:
+      st = probe_bluetooth_support()
+      if st.get("bluez_available"):
+        return {"ok": True, "radio_enabled": True, "adapters": st.get("bt_adapters", [])}
+      time.sleep(0.4)
+    return {"ok": True, "radio_enabled": True, "adapters": []}
+  for cmd in (
+    ("rm", "-f", CARROT_BT_ENABLED_FLAG),
+    ("systemctl", "stop", "carrot-bluetooth-radio"),
+    ("systemctl", "stop", "bluetooth"),
+  ):
+    with suppress(Exception):
+      _sudo_run(*cmd, timeout=6.0)
+  return {"ok": True, "radio_enabled": False}
+
+
+def _set_adapter_bredr(adapter_path: str, enable: bool) -> bool:
+  """Toggle BR/EDR on hciN via btmgmt (off for dual-mode BLE like Vgate iCar Pro, on for Classic SPP like OBDLink)."""
+  if "hci" not in adapter_path:
+    return False
+  idx = adapter_path.rsplit("hci", 1)[-1]
+  with suppress(Exception):
+    info = _sudo_run("btmgmt", "--index", idx, "info", timeout=4.0).stdout
+    cur = next((ln.split(":", 1)[1].split() for ln in info.splitlines() if "current settings" in ln), [])
+    want_on = bool(enable)
+    is_on = "br/edr" in cur
+    if want_on == is_on and "powered" in cur:
+      return False
+    _sudo_run("btmgmt", "--index", idx, "power", "off", timeout=4.0)
+    _sudo_run("btmgmt", "--index", idx, "bredr", "on" if want_on else "off", timeout=4.0)
+    _sudo_run("btmgmt", "--index", idx, "power", "on", timeout=4.0)
+    return True
+  return False
+
+
 def probe_bluetooth_support() -> dict[str, Any]:
-  """Detect kernel CONFIG_BT, BlueZ D-Bus service, BT adapters, and pyserial without raising."""
+  """Detect kernel CONFIG_BT, BlueZ D-Bus service, carrot-bluetooth-radio, BT adapters, and pyserial."""
   kernel_bt_ok = False
   kernel_bt_err = ""
   if hasattr(socket, "AF_BLUETOOTH") and hasattr(socket, "BTPROTO_RFCOMM"):
@@ -225,6 +301,15 @@ def probe_bluetooth_support() -> dict[str, Any]:
   else:
     kernel_bt_err = "AF_BLUETOOTH unavailable in Python build"
 
+  agnos_version = ""
+  if os.path.isfile("/VERSION"):
+    with suppress(OSError):
+      with open("/VERSION", "r", encoding="utf-8") as vf:
+        agnos_version = vf.read().strip()
+
+  carrot_bt_svc = has_carrot_bt_service()
+  radio_on = is_bt_radio_enabled() if carrot_bt_svc else False
+
   bluez_dbus_ok = False
   adapters: list[str] = []
   try:
@@ -236,6 +321,8 @@ def probe_bluetooth_support() -> dict[str, Any]:
       objs = unwrap_msg(conn.send_and_get_reply(msg, timeout=2.0))[0]
       bluez_dbus_ok = True
       adapters = sorted(p for p, v in objs.items() if BLUEZ_ADAPTER in v)
+      if adapters and not carrot_bt_svc:
+        radio_on = True
   except Exception:
     bluez_dbus_ok = False
 
@@ -247,8 +334,12 @@ def probe_bluetooth_support() -> dict[str, Any]:
     pyserial_ok = False
 
   return {
+    "agnos_version": agnos_version,
     "kernel_bt_ok": kernel_bt_ok,
     "kernel_bt_err": kernel_bt_err,
+    "carrot_bt_service": carrot_bt_svc,
+    "radio_enabled": radio_on,
+    "os_bt_capable": bool(kernel_bt_ok and (bluez_dbus_ok or carrot_bt_svc)),
     "bluez_dbus_ok": bluez_dbus_ok,
     "bluez_available": bool(kernel_bt_ok and bluez_dbus_ok and adapters),
     "bt_adapters": adapters,
@@ -257,8 +348,12 @@ def probe_bluetooth_support() -> dict[str, Any]:
   }
 
 
-def scan_bluetooth_devices(timeout_s: float = 6.0) -> list[dict[str, Any]]:
-  """Return known + newly discovered BlueZ devices when BlueZ D-Bus is active."""
+def scan_bluetooth_devices(timeout_s: float = 6.0, *, ensure_radio: bool = True) -> list[dict[str, Any]]:
+  """Return known + newly discovered BlueZ devices (auto-starts carrot-bluetooth-radio when present)."""
+  if ensure_radio and has_carrot_bt_service():
+    st = probe_bluetooth_support()
+    if not st.get("bluez_available"):
+      set_bluetooth_radio(True)
   try:
     from jeepney import DBusAddress, new_method_call
     from jeepney.io.blocking import open_dbus_connection
@@ -275,6 +370,10 @@ def scan_bluetooth_devices(timeout_s: float = 6.0) -> list[dict[str, Any]]:
       objs = _call("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")[0]
       adapters = sorted(p for p, v in objs.items() if BLUEZ_ADAPTER in v)
       if adapters:
+        # Ensure BR/EDR is enabled during discovery so both BLE (Vgate) and Classic (OBDLink) are visible
+        _set_adapter_bredr(adapters[0], True)
+        with suppress(Exception):
+          _call(adapters[0], BLUEZ_ADAPTER, "SetDiscoveryFilter", "a{sv}", ({},), tmo=3.0)
         with suppress(Exception):
           _call(adapters[0], BLUEZ_ADAPTER, "StartDiscovery", tmo=3.0)
           time.sleep(max(1.0, min(10.0, float(timeout_s))))
@@ -288,19 +387,84 @@ def scan_bluetooth_devices(timeout_s: float = 6.0) -> list[dict[str, Any]]:
         if not mac:
           continue
         name = str(props.get("Alias", ("s", ""))[1] or props.get("Name", ("s", ""))[1] or mac)
-        uuids = list(props.get("UUIDs", ("as", []))[1])
+        uuids = [str(u).lower() for u in props.get("UUIDs", ("as", []))[1]]
         rssi = props.get("RSSI", ("n", None))[1]
+        lname = name.lower()
+        is_obd = any(h in lname for h in _OBD_NAME_HINTS) or (SPP_UUID in uuids)
         devices[mac] = {
           "mac": mac,
           "name": name,
           "paired": bool(props.get("Paired", ("b", False))[1]),
+          "trusted": bool(props.get("Trusted", ("b", False))[1]),
           "connected": bool(props.get("Connected", ("b", False))[1]),
           "has_spp": SPP_UUID in uuids,
+          "is_obd_likely": is_obd,
           "rssi": int(rssi) if rssi is not None else None,
         }
   except Exception:
     return []
-  return sorted(devices.values(), key=lambda x: (not x["paired"], -(x["rssi"] if x["rssi"] is not None else -999), x["name"]))
+  return sorted(
+    devices.values(),
+    key=lambda x: (not x["is_obd_likely"], not x["paired"], -(x["rssi"] if x["rssi"] is not None else -999), x["name"]),
+  )
+
+
+def pair_bluetooth_device(mac: str, pin: str = "1234", timeout_s: float = 25.0) -> dict[str, Any]:
+  """Pair & trust a Classic Bluetooth SPP OBD dongle (e.g. OBDLink LX/MX+) via bluetoothctl."""
+  m = str(mac or "").strip().upper()
+  if not _MAC_RE.fullmatch(m):
+    return {"ok": False, "error": "Invalid MAC address"}
+  pin_s = re.sub(r"[^0-9A-Za-z]", "", str(pin or "1234"))[:16] or "1234"
+  if has_carrot_bt_service():
+    st = probe_bluetooth_support()
+    if not st.get("bluez_available"):
+      set_bluetooth_radio(True)
+    if st.get("bt_adapters"):
+      _set_adapter_bredr(st["bt_adapters"][0], True)
+  try:
+    proc = subprocess.Popen(
+      ["bluetoothctl"],
+      stdin=subprocess.PIPE,
+      stdout=subprocess.PIPE,
+      stderr=subprocess.STDOUT,
+      text=True,
+    )
+    script = f"agent KeyboardDisplay\ndefault-agent\npairable on\nscan on\n"
+    assert proc.stdin is not None
+    proc.stdin.write(script)
+    proc.stdin.flush()
+    time.sleep(2.5)
+    proc.stdin.write(f"pair {m}\n")
+    proc.stdin.flush()
+    # Feed yes + PIN responses in case JustWorks confirmation or PIN is requested
+    for _ in range(3):
+      time.sleep(1.5)
+      with suppress(Exception):
+        proc.stdin.write(f"yes\n{pin_s}\n")
+        proc.stdin.flush()
+    time.sleep(2.0)
+    proc.stdin.write(f"trust {m}\nscan off\nquit\n")
+    proc.stdin.flush()
+    out, _ = proc.communicate(timeout=max(5.0, float(timeout_s)))
+    # Verify via BlueZ D-Bus whether device is now Paired
+    paired = False
+    has_spp = False
+    with suppress(Exception):
+      from jeepney import DBusAddress, new_method_call
+      from jeepney.io.blocking import open_dbus_connection
+      from jeepney.wrappers import unwrap_msg
+      with open_dbus_connection(bus="SYSTEM") as conn:
+        msg = new_method_call(DBusAddress("/", bus_name="org.bluez", interface="org.freedesktop.DBus.ObjectManager"), "GetManagedObjects")
+        objs = unwrap_msg(conn.send_and_get_reply(msg, timeout=4.0))[0]
+        for _p, ifaces in objs.items():
+          pr = ifaces.get(BLUEZ_DEVICE)
+          if pr and str(pr.get("Address", ("s", ""))[1]).upper() == m:
+            paired = bool(pr.get("Paired", ("b", False))[1])
+            has_spp = SPP_UUID in [str(u).lower() for u in pr.get("UUIDs", ("as", []))[1]]
+            break
+    return {"ok": paired, "mac": m, "paired": paired, "has_spp": has_spp, "log": out[-300:].strip()}
+  except Exception as exc:
+    return {"ok": False, "mac": m, "error": str(exc)[:160]}
 
 
 def parse_elm327_uds_reply(resp: str, did: int) -> bytes:
@@ -476,7 +640,7 @@ class SerialElmLink:
 
 
 class BluezElmLink:
-  """Native BlueZ ELM327 link supporting both BLE GATT (FFF0/FFE0) and Classic SPP RFCOMM."""
+  """Native BlueZ ELM327 link supporting both BLE GATT (FFF0/FFE0/NUS) and Classic SPP RFCOMM."""
 
   def __init__(self, mac: str) -> None:
     self.mac = str(mac or "").strip().upper()
@@ -487,6 +651,7 @@ class BluezElmLink:
     self.sock: socket.socket | None = None
     self.name = f"ble://{self.mac}"
     self.transport_used = "ble"
+    self._bredr_disabled_adapter: str | None = None
 
   def _call(self, path: str, iface: str, method: str, sig=None, body=(), timeout: float = 10.0):
     from jeepney import DBusAddress, new_method_call
@@ -514,26 +679,40 @@ class BluezElmLink:
       raise ValueError("Invalid Bluetooth MAC address (format AA:BB:CC:DD:EE:FF)")
     info = probe_bluetooth_support()
     if not info["kernel_bt_ok"]:
-      raise OSError(f"AGNOS kernel has no Bluetooth driver ({info['kernel_bt_err']}); use TCP bridge, USB-Serial, or Carrot-AGNOS")
+      raise OSError(f"AGNOS kernel has no Bluetooth driver ({info['kernel_bt_err']}); install 20.8-carrot-bt1 or use TCP/USB")
+    if not info["bluez_available"] and info.get("carrot_bt_service"):
+      res = set_bluetooth_radio(True)
+      if not res.get("ok"):
+        raise OSError(f"Bluetooth radio failed: {res.get('error')}")
+      info = probe_bluetooth_support()
     if not info["bluez_dbus_ok"]:
       raise OSError("BlueZ daemon (org.bluez) not running")
 
     from jeepney.io.blocking import open_dbus_connection
     self.conn = open_dbus_connection(bus="SYSTEM", enable_fds=True)
-    objs = self._objects()
-    adapters = sorted(p for p, v in objs.items() if BLUEZ_ADAPTER in v)
-    if not adapters:
+    end = time.monotonic() + 8.0
+    adapter = None
+    objs = {}
+    while time.monotonic() < end:
+      objs = self._objects()
+      adapters = sorted(p for p, v in objs.items() if BLUEZ_ADAPTER in v)
+      if adapters:
+        adapter = adapters[0]
+        break
+      time.sleep(0.4)
+    if not adapter:
       raise LookupError("No Bluetooth adapter found")
-    adapter = adapters[0]
 
-    # 1) Classic paired SPP dongle -> RFCOMM socket
+    # 1) Classic paired SPP dongle (e.g. OBDLink LX/MX+) -> RFCOMM socket
     dev_entry = next(
       ((p, i[BLUEZ_DEVICE]) for p, i in objs.items() if BLUEZ_DEVICE in i and str(i[BLUEZ_DEVICE].get("Address", ("s", ""))[1]).upper() == self.mac),
       None,
     )
     if dev_entry is not None:
       _p, props = dev_entry
-      if props.get("Paired", ("b", False))[1] and SPP_UUID in props.get("UUIDs", ("as", []))[1]:
+      uuids = [str(u).lower() for u in props.get("UUIDs", ("as", []))[1]]
+      if props.get("Paired", ("b", False))[1] and SPP_UUID in uuids:
+        _set_adapter_bredr(adapter, True)
         sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
         try:
           sock.settimeout(12.0)
@@ -548,16 +727,23 @@ class BluezElmLink:
         self.name = str(props.get("Alias", ("s", self.mac))[1])
         return
 
-    # 2) BLE GATT dongle (FFF0 or FFE0)
+    # 2) BLE GATT dongle (Vgate iCar Pro BLE 4.0 / OBDLink CX / Infocar):
+    # Switch adapter to LE-only so BlueZ 5.72 doesn't try BR/EDR on dual-mode dongles!
+    if _set_adapter_bredr(adapter, False):
+      self._bredr_disabled_adapter = adapter
     dev_path = None
     if dev_entry is not None and dev_entry[1].get("Connected", ("b", False))[1]:
       dev_path = dev_entry[0]
     else:
+      # Forget any stale non-paired cached BR/EDR entry before LE scan
+      if dev_entry is not None and not dev_entry[1].get("Paired", ("b", False))[1]:
+        with suppress(Exception):
+          self._call(adapter, BLUEZ_ADAPTER, "RemoveDevice", "o", (dev_entry[0],), timeout=3.0)
       with suppress(Exception):
         self._call(adapter, BLUEZ_ADAPTER, "SetDiscoveryFilter", "a{sv}", ({"Transport": ("s", "le")},), timeout=3.0)
       self._call(adapter, BLUEZ_ADAPTER, "StartDiscovery", timeout=5.0)
       try:
-        end = time.monotonic() + 12.0
+        end = time.monotonic() + 14.0
         while time.monotonic() < end:
           for p, i in self._objects().items():
             pr = i.get(BLUEZ_DEVICE)
@@ -572,7 +758,7 @@ class BluezElmLink:
           self._call(adapter, BLUEZ_ADAPTER, "StopDiscovery", timeout=3.0)
 
     if not dev_path:
-      raise LookupError(f"BLE dongle {self.mac} not advertising")
+      raise LookupError(f"BLE dongle {self.mac} not advertising (check car ignition/OBD power)")
     self.dev_path = dev_path
     with suppress(Exception):
       self.name = str(self._prop(dev_path, BLUEZ_DEVICE, "Alias"))
@@ -591,7 +777,7 @@ class BluezElmLink:
     }
     matched = next(((chars[w], chars[n]) for w, n in BLE_UUID_PAIRS if w in chars and n in chars), None)
     if matched is None:
-      raise LookupError("BLE device has no FFF0/FFE0 ELM327 GATT service")
+      raise LookupError("BLE device has no FFF0/FFE0/NUS ELM327 GATT service")
     self.write_path, notify_path = matched
     fd_obj, _mtu = self._call(notify_path, BLUEZ_GATT, "AcquireNotify", "a{sv}", ({},), timeout=5.0)
     self.fd = fd_obj.to_raw_fd()
@@ -645,6 +831,9 @@ class BluezElmLink:
         from jeepney.io.blocking import open_dbus_connection
         with open_dbus_connection(bus="SYSTEM") as c:
           c.send_and_get_reply(new_method_call(DBusAddress(dev, bus_name="org.bluez", interface=BLUEZ_DEVICE), "Disconnect"), timeout=3.0)
+    if self._bredr_disabled_adapter:
+      _set_adapter_bredr(self._bredr_disabled_adapter, True)
+      self._bredr_disabled_adapter = None
 
 
 class Ev4ObdController:
@@ -774,7 +963,7 @@ class Ev4ObdController:
     if tr == "serial":
       return SerialElmLink(cfg.get("serial_port", ""), int(cfg.get("serial_baud", 38400))), "serial"
     # Auto-select priority: native BlueZ (if OS has BT & MAC set) -> USB-Serial -> Wi-Fi/TCP bridge
-    if cfg.get("ble_mac") and probe.get("bluez_available"):
+    if cfg.get("ble_mac") and probe.get("os_bt_capable"):
       return BluezElmLink(cfg["ble_mac"]), "ble"
     if cfg.get("serial_port") or probe.get("serial_ports"):
       return SerialElmLink(cfg.get("serial_port") or probe["serial_ports"][0], int(cfg.get("serial_baud", 38400))), "serial"

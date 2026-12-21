@@ -35,7 +35,12 @@ from openpilot.selfdrive.controls.neokii.drive_summary import (
 )
 from openpilot.selfdrive.controls.neokii.ev4_battery import EV4_BMS_UDS_CACHE_PATH
 from openpilot.selfdrive.controls.neokii.ev4_can_catalog import Ev4CanLabController
-from openpilot.selfdrive.controls.neokii.ev4_obd import Ev4ObdController, scan_bluetooth_devices
+from openpilot.selfdrive.controls.neokii.ev4_obd import (
+  Ev4ObdController,
+  pair_bluetooth_device,
+  scan_bluetooth_devices,
+  set_bluetooth_radio,
+)
 from openpilot.selfdrive.controls.neokii.turzx_hud import TurzxHudController
 from openpilot.selfdrive.controls.ntune import (
   CONF_PATH,
@@ -4840,14 +4845,20 @@ function renderBatteryTab(root){
   const ost = osObj.state || "off";
   const ostMap = {connected: ["연결됨", "var(--ok)"], connecting: ["연결중", "var(--warn)"], error: ["오류", "var(--danger)"], disconnected: ["재연결 대기", "var(--warn)"], off: ["꺼짐", "var(--muted)"]};
   const [ostLbl, ostCol] = ostMap[ost] || [ost, "var(--muted)"];
-  const btNote = osObj.kernel_bt_ok && osObj.bluez_available
-    ? `<div style="padding:8px 12px;border-radius:8px;background:rgba(22,163,74,.10);border:1px solid rgba(22,163,74,.30);font-size:12px;margin-top:8px;">✅ <strong>BlueZ 블루투스 어댑터 활성</strong> — BLE(FFF0/FFE0) 및 Classic SPP ELM327 동글에 직접 연결할 수 있습니다.</div>`
-    : `<div style="padding:8px 12px;border-radius:8px;background:rgba(217,119,6,.10);border:1px solid rgba(217,119,6,.32);font-size:12px;margin-top:8px;">ℹ️ <strong>순정 AGNOS 20.8 커널은 블루투스 드라이버(CONFIG_BT)가 미포함입니다.</strong><br/>블루투스 OBD 동글은 ① <strong>휴대폰 BT→TCP ELM327 브릿지(Wi-Fi TCP 모드)</strong> 또는 ② <strong>USB 시리얼 ELM327</strong>로 지금 바로 연동되며, BlueZ 포함 OS(Carrot-AGNOS) 설치 시 네이티브 BLE/SPP로 자동 전환됩니다. (HTTP 푸시 <code>POST /api/battery/obd_ingest</code> 상시 지원)</div>`;
+  const btNote = osObj.os_bt_capable
+    ? `<div style="padding:8px 12px;border-radius:8px;background:rgba(22,163,74,.10);border:1px solid rgba(22,163,74,.30);font-size:12px;margin-top:8px;">✅ <strong>콤마4 네이티브 블루투스 OS 활성</strong> (${escHtml(osObj.agnos_version || "BT")}) — <strong>Vgate iCar Pro (BLE 무페어링)</strong> 및 <strong>OBDLink (BLE/SPP 페어링)</strong> 직결 지원 · 라디오: <strong>${osObj.bluez_available ? "ON (" + (osObj.bt_adapters || []).length + " 어댑터)" : (osObj.radio_enabled ? "기동중" : "대기(스캔/연결 시 자동 ON)")}</strong></div>`
+    : `<div style="padding:8px 12px;border-radius:8px;background:rgba(217,119,6,.10);border:1px solid rgba(217,119,6,.32);font-size:12px;margin-top:8px;">ℹ️ <strong>순정 AGNOS 20.8 커널은 블루투스 드라이버(CONFIG_BT)가 미포함입니다.</strong><br/>블루투스 OBD 동글은 ① <strong>휴대폰 BT→TCP ELM327 브릿지(Wi-Fi TCP 모드)</strong> 또는 ② <strong>USB 시리얼 ELM327</strong>로 연동되며, BlueZ 포함 OS(20.8-carrot-bt1) 설치 시 네이티브 BLE/SPP로 자동 전환됩니다.</div>`;
   const serPorts = Array.isArray(osObj.serial_ports) && osObj.serial_ports.length ? osObj.serial_ports.join(", ") : "감지된 USB 시리얼 없음";
   const scanHtml = Array.isArray(obdScanResults)
     ? (obdScanResults.length
-        ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;">${obdScanResults.map(d => `<button type="button" class="btn obd-pick-mac" data-mac="${escHtml(d.mac)}" style="font-size:11px;padding:4px 8px;">${escHtml(d.name)} (${escHtml(d.mac)})${d.paired ? " ★" : ""}</button>`).join("")}</div>`
-        : `<div class="card-desc" style="margin-top:6px;">주변 블루투스 기기를 찾지 못했습니다.</div>`)
+        ? `<div style="display:flex;flex-direction:column;gap:6px;margin-top:10px;">${obdScanResults.map(d => `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:8px;background:var(--surface2);border:1px solid var(--border);font-size:12px;">
+            <div><strong>${escHtml(d.name)}</strong> <span style="color:var(--muted);">(${escHtml(d.mac)})</span>${d.paired ? ' <span style="color:var(--ok);">★페어링됨</span>' : ""}${d.rssi != null ? ' <span style="color:var(--muted);">' + d.rssi + 'dBm</span>' : ""}</div>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="btn primary obd-pick-connect" data-mac="${escHtml(d.mac)}" style="font-size:11px;padding:4px 9px;">선택·연결</button>
+              ${!d.paired ? `<button type="button" class="btn obd-pair-mac" data-mac="${escHtml(d.mac)}" style="font-size:11px;padding:4px 9px;">페어링(SPP)</button>` : ""}
+            </div>
+          </div>`).join("")}</div>`
+        : `<div class="card-desc" style="margin-top:6px;">주변 블루투스 기기를 찾지 못했습니다. (OBD 동글 전원/차량 시동 확인 후 다시 스캔하세요)</div>`)
     : "";
   obdCard.innerHTML = `<div class="card-head">
       <div><div class="card-title">EV4 OBD-II 동글 연동 (읽기전용 · SOH · 전체 93셀 · TPMS)</div><div class="card-desc">UDS 0x22 읽기전용 화이트리스트 · ${osObj.active_transport ? "활성: " + escHtml(osObj.active_transport.toUpperCase()) + (osObj.device_name ? " (" + escHtml(osObj.device_name) + ")" : "") : "동글 설정 후 자동 백그라운드 폴링"} · 성공 ${osObj.poll_ok_count || 0}회</div></div>
@@ -4919,15 +4930,31 @@ function renderBatteryTab(root){
       if(r && r.ok){
         obdScanResults = r.devices || [];
         if(r.status) obdStatus = r.status;
-        toast(r.bluez_available ? `블루투스 기기 ${obdScanResults.length}개 스캔 완료` : `USB 포트 ${(r.serial_ports || []).length}개 확인 (순정 AGNOS는 BT 커널 미포함)`);
+        toast(r.os_bt_capable ? `블루투스 기기 ${obdScanResults.length}개 스캔 완료` : `USB 포트 ${(r.serial_ports || []).length}개 확인 (순정 AGNOS는 BT 커널 미포함)`);
       }
     } catch(e) { toast("스캔 실패: " + e.message); }
     finally { obdScanning = false; renderBody(); }
   };
-  obdCard.querySelectorAll(".obd-pick-mac").forEach(btn => {
-    btn.onclick = () => {
-      const inp = obdCard.querySelector("#obd-ble-mac");
-      if(inp) inp.value = btn.getAttribute("data-mac") || "";
+  obdCard.querySelectorAll(".obd-pick-connect").forEach(btn => {
+    btn.onclick = async () => {
+      const mac = btn.getAttribute("data-mac") || "";
+      if(!mac) return;
+      try {
+        const r = await api("/api/obd/config", {method: "POST", body: JSON.stringify({enabled: true, transport: "ble", ble_mac: mac})});
+        if(r && r.ok){ obdStatus = r; toast(`블루투스 동글(${mac}) 저장 및 연결을 시작합니다`); renderBody(); }
+      } catch(e) { toast("연결 설정 실패: " + e.message); }
+    };
+  });
+  obdCard.querySelectorAll(".obd-pair-mac").forEach(btn => {
+    btn.onclick = async () => {
+      const mac = btn.getAttribute("data-mac") || "";
+      if(!mac) return;
+      toast(`${mac} 페어링 시도중... (OBDLink 버튼이 있으면 눌러주세요)`);
+      try {
+        const r = await api("/api/obd/pair", {method: "POST", body: JSON.stringify({mac, pin: "1234"})});
+        toast(r && r.paired ? `${mac} 페어링 완료! 이제 선택·연결을 누르세요` : ("페어링 미완료: " + ((r && r.error) || "OBDLink 페어링 버튼/전원 확인")));
+        setTimeout(() => loadBattery(true), 1000);
+      } catch(e) { toast("페어링 실패: " + e.message); }
     };
   });
   grid.appendChild(obdCard);
@@ -6237,8 +6264,18 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       return
     if path == "/api/obd/scan":
       st = self.server.obd_controller.get_status(refresh_probe=True)
-      devs = scan_bluetooth_devices(timeout_s=4.0) if st.get("bluez_available") else []
-      self._send_json(200, {"ok": True, "devices": devs, "bluez_available": bool(st.get("bluez_available")), "serial_ports": st.get("serial_ports", []), "status": st})
+      devs = scan_bluetooth_devices(timeout_s=5.0, ensure_radio=True) if st.get("os_bt_capable") else []
+      st = self.server.obd_controller.get_status(refresh_probe=True)
+      self._send_json(200, {"ok": True, "devices": devs, "os_bt_capable": bool(st.get("os_bt_capable")), "bluez_available": bool(st.get("bluez_available")), "serial_ports": st.get("serial_ports", []), "status": st})
+      return
+    if path == "/api/obd/pair":
+      res = pair_bluetooth_device(str(body.get("mac") or ""), pin=str(body.get("pin") or "1234"))
+      self._send_json(200, {**res})
+      return
+    if path == "/api/obd/radio":
+      res = set_bluetooth_radio(bool(body.get("enabled", True)))
+      st = self.server.obd_controller.get_status(refresh_probe=True)
+      self._send_json(200, {**res, "status": st})
       return
     if path == "/api/agy/config":
       self._handle_agy_config_update(body)
