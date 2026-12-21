@@ -1038,7 +1038,7 @@ def read_ev4_battery_snapshot(
           "soh_pct", "soh_max_det_cell", "soh_min_det_pct", "soh_min_det_cell",
           "op_time_sec", "op_time_hr", "cum_chg_kwh", "cum_dischg_kwh",
           "cum_chg_ah", "cum_dischg_ah", "quick_charge_count", "normal_charge_count",
-          "uds_updated_wall", "uds_status",
+          "uds_updated_wall", "uds_status", "uds_bus", "uds_bus1_tried",
         ):
           if uds.get(k) is not None:
             data[k] = uds[k]
@@ -1047,6 +1047,12 @@ def read_ev4_battery_snapshot(
           data["uds_dids_seen"] = sorted(raw_d.keys())
     except Exception:
       pass
+
+  data.setdefault("cell_temps_c", [])
+  data.setdefault("temp_spread_c", None)
+  data.setdefault("cell_sample_count", EV4_BUS0_CELL_SAMPLES)
+  data.setdefault("uds_bus", None)
+  data.setdefault("uds_bus1_tried", False)
 
   updated_wall = float(data.get("updated_wall") or 0.0)
   cache_age_s = round(max(0.0, time.time() - updated_wall), 1) if updated_wall > 0.0 else None
