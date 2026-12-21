@@ -4736,14 +4736,22 @@ function renderBatteryTab(root){
   const diffBadge = diffMv === 0 && !b.cell_max_mv ? "대기" : (diffMv < 20 ? "정상" : (diffMv <= 40 ? "주의" : "점검"));
   const diffCol = diffMv < 20 ? "var(--ok)" : (diffMv <= 40 ? "var(--warn)" : "var(--danger)");
   const mods = Array.isArray(b.module_temps_c) && b.module_temps_c.length ? b.module_temps_c.map((t, i) => `M${i + 1}: ${t}°C`).join(" · ") : "-";
+  const cTemps = Array.isArray(b.cell_temps_c) && b.cell_temps_c.length ? b.cell_temps_c : [];
+  const cTempTxt = cTemps.length
+    ? `${Math.min(...cTemps).toFixed(2)} ~ ${Math.max(...cTemps).toFixed(2)}°C (편차 ${(Math.max(...cTemps) - Math.min(...cTemps)).toFixed(2)}°C)`
+    : "-";
+  const cTempDetail = cTemps.length
+    ? cTemps.map((t, i) => `T${i + 1}:${Number(t).toFixed(1)}°`).join(" ")
+    : "";
   healthCard.innerHTML = `<div class="card-head">
-      <div><div class="card-title">셀 밸런스 · 온도 · 12V 보조</div><div class="card-desc">모듈별 열관리 및 셀 편차 상태</div></div>
+      <div><div class="card-title">셀 밸런스 · 온도 · 12V 보조</div><div class="card-desc">모듈별 열관리(0x150 4ch + 0x215 13ch 정밀 NTC) 및 셀 편차 상태</div></div>
       <span class="val-badge" style="color:${diffCol};">${diffMv} mV (${diffBadge})</span>
     </div>
     <div class="tbl-wrap"><table class="tbl"><tbody>
       <tr><td>최고 / 최저 셀 전압</td><td>${b.cell_max_mv ? (b.cell_max_mv/1000).toFixed(3) + " V" : "-"} / ${b.cell_min_mv ? (b.cell_min_mv/1000).toFixed(3) + " V" : "-"}</td></tr>
-      <tr><td>배터리 최저 / 최고 온도</td><td>${b.temp_min_c != null ? b.temp_min_c + "°C" : "-"} / ${b.temp_max_c != null ? b.temp_max_c + "°C" : "-"}</td></tr>
-      <tr><td>모듈 센서 4채널</td><td>${mods}</td></tr>
+      <tr><td>배터리 최저 / 최고 온도</td><td>${b.temp_min_c != null ? Number(b.temp_min_c).toFixed(cTemps.length ? 2 : 1) + "°C" : "-"} / ${b.temp_max_c != null ? Number(b.temp_max_c).toFixed(cTemps.length ? 2 : 1) + "°C" : "-"}</td></tr>
+      <tr><td>13채널 정밀 온도 (0x215)</td><td>${cTempTxt}${cTempDetail ? `<div style="font-size:11px;color:var(--muted);margin-top:2px;">${escHtml(cTempDetail)}</div>` : ""}</td></tr>
+      <tr><td>모듈 센서 4채널 (0x150)</td><td>${mods}</td></tr>
       <tr><td>12V 보조배터리</td><td>${b.aux_12v != null ? Number(b.aux_12v).toFixed(2) + " V" : "-"}</td></tr>
     </tbody></table></div>`;
   grid.appendChild(healthCard);
@@ -4762,10 +4770,10 @@ function renderBatteryTab(root){
   const detCellTxt = (b.soh_max_det_cell != null || b.soh_min_det_cell != null)
     ? `최대 열화 #${b.soh_max_det_cell || "-"} · 최소 열화 #${b.soh_min_det_cell || "-"}`
     : "-";
-  const didsSeen = Array.isArray(b.uds_dids_seen) && b.uds_dids_seen.length ? b.uds_dids_seen.join(", ") : (b.uds_status === "no_reply" ? "E-CAN 미응답 (EV4 CGW 격리)" : "대기");
-  const udsDesc = b.uds_status === "no_reply" && sohVal == null
-    ? "EV4 게이트웨이(CGW)가 Bus 0(E-CAN) BMS 진단(0x7E4)을 차단하여 OBD-II(D-CAN) 전용입니다"
-    : `주차(P) 상태 읽기전용 UDS 0x7E4 자동 조회 · 수신 DID: ${didsSeen}`;
+  const didsSeen = Array.isArray(b.uds_dids_seen) && b.uds_dids_seen.length ? b.uds_dids_seen.join(", ") : (b.uds_status === "no_reply" && b.uds_bus1_tried ? "Bus 0/1 미응답 (OBD-II 전용)" : "Bus 1 주차 자동 조회 대기");
+  const udsDesc = b.uds_status === "no_reply" && b.uds_bus1_tried && sohVal == null
+    ? "EV4 게이트웨이(CGW)가 Bus 0/1 BMS 진단(0x7E4)을 차단하여 OBD-II(D-CAN) 전용입니다"
+    : `주차(P) 상태 읽기전용 UDS 0x7E4 자동 조회${b.uds_bus != null ? " (Bus " + b.uds_bus + ")" : " (Bus 1→0)"} · 수신 DID: ${didsSeen}`;
   udsCard.innerHTML = `<div class="card-head">
       <div><div class="card-title">EV4 BMS 생애 진단 · SOH · 누적 충방전 · 충전 횟수</div><div class="card-desc">${escHtml(udsDesc)}</div></div>
       <div style="display:flex;align-items:center;gap:8px;">
@@ -4792,8 +4800,10 @@ function renderBatteryTab(root){
   // Card 4: 93-Cell Voltage Bar Chart
   const cellCard = document.createElement("div");
   cellCard.className = "card span-2";
+  const popCnt = Number(b.cells_populated || 0);
+  const sampleNote = popCnt === 52 ? `EV4 Bus 0 샘플 52/${b.cell_count || 93}셀 · 전체 93셀 Max/Min (0x055)` : `수신 ${popCnt} / ${b.cell_count || 93} 셀`;
   cellCard.innerHTML = `<div class="card-head">
-      <div><div class="card-title">93셀 개별 전압 분포 (0x215 멀티플렉스)</div><div class="card-desc">파랑: 최고 셀 · 주황: 최저 셀 · 초록: 정상 (수신 ${b.cells_populated || 0} / ${b.cell_count || 93} 셀)</div></div>
+      <div><div class="card-title">93셀 개별 전압 분포 (0x215 멀티플렉스)</div><div class="card-desc">파랑: 최고 셀 · 주황: 최저 셀 · 초록: 정상 (${sampleNote})</div></div>
       <span class="val-badge">Δ ${diffMv} mV</span>
     </div>
     ${buildCellsSvg(b.cells_mv)}

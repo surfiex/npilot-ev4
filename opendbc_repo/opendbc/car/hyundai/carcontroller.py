@@ -643,6 +643,7 @@ class CarController(CarControllerBase):
     self.ev4_bms_uds_enabled = bool(self.ev4_park_dtc_clear_enabled and len(EV4_BMS_UDS_DIDS) > 0)
     self._ev4_bms_uds_done = False
     self._ev4_bms_uds_idx = 0
+    self._ev4_bms_uds_bus_idx = 0
     self._ev4_bms_uds_sent_frame: int | None = None
     self._ev4_bms_uds_last_rx_mono: float = 0.0
     self._ev4_bms_uds_got_any: bool = False
@@ -1236,7 +1237,7 @@ class CarController(CarControllerBase):
     return msgs
 
   def _ev4_park_bms_uds_msgs(self, CC, CS) -> list[CanData]:
-    """Strictly parked, disengaged, read-only EV4 BMS UDS (0x7E4 bus 0) sweep for SOH & lifetime stats."""
+    """Strictly parked, disengaged, read-only EV4 BMS UDS (0x7E4 bus 1 -> bus 0 fallback) sweep for SOH & lifetime stats."""
     if not self.ev4_bms_uds_enabled:
       return []
     batt = getattr(CS, "_ev4_batt", None)
@@ -1254,19 +1255,33 @@ class CarController(CarControllerBase):
       self._ev4_bms_uds_sent_frame = None
       return []
 
-    # Skip automatic boot sweep when previous sweep already confirmed CGW isolates 0x7E4 (OBD-II D-CAN only);
+    # Probe Bus 1 (ACAN, where EV4 BMS 0x235 & UDS 0x7D0/0x7D8 live) first, then fall back to Bus 0 (ECAN).
+    # If a previous verified bus already replied, stick to that single bus.
+    known_bus = getattr(batt, "uds_bus", None)
+    acan = getattr(self.CAN, "ACAN", 1)
+    ecan = getattr(self.CAN, "ECAN", 0)
+    probe_buses = (int(known_bus),) if known_bus in (0, 1) else (acan, ecan)
+    bus_idx = int(getattr(self, "_ev4_bms_uds_bus_idx", 0))
+
+    # Skip automatic boot sweep ONLY after BOTH Bus 0 and Bus 1 already confirmed CGW isolation (no_reply + bus1_tried);
     # manual web UI refresh (/api/battery/uds_refresh) sets _ev4_bms_uds_req_wall > 0 and still runs on demand.
-    if (not self._ev4_bms_uds_done and self._ev4_bms_uds_idx == 0
+    if (not self._ev4_bms_uds_done and self._ev4_bms_uds_idx == 0 and bus_idx == 0
         and self._ev4_bms_uds_sent_frame is None
         and self._ev4_bms_uds_req_wall == 0.0
-        and getattr(batt, "uds_status", "pending") == "no_reply"):
+        and getattr(batt, "uds_status", "pending") == "no_reply"
+        and bool(getattr(batt, "uds_bus1_tried", False))):
       self._ev4_bms_uds_done = True
 
     self._ev4_bms_uds_park_frames += 1
 
-    # Always answer ISO-TP Flow Control promptly while parked if a 0x7EC First Frame just arrived
-    if batt.pop_pending_fc():
-      return [CanData(EV4_BMS_UDS_TX_ADDR, EV4_BMS_UDS_FC_FRAME, self.CAN.ECAN)]
+    # Always answer ISO-TP Flow Control promptly on the exact bus where 0x7EC First Frame arrived
+    cur_bus = probe_buses[min(bus_idx, len(probe_buses) - 1)]
+    if hasattr(batt, "pop_pending_fc_bus"):
+      fc_bus = batt.pop_pending_fc_bus(default_bus=cur_bus)
+      if fc_bus is not None:
+        return [CanData(EV4_BMS_UDS_TX_ADDR, EV4_BMS_UDS_FC_FRAME, fc_bus)]
+    elif batt.pop_pending_fc():
+      return [CanData(EV4_BMS_UDS_TX_ADDR, EV4_BMS_UDS_FC_FRAME, cur_bus)]
 
     # Check on-demand web UI refresh trigger once per second while parked
     if self._ev4_bms_uds_done and (self.frame % 100 == 0):
@@ -1275,6 +1290,7 @@ class CarController(CarControllerBase):
         self._ev4_bms_uds_req_wall = req_w
         self._ev4_bms_uds_done = False
         self._ev4_bms_uds_idx = 0
+        self._ev4_bms_uds_bus_idx = 0
         self._ev4_bms_uds_sent_frame = None
         self._ev4_bms_uds_got_any = False
         self._ev4_bms_uds_last_rx_mono = float(getattr(batt, "_uds_last_did_rx_mono", 0.0) or 0.0)
@@ -1302,16 +1318,22 @@ class CarController(CarControllerBase):
       self._ev4_bms_uds_idx += 1
       self._ev4_bms_uds_sent_frame = None
 
+    # After finishing one bus sweep: if nothing replied and another probe bus remains, try the fallback bus
     if self._ev4_bms_uds_idx >= len(EV4_BMS_UDS_DIDS):
-      self._ev4_bms_uds_done = True
-      if not self._ev4_bms_uds_got_any:
-        batt.mark_uds_no_reply()
-      return []
+      if not self._ev4_bms_uds_got_any and (bus_idx + 1) < len(probe_buses):
+        self._ev4_bms_uds_bus_idx = bus_idx + 1
+        self._ev4_bms_uds_idx = 0
+        cur_bus = probe_buses[self._ev4_bms_uds_bus_idx]
+      else:
+        self._ev4_bms_uds_done = True
+        if not self._ev4_bms_uds_got_any:
+          batt.mark_uds_no_reply(bus1_tried=(acan in probe_buses))
+        return []
 
     did = EV4_BMS_UDS_DIDS[self._ev4_bms_uds_idx]
     self._ev4_bms_uds_last_rx_mono = float(getattr(batt, "_uds_last_did_rx_mono", 0.0) or 0.0)
     self._ev4_bms_uds_sent_frame = self.frame
-    return [CanData(EV4_BMS_UDS_TX_ADDR, build_bms_uds_read_frame(did), self.CAN.ECAN)]
+    return [CanData(EV4_BMS_UDS_TX_ADDR, build_bms_uds_read_frame(did), cur_bus)]
 
   def get_stock_cam_accel(self, apply_accel, stock_accel, scc11):
     stock_cam = scc11["Navi_SCC_Camera_Act"] == 2 and scc11["Navi_SCC_Camera_Status"] == 2

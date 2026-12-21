@@ -44,7 +44,8 @@
   {0x4B9, 2,  8, .check_relay = false},  /* NEW_MSG_4B9 */             \
   {0x7C4, 0,  8, .check_relay = false},  /* FR_CMR parked ClearDTC */  \
   {0x730, 2,  8, .check_relay = false},  /* ADAS_DRV parked ClearDTC */\
-  {0x7E4, 0,  8, .check_relay = false},  /* EV4 BMS parked read UDS */ \
+  {0x7E4, 0,  8, .check_relay = false},  /* EV4 BMS parked read UDS (ECAN) */ \
+  {0x7E4, 1,  8, .check_relay = false},  /* EV4 BMS parked read UDS (ACAN) */ \
 
 // *** Addresses checked in rx hook ***
 // EV, ICE, HYBRID: ACCELERATOR (0x35), ACCELERATOR_BRAKE_ALT (0x100), ACCELERATOR_ALT (0x105)
@@ -375,7 +376,7 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
       tx = false;
     }
   }
-  // Strictly stationary & disengaged read-only UDS (Service 0x22 DID 0x01xx + ISO-TP FlowControl) for EV4 BMS (0x7E4 bus 0)
+  // Strictly stationary & disengaged read-only UDS (Service 0x22 DID 0x01xx + ISO-TP FlowControl) for EV4 BMS (0x7E4 bus 0 or 1)
   if (msg->addr == 0x7e4U) {
     bool is_read_did = (GET_LEN(msg) == 8U) &&
                        (msg->data[0] == 0x03U) && (msg->data[1] == 0x22U) && (msg->data[2] == 0x01U) &&
@@ -384,7 +385,7 @@ static bool hyundai_canfd_tx_hook(const CANPacket_t *msg) {
                         (msg->data[0] == 0x30U) && (msg->data[1] == 0x00U) &&
                         (msg->data[3] == 0U) && (msg->data[4] == 0U) && (msg->data[5] == 0U) && (msg->data[6] == 0U) && (msg->data[7] == 0U);
     bool is_parked_bms_read = safety_setup.hyundai_camera_scc &&
-                              (msg->bus == 0U) &&
+                              ((msg->bus == 0U) || (msg->bus == 1U)) &&
                               !safety.vehicle_moving && !safety.cruise_engaged_prev &&
                               (is_read_did || is_flow_ctrl);
     if (!is_parked_bms_read) {

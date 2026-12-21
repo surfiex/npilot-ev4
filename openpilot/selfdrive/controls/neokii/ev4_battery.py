@@ -18,6 +18,7 @@ EV4_BMS_UDS_CACHE_PATH = "/data/community/ev4_bms_uds_cache.json"
 EV4_BMS_UDS_REQ_SHM_PATH = "/dev/shm/ev4_bms_uds_req.json"
 EV4_USABLE_KWH = 81.4
 EV4_CELL_COUNT = 93
+EV4_BUS0_CELL_SAMPLES = 52
 
 _SHM_CACHE_MTIME: float | None = None
 _SHM_CACHE_DATA: dict[str, Any] | None = None
@@ -304,6 +305,7 @@ class Ev4BatteryDecoder:
     self.temp_max_c: float | None = None
     self.temp_c: float | None = None
     self.module_temps_c: list[int] = []
+    self.cell_temps_c: list[float] = []
     self.cell_max_mv: int = 0
     self.cell_min_mv: int = 0
     self.cells_mv: list[int] = [0] * EV4_CELL_COUNT
@@ -330,10 +332,13 @@ class Ev4BatteryDecoder:
     self.normal_charge_count: int | None = None
     self.uds_updated_wall: float = 0.0
     self.uds_status: str = "pending"   # "pending" | "ok" | "no_reply"
+    self.uds_bus: int | None = None
+    self.uds_bus1_tried: bool = False
     self.uds_raw_dids: dict[str, str] = {}
     self._uds_cache_path: str | None = uds_cache_path
     self._uds_isotp = Ev4BmsIsoTpReassembler()
     self._uds_pending_fc: bool = False
+    self._uds_pending_fc_bus: int | None = None
     self._uds_last_did_rx_mono: float = 0.0
     self._uds_last_rx_did: int = 0
 
@@ -389,6 +394,8 @@ class Ev4BatteryDecoder:
       "normal_charge_count": self.normal_charge_count,
       "uds_updated_wall": self.uds_updated_wall,
       "uds_status": self.uds_status,
+      "uds_bus": self.uds_bus,
+      "uds_bus1_tried": self.uds_bus1_tried,
       "uds_raw_dids": dict(self.uds_raw_dids),
     }
     tmp = f"{p}.tmp.{os.getpid()}"
@@ -434,6 +441,10 @@ class Ev4BatteryDecoder:
       self.uds_updated_wall = float(data["uds_updated_wall"])
     if data.get("uds_status"):
       self.uds_status = str(data["uds_status"])
+    if data.get("uds_bus") is not None:
+      self.uds_bus = int(data["uds_bus"])
+    if "uds_bus1_tried" in data:
+      self.uds_bus1_tried = bool(data["uds_bus1_tried"])
     raw_d = data.get("uds_raw_dids")
     if isinstance(raw_d, dict):
       for k, v in raw_d.items():
@@ -443,21 +454,37 @@ class Ev4BatteryDecoder:
   def pop_pending_fc(self) -> bool:
     if self._uds_pending_fc:
       self._uds_pending_fc = False
+      self._uds_pending_fc_bus = None
       return True
     return False
 
-  def mark_uds_no_reply(self) -> None:
+  def pop_pending_fc_bus(self, default_bus: int = 0) -> int | None:
+    if self._uds_pending_fc:
+      self._uds_pending_fc = False
+      bus = default_bus if self._uds_pending_fc_bus is None else self._uds_pending_fc_bus
+      self._uds_pending_fc_bus = None
+      return int(bus)
+    return None
+
+  def mark_uds_no_reply(self, *, bus1_tried: bool = False) -> None:
+    changed = False
+    if bus1_tried and not self.uds_bus1_tried:
+      self.uds_bus1_tried = True
+      changed = True
     if self.uds_status == "pending":
       self.uds_status = "no_reply"
+      changed = True
+    if changed:
       self._dirty = True
       self.save_uds_cache()
 
-  def feed_uds_rx(self, dat: bytes, now: float | None = None) -> bool:
-    """Feed a raw 0x7EC ISO-TP frame from EV4 BMS; returns True when a full UDS message is decoded."""
+  def feed_uds_rx(self, dat: bytes, now: float | None = None, *, bus: int | None = None) -> bool:
+    """Feed a raw 0x7EC ISO-TP frame from EV4 BMS (Bus 0 or Bus 1); returns True when a full UDS message is decoded."""
     now_mono = time.monotonic() if now is None else float(now)
     payload = self._uds_isotp.feed(dat, now_mono)
     if self._uds_isotp.needs_fc:
       self._uds_pending_fc = True
+      self._uds_pending_fc_bus = bus
       self._uds_isotp.needs_fc = False
     if payload is None or len(payload) < 3:
       return False
@@ -477,6 +504,10 @@ class Ev4BatteryDecoder:
     self._uds_last_did_rx_mono = now_mono
     self._uds_last_rx_did = did
     self.uds_status = "ok"
+    if bus is not None:
+      self.uds_bus = int(bus)
+      if int(bus) == 1:
+        self.uds_bus1_tried = True
     self.uds_updated_wall = time.time()
 
     if did == 0x0101:
@@ -586,8 +617,8 @@ class Ev4BatteryDecoder:
     return round(self.dte_km / rem_kwh, 2)
 
   def feed_frame(self, src: int, addr: int, dat: bytes, now: float | None = None) -> bool:
-    if src == 0 and addr == EV4_BMS_UDS_RX_ADDR:
-      return self.feed_uds_rx(dat, now)
+    if src in (0, 1) and addr == EV4_BMS_UDS_RX_ADDR:
+      return self.feed_uds_rx(dat, now, bus=src)
     if src != 0 or addr not in EV4_BATT_CAN_ADDRS:
       return False
     now_mono = time.monotonic() if now is None else float(now)
@@ -604,7 +635,7 @@ class Ev4BatteryDecoder:
         updated = True
       t_min = struct.unpack_from("<b", dat, 10)[0]
       t_max = struct.unpack_from("<b", dat, 11)[0]
-      if _valid_temp(t_min) and _valid_temp(t_max) and t_min <= t_max + 5:
+      if not self.cell_temps_c and _valid_temp(t_min) and _valid_temp(t_max) and t_min <= t_max + 5:
         self.temp_min_c = float(t_min)
         self.temp_max_c = float(t_max)
         self._refresh_temp_summary()
@@ -669,6 +700,16 @@ class Ev4BatteryDecoder:
             self.cells_mv[cell_idx] = mv
             updated = True
 
+    elif addr == 0x215 and len(dat) >= 31 and dat[3] == 0x02 and dat[4] == 0x01:
+      # Verified Kia EV4 Bus 0 0x215 mux (b3=2, b4=1): 13 precision pack NTC thermistors (int16_le * 0.01 C)
+      temps_13 = [round(struct.unpack_from("<h", dat, 5 + i * 2)[0] * 0.01, 2) for i in range(13)]
+      if all(-40.0 <= t <= 85.0 for t in temps_13):
+        self.cell_temps_c = temps_13
+        self.temp_min_c = round(min(temps_13), 2)
+        self.temp_max_c = round(max(temps_13), 2)
+        self.temp_c = round(sum(temps_13) / len(temps_13), 2)
+        updated = True
+
     elif addr == 0x21A and len(dat) >= 9:
       if dat[4] == 0x03 and self._update_soc(dat[7], "0x21a"):
         updated = True
@@ -723,10 +764,13 @@ class Ev4BatteryDecoder:
       "temp_max_c": self.temp_max_c,
       "temp_c": self.temp_c,
       "module_temps_c": list(self.module_temps_c),
+      "cell_temps_c": list(self.cell_temps_c),
+      "temp_spread_c": round(max(self.cell_temps_c) - min(self.cell_temps_c), 2) if len(self.cell_temps_c) >= 2 else (round(self.temp_max_c - self.temp_min_c, 1) if (self.temp_min_c is not None and self.temp_max_c is not None) else None),
       "cell_max_mv": c_max,
       "cell_min_mv": c_min,
       "cell_diff_mv": self.cell_diff_mv,
       "cell_count": EV4_CELL_COUNT,
+      "cell_sample_count": EV4_BUS0_CELL_SAMPLES,
       "cells_populated": cells_populated,
       "cells_mv": list(self.cells_mv),
       "aux_12v": self.aux_12v,
@@ -750,6 +794,8 @@ class Ev4BatteryDecoder:
       "normal_charge_count": self.normal_charge_count,
       "uds_updated_wall": self.uds_updated_wall,
       "uds_status": self.uds_status,
+      "uds_bus": self.uds_bus,
+      "uds_bus1_tried": self.uds_bus1_tried,
       "uds_dids_seen": sorted(self.uds_raw_dids.keys()),
     }
 
@@ -786,6 +832,9 @@ class Ev4BatteryDecoder:
     mods = data.get("module_temps_c")
     if isinstance(mods, list) and mods:
       self.module_temps_c = [int(t) for t in mods]
+    ctemps = data.get("cell_temps_c")
+    if isinstance(ctemps, list) and ctemps:
+      self.cell_temps_c = [round(float(t), 2) for t in ctemps]
     if data.get("cell_max_mv"):
       self.cell_max_mv = int(data["cell_max_mv"])
     if data.get("cell_min_mv"):
@@ -842,10 +891,13 @@ class Ev4BatteryDecoder:
       "temp_max_c": self.temp_max_c,
       "temp_c": self.temp_c,
       "module_temps_c": list(self.module_temps_c),
+      "cell_temps_c": list(self.cell_temps_c),
+      "temp_spread_c": round(max(self.cell_temps_c) - min(self.cell_temps_c), 2) if len(self.cell_temps_c) >= 2 else (round(self.temp_max_c - self.temp_min_c, 1) if (self.temp_min_c is not None and self.temp_max_c is not None) else None),
       "cell_max_mv": c_max,
       "cell_min_mv": c_min,
       "cell_diff_mv": self.cell_diff_mv,
       "cell_count": EV4_CELL_COUNT,
+      "cell_sample_count": EV4_BUS0_CELL_SAMPLES,
       "cells_populated": cells_populated,
       "cells_mv": list(self.cells_mv),
       "aux_12v": self.aux_12v,
@@ -868,6 +920,8 @@ class Ev4BatteryDecoder:
       "normal_charge_count": self.normal_charge_count,
       "uds_updated_wall": self.uds_updated_wall,
       "uds_status": self.uds_status,
+      "uds_bus": self.uds_bus,
+      "uds_bus1_tried": self.uds_bus1_tried,
       "uds_dids_seen": sorted(self.uds_raw_dids.keys()),
     }
     tmp = f"{p}.tmp.{os.getpid()}"

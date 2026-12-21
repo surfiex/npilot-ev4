@@ -307,12 +307,13 @@ class TestEv4BatteryDecoderUdsAndCache(unittest.TestCase):
 class TestCarControllerParkedBmsUds(unittest.TestCase):
   def _make_controller(self):
     cc = object.__new__(CarController)
-    cc.CAN = types.SimpleNamespace(ECAN=0, CAM=2)
+    cc.CAN = types.SimpleNamespace(ECAN=0, ACAN=1, CAM=2)
     cc.frame = 0
     cc.ev4_park_dtc_start_frame = None
     cc.ev4_bms_uds_enabled = True
     cc._ev4_bms_uds_done = False
     cc._ev4_bms_uds_idx = 0
+    cc._ev4_bms_uds_bus_idx = 0
     cc._ev4_bms_uds_sent_frame = None
     cc._ev4_bms_uds_last_rx_mono = 0.0
     cc._ev4_bms_uds_got_any = False
@@ -359,57 +360,110 @@ class TestCarControllerParkedBmsUds(unittest.TestCase):
       cc.frame = f
       self.assertEqual(cc._ev4_park_bms_uds_msgs(CC, CS), [])
 
-    # Frame 150 emits DID 0x0101 request on bus 0
+    # Frame 150 emits DID 0x0101 request on Bus 1 (ACAN) first
     cc.frame = 150
     msgs = cc._ev4_park_bms_uds_msgs(CC, CS)
     self.assertEqual(len(msgs), 1)
     self.assertEqual(msgs[0].address, EV4_BMS_UDS_TX_ADDR)
-    self.assertEqual(msgs[0].src, 0)
+    self.assertEqual(msgs[0].src, 1)
     self.assertEqual(msgs[0].dat, build_bms_uds_read_frame(EV4_BMS_UDS_DIDS[0]))
 
-    # BMS answers with First Frame -> next tick immediately replies with Flow Control
+    # BMS answers with First Frame on Bus 1 -> next tick immediately replies with Flow Control on Bus 1
     p0101 = _build_220101_payload()
     frames = _split_isotp_8b(p0101)
-    batt.feed_uds_rx(frames[0], now=5.0)
+    batt.feed_uds_rx(frames[0], now=5.0, bus=1)
     cc.frame = 151
     fc_msgs = cc._ev4_park_bms_uds_msgs(CC, CS)
     self.assertEqual(len(fc_msgs), 1)
     self.assertEqual(fc_msgs[0].address, EV4_BMS_UDS_TX_ADDR)
+    self.assertEqual(fc_msgs[0].src, 1)
     self.assertEqual(fc_msgs[0].dat, EV4_BMS_UDS_FC_FRAME)
 
-    # Remaining CFs arrive -> reply decoded -> after 3 frames advances to DID 0x0105
+    # Remaining CFs arrive on Bus 1 -> reply decoded -> after 3 frames advances to DID 0x0105 on Bus 1
     for idx, fr in enumerate(frames[1:], start=1):
-      batt.feed_uds_rx(fr, now=5.0 + idx * 0.025)
+      batt.feed_uds_rx(fr, now=5.0 + idx * 0.025, bus=1)
+    self.assertEqual(batt.uds_bus, 1)
+    self.assertTrue(batt.uds_bus1_tried)
     cc.frame = 154
     msgs2 = cc._ev4_park_bms_uds_msgs(CC, CS)
     self.assertEqual(len(msgs2), 1)
+    self.assertEqual(msgs2[0].src, 1)
     self.assertEqual(msgs2[0].dat, build_bms_uds_read_frame(EV4_BMS_UDS_DIDS[1]))
     self.assertTrue(cc._ev4_bms_uds_got_any)
 
-  def test_no_reply_marks_status_after_all_dids_timeout(self):
+  def test_no_reply_probes_bus1_then_falls_back_to_bus0_and_marks_tried(self):
     cc = self._make_controller()
-    batt = Ev4BatteryDecoder(uds_cache_path=None)
+    batt = Ev4BatteryDecoder(uds_cache_path=None, snapshot_path=None)
     CC, CS = self._make_cc_cs(batt=batt)
     cc._ev4_bms_uds_park_frames = 149
     sent = []
-    for f in range(150, 150 + len(EV4_BMS_UDS_DIDS) * 40 + 10):
+    for f in range(150, 150 + len(EV4_BMS_UDS_DIDS) * 40 * 2 + 20):
       cc.frame = f
       msgs = cc._ev4_park_bms_uds_msgs(CC, CS)
       if msgs:
-        sent.append(msgs[0].dat)
-    self.assertEqual(len(sent), len(EV4_BMS_UDS_DIDS))
+        sent.append((msgs[0].src, msgs[0].dat))
+    self.assertEqual(len(sent), len(EV4_BMS_UDS_DIDS) * 2)
+    self.assertEqual([b for b, _ in sent[:len(EV4_BMS_UDS_DIDS)]], [1] * len(EV4_BMS_UDS_DIDS))
+    self.assertEqual([b for b, _ in sent[len(EV4_BMS_UDS_DIDS):]], [0] * len(EV4_BMS_UDS_DIDS))
     self.assertTrue(cc._ev4_bms_uds_done)
     self.assertEqual(batt.uds_status, "no_reply")
+    self.assertTrue(batt.uds_bus1_tried)
 
-  def test_skips_auto_boot_sweep_when_no_reply_cached(self):
+  def test_skips_auto_boot_sweep_only_when_both_bus0_and_bus1_no_reply_cached(self):
+    # Legacy cache (no_reply from Bus 0 only, uds_bus1_tried=False) MUST still run one Bus 1 probe
+    cc_legacy = self._make_controller()
+    batt_legacy = Ev4BatteryDecoder(uds_cache_path=None, snapshot_path=None)
+    batt_legacy.uds_status = "no_reply"
+    batt_legacy.uds_bus1_tried = False
+    CC, CS = self._make_cc_cs(batt=batt_legacy)
+    cc_legacy._ev4_bms_uds_park_frames = 149
+    cc_legacy.frame = 150
+    msgs = cc_legacy._ev4_park_bms_uds_msgs(CC, CS)
+    self.assertEqual(len(msgs), 1)
+    self.assertEqual(msgs[0].src, 1)
+
+    # Once Bus 1 also tried with no_reply -> skips automatic boot sweep cleanly
     cc = self._make_controller()
     batt = Ev4BatteryDecoder(uds_cache_path=None, snapshot_path=None)
     batt.uds_status = "no_reply"
+    batt.uds_bus1_tried = True
     CC, CS = self._make_cc_cs(batt=batt)
     cc._ev4_bms_uds_park_frames = 200
     cc.frame = 201
     self.assertEqual(cc._ev4_park_bms_uds_msgs(CC, CS), [])
     self.assertTrue(cc._ev4_bms_uds_done)
+
+  def test_decode_0x215_13ch_precision_ntc_temperatures(self):
+    # Real captured EV4 Bus 0 0x215 (b3=2, b4=1) from 2026-12-21 000000b6--46
+    raw = bytes.fromhex("6a071b0201ba04c4046a047404b004a604ce04ba04e204d804ba04d804ce0400")
+    dec = Ev4BatteryDecoder(uds_cache_path=None, snapshot_path=None)
+    self.assertTrue(dec.feed_frame(0, 0x215, raw, now=1.0))
+    self.assertEqual(len(dec.cell_temps_c), 13)
+    self.assertAlmostEqual(dec.temp_min_c, 11.3, places=2)
+    self.assertAlmostEqual(dec.temp_max_c, 12.5, places=2)
+    d = dec.to_dict(now=1.0)
+    self.assertAlmostEqual(d["temp_spread_c"], 1.2, places=2)
+    self.assertEqual(d["cell_sample_count"], 52)
+    dec2 = Ev4BatteryDecoder(uds_cache_path=None, snapshot_path=None)
+    self.assertTrue(dec2.sync_from_dict(d))
+    self.assertEqual(dec2.cell_temps_c, dec.cell_temps_c)
+
+  def test_speed_controller_lead_floor_never_drops_below_30kph(self):
+    from openpilot.selfdrive.controls.neokii.speed_controller import SpeedController
+    sc = object.__new__(SpeedController)
+    sc.long_control = True
+    sc.speed_conv_to_clu = 3.6
+    sc.min_set_speed_stock = 30
+    sc.min_set_speed_clu = 8
+    sc.max_speed_clu = 60.0
+    sc.limited_lead = False
+    sc.get_lead = lambda _sm: types.SimpleNamespace(dRel=8.0, vRel=-3.0)
+    lead_spd = sc._get_long_lead_speed(4.6, {})
+    self.assertGreaterEqual(lead_spd, 30.0)
+    # Upward recovery uses kp=0.03 instead of sluggish 0.01
+    sc.max_speed_clu = 30.0
+    sc._update_max_speed(80.0, False)
+    self.assertAlmostEqual(sc.max_speed_clu, 31.5, places=2)
 
 
 class TestTurzxHudAndWebBatteryUds(unittest.TestCase):

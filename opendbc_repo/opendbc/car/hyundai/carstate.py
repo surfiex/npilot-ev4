@@ -851,7 +851,7 @@ class CarState(CarStateBase):
 
     self._update_spas_monitor(cp, now_blink)
     self.publish_ev4_blinker_driver_shm(now_blink)
-    self._update_ev4_battery(cp)
+    self._update_ev4_battery(cp, cp_alt=cp_alt)
     self._update_ev4_adas_navi(cp, cp_cam, ret, cp_alt=cp_alt, now=now_blink)
     return ret
 
@@ -953,7 +953,7 @@ class CarState(CarStateBase):
       "kick_hold_until": round(self.ev4_kick_hold_until, 3),
     })
 
-  def _update_ev4_battery(self, cp: CANParser) -> None:
+  def _update_ev4_battery(self, cp: CANParser, cp_alt: CANParser | None = None) -> None:
     if self._ev4_batt is None or not EV4_BATT_CAN_ADDRS:
       return
     msg_states = getattr(cp, "message_states", None)
@@ -977,29 +977,39 @@ class CarState(CarStateBase):
       self._register_raw_tap(cp, (EV4_BMS_UDS_RX_ADDR,), "EV4_BMS_UDS", burst=True)
       self._ev4_batt_registered = True
 
+    if cp_alt is not None and not getattr(self, "_ev4_batt_alt_registered", False):
+      self._register_raw_tap(cp_alt, (EV4_BMS_UDS_RX_ADDR,), "EV4_BMS_UDS_ALT", burst=True)
+      self._ev4_batt_alt_registered = True
+
     dat_map = getattr(cp, "dat", None)
     if not isinstance(dat_map, dict):
       return
-    # Drain burst ISO-TP UDS responses on 0x7EC first (preserves every consecutive frame!)
-    if isinstance(msg_states, dict):
-      st_uds = msg_states.get(EV4_BMS_UDS_RX_ADDR)
-      burst_uds = getattr(st_uds, "raw_burst", None) if st_uds is not None else None
-      if burst_uds:
-        last_uds_ts = None
-        while burst_uds:
-          ts_u, raw_u = burst_uds.popleft()
-          self._ev4_batt.feed_uds_rx(raw_u)
-          last_uds_ts = ts_u
-        if last_uds_ts is not None:
-          self._ev4_batt_ts[EV4_BMS_UDS_RX_ADDR] = last_uds_ts
-      else:
-        raw_u = dat_map.get(EV4_BMS_UDS_RX_ADDR)
-        if raw_u is not None:
-          ts_u = st_uds.timestamps[-1] if (st_uds is not None and getattr(st_uds, "timestamps", None)) else None
-          if ts_u is None or ts_u != self._ev4_batt_ts.get(EV4_BMS_UDS_RX_ADDR):
-            if ts_u is not None:
-              self._ev4_batt_ts[EV4_BMS_UDS_RX_ADDR] = ts_u
-            self._ev4_batt.feed_uds_rx(raw_u)
+    # Drain burst ISO-TP UDS responses on 0x7EC from both Bus 0 (cp) and Bus 1 (cp_alt)
+    for uds_bus, uds_parser in ((0, cp), (1, cp_alt)):
+      if uds_parser is None:
+        continue
+      u_states = getattr(uds_parser, "message_states", None)
+      u_dat_map = getattr(uds_parser, "dat", None)
+      ts_key = (uds_bus, EV4_BMS_UDS_RX_ADDR)
+      if isinstance(u_states, dict):
+        st_uds = u_states.get(EV4_BMS_UDS_RX_ADDR)
+        burst_uds = getattr(st_uds, "raw_burst", None) if st_uds is not None else None
+        if burst_uds:
+          last_uds_ts = None
+          while burst_uds:
+            ts_u, raw_u = burst_uds.popleft()
+            self._ev4_batt.feed_uds_rx(raw_u, bus=uds_bus)
+            last_uds_ts = ts_u
+          if last_uds_ts is not None:
+            self._ev4_batt_ts[ts_key] = last_uds_ts
+        elif isinstance(u_dat_map, dict):
+          raw_u = u_dat_map.get(EV4_BMS_UDS_RX_ADDR)
+          if raw_u is not None:
+            ts_u = st_uds.timestamps[-1] if (st_uds is not None and getattr(st_uds, "timestamps", None)) else None
+            if ts_u is None or ts_u != self._ev4_batt_ts.get(ts_key):
+              if ts_u is not None:
+                self._ev4_batt_ts[ts_key] = ts_u
+              self._ev4_batt.feed_uds_rx(raw_u, bus=uds_bus)
     batt_seq = getattr(cp, "_update_seq", None)
     batt_upd = getattr(cp, "last_updated_addrs", None)
     if isinstance(batt_seq, int) and isinstance(batt_upd, set):

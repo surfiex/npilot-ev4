@@ -221,11 +221,12 @@ class SpeedController:
       self.slowing_down = False
 
     lead_speed = self._get_long_lead_speed(clu_speed, sm)
-    if lead_speed >= self.min_set_speed_clu:
+    lead_floor_clu = max(self.min_set_speed_clu, self.kph_to_clu(self.min_set_speed_stock))
+    if lead_speed >= lead_floor_clu:
       if lead_speed < max_speed_clu:
         max_speed_clu = lead_speed
         if not self.limited_lead:
-          self.max_speed_clu = clu_speed + 3.
+          self.max_speed_clu = max(lead_floor_clu, clu_speed + 3.)
           self.limited_lead = True
     else:
       self.limited_lead = False
@@ -286,7 +287,8 @@ class SpeedController:
           accel = -(lead.vRel / t) * self.speed_conv_to_clu * 1.2
           if accel < 0.:
             target_speed = clu11_speed + accel
-            return max(target_speed, self.min_set_speed_clu)
+            lead_floor_clu = max(self.min_set_speed_clu, self.kph_to_clu(self.min_set_speed_stock))
+            return max(target_speed, lead_floor_clu)
     return 0
 
   def _cal_curve_speed(self, sm, CS):
@@ -361,6 +363,8 @@ class SpeedController:
         kp = 0.06
       elif limited_curv:
         kp = 0.015
+      elif error > 0:
+        kp = 0.03
       else:
         kp = 0.01
       self.max_speed_clu = self.max_speed_clu + error * kp

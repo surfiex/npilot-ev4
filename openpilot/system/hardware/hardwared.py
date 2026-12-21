@@ -42,6 +42,8 @@ ONROAD_CYCLE_TIME = 1  # seconds to wait offroad after requesting an onroad cycl
 
 CAN_SILENT_OFFROAD_S = 45.0
 CAN_INVALID_OFFROAD_S = 45.0
+CAN_POST_DRIVE_INVALID_OFFROAD_S = 12.0
+CAN_POST_DRIVE_BUS1_SILENT_S = 10.0
 CAN_WAKE_MIN_DELTA = 50
 CAN_WAKE_CONFIRM_TICKS = 2
 CAN_SUPPRESS_HOLD_S = 3.5
@@ -77,9 +79,13 @@ class CanSilentIgnitionGuard:
                wake_min_delta: int = CAN_WAKE_MIN_DELTA,
                wake_confirm_ticks: int = CAN_WAKE_CONFIRM_TICKS,
                invalid_offroad_s: float = CAN_INVALID_OFFROAD_S,
-               suppress_hold_s: float = CAN_SUPPRESS_HOLD_S):
+               suppress_hold_s: float = CAN_SUPPRESS_HOLD_S,
+               post_drive_invalid_offroad_s: float = CAN_POST_DRIVE_INVALID_OFFROAD_S,
+               post_drive_bus1_silent_s: float = CAN_POST_DRIVE_BUS1_SILENT_S):
     self.silent_offroad_s = float(silent_offroad_s)
     self.invalid_offroad_s = float(invalid_offroad_s)
+    self.post_drive_invalid_offroad_s = float(post_drive_invalid_offroad_s)
+    self.post_drive_bus1_silent_s = float(post_drive_bus1_silent_s)
     self.wake_min_delta = int(wake_min_delta)
     self.wake_confirm_ticks = int(wake_confirm_ticks)
     self.suppress_hold_s = float(suppress_hold_s)
@@ -88,6 +94,7 @@ class CanSilentIgnitionGuard:
     self._prev_rx_total: int | None = None
     self._prev_bus1_rx_total: int | None = None
     self._rx_progress_total = 0
+    self._bus1_progress_total = 0
     self._last_rx_activity_ts: float | None = None
     self._last_bus1_rx_ts: float | None = None
     self._can_invalid_since: float | None = None
@@ -95,6 +102,7 @@ class CanSilentIgnitionGuard:
     self._wake_requires_bus1 = False
     self._wake_ticks = 0
     self._saw_bus01_traffic = False
+    self._saw_bus1_traffic = False
     self._saw_can_invalid_onroad = False
 
   def update(self, *, now: float, raw_ignition: bool, ignition_can: bool, in_car: bool,
@@ -124,6 +132,9 @@ class CanSilentIgnitionGuard:
       self._prev_bus1_rx_total = bus1_rx_total
       if delta_bus1 > 0:
         self._last_bus1_rx_ts = now
+        self._bus1_progress_total += delta_bus1
+        if self._bus1_progress_total >= 20:
+          self._saw_bus1_traffic = True
 
     if delta_rx > 0:
       self._last_rx_activity_ts = now
@@ -168,9 +179,9 @@ class CanSilentIgnitionGuard:
       if self._suppressed_since is not None and (now - self._suppressed_since) < self.suppress_hold_s:
         self._wake_ticks = 0
         return False
-      if self._wake_requires_bus1 and (now - self._last_rx_activity_ts) >= 10.0:
+      if self._wake_requires_bus1 and not self._saw_bus1_traffic and (now - self._last_rx_activity_ts) >= 10.0:
         self._wake_requires_bus1 = False
-      wake_delta = delta_bus1 if (self._wake_requires_bus1 and bus1_rx_total is not None) else delta_rx
+      wake_delta = delta_bus1 if ((self._wake_requires_bus1 or self._saw_bus1_traffic) and bus1_rx_total is not None) else delta_rx
       if wake_delta >= self.wake_min_delta:
         self._wake_ticks += 1
         if self._wake_ticks >= self.wake_confirm_ticks:
@@ -199,15 +210,27 @@ class CanSilentIgnitionGuard:
       self._wake_ticks = 0
       return False
 
-    # EV4 charging / ICCU keepalive: bus 0 stays active (~1000 fps) while ADAS bus 1 is silent and canValid=False.
+    # EV4 post-drive shutdown & charging keepalive:
+    # 1) After real Bus 1 traffic was seen (post-drive shutdown), if ADAS Bus 1 goes silent (>=10s)
+    #    while canValid=False (>=12s) and car is stopped, suppress promptly BEFORE camera Bus 2 TX NAK storms.
+    # 2) On cold boot without Bus 1 traffic (e.g. ICCU charging wake), suppress after invalid_offroad_s (45s).
     bus1_silent_s = max(0.0, now - self._last_bus1_rx_ts) if self._last_bus1_rx_ts is not None else silent_s
     can_invalid_s = max(0.0, now - self._can_invalid_since) if self._can_invalid_since is not None else 0.0
-    if (started and car_stopped and can_valid is False and can_invalid_s >= self.invalid_offroad_s
-        and (bus1_rx_total is None or bus1_silent_s >= self.silent_offroad_s)):
+    post_drive_shutdown = (
+      self._saw_bus1_traffic
+      and bus1_rx_total is not None
+      and can_invalid_s >= self.post_drive_invalid_offroad_s
+      and bus1_silent_s >= self.post_drive_bus1_silent_s
+    )
+    cold_iccu_charging = (
+      can_invalid_s >= self.invalid_offroad_s
+      and (bus1_rx_total is None or bus1_silent_s >= self.silent_offroad_s)
+    )
+    if started and car_stopped and can_valid is False and (post_drive_shutdown or cold_iccu_charging):
       self.suppressed = True
       self._suppressed_since = now
       bus0_recently_active = (delta_rx > 0) or ((now - self._last_rx_activity_ts) < 5.0)
-      self._wake_requires_bus1 = bool(bus1_rx_total is not None and bus0_recently_active)
+      self._wake_requires_bus1 = bool(bus1_rx_total is not None and (self._saw_bus1_traffic or bus0_recently_active))
       self._wake_ticks = 0
       return False
 

@@ -633,6 +633,7 @@ class Ev4BatteryMonitor:
     st.batt_temp_min_c = d.temp_min_c
     st.batt_temp_max_c = d.temp_max_c
     st.batt_module_temps_c = list(d.module_temps_c)
+    st.batt_cell_temps_c = list(getattr(d, "cell_temps_c", ()))
     st.batt_cell_min_mv = d.effective_cell_min_mv
     st.batt_cell_max_mv = d.effective_cell_max_mv
     st.batt_cell_diff_mv = d.cell_diff_mv
@@ -858,6 +859,7 @@ class HudTelemetryState:
     self.batt_temp_min_c: float | None = None
     self.batt_temp_max_c: float | None = None
     self.batt_module_temps_c: list[int] = []
+    self.batt_cell_temps_c: list[float] = []
     self.batt_cell_min_mv: int = 0
     self.batt_cell_max_mv: int = 0
     self.batt_cell_diff_mv: int = 0
@@ -9633,7 +9635,10 @@ class TurzxHudRenderer:
     v_str = f"{st.batt_pack_v:.1f}V" if st.batt_pack_v is not None else "--.-V"
     a_str = f"{st.batt_current_a:+.1f}A" if st.batt_current_a is not None else "--.-A"
     eff_str = f"{st.batt_est_eff_km_per_kwh:.1f} km/kWh" if st.batt_est_eff_km_per_kwh is not None else "--.- km/kWh"
-    if st.batt_temp_min_c is not None and st.batt_temp_max_c is not None:
+    if st.batt_cell_temps_c:
+      t0_f, t1_f = min(st.batt_cell_temps_c), max(st.batt_cell_temps_c)
+      t_str = f"{t0_f:.1f}°C" if abs(t1_f - t0_f) < 0.05 else f"{t0_f:.1f}~{t1_f:.1f}°C"
+    elif st.batt_temp_min_c is not None and st.batt_temp_max_c is not None:
       t0_i, t1_i = int(round(st.batt_temp_min_c)), int(round(st.batt_temp_max_c))
       t_str = f"{t0_i}°C" if t0_i == t1_i else f"{t0_i}~{t1_i}°C"
     elif st.batt_temp_c is not None:
@@ -9789,7 +9794,8 @@ class TurzxHudRenderer:
         bh = int(round(gh * frac))
         bcol = pal["accent"] if mv == v_hi else (pal["amber"] if mv == v_lo else pal["green"])
         d.rectangle((bx0, gy1 - bh, bx0 + 3, gy1), fill=bcol)
-      self._text(d, (1408, cb_y0 + 12), f"수신 {len(pop_vals)}/{EV4_CELL_COUNT}셀", fill=pal["sub"], size=18, bold=True)
+      cell_lbl = f"샘플 {len(pop_vals)}/{EV4_CELL_COUNT}셀 (0x215)" if len(pop_vals) == 52 else f"수신 {len(pop_vals)}/{EV4_CELL_COUNT}셀"
+      self._text(d, (1408, cb_y0 + 12), cell_lbl, fill=pal["sub"], size=18, bold=True)
     else:
       self._text(d, (1640, (cb_y0 + cb_y1) // 2), "93셀 개별 전압 프레임(0x215) 수신 대기 중", fill=pal["muted"], size=21, bold=True, anchor="mm")
 
