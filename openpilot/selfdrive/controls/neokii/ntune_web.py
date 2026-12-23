@@ -35,12 +35,7 @@ from openpilot.selfdrive.controls.neokii.drive_summary import (
 )
 from openpilot.selfdrive.controls.neokii.ev4_battery import EV4_BMS_UDS_CACHE_PATH
 from openpilot.selfdrive.controls.neokii.ev4_can_catalog import Ev4CanLabController
-from openpilot.selfdrive.controls.neokii.ev4_obd import (
-  Ev4ObdController,
-  pair_bluetooth_device,
-  scan_bluetooth_devices,
-  set_bluetooth_radio,
-)
+from openpilot.selfdrive.controls.neokii.ev4_obd import Ev4ObdController
 from openpilot.selfdrive.controls.neokii.turzx_hud import TurzxHudController
 from openpilot.selfdrive.controls.ntune import (
   CONF_PATH,
@@ -2214,9 +2209,9 @@ const NAV_GROUPS = [
   {
     id: "device",
     title: "⚙️ 장치 · 연결 · 진단",
-    desc: "OBD · 블루투스 · CAN · 관리",
+    desc: "OBD · CAN · 관리",
     tabs: [
-      {id:"obd_bt", icon:"📡", label:"OBD · 블루투스"},
+      {id:"obd_diag", icon:"📡", label:"EV4 OBD 진단"},
       {id:"can_lab", icon:"🔬", label:"CAN 분석"},
       {id:"device", icon:"⚡", label:"장치 · 업데이트"},
       {id:"base_backup", icon:"💾", label:"기본설정 · 백업"},
@@ -2491,7 +2486,7 @@ async function loadState(notify){
     }else if(activeTab === "battery"){
       renderBody();
       await loadBattery(true);
-    }else if(activeTab === "obd_bt"){
+    }else if(activeTab === "obd_diag"){
       renderBody();
       await loadObdStatus(true);
     }else{
@@ -2927,13 +2922,15 @@ function getTabSummary(tabId){
     if(agyUi.reachable) return pend ? `연결됨 · 승인 대기 제안 ${pend}건` : "연결됨 · 실시간 AI 채팅/튜닝";
     return "실시간 AI 주행 분석 · 통합 채팅";
   }
-  if(tabId === "obd_bt"){
+  if(tabId === "obd_diag"){
     if(obdStatus){
-      if(obdStatus.connected) return `연결됨 (${obdStatus.device_name || obdStatus.active_transport || "OBD"})`;
-      if(obdStatus.os_bt_capable) return `${obdStatus.agnos_version || "BT OS"} 활성 · 동글 연결 대기`;
-      return "TCP 브릿지 · USB 시리얼 연동";
+      const vTxt = obdStatus.car_voltage_v != null ? `${Number(obdStatus.car_voltage_v).toFixed(1)}V` : "";
+      if(obdStatus.is_onroad) return `주행 중 · Bus 1 레이더 보호${vTxt ? " · " + vTxt : ""}`;
+      if(obdStatus.soh_pct != null) return `comma power${vTxt ? " " + vTxt : ""} · SOH ${Number(obdStatus.soh_pct).toFixed(1)}%`;
+      if(obdStatus.comma_power_detected) return `comma power${vTxt ? " " + vTxt : ""} 연결됨 · 오프로드 진단 가능`;
+      return `하네스 직결 대기 (오프로드)${vTxt ? " · " + vTxt : ""}`;
     }
-    return "블루투스 스캔 · 페어링 · 동글 연결";
+    return "comma power v3 하네스 직결 · ECU 스캔";
   }
   if(tabId === "can_lab") return "EV4 7대 카테고리 · Bit-Diff 탐지";
   if(tabId === "device"){
@@ -2953,6 +2950,7 @@ function updateMobileBackBar(){
 }
 
 function navigateToTab(tabId, opts){
+  if(tabId === "obd_bt") tabId = "obd_diag";
   activeTab = tabId;
   mobileMenuOpen = false;
   document.body.classList.remove("mobile-menu-open");
@@ -2987,7 +2985,7 @@ function navigateToTab(tabId, opts){
   }else if(tabId === "battery"){
     loadBattery(true);
     renderBody();
-  }else if(tabId === "obd_bt"){
+  }else if(tabId === "obd_diag"){
     loadObdStatus(true);
     renderBody();
   }else if(tabId === "device"){
@@ -3083,8 +3081,8 @@ function renderTabs(){
       const isAct = (t.id === activeTab) && !mobileMenuOpen;
       b.className = "vmenu-item" + (isAct ? " active" : "");
       let dotHtml = "";
-      if(t.id === "obd_bt" && obdStatus){
-        const dc = obdStatus.connected ? "var(--ok)" : (obdStatus.os_bt_capable ? "var(--warn)" : "var(--muted)");
+      if(t.id === "obd_diag" && obdStatus){
+        const dc = obdStatus.comma_power_detected ? "var(--ok)" : (obdStatus.is_onroad ? "var(--accent)" : "var(--muted)");
         dotHtml = `<span class="vmenu-dot" style="background:${dc}"></span>`;
       }
       let badgeHtml = "";
@@ -4982,9 +4980,6 @@ let obdStatus = null;
 let obdLogsData = null;
 let obdInspectData = null;
 let obdInspectName = "";
-let obdScanResults = null;
-let obdScanning = false;
-let obdRadioBusy = false;
 let battInFlight = false;
 let battLastFetchMs = 0;
 let battTimer = null;
@@ -5026,7 +5021,7 @@ async function loadObdStatus(reRender, forceRefresh){
     renderTabs();
     const ae = document.activeElement;
     const editingObd = Boolean(ae && (ae.tagName === "INPUT" || ae.tagName === "SELECT") && ae.closest && ae.closest("#obd-config-card"));
-    if(reRender && activeTab === "obd_bt" && !editingObd) renderBody();
+    if(reRender && activeTab === "obd_diag" && !editingObd) renderBody();
   }catch(_){
   }finally{
     obdInFlight = false;
@@ -5317,19 +5312,19 @@ function renderBatteryTab(root){
     ? `실내 ${b.obd_hvac_indoor_c != null ? Number(b.obd_hvac_indoor_c).toFixed(1) + "°C" : "-"} · 외기 ${b.obd_hvac_outdoor_c != null ? Number(b.obd_hvac_outdoor_c).toFixed(1) + "°C" : "-"}`
     : "-";
   const obdSrcTag = b.obd_source ? ` · 소스: OBD(${String(b.obd_source).toUpperCase()})` : "";
-  const didsSeen = Array.isArray(b.uds_dids_seen) && b.uds_dids_seen.length ? b.uds_dids_seen.join(", ") : (b.uds_status === "no_reply" && b.uds_bus1_tried ? "Bus 0/1 미응답 (OBD-II 동글 연동 필요)" : "Bus 1 주차 자동 조회 대기");
+  const didsSeen = Array.isArray(b.uds_dids_seen) && b.uds_dids_seen.length ? b.uds_dids_seen.join(", ") : (b.uds_status === "no_reply" && b.uds_bus1_tried ? "Bus 0/1 미응답 (오프로드 하네스 OBD 조회 필요)" : "오프로드 하네스 OBD 조회 대기");
   const udsDesc = b.uds_status === "no_reply" && b.uds_bus1_tried && sohVal == null
-    ? "EV4 게이트웨이(CGW)가 Bus 0/1 BMS 진단(0x7E4)을 차단하여 [OBD · 블루투스] 동글 연동을 통해 SOH·93셀·TPMS를 수신합니다"
+    ? "주행 중 Bus 0/1 BMS 진단(0x7E4)이 차단되므로 오프로드(주행 종료·정차·충전)에서 comma power v3 직결 OBD로 SOH·93셀·TPMS를 수신합니다"
     : `읽기전용 UDS 진단${b.uds_bus != null ? " (Bus " + b.uds_bus + ")" : ""}${obdSrcTag} · 수신 DID: ${didsSeen}`;
-  const obdConnected = Boolean(obdStatus && obdStatus.connected);
+  const obdConnected = Boolean(obdStatus && obdStatus.comma_power_detected);
   const obdLinkLbl = obdConnected
-    ? `● OBD 연결됨 (${obdStatus.device_name || obdStatus.active_transport || "OBD"}) →`
-    : "📡 OBD · 블루투스 연결 설정 →";
+    ? `● comma power 연결됨${obdStatus.car_voltage_v != null ? " (" + Number(obdStatus.car_voltage_v).toFixed(1) + "V)" : ""} →`
+    : "📡 EV4 OBD 진단 (하네스 직결) →";
   udsCard.innerHTML = `<div class="card-head">
       <div><div class="card-title">EV4 BMS 생애 진단 · SOH · 잔여 에너지 · 충전 횟수 · TPMS</div><div class="card-desc">${escHtml(udsDesc)}</div></div>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         <span class="val-badge" style="color:${sohCol};">SOH ${sohBadge}</span>
-        <button type="button" class="btn" id="btn-bms-uds-poll">주차 정밀 조회</button>
+        <button type="button" class="btn" id="btn-bms-uds-poll">오프로드 정밀 조회</button>
         <button type="button" class="btn ${obdConnected ? "ok" : "primary"}" id="btn-batt-go-obd">${escHtml(obdLinkLbl)}</button>
       </div>
     </div>
@@ -5347,12 +5342,12 @@ function renderBatteryTab(root){
     </tbody></table></div>`;
   udsCard.querySelector("#btn-bms-uds-poll").onclick = async () => {
     try {
-      const r = await api("/api/battery/uds_refresh", {});
-      showToast(r.ok ? "주차(P) 상태일 때 BMS 정밀 조회(SOH/누적/충전횟수)를 시작합니다" : (r.error || "요청 실패"), r.ok ? "ok" : "err");
+      const r = await api("/api/obd/poll", {});
+      showToast(r.ok ? "오프로드 하네스 OBD 정밀 조회(SOH/93셀/누적/TPMS)를 시작합니다" : (r.error || "요청 실패"), r.ok ? "ok" : "err");
       setTimeout(() => loadBattery(true), 2200);
     } catch(e) { showToast("조회 요청 실패: " + e.message, "err"); }
   };
-  udsCard.querySelector("#btn-batt-go-obd").onclick = () => navigateToTab("obd_bt");
+  udsCard.querySelector("#btn-batt-go-obd").onclick = () => navigateToTab("obd_diag");
   grid.appendChild(udsCard);
 
   // Card 4: 93-Cell Voltage Bar Chart
@@ -5374,7 +5369,7 @@ function renderBatteryTab(root){
 function renderObdTab(root){
   if(!obdTimer){
     obdTimer = setInterval(() => {
-      if(activeTab === "obd_bt") loadObdStatus(true, false);
+      if(activeTab === "obd_diag") loadObdStatus(true, false);
     }, 2500);
   }
   if(!obdStatus || (Date.now() - obdLastFetchMs) > 2200){
@@ -5387,77 +5382,73 @@ function renderObdTab(root){
   obdCard.className = "card span-2";
   obdCard.id = "obd-config-card";
   const osObj = obdStatus || {};
-  const ocfg = osObj.config || {enabled: false, transport: "auto", ble_mac: "", tcp_host: "192.168.0.10", tcp_port: 35000, serial_port: "", serial_baud: 38400, poll_interval_s: 2.0};
-  const ost = osObj.state || "off";
-  const ostMap = {connected: ["연결됨", "var(--ok)"], connecting: ["연결중", "var(--warn)"], error: ["오류", "var(--danger)"], disconnected: ["재연결 대기", "var(--warn)"], off: ["꺼짐", "var(--muted)"]};
+  const ocfg = osObj.config || {enabled: true, post_drive_scan: true, charging_poll_enabled: false, poll_interval_s: 15.0, min_voltage_v: 12.0, logging_enabled: true};
+  const ost = osObj.state || "idle";
+  const ostMap = {
+    idle: ["오프로드 대기", "var(--ok)"],
+    polling: ["OBD 조회중", "var(--accent)"],
+    scanning: ["ECU 스캔중", "var(--accent)"],
+    onroad_locked: ["주행 중 보호 잠금", "var(--accent)"],
+    error: ["오류", "var(--danger)"],
+    off: ["꺼짐", "var(--muted)"],
+  };
   const [ostLbl, ostCol] = ostMap[ost] || [ost, "var(--muted)"];
-  const radioOn = Boolean(osObj.bluez_available || osObj.radio_enabled);
-  const btNote = osObj.os_bt_capable
-    ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px 12px;border-radius:10px;background:rgba(22,163,74,.10);border:1px solid rgba(22,163,74,.30);font-size:12px;margin-top:10px;">
-        <div>✅ <strong>콤마4 네이티브 블루투스 OS 활성</strong> (${escHtml(osObj.agnos_version || "BT")}) — <strong>Vgate iCar Pro (BLE 무페어링)</strong> · <strong>OBDLink (BLE/SPP)</strong> 직결 지원 · 라디오: <strong>${osObj.bluez_available ? "ON (" + (osObj.bt_adapters || []).length + " 어댑터)" : (osObj.radio_enabled ? "기동중" : "대기(스캔 시 자동 ON)")}</strong></div>
-        <button type="button" class="btn" id="btn-obd-radio" ${obdRadioBusy ? "disabled" : ""} style="min-height:34px;padding:4px 10px;font-size:12px;">${obdRadioBusy ? "전환중..." : (radioOn ? "BT 라디오 끄기" : "BT 라디오 켜기")}</button>
-      </div>`
-    : `<div style="padding:9px 12px;border-radius:10px;background:rgba(217,119,6,.10);border:1px solid rgba(217,119,6,.32);font-size:12px;margin-top:10px;">ℹ️ <strong>순정 AGNOS 20.8 커널은 블루투스 드라이버(CONFIG_BT)가 미포함입니다.</strong><br/>블루투스 OBD 동글은 ① <strong>휴대폰 BT→TCP ELM327 브릿지(Wi-Fi TCP 모드)</strong> 또는 ② <strong>USB 시리얼 ELM327</strong>로 연동되며, BlueZ 포함 OS(20.8-carrot-bt1) 설치 시 네이티브 BLE/SPP로 자동 전환됩니다.</div>`;
-  const serPorts = Array.isArray(osObj.serial_ports) && osObj.serial_ports.length ? osObj.serial_ports.join(", ") : "감지된 USB 시리얼 없음";
-  const scanHtml = Array.isArray(obdScanResults)
-    ? (obdScanResults.length
-        ? `<div style="display:flex;flex-direction:column;gap:7px;margin-top:10px;">${obdScanResults.map(d => `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 10px;border-radius:9px;background:var(--surface2);border:1px solid var(--border);font-size:12.5px;">
-            <div><strong>${escHtml(d.name)}</strong> <span style="color:var(--muted);font-family:ui-monospace,monospace;">(${escHtml(d.mac)})</span>${d.paired ? ' <span style="color:var(--ok);font-weight:700;">★페어링됨</span>' : ""}${d.rssi != null ? ' <span style="color:var(--muted);">' + d.rssi + 'dBm</span>' : ""}</div>
-            <div style="display:flex;gap:6px;">
-              <button type="button" class="btn primary obd-pick-connect" data-mac="${escHtml(d.mac)}" style="min-height:34px;font-size:12px;padding:4px 10px;">선택·연결</button>
-              ${!d.paired ? `<button type="button" class="btn obd-pair-mac" data-mac="${escHtml(d.mac)}" style="min-height:34px;font-size:12px;padding:4px 10px;">페어링(SPP)</button>` : ""}
-            </div>
-          </div>`).join("")}</div>`
-        : `<div class="card-desc" style="margin-top:8px;">주변 블루투스 기기를 찾지 못했습니다. (OBD 동글 전원·차량 IG-ON 확인 후 다시 스캔하세요)</div>`)
-    : "";
+  const cpOk = Boolean(osObj.comma_power_detected);
+  const vNum = osObj.car_voltage_v != null ? Number(osObj.car_voltage_v) : null;
+  const vCol = vNum == null ? "var(--muted)" : (vNum < 12.0 ? "var(--warn)" : "var(--ok)");
+  const vTxt = vNum != null ? `${vNum.toFixed(1)} V` : "--.- V";
+  const onroad = Boolean(osObj.is_onroad);
+
   obdCard.innerHTML = `<div class="card-head">
       <div>
-        <div class="card-title">📡 EV4 OBD-II 동글 · 블루투스 연결 관리</div>
-        <div class="card-desc">읽기전용 UDS 0x22 화이트리스트 · ${osObj.active_transport ? "활성: " + escHtml(osObj.active_transport.toUpperCase()) + (osObj.device_name ? " (" + escHtml(osObj.device_name) + ")" : "") : "동글 연결 후 SOH · 93셀 · TPMS 자동 수신"} · 성공 ${osObj.poll_ok_count || 0}회</div>
+        <div class="card-title">⚡ comma power v3 하네스 OBD 직결 &amp; 주행 전체 CAN 수집</div>
+        <div class="card-desc">외부 동글 없이 정품 하네스 OBD 직결(CAN_MODE_OBD_CAN2) · 읽기전용 UDS 0x22 화이트리스트 · 성공 ${osObj.poll_ok_count || 0}회</div>
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span class="val-badge" style="color:${cpOk ? "var(--ok)" : "var(--muted)"};">${cpOk ? "⚡ comma power 감지됨" : "하네스 대기"}</span>
+        <span class="val-badge" style="color:${vCol};">12V: ${escHtml(vTxt)}</span>
         <span class="val-badge" style="color:${ostCol};">${escHtml(ostLbl)}</span>
-        <button type="button" class="btn ok" id="btn-obd-go-batt" style="min-height:36px;padding:6px 11px;font-size:12.5px;">🔋 EV4 배터리 결과 보기 →</button>
       </div>
     </div>
-    ${btNote}
+    <div style="padding:10px 12px;border-radius:10px;background:rgba(37,99,235,.08);border:1px solid rgba(37,99,235,.28);font-size:12.5px;margin-top:10px;line-height:1.55;">
+      <div><strong>🛣️ 주행 중 (Onroad):</strong> OBD 전환 없음 (Bus 1 레이더 52트랙 · 안전 100% 보호). 대신 <code>loggerd</code>가 <strong>Bus 0(265종) · Bus 1(73종) · Bus 2(251종) 전체 원시 CAN-FD 프레임</strong>을 <code>rlog</code>에 100% 자동 기록합니다.</div>
+      <div style="margin-top:4px;"><strong>🅿️ 오프로드 (주행 종료 직후 · 충전 중 · 정차):</strong> <code>comma power v3</code> 직결 OBD로 <strong>SOH · 93셀 · 누적 충방전 · ICCU · TPMS · 공조 14개 ECU</strong>를 읽기전용 수집합니다.</div>
+    </div>
     ${osObj.last_error ? `<div style="margin-top:8px;font-size:12px;color:var(--danger);font-weight:700;">최근 오류: ${escHtml(osObj.last_error)}</div>` : ""}
     <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;">
-      <button type="button" class="btn primary" id="btn-obd-scan" ${obdScanning ? "disabled" : ""}>${obdScanning ? "주변 블루투스 스캔 중..." : "🔍 BT · 포트 스캔"}</button>
-      <button type="button" class="btn" id="btn-obd-reconnect">🔄 즉시 재연결</button>
-      <button type="button" class="btn" id="btn-obd-refresh">상태 새로고침</button>
+      <button type="button" class="btn primary" id="btn-obd-poll" ${onroad ? "disabled" : ""}>${onroad ? "주행 중 잠금 (오프로드 실행)" : "⚡ 지금 정밀 진단 (1회)"}</button>
+      <button type="button" class="btn ok" id="btn-obd-go-batt">🔋 EV4 배터리 결과 보기 →</button>
+      <button type="button" class="btn" id="btn-obd-go-can-top">🔬 CAN 분석 탭 →</button>
+      <button type="button" class="btn" id="btn-obd-refresh">새로고침</button>
     </div>
-    ${scanHtml}
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin-top:14px;padding-top:12px;border-top:1px dashed var(--border);">
-      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>연동 활성화</span>
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>하네스 OBD 자동 수집</span>
         <select id="obd-enabled">
-          <option value="0" ${!ocfg.enabled ? "selected" : ""}>OFF (비활성)</option>
-          <option value="1" ${ocfg.enabled ? "selected" : ""}>ON (자동 연결)</option>
+          <option value="1" ${ocfg.enabled !== false ? "selected" : ""}>ON (오프로드 자동 수집)</option>
+          <option value="0" ${ocfg.enabled === false ? "selected" : ""}>OFF (수동 버튼만 사용)</option>
         </select>
       </label>
-      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>연결 방식</span>
-        <select id="obd-transport">
-          <option value="auto" ${ocfg.transport === "auto" ? "selected" : ""}>자동 (BLE → USB → TCP)</option>
-          <option value="ble" ${ocfg.transport === "ble" ? "selected" : ""}>블루투스 직접 (BLE / SPP)</option>
-          <option value="tcp" ${ocfg.transport === "tcp" ? "selected" : ""}>Wi-Fi / 폰 BT→TCP 브릿지</option>
-          <option value="serial" ${ocfg.transport === "serial" ? "selected" : ""}>USB 시리얼 ELM327</option>
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>주행 종료 직후 자동 1회 스냅샷</span>
+        <select id="obd-post-drive">
+          <option value="1" ${ocfg.post_drive_scan !== false ? "selected" : ""}>ON (추천 · 시동 종료 직후)</option>
+          <option value="0" ${ocfg.post_drive_scan === false ? "selected" : ""}>OFF</option>
         </select>
       </label>
-      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>블루투스 MAC 주소</span>
-        <input id="obd-ble-mac" type="text" placeholder="AA:BB:CC:DD:EE:FF" value="${escHtml(ocfg.ble_mac || "")}"/>
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>충전/오프로드 주기 로깅</span>
+        <select id="obd-charging-poll">
+          <option value="0" ${!ocfg.charging_poll_enabled ? "selected" : ""}>OFF (1회 스냅샷만)</option>
+          <option value="1" ${ocfg.charging_poll_enabled ? "selected" : ""}>ON (오프로드 주기 기록)</option>
+        </select>
       </label>
-      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>TCP 호스트 IP</span>
-        <input id="obd-tcp-host" type="text" placeholder="192.168.0.10" value="${escHtml(ocfg.tcp_host || "")}"/>
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>주기 간격 (초, 5~120)</span>
+        <input id="obd-poll-interval" type="number" min="5" max="120" step="1" value="${Number(ocfg.poll_interval_s || 15)}" style="width:100%;background:var(--surface2);color:var(--text);border:1px solid var(--border-strong);border-radius:10px;padding:10px 12px;font-size:14px;"/>
       </label>
-      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>TCP 포트</span>
-        <input id="obd-tcp-port" type="number" min="1" max="65535" value="${Number(ocfg.tcp_port || 35000)}" style="width:100%;background:var(--surface2);color:var(--text);border:1px solid var(--border-strong);border-radius:10px;padding:10px 12px;font-size:14px;"/>
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>12V 저전압 보호 하한 (V)</span>
+        <input id="obd-min-voltage" type="number" min="11.8" max="13.5" step="0.1" value="${Number(ocfg.min_voltage_v || 12.0).toFixed(1)}" style="width:100%;background:var(--surface2);color:var(--text);border:1px solid var(--border-strong);border-radius:10px;padding:10px 12px;font-size:14px;"/>
       </label>
-      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>USB 시리얼 포트 (${escHtml(serPorts)})</span>
-        <input id="obd-serial-port" type="text" placeholder="/dev/ttyUSB0 (비우면 자동)" value="${escHtml(ocfg.serial_port || "")}"/>
-      </label>
-      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>원본 · 해독 자동 로깅</span>
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>원본 HEX + 해독 로그 저장</span>
         <select id="obd-logging">
-          <option value="1" ${ocfg.logging_enabled !== false ? "selected" : ""}>ON (세션별 원본 HEX + 해독값 자동 저장)</option>
+          <option value="1" ${ocfg.logging_enabled !== false ? "selected" : ""}>ON (JSONL.GZ 자동 저장)</option>
           <option value="0" ${ocfg.logging_enabled === false ? "selected" : ""}>OFF (저장 안 함)</option>
         </select>
       </label>
@@ -5467,83 +5458,30 @@ function renderObdTab(root){
     </div>`;
 
   obdCard.querySelector("#btn-obd-go-batt").onclick = () => navigateToTab("battery");
+  obdCard.querySelector("#btn-obd-go-can-top").onclick = () => navigateToTab("can_lab");
   obdCard.querySelector("#btn-obd-refresh").onclick = () => loadObdStatus(true, true);
-  const radioBtn = obdCard.querySelector("#btn-obd-radio");
-  if(radioBtn){
-    radioBtn.onclick = async () => {
-      obdRadioBusy = true;
-      renderBody();
-      try {
-        const r = await api("/api/obd/radio", {enabled: !radioOn});
-        if(r && r.status) obdStatus = r.status;
-        showToast(r && r.ok ? (!radioOn ? "블루투스 라디오를 켰습니다" : "블루투스 라디오를 껐습니다") : ((r && r.error) || "라디오 전환 실패"), r && r.ok ? "ok" : "err");
-      } catch(e) {
-        showToast("라디오 전환 실패: " + e.message, "err");
-      } finally {
-        obdRadioBusy = false;
-        renderTabs();
-        renderBody();
-      }
-    };
-  }
+  obdCard.querySelector("#btn-obd-poll").onclick = async () => {
+    try {
+      const r = await api("/api/obd/poll", {});
+      showToast(r && r.ok ? "comma power v3 하네스 OBD 정밀 진단을 시작합니다" : ((r && r.error) || "실행 불가"), r && r.ok ? "ok" : "err");
+      setTimeout(() => loadObdStatus(true, false), 1200);
+    } catch(e) { showToast("진단 요청 실패: " + e.message, "err"); }
+  };
   obdCard.querySelector("#btn-obd-save").onclick = async () => {
     try {
       const payload = {
         enabled: obdCard.querySelector("#obd-enabled").value === "1",
-        transport: obdCard.querySelector("#obd-transport").value,
-        ble_mac: obdCard.querySelector("#obd-ble-mac").value.trim(),
-        tcp_host: obdCard.querySelector("#obd-tcp-host").value.trim(),
-        tcp_port: Number(obdCard.querySelector("#obd-tcp-port").value || 35000),
-        serial_port: obdCard.querySelector("#obd-serial-port").value.trim(),
+        post_drive_scan: obdCard.querySelector("#obd-post-drive").value === "1",
+        charging_poll_enabled: obdCard.querySelector("#obd-charging-poll").value === "1",
+        poll_interval_s: Number(obdCard.querySelector("#obd-poll-interval").value || 15),
+        min_voltage_v: Number(obdCard.querySelector("#obd-min-voltage").value || 12.0),
         logging_enabled: obdCard.querySelector("#obd-logging").value === "1",
       };
       const r = await api("/api/obd/config", payload);
-      if(r && r.ok){ obdStatus = r; showToast("OBD 설정이 저장되었습니다", "ok"); renderTabs(); renderBody(); }
+      if(r && r.ok){ obdStatus = r; showToast("하네스 OBD 설정이 저장되었습니다", "ok"); renderTabs(); renderBody(); }
       else showToast((r && r.error) || "저장 실패", "err");
     } catch(e) { showToast("OBD 저장 실패: " + e.message, "err"); }
   };
-  obdCard.querySelector("#btn-obd-reconnect").onclick = async () => {
-    try {
-      const r = await api("/api/obd/reconnect", {});
-      showToast(r && r.ok ? "OBD 동글 재연결을 시도합니다" : "재연결 실패", r && r.ok ? "ok" : "err");
-      setTimeout(() => loadObdStatus(true, false), 1200);
-    } catch(e) { showToast("재연결 실패: " + e.message, "err"); }
-  };
-  obdCard.querySelector("#btn-obd-scan").onclick = async () => {
-    obdScanning = true;
-    renderBody();
-    try {
-      const r = await api("/api/obd/scan", {});
-      if(r && r.ok){
-        obdScanResults = r.devices || [];
-        if(r.status) obdStatus = r.status;
-        showToast(r.os_bt_capable ? `블루투스 기기 ${obdScanResults.length}개 스캔 완료` : `USB 포트 ${(r.serial_ports || []).length}개 확인 (순정 AGNOS는 BT 커널 미포함)`, "ok");
-      }
-    } catch(e) { showToast("스캔 실패: " + e.message, "err"); }
-    finally { obdScanning = false; renderTabs(); renderBody(); }
-  };
-  obdCard.querySelectorAll(".obd-pick-connect").forEach(btn => {
-    btn.onclick = async () => {
-      const mac = btn.getAttribute("data-mac") || "";
-      if(!mac) return;
-      try {
-        const r = await api("/api/obd/config", {enabled: true, transport: "ble", ble_mac: mac});
-        if(r && r.ok){ obdStatus = r; showToast(`블루투스 동글(${mac}) 저장 및 연결을 시작합니다`, "ok"); renderTabs(); renderBody(); }
-      } catch(e) { showToast("연결 설정 실패: " + e.message, "err"); }
-    };
-  });
-  obdCard.querySelectorAll(".obd-pair-mac").forEach(btn => {
-    btn.onclick = async () => {
-      const mac = btn.getAttribute("data-mac") || "";
-      if(!mac) return;
-      showToast(`${mac} 페어링 시도중... (OBDLink 버튼이 있으면 눌러주세요)`, "ok");
-      try {
-        const r = await api("/api/obd/pair", {mac, pin: "1234"});
-        showToast(r && r.paired ? `${mac} 페어링 완료! 이제 선택·연결을 누르세요` : ("페어링 미완료: " + ((r && r.error) || "OBDLink 페어링 버튼/전원 확인")), r && r.paired ? "ok" : "err");
-        setTimeout(() => loadObdStatus(true, true), 1000);
-      } catch(e) { showToast("페어링 실패: " + e.message, "err"); }
-    };
-  });
   grid.appendChild(obdCard);
 
   // Card 2: EV4 Full ECU Read-Only Raw Discovery Scanner
@@ -5580,7 +5518,7 @@ function renderObdTab(root){
           <td>${dd.len}B</td>
           <td style="text-align:left;font-family:ui-monospace,monospace;font-size:11px;white-space:normal;word-break:break-all;">${dd.ascii ? `<span style="color:var(--ok);font-weight:700;">[${escHtml(dd.ascii)}]</span> ` : ""}${escHtml((dd.hex || "").slice(0, 64))}${(dd.hex || "").length > 64 ? "…" : ""}</td>
         </tr>`).join("")).join("")}
-      </tbody></table></div>` : `<div class="card-desc" style="margin-top:6px;">응답한 ECU가 없습니다. 차량 시동(IG-ON)과 동글 연결을 확인해 주세요.</div>`}
+      </tbody></table></div>` : `<div class="card-desc" style="margin-top:6px;">응답한 ECU가 없습니다. 오프로드 상태와 comma power v3 연결을 확인해 주세요.</div>`}
     </div>`;
   }
   ecuCard.innerHTML = `<div class="card-head">
@@ -5643,7 +5581,7 @@ function renderObdTab(root){
           ${!s.active ? `<button type="button" class="btn danger obd-log-del" data-name="${escHtml(s.name)}" style="min-height:32px;padding:4px 9px;font-size:12px;">삭제</button>` : ""}
         </div>
       </div>`).join("")
-    : `<div class="card-desc" style="margin-top:8px;">아직 저장된 OBD 시계열 세션 로그가 없습니다. 동글이 연결되면 주행·충전 원본 HEX + 해독값이 <code>.jsonl.gz</code>로 자동 누적 기록됩니다.</div>`;
+    : `<div class="card-desc" style="margin-top:8px;">아직 저장된 OBD 시계열 세션 로그가 없습니다. 오프로드(주행 종료 직후 · 충전 중 · 정차)에서 comma power v3 직결 OBD가 조회되면 원본 HEX + 해독값이 <code>.jsonl.gz</code>로 자동 저장됩니다.</div>`;
   let sessInspectHtml = "";
   if(obdInspectData && obdInspectData.kind === "session"){
     const si = obdInspectData;
@@ -5662,7 +5600,7 @@ function renderObdTab(root){
   logCard.innerHTML = `<div class="card-head">
       <div>
         <div class="card-title">💾 OBD 시계열 원본 · 해독 로거 (${sessList.length}/${(obdLogsData && obdLogsData.max_sessions) || 60}세션 · ${fmtBytes(obdLogsData && obdLogsData.total_bytes)})</div>
-        <div class="card-desc">동글 수신 시 원본 UDS HEX + 해독값을 <code>/data/community/obd_logs/*.jsonl.gz</code>로 자동 저장하고, 주행 리포트에도 SOH·TPMS 요약을 결합합니다.</div>
+        <div class="card-desc">오프로드 하네스 OBD 수신 시 원본 UDS HEX + 해독값을 <code>/data/community/obd_logs/*.jsonl.gz</code>로 자동 저장하고, 주행 리포트에도 SOH·TPMS 요약을 결합합니다.</div>
       </div>
       <span class="val-badge" style="color:${lgInfo.recording ? "var(--ok)" : "var(--muted)"};">${lgInfo.recording ? `● 녹화중 (${lgInfo.records || 0})` : "대기중"}</span>
     </div>
@@ -5673,20 +5611,20 @@ function renderObdTab(root){
   logCard.querySelectorAll(".obd-log-del").forEach(b => { b.onclick = () => deleteObdLogFile(b.getAttribute("data-name")); });
   grid.appendChild(logCard);
 
-  // Card 4: Quick Pairing & Safety Guide
+  // Card 4: Harness OBD & Full-CAN Collection Guide
   const guideCard = document.createElement("div");
   guideCard.className = "card span-2";
   guideCard.innerHTML = `<div class="card-head">
       <div>
-        <div class="card-title">동글별 연결 안내 · 안전 정책</div>
-        <div class="card-desc">OBD-II 데이터는 수신 즉시 [EV4 배터리] 탭과 TURZX 외부 HUD 5~6페이지에 실시간 반영됩니다.</div>
+        <div class="card-title">수집 구조 · 안전 정책</div>
+        <div class="card-desc">주행 중 전체 CAN(rlog) + 오프로드 하네스 OBD(SOH·93셀·14개 ECU)로 블루투스 동글 없이 모든 데이터를 확보합니다.</div>
       </div>
       <button type="button" class="btn" id="btn-obd-go-can">🔬 CAN 분석으로 이동 →</button>
     </div>
     <div class="tbl-wrap"><table class="tbl"><tbody>
-      <tr><td>Vgate iCar Pro (BLE 4.0)</td><td style="white-space:normal;text-align:left;">별도 페어링 없이 <b>[BT · 포트 스캔] → [선택·연결]</b> 클릭만으로 자동 BLE 직결</td></tr>
-      <tr><td>OBDLink CX (BLE) / LX·MX+ (SPP)</td><td style="white-space:normal;text-align:left;">CX는 바로 <b>[선택·연결]</b> · LX/MX+는 동글 페어링 버튼을 누른 뒤 <b>[페어링(SPP)] → [선택·연결]</b></td></tr>
-      <tr><td>안전 화이트리스트</td><td style="white-space:normal;text-align:left;">UDS <code>0x22</code> 읽기전용만 허용 (DTC 삭제·쓰기·리셋 원천 차단, 콤마4 LTE 모뎀 포트 자동 보호)</td></tr>
+      <tr><td>주행 중 전체 CAN</td><td style="white-space:normal;text-align:left;">Bus 0(265종)·Bus 1(73종)·Bus 2(251종) 원시 CAN-FD가 <code>rlog</code>에 자동 기록되며, <b>[CAN 분석]</b> 탭에서 해독·분석합니다</td></tr>
+      <tr><td>오프로드 하네스 OBD</td><td style="white-space:normal;text-align:left;"><code>comma power v3</code> 직결로 주행 종료 직후·충전 중·정차 시 14개 ECU(BMS·ICCU·VCU·TPMS·HVAC 등)를 안전하게 수집합니다</td></tr>
+      <tr><td>이중 안전 잠금</td><td style="white-space:normal;text-align:left;">주행 중 OBD 전환 원천 차단(TTL 리스) + UDS <code>0x22</code> 읽기전용 화이트리스트(쓰기·DTC 삭제·리셋 불가)</td></tr>
     </tbody></table></div>`;
   guideCard.querySelector("#btn-obd-go-can").onclick = () => navigateToTab("can_lab");
   grid.appendChild(guideCard);
@@ -6514,7 +6452,7 @@ function renderBody(){
     }
   }else if(activeTab === "battery"){
     renderBatteryTab(root);
-  }else if(activeTab === "obd_bt"){
+  }else if(activeTab === "obd_diag" || activeTab === "obd_bt"){
     renderObdTab(root);
   }else if(activeTab === "hud"){
     renderHudTab(root);
@@ -6871,8 +6809,7 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       self._send_json(200, {"ok": True, **self.server.hud_controller.get_battery_payload()})
       return
     if path == "/api/obd/status":
-      refresh_p = (query.get("refresh") or [""])[0] in ("1", "true", "yes")
-      self._send_json(200, {"ok": True, **self.server.obd_controller.get_status(refresh_probe=refresh_p)})
+      self._send_json(200, {"ok": True, **self.server.obd_controller.get_status()})
       return
     if path == "/api/obd/logs":
       self._send_json(200, {"ok": True, **self.server.obd_controller.list_logs()})
@@ -7004,32 +6941,13 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       ok_req = request_ev4_bms_uds_refresh()
       self._send_json(200, {"ok": bool(ok_req)})
       return
-    if path == "/api/battery/obd_ingest":
-      res = self.server.obd_controller.ingest_http(body)
-      self._send_json(200, {"ok": True, **res})
-      return
     if path == "/api/obd/config":
       self.server.obd_controller.update_config(body)
-      self._send_json(200, {"ok": True, **self.server.obd_controller.get_status(refresh_probe=False)})
+      self._send_json(200, {"ok": True, **self.server.obd_controller.get_status()})
       return
-    if path == "/api/obd/reconnect":
-      self.server.obd_controller.trigger_reconnect()
-      self._send_json(200, {"ok": True, **self.server.obd_controller.get_status(refresh_probe=False)})
-      return
-    if path == "/api/obd/scan":
-      st = self.server.obd_controller.get_status(refresh_probe=True)
-      devs = scan_bluetooth_devices(timeout_s=5.0, ensure_radio=True) if st.get("os_bt_capable") else []
-      st = self.server.obd_controller.get_status(refresh_probe=True)
-      self._send_json(200, {"ok": True, "devices": devs, "os_bt_capable": bool(st.get("os_bt_capable")), "bluez_available": bool(st.get("bluez_available")), "serial_ports": st.get("serial_ports", []), "status": st})
-      return
-    if path == "/api/obd/pair":
-      res = pair_bluetooth_device(str(body.get("mac") or ""), pin=str(body.get("pin") or "1234"))
-      self._send_json(200, {**res})
-      return
-    if path == "/api/obd/radio":
-      res = set_bluetooth_radio(bool(body.get("enabled", True)))
-      st = self.server.obd_controller.get_status(refresh_probe=True)
-      self._send_json(200, {**res, "status": st})
+    if path == "/api/obd/poll":
+      res = self.server.obd_controller.request_manual_poll()
+      self._send_json(200, {**res, "status": self.server.obd_controller.get_status()})
       return
     if path == "/api/obd/logs/delete":
       name = str(body.get("name") or "")

@@ -4,6 +4,7 @@
 #include <bitset>
 #include <cassert>
 #include <cerrno>
+#include <cstdio>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -151,6 +152,26 @@ void fill_panda_can_state(cereal::PandaState::PandaCanState::Builder &cs, const 
   cs.setCanCoreResetCnt(can_health.can_core_reset_cnt);
 }
 
+namespace {
+constexpr const char *OFFROAD_OBD_LEASE_PATH = "/dev/shm/ev4_harness_obd_lease";
+constexpr double OFFROAD_OBD_LEASE_MAX_TTL_S = 30.0;
+
+bool has_valid_offroad_obd_lease() {
+  FILE *fp = fopen(OFFROAD_OBD_LEASE_PATH, "r");
+  if (fp == nullptr) {
+    return false;
+  }
+  double expiry_s = 0.0;
+  const int n = fscanf(fp, "%lf", &expiry_s);
+  fclose(fp);
+  if (n != 1) {
+    return false;
+  }
+  const double now_s = seconds_since_boot();
+  return (expiry_s > now_s) && ((expiry_s - now_s) <= OFFROAD_OBD_LEASE_MAX_TTL_S);
+}
+}  // namespace
+
 std::optional<bool> send_panda_states(PubMaster *pm, Panda *panda, bool is_onroad, bool spoofing_started) {
   // build msg
   MessageBuilder msg;
@@ -184,15 +205,26 @@ std::optional<bool> send_panda_states(PubMaster *pm, Panda *panda, bool is_onroa
     panda->set_safety_model(cereal::CarParams::SafetyModel::NO_OUTPUT);
   }
 
-  bool power_save_desired = !ignition_local;
+  // Allow strictly offroad, TTL-leased read-only OBD-II access via comma power v3 (CAN_MODE_OBD_CAN2).
+  // Never active while onroad (is_onroad == true), so driving safety and Bus 1 ACAN remain untouched.
+  const bool offroad_obd_active = !is_onroad && has_valid_offroad_obd_lease();
+
+  bool power_save_desired = !ignition_local && !offroad_obd_active;
   if (((health.flags_pkt & HEALTH_FLAG_POWER_SAVE_ENABLED) != 0U) != power_save_desired) {
     panda->set_power_saving(power_save_desired);
   }
 
-  // set safety mode to NO_OUTPUT when car is off or we're not onroad. ELM327 is an alternative if we want to leverage athenad/connect
-  bool should_close_relay = !ignition_local || !is_onroad;
-  if (should_close_relay && (health.safety_mode_pkt != (uint8_t)(cereal::CarParams::SafetyModel::NO_OUTPUT))) {
-    panda->set_safety_model(cereal::CarParams::SafetyModel::NO_OUTPUT);
+  if (offroad_obd_active) {
+    if (health.safety_mode_pkt != (uint8_t)(cereal::CarParams::SafetyModel::ELM327) ||
+        health.safety_param_pkt != 0U) {
+      panda->set_safety_model(cereal::CarParams::SafetyModel::ELM327, 0U);
+    }
+  } else {
+    // set safety mode to NO_OUTPUT when car is off or we're not onroad.
+    bool should_close_relay = !ignition_local || !is_onroad;
+    if (should_close_relay && (health.safety_mode_pkt != (uint8_t)(cereal::CarParams::SafetyModel::NO_OUTPUT))) {
+      panda->set_safety_model(cereal::CarParams::SafetyModel::NO_OUTPUT);
+    }
   }
 
   auto ps = pss[0];

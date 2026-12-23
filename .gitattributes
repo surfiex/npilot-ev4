@@ -26,6 +26,7 @@ openpilot/selfdrive/assets/sounds/npilot/*.wav !filter !diff !merge -text
 openpilot/selfdrive/assets/fonts/NotoSansKR-Custom.ttf !filter !diff !merge -text
 openpilot/selfdrive/assets/fonts/Pretendard-*.ttf !filter !diff !merge -text
 openpilot/selfdrive/assets/icons_mici/npilot/*.png !filter !diff !merge -text
+openpilot/selfdrive/assets/icons_mici/comma_power*.png !filter !diff !merge -text
 openpilot/selfdrive/controls/neokii/hud_assets/*.png !filter !diff !merge -text
 
 # Keep vendored submodule doc/example assets as regular Git blobs (not hosted on commaai/openpilot-lfs)

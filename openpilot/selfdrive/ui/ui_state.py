@@ -1,3 +1,5 @@
+import json
+import os
 import numpy as np
 import time
 import threading
@@ -121,6 +123,11 @@ class UIState:
     self.ignition: bool = False
     self.recording_audio: bool = False
     self.panda_type: log.PandaState.PandaType = log.PandaState.PandaType.unknown
+    self.car_voltage_v: float = 0.0
+    self.harness_connected: bool = False
+    self.ignition_line: bool = False
+    self.harness_obd_verified: bool = False
+    self._last_obd_cache_check_t: float = 0.0
     self.personality: log.LongitudinalPersonality = log.LongitudinalPersonality.standard
     self.has_longitudinal_control: bool = False
     self.personality_param: int = log.LongitudinalPersonality.standard
@@ -180,19 +187,57 @@ class UIState:
       self.update_params()
       time.sleep(PARAM_UPDATE_TIME)
 
+  @property
+  def comma_power_state(self) -> str:
+    if not self.harness_connected or self.car_voltage_v < 9.0:
+      return "none"
+    if self.car_voltage_v < 12.0:
+      return "low_voltage"
+    if (not self.ignition_line) or self.harness_obd_verified:
+      return "confirmed"
+    return "power_12v"
+
+  def _refresh_harness_obd_verified(self) -> None:
+    now = time.monotonic()
+    if now - self._last_obd_cache_check_t < 5.0:
+      return
+    self._last_obd_cache_check_t = now
+    cache_path = "/data/community/ev4_bms_uds_cache.json"
+    verified = False
+    try:
+      if os.path.isfile(cache_path):
+        with open(cache_path, "r", encoding="utf-8") as f:
+          uds = json.load(f)
+        if isinstance(uds, dict):
+          verified = (
+            uds.get("obd_source") == "harness"
+            and (uds.get("uds_status") == "ok" or uds.get("soh_pct") is not None)
+          )
+    except Exception:
+      verified = self.harness_obd_verified
+    self.harness_obd_verified = verified
+
   def _update_state(self) -> None:
     # Handle panda states updates
     if self.sm.updated["pandaStates"]:
       panda_states = self.sm["pandaStates"]
 
       if len(panda_states) > 0:
+        ps0 = panda_states[0]
         # Get panda type from first panda
-        self.panda_type = panda_states[0].pandaType
+        self.panda_type = ps0.pandaType
+        self.car_voltage_v = float(ps0.voltage) / 1000.0
+        self.harness_connected = ps0.harnessStatus != log.PandaState.HarnessStatus.notConnected
+        self.ignition_line = bool(ps0.ignitionLine)
+        self._refresh_harness_obd_verified()
         # Check ignition status across all pandas
         if self.panda_type != log.PandaState.PandaType.unknown:
           self.ignition = any(state.ignitionLine or state.ignitionCan for state in panda_states)
     elif not self.sm.alive["pandaStates"]:
       self.panda_type = log.PandaState.PandaType.unknown
+      self.car_voltage_v = 0.0
+      self.harness_connected = False
+      self.ignition_line = False
 
     # Handle wide road camera state updates
     if self.sm.updated["wideRoadCameraState"]:

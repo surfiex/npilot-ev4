@@ -10,6 +10,7 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from opendbc.car.hyundai.pass_recovery import PassRecovery
@@ -30,35 +31,103 @@ from openpilot.selfdrive.controls.neokii.ev4_battery import (
   parse_hkmc_tpms_c00b,
 )
 from openpilot.selfdrive.controls.neokii.ev4_obd import (
-  Elm327Protocol,
+  HARNESS_OBD_BUS,
+  HARNESS_OBD_FC_FRAME,
   Ev4ObdController,
   Ev4ObdSessionLogger,
-  TcpElmLink,
+  HarnessObdClient,
+  HarnessObdLease,
+  build_uds_read_frame,
   inspect_obd_log,
-  is_obd_serial_port,
   list_obd_logs,
-  parse_elm327_uds_reply,
-  probe_bluetooth_support,
   run_ecu_discovery_scan,
+  validate_uds_read_request,
 )
 
 
-def _format_isotp_elm(payload: bytes) -> str:
-  """Format a full `62 <hi> <lo> ...` payload as ELM327 multi-frame ASCII reply with prompt."""
+def _format_isotp_can_frames(payload: bytes) -> list[bytes]:
+  """Split a full `62 <hi> <lo> ...` payload into classic 8-byte ISO-TP CAN frames (SF or FF+CF)."""
   n = len(payload)
   if n <= 7:
-    return payload.hex().upper() + "\r\r>"
-  lines = [f"{n:03X}"]
-  idx = 0
-  pos = 0
+    fr = bytes((n,)) + payload
+    return [fr + b"\xAA" * (8 - len(fr))]
+  ff = bytes((0x10 | ((n >> 8) & 0x0F), n & 0xFF)) + payload[:6]
+  frames = [ff]
+  pos = 6
+  seq = 1
   while pos < n:
     chunk = payload[pos:pos + 7]
-    if len(chunk) < 7:
-      chunk += b"\xAA" * (7 - len(chunk))
-    lines.append(f"{idx:X}:{chunk.hex().upper()}")
+    cf = bytes((0x20 | (seq & 0x0F),)) + chunk
+    if len(cf) < 8:
+      cf += b"\xAA" * (8 - len(cf))
+    frames.append(cf)
     pos += 7
-    idx = (idx + 1) & 0xF
-  return "\r".join(lines) + "\r\r>"
+    seq = (seq + 1) & 0x0F
+  return frames
+
+
+class _MockHarnessCanIo:
+  """In-memory mock CAN I/O adapter simulating pandad offroad ELM327 + ISO-TP ECU responses."""
+
+  def __init__(self, responses: dict[tuple[int, int], bytes], *, is_onroad: bool = False, voltage_v: float = 12.6, ignition_line: bool = False):
+    self.responses = dict(responses)
+    self.is_onroad = is_onroad
+    self.harness_connected = True
+    self.car_voltage_v = voltage_v
+    self.ignition_line = ignition_line
+    self.safety_elm327 = True
+    self.sent: list[tuple[int, bytes, int]] = []
+    self._rx_queue: list[tuple[int, bytes, int]] = []
+    self._pending_cf: tuple[int, list[bytes]] | None = None
+    self.onroad_after_send: int | None = None
+    self._send_count = 0
+
+  def read_state(self):
+    return {
+      "is_onroad": self.is_onroad,
+      "harness_connected": self.harness_connected,
+      "car_voltage_v": self.car_voltage_v,
+      "ignition_line": self.ignition_line,
+      "safety_elm327": self.safety_elm327,
+    }
+
+  def drain_can_rx(self):
+    self._rx_queue.clear()
+    self._pending_cf = None
+
+  def recv_can_frames(self, timeout_s: float = 0.05):
+    out = list(self._rx_queue)
+    self._rx_queue.clear()
+    return out
+
+  def send_can_frame(self, addr: int, dat: bytes, bus: int):
+    self.sent.append((addr, dat, bus))
+    self._send_count += 1
+    if self.onroad_after_send is not None and self._send_count >= self.onroad_after_send:
+      self.is_onroad = True
+    # Flow control frame -> release remaining consecutive frames
+    if dat[0] == 0x30 and self._pending_cf is not None and self._pending_cf[0] == addr:
+      rx_addr = addr + 8
+      _, cfs = self._pending_cf
+      self._pending_cf = None
+      for cf in cfs:
+        self._rx_queue.append((rx_addr, cf, bus))
+      return
+    # UDS 0x22 ReadDataByIdentifier single frame
+    if len(dat) == 8 and dat[0] == 0x03 and dat[1] == 0x22:
+      did = (dat[2] << 8) | dat[3]
+      rx_addr = addr + 8
+      payload = self.responses.get((addr, did))
+      if payload is None:
+        return
+      # Raw negative response override (e.g. b"\x7F\x22\x31")
+      iso = _format_isotp_can_frames(payload)
+      self._rx_queue.append((rx_addr, iso[0], bus))
+      if len(iso) > 1:
+        self._pending_cf = (addr, iso[1:])
+
+  def close(self):
+    pass
 
 
 def _sample_220101() -> bytes:
@@ -345,336 +414,331 @@ class TestEv4BatteryCcncAndObdEngine(unittest.TestCase):
       dec = Ev4BatteryDecoder(uds_cache_path=cache_p, snapshot_path=None)
       dec.cells_mv[0] = 3951  # 1 mV Bus 0 passive sample
       for did in (0x0102, 0x0103, 0x0104):
-        self.assertTrue(dec.ingest_uds_reply(0x7E4, did, _sample_cells(did), source="tcp", save=False))
+        self.assertTrue(dec.ingest_uds_reply(0x7E4, did, _sample_cells(did), source="harness", save=False))
       self.assertEqual(dec.cells_mv[0], 3951)  # Bus 0 1mV preserved!
       self.assertEqual(sum(1 for v in dec.cells_mv if v > 0), EV4_CELL_COUNT)
       dec._apply_uds_dict({"uds_status": "no_reply"})
       self.assertEqual(dec.uds_status, "ok")
 
-  def test_elm327_readonly_guard_and_multiframe_parser(self):
-    class _DummyLink:
-      def __init__(self):
-        self.sent: list[str] = []
-        self.fail_once = True
-
-      def cmd(self, text: str, _wait: float) -> str:
-        self.sent.append(text)
-        if text == "220105" and self.fail_once:
-          self.fail_once = False
-          return "CAN ERROR"
-        if text == "220105":
-          return _format_isotp_elm(_sample_220105())
-        return "OK"
-
-    link = _DummyLink()
-    elm = Elm327Protocol(link)
-    elm.init()
-    # Non-0x22 write / clear / reset commands MUST raise before reaching link!
-    with self.assertRaises(ValueError):
-      elm._send_uds(0x7E4, "2E0105", 1.0)
-    with self.assertRaises(ValueError):
-      elm._send_uds(0x7E4, "14FFFFFF", 1.0)
-    with self.assertRaises(ValueError):
-      elm._send_uds(0x7E4, "1101", 1.0)
-    with self.assertRaises(ValueError):
-      elm.read_did(0x6FF, 0x0101)
-    with self.assertRaises(ValueError):
-      elm._send_at("ATWS")
-
-    # Valid read retries once on CAN ERROR and parses multi-frame ISO-TP cleanly
-    raw = elm.read_did(0x7E4, 0x0105)
-    self.assertEqual(raw, _sample_220105())
-    self.assertEqual(parse_elm327_uds_reply("NO DATA", 0x0105), b"")
-
-  def test_tcp_loopback_end_to_end_obd_poll_and_web_api(self):
+  def test_harness_readonly_guard_and_isotp_multiframe(self):
     responses = {
-      (0x7E4, "220101"): _format_isotp_elm(_sample_220101()),
-      (0x7E4, "220105"): _format_isotp_elm(_sample_220105()),
-      (0x7E4, "220111"): _format_isotp_elm(_sample_220111()),
-      (0x7E4, "220102"): _format_isotp_elm(_sample_cells(0x0102)),
-      (0x7E4, "220103"): _format_isotp_elm(_sample_cells(0x0103)),
-      (0x7E4, "220104"): _format_isotp_elm(_sample_cells(0x0104)),
-      (0x7E4, "220135"): _format_isotp_elm(_sample_det(0x0135)),
-      (0x7A0, "22C00B"): _format_isotp_elm(_sample_tpms()),
-      (0x7B3, "220100"): _format_isotp_elm(_sample_hvac()),
+      (0x7E4, 0x0105): _sample_220105(),
+      (0x7E4, 0x0199): b"\x7F\x22\x31",  # Negative Response -> instant fast-skip
+      (0x7E5, 0x0100): b"\x62\x01\x00\xAA\xBB",  # Single-frame reply
+    }
+    with tempfile.TemporaryDirectory() as td:
+      lease_p = os.path.join(td, "obd_lease")
+      io = _MockHarnessCanIo(responses)
+      client = HarnessObdClient(io, lease_path=lease_p)
+      client.open()
+      try:
+        # Strict read-only guard: reject non-0x22 services & out-of-range ECUs unconditionally
+        for bad_svc in (0x2E, 0x14, 0x11, 0x27, 0x31):
+          with self.assertRaises(ValueError):
+            validate_uds_read_request(0x7E4, bad_svc, 0x0105)
+          with self.assertRaises(ValueError):
+            client.read_did(0x7E4, 0x0105, service=bad_svc)
+        for bad_ecu in (0x6FF, 0x7F8, 0x100):
+          with self.assertRaises(ValueError):
+            client.read_did(bad_ecu, 0x0101)
+        self.assertEqual(len(build_uds_read_frame(0x0105)), 8)
+        self.assertEqual(build_uds_read_frame(0x0105), b"\x03\x22\x01\x05\x00\x00\x00\x00")
+
+        # Multi-frame ISO-TP triggers Flow Control on Bus 1 and reassembles cleanly
+        raw = client.read_did(0x7E4, 0x0105)
+        self.assertEqual(raw, _sample_220105())
+        fc_sent = [fr for fr in io.sent if fr[0] == 0x7E4 and fr[1] == HARNESS_OBD_FC_FRAME and fr[2] == HARNESS_OBD_BUS]
+        self.assertEqual(len(fc_sent), 1)
+
+        # Single-frame positive reply
+        self.assertEqual(client.read_did(0x7E5, 0x0100), b"\x62\x01\x00\xAA\xBB")
+
+        # Negative response (0x7F) returns empty immediately without waiting full timeout
+        t0 = os.times().elapsed
+        self.assertEqual(client.read_did(0x7E4, 0x0199, wait_s=2.0), b"")
+        self.assertLess(os.times().elapsed - t0, 0.8)
+      finally:
+        client.close()
+      self.assertFalse(os.path.exists(lease_p))
+
+  def test_harness_lease_lifecycle_and_onroad_guard(self):
+    with tempfile.TemporaryDirectory() as td:
+      lease_p = os.path.join(td, "obd_lease")
+      io_onroad = _MockHarnessCanIo({}, is_onroad=True)
+      c_on = HarnessObdClient(io_onroad, lease_path=lease_p)
+      with self.assertRaises(RuntimeError):
+        c_on.open()
+      self.assertFalse(os.path.exists(lease_p))
+
+      # If vehicle enters onroad mid-read, abort immediately and release lease
+      io_switch = _MockHarnessCanIo({(0x7E4, 0x0105): _sample_220105()})
+      io_switch.onroad_after_send = 1
+      c_sw = HarnessObdClient(io_switch, lease_path=lease_p)
+      c_sw.open()
+      self.assertTrue(os.path.exists(lease_p))
+      self.assertTrue(HarnessObdLease(path=lease_p).is_active())
+      try:
+        with self.assertRaises(RuntimeError):
+          c_sw.read_did(0x7E4, 0x0105)
+      finally:
+        c_sw.close()
+      self.assertFalse(os.path.exists(lease_p))
+
+      # Controller refuses manual poll / ECU scan while onroad
+      conf_p = os.path.join(td, "ntune.json")
+      uds_p = os.path.join(td, "ev4_bms_uds_cache.json")
+      ctrl = Ev4ObdController(conf_path=conf_p, uds_cache_path=uds_p, lease_path=lease_p)
+      ctrl._update_vehicle_state({"is_onroad": True, "harness_connected": True, "car_voltage_v": 14.3, "ignition_line": True})
+      self.assertFalse(ctrl.request_manual_poll()["ok"])
+      self.assertFalse(ctrl.request_ecu_dump()["running"])
+
+  def test_harness_end_to_end_poll_discovery_web_api_and_icons(self):
+    responses = {
+      (0x7E4, 0x0101): _sample_220101(),
+      (0x7E4, 0x0105): _sample_220105(),
+      (0x7E4, 0x0111): _sample_220111(),
+      (0x7E4, 0x0102): _sample_cells(0x0102),
+      (0x7E4, 0x0103): _sample_cells(0x0103),
+      (0x7E4, 0x0104): _sample_cells(0x0104),
+      (0x7E4, 0x0135): _sample_det(0x0135),
+      (0x7A0, 0xC00B): _sample_tpms(),
+      (0x7B3, 0x0100): _sample_hvac(),
     }
 
-    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv_sock.bind(("127.0.0.1", 0))
-    port = srv_sock.getsockname()[1]
-    srv_sock.listen(1)
-    stop_srv = threading.Event()
-
-    def _mock_elm_server():
-      srv_sock.settimeout(0.5)
+    with tempfile.TemporaryDirectory() as td:
+      conf_p = os.path.join(td, "ntune.json")
+      uds_p = os.path.join(td, "ev4_bms_uds_cache.json")
+      lease_p = os.path.join(td, "obd_lease")
+      io = _MockHarnessCanIo(responses, is_onroad=False, voltage_v=12.6, ignition_line=False)
+      ctrl = Ev4ObdController(
+        conf_path=conf_p,
+        uds_cache_path=uds_p,
+        lease_path=lease_p,
+        can_io_factory=lambda: io,
+      )
+      client = HarnessObdClient(io, lease_path=lease_p)
+      client.open()
       try:
-        while not stop_srv.is_set():
-          try:
-            conn, _ = srv_sock.accept()
-          except socket.timeout:
-            continue
-          with conn:
-            conn.settimeout(2.0)
-            ecu = 0x7E4
-            buf = b""
-            while not stop_srv.is_set():
-              try:
-                chunk = conn.recv(256)
-              except socket.timeout:
-                break
-              if not chunk:
-                break
-              buf += chunk
-              while b"\r" in buf:
-                line, buf = buf.split(b"\r", 1)
-                cmd = line.decode("ascii", errors="ignore").strip().upper()
-                if cmd == "ATZ":
-                  conn.sendall(b"ELM327 v1.5\r\r>")
-                elif cmd.startswith("ATSH"):
-                  ecu = int(cmd[4:], 16)
-                  conn.sendall(b"OK\r\r>")
-                elif cmd.startswith("AT"):
-                  conn.sendall(b"OK\r\r>")
-                else:
-                  rep = responses.get((ecu, cmd), "NO DATA\r\r>")
-                  conn.sendall(rep.encode("ascii"))
+        got = ctrl.poll_once(client, "harness", include_med=True, include_slow=True)
       finally:
-        srv_sock.close()
+        client.close()
+      ctrl._update_vehicle_state(io.read_state())
+      ctrl._logger.close()
 
-    t = threading.Thread(target=_mock_elm_server, daemon=True)
-    t.start()
+      self.assertGreaterEqual(got, 9)
+      self.assertFalse(os.path.exists(lease_p))
+      st = ctrl.get_status()
+      self.assertTrue(st["comma_power_detected"])
+      self.assertAlmostEqual(st["car_voltage_v"], 12.6, places=1)
+      self.assertAlmostEqual(st["soh_pct"], 99.4, places=1)
+      self.assertAlmostEqual(st["remaining_kwh"], 60.50, places=2)
+      self.assertEqual(st["cells_populated"], EV4_CELL_COUNT)
+      self.assertEqual(len(st["tpms"]), 4)
+      self.assertAlmostEqual(st["hvac_indoor_c"], 22.5, places=1)
+      self.assertTrue(os.path.isfile(uds_p))
 
-    try:
-      with tempfile.TemporaryDirectory() as td:
-        conf_p = os.path.join(td, "ntune.json")
-        uds_p = os.path.join(td, "ev4_bms_uds_cache.json")
-        ctrl = Ev4ObdController(conf_path=conf_p, uds_cache_path=uds_p)
-        link = TcpElmLink("127.0.0.1", port)
-        link.open()
-        try:
-          elm = Elm327Protocol(link)
-          elm.init()
-          got = ctrl.poll_once(elm, "tcp", include_med=True, include_slow=True)
-        finally:
-          link.close()
-        ctrl._logger.close()
+      # Verify launch_chffrplus.sh keeps -carrot-bt1 tolerance & agnos-bt.json remains intact
+      repo_root = Path(__file__).resolve().parents[4]
+      lsh = (repo_root / "launch_chffrplus.sh").read_text(encoding="utf-8")
+      self.assertIn("-carrot-bt1", lsh)
+      bt_manifest = json.loads((repo_root / "openpilot/system/hardware/comma/agnos-bt.json").read_text(encoding="utf-8"))
+      self.assertEqual([p["name"] for p in bt_manifest], ["xbl", "xbl_config", "abl", "aop", "devcfg", "boot", "system"])
+      self.assertIn("agnos-20.8-carrot-bt1", bt_manifest[-1]["url"])
 
-        self.assertGreaterEqual(got, 9)
-        st = ctrl.get_status()
-        self.assertAlmostEqual(st["soh_pct"], 99.4, places=1)
-        self.assertAlmostEqual(st["remaining_kwh"], 60.50, places=2)
-        self.assertEqual(st["cells_populated"], EV4_CELL_COUNT)
-        self.assertEqual(len(st["tpms"]), 4)
-        self.assertAlmostEqual(st["hvac_indoor_c"], 22.5, places=1)
-        self.assertTrue(os.path.isfile(uds_p))
+      # Verify comma power PNG icons exist with valid 56x40 RGBA dimensions
+      from PIL import Image
+      icons_dir = repo_root / "openpilot/selfdrive/assets/icons_mici"
+      for fn in ("comma_power_green.png", "comma_power.png", "comma_power_orange.png"):
+        p = icons_dir / fn
+        self.assertTrue(p.is_file(), f"missing icon: {p}")
+        with Image.open(p) as im:
+          self.assertEqual(im.size, (56, 40))
+          self.assertEqual(im.mode, "RGBA")
 
-        # Verify probe_bluetooth_support never throws and never exposes Quectel LTE modem ports
-        probe = probe_bluetooth_support()
-        self.assertIn("kernel_bt_ok", probe)
-        self.assertIn("bluez_available", probe)
-        self.assertIn("os_bt_capable", probe)
-        self.assertIn("agnos_version", probe)
-        self.assertTrue(is_obd_serial_port("/dev/rfcomm0"))
-        for sp in probe["serial_ports"]:
-          self.assertTrue(is_obd_serial_port(sp))
+      # Verify TURZX HUD Page 5 & Page 6 render cleanly with harness OBD 93-cell + remaining_kwh
+      from openpilot.selfdrive.controls.neokii.turzx_hud import HudTelemetryState, TurzxHudRenderer
+      dec2 = Ev4BatteryDecoder(uds_cache_path=uds_p, snapshot_path=None)
+      hs = HudTelemetryState()
+      hs.batt_soc_pct = 75.0
+      hs.batt_pack_v = 368.4
+      hs.batt_soh_pct = dec2.soh_pct
+      hs.batt_remaining_kwh = dec2.remaining_kwh
+      hs.batt_obd_source = dec2.obd_source
+      hs.batt_cells_mv = list(dec2.cells_mv)
+      hs.batt_cell_min_mv = dec2.effective_cell_min_mv
+      hs.batt_cell_max_mv = dec2.effective_cell_max_mv
+      hs.batt_cell_diff_mv = dec2.cell_diff_mv
+      rend = TurzxHudRenderer()
+      im5 = rend.render(hs, {"page": 5, "theme": "dark"}, {}, None)
+      im6 = rend.render(hs, {"page": 6, "theme": "dark"}, {}, None)
+      self.assertEqual(im5.size, (1920, 462))
+      self.assertEqual(im6.size, (1920, 462))
 
-        # Verify launch_chffrplus.sh accepts 20.8-carrot-bt1 and agnos-bt.json is valid
-        repo_root = Path(__file__).resolve().parents[4]
-        lsh = (repo_root / "launch_chffrplus.sh").read_text(encoding="utf-8")
-        self.assertIn("-carrot-bt1", lsh)
-        bt_manifest = json.loads((repo_root / "openpilot/system/hardware/comma/agnos-bt.json").read_text(encoding="utf-8"))
-        self.assertEqual([p["name"] for p in bt_manifest], ["xbl", "xbl_config", "abl", "aop", "devcfg", "boot", "system"])
-        self.assertIn("agnos-20.8-carrot-bt1", bt_manifest[-1]["url"])
+      # Verify NTuneWebServer harness OBD APIs + removed Bluetooth endpoints return 404
+      from openpilot.selfdrive.controls.neokii.ntune_web import create_server
+      srv = create_server("127.0.0.1", 0, conf_path=conf_p, start_collector=False)
+      srv.obd_controller._can_io_factory = lambda: io
+      srv.obd_controller.lease_path = lease_p
+      w_thr = threading.Thread(target=srv.serve_forever, daemon=True)
+      w_thr.start()
+      try:
+        base = f"http://127.0.0.1:{srv.bind_port}"
+        with urlopen(f"{base}/api/obd/status", timeout=3.0) as r:
+          js = json.loads(r.read().decode("utf-8"))
+        self.assertTrue(js["ok"])
+        self.assertEqual(js["active_transport"], "harness")
+        self.assertNotIn("kernel_bt_ok", js)
 
-        # Verify TURZX HUD Page 5 & Page 6 render cleanly with OBD 93-cell + remaining_kwh
-        from openpilot.selfdrive.controls.neokii.turzx_hud import HudTelemetryState, TurzxHudRenderer
-        dec2 = Ev4BatteryDecoder(uds_cache_path=uds_p, snapshot_path=None)
-        hs = HudTelemetryState()
-        hs.batt_soc_pct = 75.0
-        hs.batt_pack_v = 368.4
-        hs.batt_soh_pct = dec2.soh_pct
-        hs.batt_remaining_kwh = dec2.remaining_kwh
-        hs.batt_obd_source = dec2.obd_source
-        hs.batt_cells_mv = list(dec2.cells_mv)
-        hs.batt_cell_min_mv = dec2.effective_cell_min_mv
-        hs.batt_cell_max_mv = dec2.effective_cell_max_mv
-        hs.batt_cell_diff_mv = dec2.cell_diff_mv
-        rend = TurzxHudRenderer()
-        im5 = rend.render(hs, {"page": 5, "theme": "dark"}, {}, None)
-        im6 = rend.render(hs, {"page": 6, "theme": "dark"}, {}, None)
-        self.assertEqual(im5.size, (1920, 462))
-        self.assertEqual(im6.size, (1920, 462))
+        # Removed Bluetooth/ingest endpoints must return 404
+        for dead_ep in ("/api/obd/radio", "/api/obd/pair", "/api/obd/scan", "/api/battery/obd_ingest", "/api/obd/reconnect"):
+          req_dead = Request(f"{base}{dead_ep}", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+          with self.assertRaises(HTTPError) as ctx:
+            urlopen(req_dead, timeout=3.0)
+          self.assertEqual(ctx.exception.code, 404, f"{dead_ep} should return 404")
 
-        # Verify NTuneWebServer OBD APIs + HTTP ingest end-to-end
-        from openpilot.selfdrive.controls.neokii.ntune_web import create_server
-        srv = create_server("127.0.0.1", 0, conf_path=conf_p, start_collector=False)
-        w_thr = threading.Thread(target=srv.serve_forever, daemon=True)
-        w_thr.start()
-        try:
-          base = f"http://127.0.0.1:{srv.bind_port}"
-          with urlopen(f"{base}/api/obd/status", timeout=3.0) as r:
-            js = json.loads(r.read().decode("utf-8"))
-          self.assertTrue(js["ok"])
-          self.assertIn("kernel_bt_ok", js)
-
-          req = Request(
-            f"{base}/api/battery/obd_ingest",
-            data=json.dumps({
-              "source": "http",
-              "frames": [
-                {"ecu": "7E4", "did": "0105", "hex": _sample_220105().hex()},
-                {"ecu": "7A0", "did": "C00B", "hex": _sample_tpms().hex()},
-              ],
-            }).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-          )
-          with urlopen(req, timeout=3.0) as r:
-            ing = json.loads(r.read().decode("utf-8"))
-          self.assertTrue(ing["ok"])
-          self.assertEqual(ing["ingested"], 2)
-          self.assertAlmostEqual(ing["soh_pct"], 99.4, places=1)
-
-          req_cfg = Request(
-            f"{base}/api/obd/config",
-            data=json.dumps({"enabled": False, "transport": "tcp", "tcp_host": "192.168.77.1", "tcp_port": 35000}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-          )
-          with urlopen(req_cfg, timeout=3.0) as r:
-            cfg_res = json.loads(r.read().decode("utf-8"))
-          self.assertTrue(cfg_res["ok"])
-          self.assertEqual(cfg_res["config"]["tcp_host"], "192.168.77.1")
-
-          # Verify redesigned vertical-base Web UI shell, OBD tab separation, AGY chat/MD/retry & zero bad API/toast calls
-          with urlopen(f"{base}/", timeout=3.0) as r:
-            html = r.read().decode("utf-8")
-          for marker in (
-            "v-menu-search",
-            "mobile-back-bar",
-            "const NAV_GROUPS",
-            'id:"obd_bt"',
-            'id:"sound_ui"',
-            'id:"base_backup"',
-            "function renderObdTab(",
-            "function renderBaseBackupTab(",
-            "agy-seg-bar",
-            "agy-md-tbl",
-            "pollFailCount",
-            "/api/obd/radio",
-            "/api/obd/logs",
-            "/api/obd/ecu_scan",
-            "obd-ecu-scan-card",
-            "obd-logs-card",
-          ):
-            self.assertIn(marker, html)
-          import re
-          self.assertEqual(re.findall(r"(?<![A-Za-z0-9_])toast\s*\(", html), [])
-          self.assertEqual(re.findall(r"api\([^\n]*\{\s*method\s*:", html), [])
-
-          # Verify OBD session logger & ECU dump APIs end-to-end
-          with urlopen(f"{base}/api/obd/logs", timeout=3.0) as r:
-            logs_js = json.loads(r.read().decode("utf-8"))
-          self.assertTrue(logs_js["ok"])
-          self.assertGreaterEqual(len(logs_js["sessions"]), 1)
-          active_sess = logs_js["sessions"][0]["name"]
-
-          # Close active logger before download/inspect/delete checks
-          srv.obd_controller._logger.close()
-          with urlopen(f"{base}/api/obd/logs/inspect?name={active_sess}", timeout=3.0) as r:
-            insp = json.loads(r.read().decode("utf-8"))
-          self.assertTrue(insp["ok"])
-          self.assertEqual(insp["kind"], "session")
-          self.assertGreaterEqual(insp["records"], 1)
-          self.assertIn("7e4:0105", insp["dids_seen"])
-          self.assertAlmostEqual(insp["end"]["soh_pct"], 99.4, places=1)
-
-          with urlopen(f"{base}/api/obd/logs/download?name={active_sess}", timeout=3.0) as r:
-            gz_bytes = r.read()
-          self.assertEqual(gz_bytes[:2], b"\x1f\x8b")  # Valid gzip magic header!
-
-          req_del = Request(
-            f"{base}/api/obd/logs/delete",
-            data=json.dumps({"name": active_sess}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-          )
-          with urlopen(req_del, timeout=3.0) as r:
-            del_res = json.loads(r.read().decode("utf-8"))
-          self.assertTrue(del_res["ok"])
-          self.assertEqual(del_res["deleted"], active_sess)
-        finally:
-          srv.shutdown()
-          srv.obd_controller.stop()
-          srv.server_close()
-
-        # Verify read-only EV4 Full ECU Discovery Scanner (ICCU 0x7E5 + BMS 0x7E4 + TPMS + HVAC + fast-skip dead ECUs)
-        iccu_part = b"\x62\xF1\x87" + b"36400-1X000-EV4"
-        responses[(0x7E5, "22F187")] = _format_isotp_elm(iccu_part)
-        responses[(0x7E5, "220100")] = _format_isotp_elm(b"\x62\x01\x00\x11\x22\x33\x44")
-        link2 = TcpElmLink("127.0.0.1", port)
-        link2.open()
-        try:
-          elm2 = Elm327Protocol(link2)
-          elm2.init()
-          scan_res = run_ecu_discovery_scan(
-            elm2,
-            log_dir=ctrl.log_dir,
-            source="tcp",
-            device="mock-ev4",
-          )
-        finally:
-          link2.close()
-        dump = scan_res["dump"]
-        self.assertTrue(dump["readonly_only"])
-        self.assertEqual(dump["ecus_found"], 4)  # BMS 7E4, ICCU 7E5, TPMS 7A0, HVAC 7B3
-        ecu_ids = {e["ecu"] for e in dump["ecus"]}
-        self.assertEqual(ecu_ids, {"0x7E4", "0x7E5", "0x7A0", "0x7B3"})
-        iccu_rec = next(e for e in dump["ecus"] if e["ecu"] == "0x7E5")
-        f187_hit = next(d for d in iccu_rec["dids"] if d["did"] == "0xF187")
-        self.assertEqual(f187_hit["ascii"], "36400-1X000-EV4")
-        dump_insp = inspect_obd_log(ctrl.log_dir, scan_res["filename"])
-        self.assertEqual(dump_insp["kind"], "dump")
-        self.assertEqual(dump_insp["dump"]["ecus_found"], 4)
-
-        # Verify DriveSessionAccumulator records OBD SOH, remaining kWh, TPMS, HVAC & charge counts cleanly
-        from openpilot.selfdrive.controls.neokii.drive_summary import DriveSessionAccumulator
-        sess = DriveSessionAccumulator(car="KIA_EV4", git_commit="test", ntune_snapshot={})
-        cs_stub = NS(
-          vEgo=15.0, steeringAngleDeg=0.0, steeringTorque=0.0, steeringPressed=False,
-          brakePressed=False, gasPressed=False, standStill=False, aEgo=0.0,
-          steerFaultTemporary=False, steerFaultPermanent=False,
+        req_cfg = Request(
+          f"{base}/api/obd/config",
+          data=json.dumps({"enabled": True, "post_drive_scan": True, "charging_poll_enabled": True, "poll_interval_s": 20.0, "min_voltage_v": 12.2}).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+          method="POST",
         )
-        batt_sample = {
-          "available": True, "soc_pct": 75.0, "bms_soc_pct": 72.5, "pack_v": 368.4,
-          "temp_min_c": 22.0, "temp_max_c": 24.0, "cell_diff_mv": 14, "cells_populated": 93,
-          "soh_pct": 99.4, "remaining_kwh": 60.5, "op_time_hr": 412.5,
-          "cum_chg_kwh": 2480.6, "cum_dischg_kwh": 2310.4,
-          "quick_charge_count": 12, "normal_charge_count": 48,
-          "isolation_kohm": 1000, "batt_heater_temp_c": 26.0, "obd_source": "ble",
-          "obd_tpms": [{"pos": "FL", "psi": 36.0, "temp_c": 24}],
-          "obd_hvac_indoor_c": 22.5, "obd_hvac_outdoor_c": 11.0,
-        }
-        sess.feed(0.1, car_state=cs_stub, batt_data=batt_sample)
-        batt_sample2 = dict(batt_sample, soc_pct=74.0, remaining_kwh=59.7, obd_tpms=[{"pos": "FL", "psi": 36.6, "temp_c": 27}])
-        sess.feed(0.1, car_state=cs_stub, batt_data=batt_sample2)
-        ds_out = sess.to_dict(live=False)
-        bo = ds_out["battery"]
-        self.assertAlmostEqual(bo["soh_pct"], 99.4, places=1)
-        self.assertAlmostEqual(bo["start_remaining_kwh"], 60.5, places=2)
-        self.assertAlmostEqual(bo["end_remaining_kwh"], 59.7, places=2)
-        self.assertAlmostEqual(bo["used_remaining_kwh"], 0.8, places=2)
-        self.assertEqual(bo["quick_charge_count"], 12)
-        self.assertEqual(bo["normal_charge_count"], 48)
-        self.assertEqual(bo["cells_populated"], 93)
-        self.assertEqual(bo["obd_source"], "ble")
-        self.assertEqual(bo["tpms_start"][0]["psi"], 36.0)
-        self.assertEqual(bo["tpms_end"][0]["psi"], 36.6)
-        self.assertAlmostEqual(bo["hvac_indoor_c"], 22.5, places=1)
-    finally:
-      stop_srv.set()
-      t.join(timeout=2.0)
+        with urlopen(req_cfg, timeout=3.0) as r:
+          cfg_res = json.loads(r.read().decode("utf-8"))
+        self.assertTrue(cfg_res["ok"])
+        self.assertEqual(cfg_res["config"]["poll_interval_s"], 20.0)
+        self.assertEqual(cfg_res["config"]["min_voltage_v"], 12.2)
+
+        req_poll = Request(f"{base}/api/obd/poll", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+        with urlopen(req_poll, timeout=3.0) as r:
+          poll_res = json.loads(r.read().decode("utf-8"))
+        self.assertTrue(poll_res["ok"])
+
+        # Verify redesigned Web UI HTML contains harness OBD markers & NO stale BT endpoints
+        with urlopen(f"{base}/", timeout=3.0) as r:
+          html = r.read().decode("utf-8")
+        for marker in (
+          "v-menu-search",
+          "mobile-back-bar",
+          "const NAV_GROUPS",
+          'id:"obd_diag"',
+          'id:"sound_ui"',
+          'id:"base_backup"',
+          "function renderObdTab(",
+          "function renderBaseBackupTab(",
+          "agy-seg-bar",
+          "agy-md-tbl",
+          "pollFailCount",
+          "comma power",
+          "/api/obd/poll",
+          "/api/obd/logs",
+          "/api/obd/ecu_scan",
+          "obd-ecu-scan-card",
+          "obd-logs-card",
+        ):
+          self.assertIn(marker, html)
+        for dead_marker in ("/api/obd/radio", "/api/obd/pair", "/api/obd/scan", "obd-ble-mac", "obd-tcp-host"):
+          self.assertNotIn(dead_marker, html)
+        import re
+        self.assertEqual(re.findall(r"(?<![A-Za-z0-9_])toast\s*\(", html), [])
+        self.assertEqual(re.findall(r"api\([^\n]*\{\s*method\s*:", html), [])
+
+        # Verify OBD session logger & ECU dump APIs end-to-end
+        with urlopen(f"{base}/api/obd/logs", timeout=3.0) as r:
+          logs_js = json.loads(r.read().decode("utf-8"))
+        self.assertTrue(logs_js["ok"])
+        self.assertGreaterEqual(len(logs_js["sessions"]), 1)
+        active_sess = logs_js["sessions"][0]["name"]
+
+        srv.obd_controller._logger.close()
+        with urlopen(f"{base}/api/obd/logs/inspect?name={active_sess}", timeout=3.0) as r:
+          insp = json.loads(r.read().decode("utf-8"))
+        self.assertTrue(insp["ok"])
+        self.assertEqual(insp["kind"], "session")
+        self.assertGreaterEqual(insp["records"], 1)
+        self.assertIn("7e4:0105", insp["dids_seen"])
+        self.assertAlmostEqual(insp["end"]["soh_pct"], 99.4, places=1)
+
+        with urlopen(f"{base}/api/obd/logs/download?name={active_sess}", timeout=3.0) as r:
+          gz_bytes = r.read()
+        self.assertEqual(gz_bytes[:2], b"\x1f\x8b")
+
+        req_del = Request(
+          f"{base}/api/obd/logs/delete",
+          data=json.dumps({"name": active_sess}).encode("utf-8"),
+          headers={"Content-Type": "application/json"},
+          method="POST",
+        )
+        with urlopen(req_del, timeout=3.0) as r:
+          del_res = json.loads(r.read().decode("utf-8"))
+        self.assertTrue(del_res["ok"])
+        self.assertEqual(del_res["deleted"], active_sess)
+      finally:
+        srv.shutdown()
+        srv.obd_controller.stop()
+        srv.server_close()
+
+      # Verify read-only EV4 Full ECU Discovery Scanner over HarnessObdClient
+      iccu_part = b"\x62\xF1\x87" + b"36400-1X000-EV4"
+      responses[(0x7E5, 0xF187)] = iccu_part
+      responses[(0x7E5, 0x0100)] = b"\x62\x01\x00\x11\x22\x33\x44"
+      io2 = _MockHarnessCanIo(responses)
+      client2 = HarnessObdClient(io2, lease_path=lease_p)
+      client2.open()
+      try:
+        scan_res = run_ecu_discovery_scan(
+          client2,
+          log_dir=ctrl.log_dir,
+          source="harness",
+          device="comma_power_v3",
+        )
+      finally:
+        client2.close()
+      dump = scan_res["dump"]
+      self.assertTrue(dump["readonly_only"])
+      self.assertEqual(dump["ecus_found"], 4)  # BMS 7E4, ICCU 7E5, TPMS 7A0, HVAC 7B3
+      ecu_ids = {e["ecu"] for e in dump["ecus"]}
+      self.assertEqual(ecu_ids, {"0x7E4", "0x7E5", "0x7A0", "0x7B3"})
+      iccu_rec = next(e for e in dump["ecus"] if e["ecu"] == "0x7E5")
+      f187_hit = next(d for d in iccu_rec["dids"] if d["did"] == "0xF187")
+      self.assertEqual(f187_hit["ascii"], "36400-1X000-EV4")
+      dump_insp = inspect_obd_log(ctrl.log_dir, scan_res["filename"])
+      self.assertEqual(dump_insp["kind"], "dump")
+      self.assertEqual(dump_insp["dump"]["ecus_found"], 4)
+
+      # Verify DriveSessionAccumulator records OBD SOH, remaining kWh, TPMS, HVAC & charge counts cleanly
+      from openpilot.selfdrive.controls.neokii.drive_summary import DriveSessionAccumulator
+      sess = DriveSessionAccumulator(car="KIA_EV4", git_commit="test", ntune_snapshot={})
+      cs_stub = NS(
+        vEgo=15.0, steeringAngleDeg=0.0, steeringTorque=0.0, steeringPressed=False,
+        brakePressed=False, gasPressed=False, standStill=False, aEgo=0.0,
+        steerFaultTemporary=False, steerFaultPermanent=False,
+      )
+      batt_sample = {
+        "available": True, "soc_pct": 75.0, "bms_soc_pct": 72.5, "pack_v": 368.4,
+        "temp_min_c": 22.0, "temp_max_c": 24.0, "cell_diff_mv": 14, "cells_populated": 93,
+        "soh_pct": 99.4, "remaining_kwh": 60.5, "op_time_hr": 412.5,
+        "cum_chg_kwh": 2480.6, "cum_dischg_kwh": 2310.4,
+        "quick_charge_count": 12, "normal_charge_count": 48,
+        "isolation_kohm": 1000, "batt_heater_temp_c": 26.0, "obd_source": "harness",
+        "obd_tpms": [{"pos": "FL", "psi": 36.0, "temp_c": 24}],
+        "obd_hvac_indoor_c": 22.5, "obd_hvac_outdoor_c": 11.0,
+      }
+      sess.feed(0.1, car_state=cs_stub, batt_data=batt_sample)
+      batt_sample2 = dict(batt_sample, soc_pct=74.0, remaining_kwh=59.7, obd_tpms=[{"pos": "FL", "psi": 36.6, "temp_c": 27}])
+      sess.feed(0.1, car_state=cs_stub, batt_data=batt_sample2)
+      ds_out = sess.to_dict(live=False)
+      bo = ds_out["battery"]
+      self.assertAlmostEqual(bo["soh_pct"], 99.4, places=1)
+      self.assertAlmostEqual(bo["start_remaining_kwh"], 60.5, places=2)
+      self.assertAlmostEqual(bo["end_remaining_kwh"], 59.7, places=2)
+      self.assertAlmostEqual(bo["used_remaining_kwh"], 0.8, places=2)
+      self.assertEqual(bo["quick_charge_count"], 12)
+      self.assertEqual(bo["normal_charge_count"], 48)
+      self.assertEqual(bo["cells_populated"], 93)
+      self.assertEqual(bo["obd_source"], "harness")
+      self.assertEqual(bo["tpms_start"][0]["psi"], 36.0)
+      self.assertEqual(bo["tpms_end"][0]["psi"], 36.6)
+      self.assertAlmostEqual(bo["hvac_indoor_c"], 22.5, places=1)
 
 
 if __name__ == "__main__":

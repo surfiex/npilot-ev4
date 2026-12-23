@@ -126,6 +126,45 @@ class NetworkIcon(Widget):
     rl.draw_texture_ex(draw_net_txt, rl.Vector2(draw_x, draw_y), 0.0, 1.0, rl.Color(255, 255, 255, int(255 * 0.9)))
 
 
+class CommaPowerStatus(Widget):
+  ICON_W = 48
+  ICON_H = 34
+  GAP = 4
+  VOLTAGE_W = 68
+
+  def __init__(self):
+    super().__init__()
+    self.set_rect(rl.Rectangle(0, 0, float(self.ICON_W + self.GAP + self.VOLTAGE_W), 40.0))
+    self.set_enabled(False)
+    self._tex_green = gui_app.texture("icons_mici/comma_power_green.png", self.ICON_W, self.ICON_H)
+    self._tex_white = gui_app.texture("icons_mici/comma_power.png", self.ICON_W, self.ICON_H)
+    self._tex_orange = gui_app.texture("icons_mici/comma_power_orange.png", self.ICON_W, self.ICON_H)
+    self._voltage_label = UnifiedLabel("", font_size=26, font_weight=FontWeight.MEDIUM, max_width=self.VOLTAGE_W + 12, wrap_text=False)
+
+  def _render(self, _):
+    cp_state = ui_state.comma_power_state
+    if cp_state == "none":
+      return
+    if cp_state == "confirmed":
+      tex = self._tex_green
+      col = rl.Color(0, 232, 128, 255)
+    elif cp_state == "low_voltage":
+      tex = self._tex_orange
+      col = rl.Color(255, 149, 0, 255)
+    else:
+      tex = self._tex_white
+      col = rl.WHITE
+
+    icon_y = self.rect.y + (self.rect.height - self.ICON_H) / 2.0
+    rl.draw_texture_ex(tex, rl.Vector2(self.rect.x, icon_y), 0.0, 1.0, rl.WHITE)
+
+    self._voltage_label.set_text(f"{ui_state.car_voltage_v:.1f}V")
+    self._voltage_label.set_text_color(col)
+    label_y = self.rect.y + (self.rect.height - self._voltage_label.font_size) / 2.0
+    self._voltage_label.set_position(self.rect.x + self.ICON_W + self.GAP, label_y)
+    self._voltage_label.render()
+
+
 class MiciHomeLayout(Widget):
   def __init__(self):
     super().__init__()
@@ -136,6 +175,7 @@ class MiciHomeLayout(Widget):
     self._version_text = self._get_version_text()
 
     self._usb_icon = IconWidget("icons_mici/usb.png", (62, 40))
+    self._comma_power_widget = CommaPowerStatus()
     self._chestnut_icon = IconWidget("icons_mici/chestnut_green.png", (54, 40))
     self._chestnut_loading_icon = IconWidget("icons_mici/chestnut.png", (68, 40))
     self._chestnut_failed_icon = IconWidget("icons_mici/chestnut_orange.png", (68, 40))
@@ -147,13 +187,14 @@ class MiciHomeLayout(Widget):
     self._status_bar_layout = HBoxLayout([
       IconWidget("icons_mici/settings.png", (48, 48), opacity=0.9),
       NetworkIcon(),
+      self._comma_power_widget,
       self._usb_icon,
       self._chestnut_icon,
       self._chestnut_loading_icon,
       self._chestnut_failed_icon,
       self._body_icon,
       self._mic_icon,
-    ], spacing=18)
+    ], spacing=14)
 
     self._openpilot_label = UnifiedLabel("openpilot", font_size=96, font_weight=FontWeight.DISPLAY, max_width=480, wrap_text=False)
     self._version_label = UnifiedLabel("", font_size=36, font_weight=FontWeight.ROMAN, max_width=480, wrap_text=False)
@@ -259,6 +300,7 @@ class MiciHomeLayout(Widget):
     usb_unknown = ui_state.usb_unknown
     chestnut_state = ui_state.chestnut_state
     chestnut_failed = chestnut_state in (ChestnutState.UNCOMPILED, ChestnutState.FAILED)
+    self._comma_power_widget.set_visible(ui_state.comma_power_state != "none")
     self._usb_icon.set_visible(usb_connected and usb_unknown and not chestnut_failed)
     self._chestnut_icon.set_visible(not usb_unknown and chestnut_state in (ChestnutState.READY, ChestnutState.ACTIVE))
     self._chestnut_loading_icon.set_visible(not usb_unknown and chestnut_state == ChestnutState.LOADING)
