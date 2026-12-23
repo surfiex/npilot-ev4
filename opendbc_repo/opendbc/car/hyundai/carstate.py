@@ -193,7 +193,7 @@ class CarState(CarStateBase):
     self.ev4_kick_hold_until = 0.0
     self._ev4_blinker_shm_sig: tuple | None = None
     self._ev4_blinker_shm_mono = 0.0
-    self._ev4_batt = Ev4BatteryDecoder() if (
+    self._ev4_batt = Ev4BatteryDecoder(async_disk=True) if (
       Ev4BatteryDecoder is not None and (CP.flags & HyundaiFlags.EV) and (CP.flags & HyundaiFlags.CANFD)
     ) else None
     self._ev4_batt_registered = False

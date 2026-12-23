@@ -388,6 +388,84 @@ class TestCornerLaneCenterGuard(unittest.TestCase):
                        center_gain=1.0, straight_deadzone=0.15, inside_curb_only_side="left")
     self.assertAlmostEqual(d_lc, 0.0, places=5)
 
+  def test_dec22_23_highway_curve_centering_integrator_and_std_continuity(self):
+    def _make_curve_md(c0: float, psi: float, k_lane: float, width: float = 3.4,
+                       l_p: float = 0.96, r_p: float = 0.99, l_std: float = 0.08, r_std: float = 0.05,
+                       path_cut_slope: float = 0.0):
+      xs = [float(i * 2) for i in range(15)]  # 0..28 m
+      ly, ry, py = [], [], []
+      for x in xs:
+        cx = c0 + psi * x + 0.5 * k_lane * x * x
+        ly.append(cx - 0.5 * width)
+        ry.append(cx + 0.5 * width)
+        py.append(path_cut_slope * x + 0.5 * (k_lane * 1.15) * x * x)
+      return SimpleNamespace(
+        laneLines=[
+          SimpleNamespace(x=xs, y=[y - width for y in ly]),
+          SimpleNamespace(x=xs, y=ly),
+          SimpleNamespace(x=xs, y=ry),
+          SimpleNamespace(x=xs, y=[y + width for y in ry]),
+        ],
+        laneLineProbs=[0.0, l_p, r_p, 0.0],
+        laneLineStds=[1.0, l_std, r_std, 1.0],
+        roadEdges=[SimpleNamespace(y=[-4.5]), SimpleNamespace(y=[4.5])],
+        roadEdgeStds=[0.4, 0.4],
+        position=SimpleNamespace(x=xs, y=py, yStd=[0.1] * 15),
+      )
+
+    # 1) Real 000000b8--4 78.5 km/h highway right bend (v=21.8 m/s, e2e=+0.0038, kLane=+0.0034, c0=-0.42m):
+    #    Previously stuck at -0.42m with tiny grd=-0.00038; now a_lat curve_blend + leaky I strongly centers outward!
+    g_hw = CornerLaneCenterGuard(DT_CTRL)
+    md_hw = _make_curve_md(c0=-0.42, psi=-0.015, k_lane=0.0034)
+    d_early = 0.0
+    for i in range(150):  # 1.5s sustained right highway bend
+      d = g_hw.update(True, 21.8, 0.0038, md_hw, lane_changing=False, camera_offset=0.0,
+                      center_gain=1.0, straight_deadzone=0.15)
+      if i == 25:
+        d_early = d
+    self.assertLess(d_early, -0.0006)
+    self.assertLess(d, -0.0012)
+    self.assertGreater(0.0038 + d, 0.0)  # never reverses right-turn sign
+
+    # S-curve transition (right -> left) immediately zeroes negative integrator so it NEVER pushes into new left inside!
+    md_s_left = _make_curve_md(c0=0.05, psi=0.0, k_lane=-0.0030)
+    g_hw.update(True, 21.0, -0.0030, md_s_left, lane_changing=False, camera_offset=0.0,
+                center_gain=1.0, straight_deadzone=0.15)
+    self.assertGreaterEqual(g_hw._i_lat_accel, 0.0)
+
+    # 2) Real 000000b7--11 75 km/h highway left bend entry (v=21.2 m/s, e2e=-0.0023, kLane=-0.0028, c0=+0.35m, psi=+1.7deg):
+    #    Previously asleep (<0.0030) until c0=+0.84m; now responds immediately via lateral-accel blend + heading lead!
+    g_l = CornerLaneCenterGuard(DT_CTRL)
+    md_l_entry = _make_curve_md(c0=0.35, psi=0.030, k_lane=-0.0028)
+    for _ in range(40):
+      d_l = g_l.update(True, 21.2, -0.0023, md_l_entry, lane_changing=False, camera_offset=0.0,
+                       center_gain=1.0, straight_deadzone=0.15)
+    self.assertGreater(d_l, 0.0007)
+
+    # 3) Real 000000b8--5 K_D zero-collapse fix: recovering from c0=-0.64m to -0.49m in 0.5s must NOT drop guard to 0!
+    g_d = CornerLaneCenterGuard(DT_CTRL)
+    md_64 = _make_curve_md(c0=-0.64, psi=0.0, k_lane=0.0125, l_p=0.55, r_p=0.95, l_std=0.25, r_std=0.12)
+    for _ in range(60):
+      g_d.update(True, 12.5, 0.0135, md_64, lane_changing=False, camera_offset=0.0,
+                 center_gain=1.0, straight_deadzone=0.15)
+    min_mag_during_recov = 1.0
+    for step in range(50):
+      c_now = -0.64 + (0.15 * step / 50.0)  # moving smoothly outward -0.64 -> -0.49m
+      md_step = _make_curve_md(c0=c_now, psi=0.0, k_lane=0.0125, l_p=0.55, r_p=0.95, l_std=0.25, r_std=0.12)
+      d_rec = g_d.update(True, 12.5, 0.0135, md_step, lane_changing=False, camera_offset=0.0,
+                         center_gain=1.0, straight_deadzone=0.15)
+      min_mag_during_recov = min(min_mag_during_recov, -d_rec)
+    self.assertGreater(min_mag_during_recov, 0.0020)
+
+    # 4) Real 000000b8--7 sharp-curve high-std continuity (v=11.6 m/s, e2e=+0.024, l_p=0.42, r_p=0.47, l_std=0.43, r_std=0.28):
+    #    Previously dropped lane_conf to 0.0 causing c0=-1.51m departure; now keeps strong outward guard active!
+    g_std = CornerLaneCenterGuard(DT_CTRL)
+    md_std = _make_curve_md(c0=-0.38, psi=-0.01, k_lane=0.0137, l_p=0.42, r_p=0.47, l_std=0.43, r_std=0.28)
+    for _ in range(50):
+      d_std = g_std.update(True, 11.6, 0.024, md_std, lane_changing=False, camera_offset=0.0,
+                           center_gain=1.0, straight_deadzone=0.15)
+    self.assertLess(d_std, -0.0025)
+
 
 class TestHyundaiAngleAuthorityCornerFixes(unittest.TestCase):
   def _make_cc(self):

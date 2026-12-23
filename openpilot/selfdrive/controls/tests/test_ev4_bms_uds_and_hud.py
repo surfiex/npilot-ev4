@@ -303,6 +303,33 @@ class TestEv4BatteryDecoderUdsAndCache(unittest.TestCase):
       self.assertEqual(cached["uds_status"], "no_reply")
       self.assertIsNotNone(read_ev4_battery_snapshot(path=snap_path, uds_cache_path=uds_path))
 
+  def test_async_disk_writer_never_blocks_card_loop(self):
+    import time
+    from openpilot.selfdrive.controls.neokii.ev4_battery import _ASYNC_DISK_WRITER
+    with tempfile.TemporaryDirectory() as td:
+      shm_path = os.path.join(td, "ev4_battery.json")
+      snap_path = os.path.join(td, "nested", "ev4_battery_snapshot.json")
+      uds_path = os.path.join(td, "nested", "ev4_bms_uds_cache.json")
+      dec = Ev4BatteryDecoder(uds_cache_path=uds_path, snapshot_path=snap_path, async_disk=True)
+      f235 = bytearray(16)
+      f235[10] = int(73.0 * 2)
+      struct.pack_into("<H", f235, 13, int(370.0 * 10))
+      dec.feed_frame(0, 0x235, bytes(f235), now=10.0)
+      f2fa = bytearray(16)
+      f2fa[15] = int(75.0 * 2)
+      dec.feed_frame(0, 0x2FA, bytes(f2fa), now=10.0)
+      t0 = time.monotonic()
+      self.assertTrue(dec.maybe_write_shm(now=10.5, min_interval=0.0, path=shm_path))
+      self.assertTrue(dec.save_uds_cache())
+      elapsed_ms = (time.monotonic() - t0) * 1000.0
+      self.assertLess(elapsed_ms, 50.0)
+      self.assertTrue(_ASYNC_DISK_WRITER.flush(timeout_s=2.0))
+      self.assertTrue(os.path.isfile(snap_path))
+      self.assertTrue(os.path.isfile(uds_path))
+      snap = read_ev4_battery_snapshot(path=snap_path, uds_cache_path=uds_path)
+      self.assertIsNotNone(snap)
+      self.assertAlmostEqual(snap["soc_pct"], 75.0, places=1)
+
 
 class TestCarControllerParkedBmsUds(unittest.TestCase):
   def _make_controller(self):

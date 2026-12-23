@@ -4,8 +4,9 @@ from collections import deque
 import json
 import os
 import struct
+import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 EV4_BATT_CAN_ADDRS = (0x055, 0x120, 0x150, 0x215, 0x21A, 0x225, 0x235, 0x255, 0x2B5, 0x2FA, 0x320)
 EV4_BMS_UDS_TX_ADDR = 0x7E4
@@ -30,6 +31,77 @@ _SHM_CACHE_MTIME: float | None = None
 _SHM_CACHE_DATA: dict[str, Any] | None = None
 _SNAP_CACHE_KEY: tuple[str, float] | None = None
 _SNAP_CACHE_DATA: dict[str, Any] | None = None
+
+
+class _AsyncAtomicFileWriter:
+  """Coalescing single-daemon-thread atomic file writer so 100 Hz card never stalls on /data ext4 I/O."""
+
+  def __init__(self) -> None:
+    self._lock = threading.Lock()
+    self._event = threading.Event()
+    self._pending: dict[str, tuple[str, Callable[[float], None] | None]] = {}
+    self._inflight: int = 0
+    self._thread: threading.Thread | None = None
+
+  def enqueue(self, path: str, content: str, on_written: Callable[[float], None] | None = None) -> bool:
+    with self._lock:
+      self._pending[path] = (content, on_written)
+      if self._thread is None or not self._thread.is_alive():
+        self._thread = threading.Thread(target=self._run, name="ev4_batt_disk_writer", daemon=True)
+        self._thread.start()
+      self._event.set()
+    return True
+
+  def flush(self, timeout_s: float = 2.0) -> bool:
+    deadline = time.monotonic() + max(0.05, float(timeout_s))
+    while time.monotonic() < deadline:
+      with self._lock:
+        if not self._pending and self._inflight == 0:
+          return True
+      time.sleep(0.005)
+    with self._lock:
+      return (not self._pending) and self._inflight == 0
+
+  @staticmethod
+  def _write_once(path: str, content: str, on_written: Callable[[float], None] | None) -> None:
+    parent = os.path.dirname(path)
+    if parent:
+      os.makedirs(parent, exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+      with open(tmp, "w", encoding="utf-8") as f:
+        f.write(content)
+      os.replace(tmp, path)
+      if on_written is not None:
+        try:
+          on_written(os.stat(path).st_mtime)
+        except OSError:
+          pass
+    except Exception:
+      try:
+        if os.path.exists(tmp):
+          os.unlink(tmp)
+      except Exception:
+        pass
+
+  def _run(self) -> None:
+    while True:
+      self._event.wait(timeout=5.0)
+      self._event.clear()
+      while True:
+        with self._lock:
+          if not self._pending:
+            break
+          path, (content, on_written) = self._pending.popitem()
+          self._inflight += 1
+        try:
+          self._write_once(path, content, on_written)
+        finally:
+          with self._lock:
+            self._inflight -= 1
+
+
+_ASYNC_DISK_WRITER = _AsyncAtomicFileWriter()
 
 
 def build_bms_uds_read_frame(did: int) -> bytes:
@@ -431,7 +503,9 @@ class Ev4BatteryDecoder:
     *,
     uds_cache_path: str | None = EV4_BMS_UDS_CACHE_PATH,
     snapshot_path: str | None = EV4_BATT_SNAPSHOT_PATH,
+    async_disk: bool = False,
   ) -> None:
+    self._async_disk: bool = bool(async_disk)
     self.soc_pct: float | None = None
     self.soc_source: str | None = None
     self.bms_soc_pct: float | None = None
@@ -532,12 +606,6 @@ class Ev4BatteryDecoder:
     p = path or self._uds_cache_path
     if not p:
       return False
-    parent = os.path.dirname(p)
-    if parent:
-      try:
-        os.makedirs(parent, exist_ok=True)
-      except Exception:
-        return False
     payload = {
       "soh_pct": self.soh_pct,
       "soh_max_det_cell": self.soh_max_det_cell,
@@ -568,10 +636,21 @@ class Ev4BatteryDecoder:
       "uds_bus1_tried": self.uds_bus1_tried,
       "uds_raw_dids": dict(self.uds_raw_dids),
     }
+    content = json.dumps(payload, indent=2)
+    if self._async_disk:
+      def _upd_mtime(mt: float) -> None:
+        self._uds_cache_mtime = mt
+      return _ASYNC_DISK_WRITER.enqueue(p, content, on_written=_upd_mtime)
+    parent = os.path.dirname(p)
+    if parent:
+      try:
+        os.makedirs(parent, exist_ok=True)
+      except Exception:
+        return False
     tmp = f"{p}.tmp.{os.getpid()}"
     try:
       with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
+        f.write(content)
       os.replace(tmp, p)
       try:
         self._uds_cache_mtime = os.stat(p).st_mtime
@@ -1247,12 +1326,6 @@ class Ev4BatteryDecoder:
     p = path or self._snapshot_path
     if not p or self.soc_pct is None:
       return False
-    parent = os.path.dirname(p)
-    if parent:
-      try:
-        os.makedirs(parent, exist_ok=True)
-      except Exception:
-        return False
     c_max = self.effective_cell_max_mv
     c_min = self.effective_cell_min_mv
     cells_populated = sum(1 for mv in self.cells_mv if mv > 0)
@@ -1312,10 +1385,19 @@ class Ev4BatteryDecoder:
       "uds_bus1_tried": self.uds_bus1_tried,
       "uds_dids_seen": sorted(self.uds_raw_dids.keys()),
     }
+    content = json.dumps(payload, separators=(",", ":"))
+    if self._async_disk:
+      return _ASYNC_DISK_WRITER.enqueue(p, content)
+    parent = os.path.dirname(p)
+    if parent:
+      try:
+        os.makedirs(parent, exist_ok=True)
+      except Exception:
+        return False
     tmp = f"{p}.tmp.{os.getpid()}"
     try:
       with open(tmp, "w", encoding="utf-8") as f:
-        f.write(json.dumps(payload, separators=(",", ":")))
+        f.write(content)
       os.replace(tmp, p)
       return True
     except Exception:
