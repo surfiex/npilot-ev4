@@ -62,6 +62,11 @@ SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
 LAT_SMOOTH_SECONDS = 0.0
 LONG_SMOOTH_SECONDS = 0.3
 MIN_LAT_CONTROL_SPEED = 0.3
+# neokii: tame Scarab action curvature jitter at 3-20 km/h on straights/mild bends while
+# tapering to 0 on sharp city/intersection turns (R <= 40m) so turn-in stays zero-lag.
+ACTION_LAT_SMOOTH_SPEEDS = [5., 8.]
+ACTION_LAT_SMOOTH_SECONDS = 0.16
+ACTION_LAT_SMOOTH_CURV_BP = [0.008, 0.025]
 BIG_MODEL_TIMEOUT = 60
 
 
@@ -84,7 +89,12 @@ def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.
   stop = should_stop(v_ego, desired_accel)
   desired_accel = smooth_value(desired_accel, prev_action.desiredAcceleration, LONG_SMOOTH_SECONDS)
   if v_ego > MIN_LAT_CONTROL_SPEED:
-    desired_curvature = smooth_value(desired_curvature, prev_action.desiredCurvature, LAT_SMOOTH_SECONDS)
+    lat_smooth = LAT_SMOOTH_SECONDS
+    if 'action' in model_output:
+      curv_mag = max(abs(float(desired_curvature)), abs(float(prev_action.desiredCurvature)))
+      turn_scale = float(np.interp(curv_mag, ACTION_LAT_SMOOTH_CURV_BP, [1.0, 0.0]))
+      lat_smooth += float(np.interp(v_ego, ACTION_LAT_SMOOTH_SPEEDS, [ACTION_LAT_SMOOTH_SECONDS, 0.])) * turn_scale
+    desired_curvature = smooth_value(desired_curvature, prev_action.desiredCurvature, lat_smooth)
   else:
     desired_curvature = prev_action.desiredCurvature
 

@@ -187,7 +187,7 @@ class SpeedController:
     atc_decel_active = False
     atc_shm = read_ev4_atc_status_shm(max_age_s=1.5)
     if self.slow_on_curves:
-      if isinstance(atc_shm, dict) and int(atc_shm.get("mode", 0) or 0) >= 2:
+      if isinstance(atc_shm, dict) and (int(atc_shm.get("mode", 0) or 0) >= 2 or str(atc_shm.get("phase") or "") == "turn"):
         atc_tgt_kph = float(atc_shm.get("target_speed_kph") or 0.0)
         if 15.0 <= atc_tgt_kph < 150.0:
           atc_tgt_ms = atc_tgt_kph * CV.KPH_TO_MS

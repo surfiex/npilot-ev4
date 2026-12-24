@@ -87,6 +87,9 @@ J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
 A_CRUISE_MIN = -0.5
 A_FORCE_DECEL_MIN = -1.2  # unresponsive driver, soft disable
+CLOSE_STOP_DIST = 3.0     # m
+CLOSE_STOP_V_EGO = 0.6    # m/s
+CLOSE_STOP_V_LEAD = 0.5   # m/s
 V_CLU_RATIO_FILTER_TAU = 10.0
 V_CLU_RATIO_MIN_V_EGO = 6.0
 V_CLU_RATIO_RANGE = (0.85, 1.05)
@@ -660,6 +663,17 @@ class LongitudinalPlanner:
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
+    # neokii: crawling up close to a stopped lead -> stop now
+    lead_close = sm['radarState'].leadOne
+    if (
+      getattr(lead_close, 'present', False)
+      and math.isfinite(lead_close.dRel) and math.isfinite(lead_close.vLead)
+      and 0.1 < lead_close.dRel < CLOSE_STOP_DIST
+      and lead_close.vLead < CLOSE_STOP_V_LEAD
+      and v_ego < CLOSE_STOP_V_EGO
+      and output_a_target_mpc < 0.0
+    ):
+      self.output_should_stop = True
     self.output_a_target = float(np.clip(output_a_target, a_min_car, a_max_car))
 
     lead_one = sm['radarState'].leadOne

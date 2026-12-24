@@ -190,6 +190,10 @@ class CornerLaneCenterGuard:
   EDGE_STD_MAX = 1.4
   CURB_ADJ_LANE_GAP_M = 1.90             # m roadEdge-to-laneLine gap above which an adjacent lane exists (do not block low-speed manual LC)
   CURB_TURN_MIN_CURV = 0.010             # 1/m (R <= 100 m) sharp turn curvature where inside line barrier stays active despite wide roadEdge
+  INTERSECTION_LEFT_TURN_CURV = 0.020    # 1/m (R <= 50 m) 4-way intersection left turn: ignore painted guide/crossing lines
+  INTERSECTION_SHARP_CURV_BP = (0.025, 0.040)  # 1/m (R = 40..25 m) sharp urban intersection turn (even after blinker cancels)
+  INTERSECTION_SHARP_MAX_SPEED_MS = 10.5 # m/s (~38 km/h)
+  INTERSECTION_EDGE_STD_MAX = 0.75       # tighter roadEdge std inside intersections so only genuine physical curbs/medians fire
   EDGE_MIN_SPAN_M = 2.8
   WHEELBASE_OFFTRACK_COEFF = 0.5 * (2.82 ** 2)  # EV4 2.82 m rear-axle off-tracking: 0.5 * L^2 * |curv|
   WHEELBASE_OFFTRACK_MAX_M = 0.20        # m max extra inside curb margin on tight turns
@@ -484,7 +488,7 @@ class CornerLaneCenterGuard:
              lane_changing: bool = False, camera_offset: float | None = None,
              center_gain: float | None = None, straight_deadzone: float | None = None,
              shyness_offset_m: float = 0.0, inside_curb_only_side: str = "none",
-             avoidance_side: int = 0) -> float:
+             avoidance_side: int = 0, turn_desire_active: bool = False) -> float:
     self._sim_t += self.dt
     curb_side = inside_curb_only_side if inside_curb_only_side in ("left", "right") else "none"
     if lane_changing and curb_side == "none":
@@ -640,17 +644,31 @@ class CornerLaneCenterGuard:
 
     # In blinker/turn inside_curb_only mode, only enforce the painted lane-line barrier if no full adjacent
     # lane exists outside that line (curb lane) or E2E is actively making a sharp turn (|e2e_curv| >= 0.010).
-    # Otherwise a <35 km/h manual lane change across a dashed line into an adjacent lane is never fought.
+    # For 4-way intersection LEFT turns (e2e_curv <= -0.020 or active turn desire), painted lines inside the
+    # intersection box are guide/crosswalk/crossing lines (NOT a sidewalk curb) -> disable painted-line
+    # repulsion so the car is never shoved wide into the adjacent lane.
+    in_intersection_left_turn = bool(
+      curb_side == "left" and (e2e_curv <= -self.INTERSECTION_LEFT_TURN_CURV or turn_desire_active)
+    )
+    sharp_turn_suppress = (
+      1.0 if turn_desire_active else (
+        float(interp(abs(e2e_curv), self.INTERSECTION_SHARP_CURV_BP, [0.0, 1.0]))
+        if v_ego < self.INTERSECTION_SHARP_MAX_SPEED_MS else 0.0
+      )
+    )
+
     allow_right_line_barrier = (curb_side == "none") or (
       curb_side == "right" and (
         e2e_curv >= self.CURB_TURN_MIN_CURV
         or (md_edges is not None and (md_edges[1] - raw_r_y0) < self.CURB_ADJ_LANE_GAP_M)
       )
     )
-    allow_left_line_barrier = (curb_side == "none") or (
-      curb_side == "left" and (
-        e2e_curv <= -self.CURB_TURN_MIN_CURV
-        or (md_edges is not None and (raw_l_y0 - md_edges[0]) < self.CURB_ADJ_LANE_GAP_M)
+    allow_left_line_barrier = (not in_intersection_left_turn) and (
+      (curb_side == "none") or (
+        curb_side == "left" and (
+          e2e_curv <= -self.CURB_TURN_MIN_CURV
+          or (md_edges is not None and (raw_l_y0 - md_edges[0]) < self.CURB_ADJ_LANE_GAP_M)
+        )
       )
     )
 
@@ -659,6 +677,8 @@ class CornerLaneCenterGuard:
       barrier_err -= (right_barrier_m - raw_r_y0) * max(w_r_bar, 0.55 if r_p >= 0.70 else w_r_bar)
     if allow_left_line_barrier and w_l_bar > 0.20 and raw_l_y0 > -left_barrier_m and raw_l_y0 < 0.8:
       barrier_err += (left_barrier_m + raw_l_y0) * max(w_l_bar, 0.55 if l_p >= 0.70 else w_l_bar)
+    if curb_side == "none" and sharp_turn_suppress > 0.0:
+      barrier_err *= (1.0 - sharp_turn_suppress)
 
     # Physical road-edge / curb repulsion using unshifted raw measurements
     edge_err = 0.0
@@ -670,9 +690,11 @@ class CornerLaneCenterGuard:
         base_edge_m = float(clip(0.42 * edge_span, 1.28, base_edge_cap))
         right_edge_m = base_edge_m + (offtrack_m if (e2e_curv > 0.0 or curb_side == "right") else 0.0)
         left_edge_m = base_edge_m + (offtrack_m if (e2e_curv < 0.0 or curb_side == "left") else 0.0)
-        if curb_side in ("none", "left") and re_l_std < self.EDGE_STD_MAX and raw_re_l0 > -left_edge_m:
+        edge_std_lim_l = self.INTERSECTION_EDGE_STD_MAX if (in_intersection_left_turn or sharp_turn_suppress > 0.5) else self.EDGE_STD_MAX
+        edge_std_lim_r = self.INTERSECTION_EDGE_STD_MAX if (curb_side == "none" and sharp_turn_suppress > 0.5) else self.EDGE_STD_MAX
+        if curb_side in ("none", "left") and re_l_std < edge_std_lim_l and raw_re_l0 > -left_edge_m:
           edge_err += (raw_re_l0 + left_edge_m) * 0.90
-        if curb_side in ("none", "right") and re_r_std < self.EDGE_STD_MAX and raw_re_r0 < right_edge_m:
+        if curb_side in ("none", "right") and re_r_std < edge_std_lim_r and raw_re_r0 < right_edge_m:
           edge_err += (raw_re_r0 - right_edge_m) * 0.90
 
     # Detect unannounced lane-index swap (>= 1.5 m jump in L/R line when crossing after blinker turns off early,
@@ -750,6 +772,8 @@ class CornerLaneCenterGuard:
         if shifted_away and pushing_toward_obs:
           center_eff = 0.0
           self.avoidance_active = True
+      if sharp_turn_suppress > 0.0:
+        center_eff *= (1.0 - sharp_turn_suppress)
 
     total_err = float(clip(center_eff + 0.85 * barrier_err + edge_err, -1.8, 1.8))
 
@@ -784,6 +808,7 @@ class CornerLaneCenterGuard:
     if (
       curve_blend < 0.15
       or curb_side != "none"
+      or sharp_turn_suppress >= 0.5
       or self._lc_ramp < 0.85
       or self.avoidance_active
       or not geom_ok

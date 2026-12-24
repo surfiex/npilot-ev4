@@ -77,8 +77,14 @@ ABORT_GUARD_MAX_S = 3.0
 ABORT_GUARD_REPULSE_S = 0.8
 MANUAL_ONE_TOUCH_HOLD_MAX_S = 4.0
 MANUAL_LOW_SPEED_TURN_MAX_MS = 25.0 * CV.KPH_TO_MS
-MANUAL_LOW_SPEED_TURN_MIN_MS = 0.3
-MANUAL_LOW_SPEED_TURN_MAX_STEER_DEG = 155.0
+MANUAL_TURN_CONTEXT_MAX_MS = 35.0 * CV.KPH_TO_MS
+MANUAL_LOW_SPEED_TURN_MIN_MS = 0.8
+MANUAL_LOW_SPEED_TURN_MAX_STEER_DEG = 175.0
+MANUAL_LOW_SPEED_TURN_SPAS_MAX_STEER_DEG = 430.0
+MANUAL_TURN_TARGET_KPH = 21.0
+MANUAL_TURN_PEAK_COMMIT_DEG = 65.0
+MANUAL_TURN_UNWIND_DROP_DEG = 45.0
+MANUAL_TURN_UNWIND_DONE_DEG = 55.0
 AUTO_LANE_MIN_EDGE_DIST_M = 2.2
 AUTO_LANE_MIN_EDGE_DIST_FAR_M = 2.2
 AUTO_LANE_OPENING_NEAR_M = 1.6
@@ -201,6 +207,9 @@ class DesireHelper:
     self._manual_hold_dir: str = "none"
     self._manual_hold_req_id: int = 9000
     self.manual_turn_dir = LaneChangeDirection.none
+    self._manual_turn_latched_dir = LaneChangeDirection.none
+    self._manual_turn_peak_steer_deg: float = 0.0
+    self._manual_turn_done_dir = LaneChangeDirection.none
     self.lane_estimator = HybridLaneEstimator() if HybridLaneEstimator is not None else None
     self.last_lane_estimate = LanePositionEstimate() if LanePositionEstimate is not None else None
     self._last_lane_w: float = DEFAULT_LANE_W
@@ -381,6 +390,56 @@ class DesireHelper:
     self._manual_hold_active = False
     self._manual_hold_dir = "none"
 
+  def _clear_manual_turn(self) -> None:
+    self.manual_turn_dir = LaneChangeDirection.none
+    self._manual_turn_latched_dir = LaneChangeDirection.none
+    self._manual_turn_peak_steer_deg = 0.0
+
+  def _is_intersection_turn_context(
+    self,
+    blinker_direction,
+    v_ego: float,
+    geom_avail_turn: bool,
+    curvature: float,
+    ev4_eff,
+    atc_dec,
+  ) -> bool:
+    if not _safe_ntune_enabled("manualLowSpeedTurn", default=True):
+      return False
+    if v_ego < MANUAL_LOW_SPEED_TURN_MAX_MS:
+      return True
+    if v_ego >= MANUAL_TURN_CONTEXT_MAX_MS:
+      return False
+    if self._manual_turn_latched_dir == blinker_direction:
+      return True
+    # Already turning sharply in the blinker direction (EV4: left = negative curvature)
+    curv_val = float(curvature) if math.isfinite(float(curvature)) else 0.0
+    if (blinker_direction == LaneChangeDirection.left and curv_val <= -0.015) or (
+      blinker_direction == LaneChangeDirection.right and curv_val >= 0.015
+    ):
+      return True
+    if isinstance(ev4_eff, dict):
+      lc_d = ev4_eff.get("lane_cam") if isinstance(ev4_eff.get("lane_cam"), dict) else {}
+      if blinker_direction == LaneChangeDirection.left:
+        left_style = str(lc_d.get("left_style") or "")
+        if bool(lc_d.get("left_yellow", False)) and (
+          bool(lc_d.get("left_solid", False)) or left_style in ("solid_yellow", "double_yellow")
+        ):
+          return True
+        if bool(lc_d.get("available", False)) and bool(lc_d.get("lane_pos_valid", False)) and int(lc_d.get("current_lane", 0) or 0) == 1 and not geom_avail_turn:
+          return True
+      tbt_d = ev4_eff.get("tbt") if isinstance(ev4_eff.get("tbt"), dict) else {}
+      tbt_dir_s = str(tbt_d.get("dir") or "")
+      tbt_dist_v = float(tbt_d.get("dist_m", 0.0) or 0.0)
+      want_s = "left" if blinker_direction == LaneChangeDirection.left else "right"
+      if bool(tbt_d.get("active", False)) and tbt_dir_s == want_s and 0.0 < tbt_dist_v <= 85.0:
+        return True
+    if atc_dec is not None:
+      want_s = "left" if blinker_direction == LaneChangeDirection.left else "right"
+      if str(getattr(atc_dec, "tbt_dir", "")) == want_s and 0.0 < float(getattr(atc_dec, "tbt_dist_m", 0.0) or 0.0) <= 85.0:
+        return True
+    return False
+
   def _reset_to_off(self, *, now: float | None = None, mask_hold_tail: bool = False):
     self._stop_manual_hold(now, mask_tail=mask_hold_tail)
     self.lane_change_state = LaneChangeState.off
@@ -396,6 +455,8 @@ class DesireHelper:
     self.atc_turn_dir = LaneChangeDirection.none
     self.manual_turn_dir = LaneChangeDirection.none
     self.manual_blocked_reason = ""
+    self._clear_manual_turn()
+    self._manual_turn_done_dir = LaneChangeDirection.none
     self.queued_dir = LaneChangeDirection.none
     self._opp_torque_timer = 0.0
     self._post_cross_timer = 0.0
@@ -520,6 +581,8 @@ class DesireHelper:
     if not one_blinker or blinker_direction != self.prev_blinker_direction:
       self.blinker_ignore = False
       self.next_lane_change = False
+      self._clear_manual_turn()
+      self._manual_turn_done_dir = LaneChangeDirection.none
 
     auto_lane_change = bool(ntune_common_enabled('autoLaneChange'))
     auto_delay_raw = float(ntune_common_get('autoLaneChangeDelay'))
@@ -625,6 +688,8 @@ class DesireHelper:
       self._reset_to_off(now=t, mask_hold_tail=self._manual_hold_active)
       if not lateral_active:
         self._clear_abort_guard()
+        self._clear_manual_turn()
+        self._manual_turn_done_dir = LaneChangeDirection.none
     else:
       # Physical driver blinker ALWAYS cancels any active ATC maneuver immediately and takes priority
       if self.atc_active_lc and one_blinker:
@@ -666,7 +731,49 @@ class DesireHelper:
         fresh_blinker = one_blinker and (
           not self.prev_one_blinker or blinker_direction != self.prev_blinker_direction
         )
-        if fresh_blinker and not below_lane_change_speed and not self.blinker_ignore:
+        geom_avail_turn = self._side_geom_available(modeldata, blinker_direction) if one_blinker else True
+        turn_context = one_blinker and not self.blinker_ignore and self._is_intersection_turn_context(
+          blinker_direction, v_ego, geom_avail_turn, curvature, ev4_eff, atc_dec,
+        )
+        if turn_context:
+          # Intersection left/right turn takes priority over preLaneChange/laneChangeLeft
+          # so EV4 never changes lanes across a solid yellow centerline into oncoming traffic.
+          steer_deg = float(getattr(carstate, "steeringAngleDeg", 0.0) or 0.0)
+          signed_steer = steer_deg if blinker_direction == LaneChangeDirection.left else -steer_deg
+          opp_turn_torque = steering_pressed and (
+            (steering_torque < 0 and blinker_direction == LaneChangeDirection.left) or
+            (steering_torque > 0 and blinker_direction == LaneChangeDirection.right)
+          )
+          try:
+            spas_max_kph = max(0.0, float(ntune_common_get("ev4SpasSteerMaxKph")))
+          except Exception:
+            spas_max_kph = 0.0
+          eff_max_steer = (
+            MANUAL_LOW_SPEED_TURN_SPAS_MAX_STEER_DEG
+            if (spas_max_kph > 0.0 and (v_ego * CV.MS_TO_KPH) <= (spas_max_kph + 1.5))
+            else MANUAL_LOW_SPEED_TURN_MAX_STEER_DEG
+          )
+          if self._manual_turn_done_dir == blinker_direction:
+            self.manual_turn_dir = LaneChangeDirection.none
+          elif self._manual_turn_latched_dir == blinker_direction:
+            self._manual_turn_peak_steer_deg = max(self._manual_turn_peak_steer_deg, signed_steer)
+            unwound = (
+              self._manual_turn_peak_steer_deg >= MANUAL_TURN_PEAK_COMMIT_DEG
+              and signed_steer <= max(25.0, self._manual_turn_peak_steer_deg - MANUAL_TURN_UNWIND_DROP_DEG)
+              and signed_steer < MANUAL_TURN_UNWIND_DONE_DEG
+            )
+            if unwound:
+              self._manual_turn_done_dir = blinker_direction
+              self._clear_manual_turn()
+            elif not opp_turn_torque and abs(steer_deg) < eff_max_steer and v_ego < MANUAL_TURN_CONTEXT_MAX_MS:
+              self.manual_turn_dir = blinker_direction
+            else:
+              self._clear_manual_turn()
+          elif v_ego >= MANUAL_LOW_SPEED_TURN_MIN_MS and not opp_turn_torque and abs(steer_deg) < eff_max_steer:
+            self._manual_turn_latched_dir = blinker_direction
+            self._manual_turn_peak_steer_deg = max(0.0, signed_steer)
+            self.manual_turn_dir = blinker_direction
+        elif fresh_blinker and not below_lane_change_speed and not self.blinker_ignore:
           self.lane_change_state = LaneChangeState.preLaneChange
           self.lane_change_timer = 0.0
           self.lane_change_delay_timer = 0.0
@@ -682,26 +789,6 @@ class DesireHelper:
           self._manual_hold_dir = "left" if blinker_direction == LaneChangeDirection.left else "right"
           if self.atc is not None:
             self.atc.notify_manual_lane_change(t)
-        elif (
-          one_blinker
-          and below_lane_change_speed
-          and not self.blinker_ignore
-          and _safe_ntune_enabled("manualLowSpeedTurn", default=True)
-          and MANUAL_LOW_SPEED_TURN_MIN_MS <= v_ego < MANUAL_LOW_SPEED_TURN_MAX_MS
-        ):
-          # Low-speed manual intersection turn desire (<25 km/h) when driver activates blinker
-          steer_abs = abs(float(getattr(carstate, "steeringAngleDeg", 0.0) or 0.0))
-          opp_turn_torque = steering_pressed and (
-            (steering_torque < 0 and blinker_direction == LaneChangeDirection.left) or
-            (steering_torque > 0 and blinker_direction == LaneChangeDirection.right)
-          )
-          geom_avail_turn = self._side_geom_available(modeldata, blinker_direction)
-          if (
-            not opp_turn_torque
-            and steer_abs < MANUAL_LOW_SPEED_TURN_MAX_STEER_DEG
-            and (not geom_avail_turn or v_ego < 20.0 * CV.KPH_TO_MS)
-          ):
-            self.manual_turn_dir = blinker_direction
         elif (
           atc_dec is not None
           and not one_blinker
@@ -1178,6 +1265,21 @@ class DesireHelper:
         atc_dec.blinker_req_id = 0
         phase = "manual_return"
       elif self.atc_turn_dir != LaneChangeDirection.none:
+        phase = "turn"
+      elif self.manual_turn_dir != LaneChangeDirection.none:
+        m_side = "left" if self.manual_turn_dir == LaneChangeDirection.left else "right"
+        atc_dec.active = True
+        atc_dec.action = f"turn_{m_side}"
+        atc_dec.side = m_side
+        atc_dec.desire_type = "turn"
+        atc_dec.target_speed_kph = (
+          min(atc_dec.target_speed_kph, MANUAL_TURN_TARGET_KPH)
+          if atc_dec.target_speed_kph > 0.0
+          else MANUAL_TURN_TARGET_KPH
+        )
+        atc_dec.blinker_req = "none"
+        atc_dec.blinker_req_id = 0
+        atc_dec.hud_badge = f"교차로 {'좌회전' if m_side == 'left' else '우회전'} 보조"
         phase = "turn"
       elif atc_dec.desire_type == "turn" and atc_dec.blinker_req in ("left", "right"):
         phase = "pre_blink"

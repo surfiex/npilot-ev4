@@ -69,6 +69,9 @@ ATC_PRE_LANE_MIN_SPEED_MS = 30.0 * CV.KPH_TO_MS
 ATC_FORK_MIN_SPEED_MS = 25.0 * CV.KPH_TO_MS
 ATC_CITY_TURN_MAX_SPEED_MS = 60.0 * CV.KPH_TO_MS
 ATC_CITY_TURN_MAX_STEER_DEG = 155.0  # Stay safely below EV4 176.7 deg MDPS ACI Lv2 ceiling
+ATC_CITY_TURN_SPAS_MAX_STEER_DEG = 430.0  # Low-speed SPAS1 (0x165) ceiling when enabled
+ATC_CITY_TURN_TARGET_KPH = 21.0
+ATC_CITY_TURN_DECEL_MAX_DIST_M = 115.0
 
 ATC_HIGHWAY_PRE_LANE_FAR_M = 2000.0
 ATC_HIGHWAY_PRE_LANE_MAX_M = 2500.0
@@ -1184,6 +1187,23 @@ class Ev4AtcController:
           return False, "후측방 고속접근", True
         if far_bsd_on and bool(sd.get("far_approach", False)):
           return False, "후방접근 대기", False
+
+    # Prevent oncoming-lane / intersection left-turn laneChangeLeft even when manual_priority=True
+    if side == "left":
+      left_style = str(lane_cam.get("left_style") or "")
+      left_yellow = bool(lane_cam.get("left_yellow", False))
+      left_solid = bool(lane_cam.get("left_solid", False))
+      cur_lane_l = int(lane_cam.get("current_lane", 0) or 0)
+      lane_pos_valid_l = bool(lane_cam.get("lane_pos_valid", False))
+      solid_yellow_center = left_yellow and (left_solid or left_style in ("solid_yellow", "double_yellow"))
+      lane1_no_left = bool(lane_cam.get("available", False)) and lane_pos_valid_l and cur_lane_l == 1 and not geom_available
+      tbt_d = str(ctx.get("tbt_dir") or (ev4.get("tbt", {}).get("dir") if isinstance(ev4, dict) and isinstance(ev4.get("tbt"), dict) else "") or "")
+      tbt_dist_l = float(ctx.get("tbt_dist_m", 0.0) or 0.0)
+      if tbt_dist_l <= 0.0 and isinstance(ev4, dict) and isinstance(ev4.get("tbt"), dict):
+        tbt_dist_l = float(ev4["tbt"].get("dist_m", 0.0) or 0.0)
+      approaching_tbt_left = (tbt_d == "left" and 0.0 < tbt_dist_l <= 85.0)
+      if solid_yellow_center or lane1_no_left or approaching_tbt_left:
+        return False, "중앙선/교차로 좌회전 보호", True
 
     # User-priority manual blinker mode: immediate physical collision shield is clear -> execute lane change!
     if manual_priority:
@@ -2567,6 +2587,7 @@ class Ev4AtcController:
       "nda_data": nda_data if isinstance(nda_data, dict) else {},
       "cits_data": cits_data if isinstance(cits_data, dict) else {},
       "tbt_active": bool(tbt_active and tbt_dir != "straight"),
+      "tbt_dir": str(tbt_dir or "none"),
       "tbt_dist_m": dist_m,
     }
 
@@ -3124,11 +3145,25 @@ class Ev4AtcController:
         dec.should_execute = (mode == ATC_MODE_FULL) and (dist_m <= turn_exec_dist)
         dec.pre_blink_sec = 0.0
 
+        try:
+          spas_max_kph = max(0.0, float(ntune_common_get("ev4SpasSteerMaxKph")))
+        except Exception:
+          spas_max_kph = 0.0
+        eff_turn_max_steer = (
+          ATC_CITY_TURN_SPAS_MAX_STEER_DEG
+          if (spas_max_kph > 0.0 and (v_ego * CV.MS_TO_KPH) <= (spas_max_kph + 1.5))
+          else 175.0
+        )
+        if mode == ATC_MODE_FULL and dist_m <= ATC_CITY_TURN_DECEL_MAX_DIST_M:
+          env_kph = _compute_approach_speed_kph(dist_m, ATC_CITY_TURN_TARGET_KPH, decel_ms2=1.15, buffer_m=10.0)
+          if env_kph < 70.0:
+            dec.target_speed_kph = env_kph
+
         if not vehicle_ready:
           dec.blocked_reason = "조향 비활성"
         elif v_ego > ATC_CITY_TURN_MAX_SPEED_MS:
           dec.blocked_reason = "고속 회전제한"
-        elif steer_abs > ATC_CITY_TURN_MAX_STEER_DEG:
+        elif steer_abs > eff_turn_max_steer:
           dec.blocked_reason = "조향각 한계"
         elif steering_pressed:
           dec.blocked_reason = "운전자 조향"

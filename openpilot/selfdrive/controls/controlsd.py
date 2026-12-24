@@ -788,11 +788,19 @@ class Controls:
       lead_one=self.sm['radarState'].leadOne,
       desired_curv=float(model_v2.action.desiredCurvature),
     )
+    pitch_rad = (
+      float(self.calibrated_pose.orientation.pitch)
+      if (self.calibrated_pose is not None and self.pose_calibrator.calib_valid)
+      else None
+    )
+    lead_one = self.sm['radarState'].leadOne
     if self.mad_decel_active and not CC.longActive:
       decel_limits = (max(float(pid_accel_limits[0]), -3.0), 0.0)
-      actuators.accel = float(self.LoC.update(True, CS, min(0.0, plan_a_target), plan_lead_stop, decel_limits))
+      actuators.accel = float(self.LoC.update(True, CS, min(0.0, plan_a_target), plan_lead_stop, decel_limits,
+                                              lead=lead_one, pitch_rad=pitch_rad))
     else:
-      actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits))
+      actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits,
+                                              lead=lead_one, pitch_rad=pitch_rad))
     actuators.longControlState = self.LoC.long_control_state
 
     # Steering PID loop and lateral MPC
@@ -866,8 +874,12 @@ class Controls:
         model_v2.meta.laneChangeState != LaneChangeState.off
         or lat_plan.laneChangeState != LaneChangeState.off
       )
-      # Keep inside-curb physical barrier alive during low-speed right/left turns (blinker/ATC turn)
+      # Keep inside-curb physical barrier alive during low-speed right/left turns (blinker/ATC/E2E turn)
       # while disabling full lane centering during genuine lane changes so the car crosses smoothly.
+      ds_meta = getattr(model_v2.meta, "desireState", None)
+      e2e_turn_left = bool(ds_meta is not None and len(ds_meta) > int(Desire.turnLeft) and float(ds_meta[int(Desire.turnLeft)]) > 0.25)
+      e2e_turn_right = bool(ds_meta is not None and len(ds_meta) > int(Desire.turnRight) and float(ds_meta[int(Desire.turnRight)]) > 0.25)
+      e2e_turn_active = e2e_turn_left or e2e_turn_right
       turn_curb_guard_side = "none"
       if not abort_guard_active and not is_real_lc:
         if atc_turn_active:
@@ -877,6 +889,10 @@ class Controls:
             turn_curb_guard_side = "left"
         elif CS.vEgo < (35.0 / 3.6) and (bool(CS.leftBlinker) != bool(CS.rightBlinker)):
           turn_curb_guard_side = "right" if CS.rightBlinker else "left"
+        elif e2e_turn_left and not e2e_turn_right:
+          turn_curb_guard_side = "left"
+        elif e2e_turn_right and not e2e_turn_left:
+          turn_curb_guard_side = "right"
 
       lane_changing = False if abort_guard_active else bool(
         is_real_lc
@@ -910,6 +926,7 @@ class Controls:
         lane_changing=lane_changing,
         shyness_offset_m=shyness_m,
         inside_curb_only_side=turn_curb_guard_side,
+        turn_desire_active=(atc_turn_active or e2e_turn_active),
       )
       if abort_guard_active:
         guard_delta_curv = self.lc_abort_guard.filter_center_guard_delta(guard_delta_curv)

@@ -89,6 +89,9 @@ LOW_SPEED_CORNER_ANGLE_BP = (8.0, 20.0)
 LOW_SPEED_CORNER_RATE_CAP = 2.6
 LARGE_ERROR_STRAIGHT_RATE_CAP = 1.3
 LARGE_ERROR_CORNER_RATE_CAP = 2.4
+INTERSECTION_TURN_ANGLE_BP = (35.0, 65.0)
+INTERSECTION_TURN_SPEED_BP = (22.0 * CV.KPH_TO_MS, 32.0 * CV.KPH_TO_MS)
+INTERSECTION_TURN_MIN_RATE = 2.6
 EV4_MDPS_MAX_STEER_ANGLE_DEG = 176.7
 LARGE_ANGLE_UNWIND_RATE = 2.4
 EV4_BLINKER_KICK_MAX_SEC = 12.0
@@ -105,7 +108,7 @@ SPAS_ASSIST_ENTER_DEG = 165.0
 SPAS_ASSIST_EXIT_DEG = 150.0
 SPAS_ASSIST_UNWIND_ACTUAL_DEG = 165.0
 SPAS_ASSIST_MAX_ANGLE_DEG = 450.0
-SPAS_ASSIST_RATE_DEG_PER_TICK = 1.0      # 100 deg/s (matches stock RSPA, safely below Panda 3.5 deg/frame cap)
+SPAS_ASSIST_RATE_DEG_PER_TICK = 1.8      # 180 deg/s (crisp 4-way turns, ~2x below Panda 3.5 deg/frame cap)
 SPAS_ASSIST_ASK_FRAMES = 10              # 0.10 s mode 4 ask holding current wheel angle
 SPAS_ASSIST_ECHO_WAIT_FRAMES = 15        # 0.15 s window for MDPS 0xEA byte 5 to echo mode 4/5
 SPAS_ASSIST_OVERRIDE_FRAMES = 15         # 0.15 s sustained driver torque override while SPAS is active
@@ -541,6 +544,14 @@ def apply_steer_angle_limits_physics(desired_sw_deg: float,
 
   eff_sw_max_deg = min(float(steer_sw_max_deg), EV4_MDPS_MAX_STEER_ANGLE_DEG)
   target_sw = _sclip(float(desired_sw_deg), -eff_sw_max_deg, eff_sw_max_deg)
+  corner_mag = max(abs(target_sw), abs(float(last_sw_deg)))
+  turn_blend = (
+    _sinterp(corner_mag, INTERSECTION_TURN_ANGLE_BP, (0.0, 1.0))
+    * _sinterp(float(v_ego), INTERSECTION_TURN_SPEED_BP, (1.0, 0.0))
+  )
+  if turn_blend > 0.0:
+    # Unmarked 4-way intersection boxes naturally raise y_std_1s; preserve crisp turn-in & unwind rate.
+    max_sw_rate_deg_per_tick = max_sw_rate_deg_per_tick + turn_blend * max(0.0, INTERSECTION_TURN_MIN_RATE - max_sw_rate_deg_per_tick)
   if v_ego < MID_SPEED_ANGLE_RATE_LIMIT_SPEED:
     # Keep mild straight low-speed damping while unlocking crisp turn-in on corners (> 8..20 deg).
     straight_cap = _sinterp(
@@ -548,7 +559,6 @@ def apply_steer_angle_limits_physics(desired_sw_deg: float,
       (0.0, LOW_SPEED_ANGLE_RATE_RAMP_SPEED, MID_SPEED_ANGLE_RATE_LIMIT_SPEED),
       (1.1, 1.4, 1.2),
     )
-    corner_mag = max(abs(target_sw), abs(float(last_sw_deg)))
     low_mid_speed_cap = _sinterp(
       corner_mag,
       LOW_SPEED_CORNER_ANGLE_BP,
@@ -570,9 +580,12 @@ def apply_steer_angle_limits_physics(desired_sw_deg: float,
       LOW_SPEED_CORNER_ANGLE_BP,
       (LARGE_ERROR_STRAIGHT_RATE_CAP, LARGE_ERROR_CORNER_RATE_CAP),
     )
+    if turn_blend > 0.0:
+      large_err_cap = max(large_err_cap, INTERSECTION_TURN_MIN_RATE)
     max_sw_rate_deg_per_tick = min(max_sw_rate_deg_per_tick, large_err_cap)
 
-  max_sw_rate_deg_per_tick *= scale
+  eff_scale = scale + turn_blend * max(0.0, 1.0 - scale)
+  max_sw_rate_deg_per_tick *= eff_scale
 
   unwinding_large_angle = abs(last_sw_deg) >= MAX_ANGLE and last_sw_deg * (target_sw - last_sw_deg) < 0.0
   if unwinding_large_angle:
@@ -770,7 +783,7 @@ class CarController(CarControllerBase):
       and math.isfinite(float(v_ego_raw))
       and float(v_ego_raw) < LOW_SPEED_YIELD_MAX_SPEED
     )
-    if CC.latActive and in_crawl_speed:
+    if CC.latActive and in_crawl_speed and (abs(desired_angle_deg) < 35.0 or not same_dir_assist):
       ls_press_lim = min(torque_threshold, LOW_SPEED_YIELD_PRESS_TORQUE)
       ls_cut_lim = min(torque_threshold, LOW_SPEED_YIELD_CUT_TORQUE)
       self.low_speed_override_frames = self.low_speed_override_frames + 1 if (driver_torque_abs >= ls_press_lim) else 0

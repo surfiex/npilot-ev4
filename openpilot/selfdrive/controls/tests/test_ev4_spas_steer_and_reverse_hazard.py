@@ -14,6 +14,7 @@ from opendbc.car.hyundai.carcontroller import (
   SPAS_ASSIST_ASK_FRAMES,
   SPAS_ASSIST_ECHO_WAIT_FRAMES,
   SPAS_ASSIST_OVERRIDE_FRAMES,
+  SPAS_ASSIST_RATE_DEG_PER_TICK,
   SPAS_ASSIST_REJECT_COOLDOWN_FRAMES,
 )
 from opendbc.car.hyundai.values import CAR, HyundaiFlags, HyundaiSafetyFlags
@@ -165,26 +166,26 @@ class TestSpasSteerFrameAndAssist(unittest.TestCase):
       self.assertEqual(len(msgs), 1)
       self.assertEqual(msgs[0].dat[11], 0x10)  # mode 4 ask
 
-    # Mode 5 ramps smoothly at 1.0 deg/tick beyond 176.7 deg (up to 260 deg)
+    # Mode 5 ramps smoothly at SPAS_ASSIST_RATE_DEG_PER_TICK beyond 176.7 deg (up to 260 deg)
     f = SPAS_ASSIST_ASK_FRAMES
     t = now + f * 0.01
     _refresh_monitor(mon, t)
     owns, ang, msgs = ctrl.update(f, cc, cs_ok, 260.0, now=t, max_kph_override=25.0)
     self.assertTrue(owns)
-    self.assertAlmostEqual(ang, 156.0, places=3)
+    self.assertAlmostEqual(ang, 155.0 + SPAS_ASSIST_RATE_DEG_PER_TICK, places=3)
     self.assertEqual(msgs[0].dat[11], 0x14)  # mode 5 active
 
     # Hysteresis allows up to 26.5 km/h once active
     cs_hyst = _make_cs(v_kph=26.2, angle_deg=210.0, pa_mode=5, monitor=mon)
     owns, ang2, msgs2 = ctrl.update(f + 1, cc, cs_hyst, 260.0, now=t + 0.01, max_kph_override=25.0)
     self.assertTrue(owns)
-    self.assertAlmostEqual(ang2, 157.0, places=3)
+    self.assertAlmostEqual(ang2, 155.0 + 2.0 * SPAS_ASSIST_RATE_DEG_PER_TICK, places=3)
 
     # Unwind preservation: target drops to 40 deg while actual is still 210 deg -> stays in SPAS to unwind smoothly!
     _refresh_monitor(mon, t + 0.02)
     owns, ang3, msgs3 = ctrl.update(f + 2, cc, cs_hyst, 40.0, now=t + 0.02, max_kph_override=25.0)
     self.assertTrue(owns)
-    self.assertAlmostEqual(ang3, 156.0, places=3)
+    self.assertAlmostEqual(ang3, 155.0 + SPAS_ASSIST_RATE_DEG_PER_TICK, places=3)
 
     # Once actual drops below 165 deg AND target < 150 deg -> exits cleanly with mode 3 tail
     cs_unwound = _make_cs(v_kph=15.0, angle_deg=160.0, pa_mode=5, monitor=mon)

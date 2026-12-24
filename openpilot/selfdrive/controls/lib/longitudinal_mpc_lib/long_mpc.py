@@ -428,12 +428,18 @@ class LongitudinalMpc:
       self.solver.set(i, "yref", self.yref[i])
     self.solver.set(N, "yref", self.yref[N][:COST_E_DIM])
 
+    # neokii: stronger danger zone when the lead is close (fits existing PARAM_DIM=6 slot)
+    if getattr(radarstate.leadOne, 'present', False) and np.isfinite(radarstate.leadOne.dRel):
+      lead_danger_factor = float(np.interp(radarstate.leadOne.dRel, [STOP_DISTANCE, 10.], [0.85, LEAD_DANGER_FACTOR]))
+    else:
+      lead_danger_factor = LEAD_DANGER_FACTOR
+
     self.params[:,0] = ACCEL_MIN
     self.params[:,1] = ACCEL_MAX
     self.params[:,2] = np.min(x_obstacles, axis=1)
     self.params[:,3] = np.copy(self.a_prev)
     self.params[:,4] = t_follow
-    self.params[:,5] = LEAD_DANGER_FACTOR
+    self.params[:,5] = lead_danger_factor
 
     self.run()
     if (np.any(lead_xv_0[FCW_IDXS,0] - self.x_sol[FCW_IDXS,0] < CRASH_DISTANCE) and
