@@ -344,7 +344,7 @@ class TestFourWayIntersectionLeftTurn(unittest.TestCase):
         ev4_shm=ev,
         nda_shm={},
         atc_mode=ATC_MODE_FULL,
-        publish_atc_shm=False,
+        publish_shm=False,
       )
     self.assertTrue(dec.active)
     self.assertEqual(dec.action, "turn_left")

@@ -3152,7 +3152,7 @@ class Ev4AtcController:
         eff_turn_max_steer = (
           ATC_CITY_TURN_SPAS_MAX_STEER_DEG
           if (spas_max_kph > 0.0 and (v_ego * CV.MS_TO_KPH) <= (spas_max_kph + 1.5))
-          else 175.0
+          else ATC_CITY_TURN_MAX_STEER_DEG
         )
         if mode == ATC_MODE_FULL and dist_m <= ATC_CITY_TURN_DECEL_MAX_DIST_M:
           env_kph = _compute_approach_speed_kph(dist_m, ATC_CITY_TURN_TARGET_KPH, decel_ms2=1.15, buffer_m=10.0)
