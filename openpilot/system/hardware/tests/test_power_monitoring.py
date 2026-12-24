@@ -103,6 +103,7 @@ class TestPowerMonitoring(OpenpilotTestCase):
   # Test to check policy of stopping charging after MAX_TIME_OFFROAD_S
   def test_max_time_offroad(self, mocker):
     MOCKED_MAX_OFFROAD_TIME = 3600
+    self.params.put("MaxTimeOffroadMin", MOCKED_MAX_OFFROAD_TIME // 60, block=True)
     POWER_DRAW = 0 # To stop shutting down for other reasons
     pm_patch(mocker, "MAX_TIME_OFFROAD_S", MOCKED_MAX_OFFROAD_TIME, constant=True)
     pm_patch(mocker, "HARDWARE.get_current_power_draw", POWER_DRAW)
