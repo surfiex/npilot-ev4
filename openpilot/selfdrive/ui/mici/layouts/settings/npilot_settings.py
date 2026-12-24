@@ -53,6 +53,10 @@ OVERTAKE_PROFILE_OPTIONS: list[tuple[str, int]] = [
   ("신속 (Hurry)", 2),
 ]
 OFFROAD_POWER_OPTIONS: list[tuple[str, int]] = [
+  ("3분", 3),
+  ("5분", 5),
+  ("10분", 10),
+  ("15분", 15),
   ("30분", 30),
   ("1시간", 60),
   ("3시간", 180),

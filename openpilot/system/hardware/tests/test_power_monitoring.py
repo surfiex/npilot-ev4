@@ -195,3 +195,36 @@ class TestPowerMonitoring(OpenpilotTestCase):
                                        offroad_timestamp,
                                        started_seen), \
                     f"Should shutdown after {DELAY_SHUTDOWN_TIME_S} seconds offroad time"
+
+  def test_max_time_offroad_5min_started_and_cold_wake(self):
+    self.params.put("MaxTimeOffroadMin", 5, block=True)
+    pm = PowerMonitoring()
+    pm.car_battery_capacity_uWh = CAR_BATTERY_CAPACITY_uWh
+    offroad_timestamp = 10.
+
+    # Normal drive OFF (started_seen=True)
+    set_mock_time(offroad_timestamp + 300 - 1)
+    assert not pm.should_shutdown(False, True, offroad_timestamp, True)
+    set_mock_time(offroad_timestamp + 300)
+    assert pm.should_shutdown(False, True, offroad_timestamp, True)
+
+    # Parked cold wake without driving (started_seen=False) should NOT wait 3600s
+    set_mock_time(offroad_timestamp + 300 - 1)
+    assert not pm.should_shutdown(False, True, offroad_timestamp, False)
+    set_mock_time(offroad_timestamp + 300)
+    assert pm.should_shutdown(False, True, offroad_timestamp, False)
+
+    # Bench/desk USB (in_car=False) should remain on even past 300s
+    set_mock_time(offroad_timestamp + 600)
+    assert not pm.should_shutdown(False, False, offroad_timestamp, False)
+
+  def test_max_time_offroad_3min(self):
+    self.params.put("MaxTimeOffroadMin", 3, block=True)
+    pm = PowerMonitoring()
+    pm.car_battery_capacity_uWh = CAR_BATTERY_CAPACITY_uWh
+    offroad_timestamp = 10.
+
+    set_mock_time(offroad_timestamp + 180 - 1)
+    assert not pm.should_shutdown(False, True, offroad_timestamp, True)
+    set_mock_time(offroad_timestamp + 180)
+    assert pm.should_shutdown(False, True, offroad_timestamp, True)

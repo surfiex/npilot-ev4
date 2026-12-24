@@ -116,16 +116,18 @@ class PowerMonitoring:
     try:
       max_offroad_min = self.params.get("MaxTimeOffroadMin", return_default=True)
       if max_offroad_min is not None:
-        max_time_offroad_s = max(5, int(max_offroad_min)) * 60
+        max_time_offroad_s = max(3, int(max_offroad_min)) * 60
     except Exception:
       pass
+    effective_delay_s = min(DELAY_SHUTDOWN_TIME_S, max_time_offroad_s)
+    effective_min_on_s = min(MIN_ON_TIME_S, max_time_offroad_s)
     should_shutdown |= offroad_time > max_time_offroad_s
     should_shutdown |= low_voltage_shutdown
     should_shutdown |= (self.car_battery_capacity_uWh <= 0)
     should_shutdown &= not ignition
     should_shutdown &= (not self.params.get_bool("DisablePowerDown"))
     should_shutdown &= in_car
-    should_shutdown &= offroad_time > DELAY_SHUTDOWN_TIME_S
+    should_shutdown &= offroad_time > effective_delay_s
     should_shutdown |= self.params.get_bool("ForcePowerDown")
-    should_shutdown &= started_seen or (now > MIN_ON_TIME_S)
+    should_shutdown &= started_seen or (now > effective_min_on_s)
     return should_shutdown
