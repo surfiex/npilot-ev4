@@ -768,6 +768,52 @@ class TestEv4BatteryCcncAndObdEngine(unittest.TestCase):
       self.assertEqual(rows[0]["attempt"], 1)
       self.assertEqual(rows[1]["attempt"], 2)
 
+  def test_safety_model_elm327_enum_and_disconnected_scan_trace(self):
+    from openpilot.selfdrive.controls.neokii.ev4_obd import _safety_model_is_elm327
+    # Crucial regression: SafetyModel.noOutput == 19 MUST be False, SafetyModel.elm327 == 3 MUST be True!
+    self.assertTrue(_safety_model_is_elm327(NS(raw=3)))
+    self.assertTrue(_safety_model_is_elm327("elm327"))
+    self.assertFalse(_safety_model_is_elm327(NS(raw=19)))
+    self.assertFalse(_safety_model_is_elm327("noOutput"))
+
+    with tempfile.TemporaryDirectory() as td:
+      ctrl = Ev4ObdController(
+        conf_path=os.path.join(td, "obd.json"),
+        uds_cache_path=os.path.join(td, "uds.json"),
+        log_dir=os.path.join(td, "obd_logs"),
+        can_io_factory=lambda: _MockHarnessCanIo({}, is_onroad=False, voltage_v=4.8),
+        lease_path=os.path.join(td, "lease"),
+      )
+      ctrl._update_vehicle_state({"is_onroad": False, "harness_connected": False, "car_voltage_v": 4.8, "ignition_line": False, "safety_model": "noOutput", "safety_elm327": False})
+      st_scan = ctrl.request_ecu_dump()
+      self.assertFalse(st_scan["running"])
+      self.assertIn("하네스 미연결", st_scan["error"])
+      self.assertTrue(any("미연결" in t["msg"] for t in st_scan["trace"]))
+      p_res = ctrl.request_manual_poll()
+      self.assertFalse(p_res["ok"])
+      self.assertIn("하네스 미연결", p_res["error"])
+
+      # Connected mock: verify per-DID progress & live trace entries during scan
+      resp = {(0x7E4, 0x0101): b"\x62\x01\x01" + b"\x00" * 16}
+      io_ok = _MockHarnessCanIo(resp, is_onroad=False, voltage_v=12.7)
+      cli = HarnessObdClient(io_ok, lease_path=os.path.join(td, "lease2"))
+      traces = []
+      progs = []
+      cli.open(on_trace=lambda m, l: traces.append((l, m)))
+      try:
+        run_ecu_discovery_scan(
+          cli,
+          log_dir=os.path.join(td, "obd_logs"),
+          profiles=({"ecu": 0x7E4, "name": "BMS", "dids": (0x0101,)},),
+          on_progress=lambda p: progs.append(dict(p)),
+          on_trace=lambda m, l: traces.append((l, m)),
+        )
+      finally:
+        cli.close()
+      self.assertTrue(any(p.get("current_did") == "0x0101" for p in progs))
+      self.assertTrue(any("ELM327(OBD_CAN2) 전환 완료" in m for _, m in traces))
+      self.assertTrue(any("DID 0x0101" in m for _, m in traces))
+
 
 if __name__ == "__main__":
   unittest.main()

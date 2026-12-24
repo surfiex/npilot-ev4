@@ -5366,12 +5366,24 @@ function renderBatteryTab(root){
   root.appendChild(grid);
 }
 
+let obdPollMs = 2500;
+function _isObdActive(){
+  const os = obdStatus || {};
+  const es = (obdLogsData && obdLogsData.ecu_scan) || os.ecu_scan || {};
+  const pp = os.poll_progress || {};
+  return os.state === "scanning" || os.state === "polling" || Boolean(es.running) || Boolean(pp.running);
+}
+function _syncObdTimer(){
+  const want = _isObdActive() ? 700 : 2500;
+  if(obdTimer && obdPollMs === want) return;
+  if(obdTimer) clearInterval(obdTimer);
+  obdPollMs = want;
+  obdTimer = setInterval(() => {
+    if(activeTab === "obd_diag") loadObdStatus(true, false);
+  }, want);
+}
 function renderObdTab(root){
-  if(!obdTimer){
-    obdTimer = setInterval(() => {
-      if(activeTab === "obd_diag") loadObdStatus(true, false);
-    }, 2500);
-  }
+  _syncObdTimer();
   if(!obdStatus || (Date.now() - obdLastFetchMs) > 2200){
     loadObdStatus(true, false);
   }
@@ -5398,14 +5410,18 @@ function renderObdTab(root){
   const vCol = vNum == null ? "var(--muted)" : (vNum < 12.0 ? "var(--warn)" : "var(--ok)");
   const vTxt = vNum != null ? `${vNum.toFixed(1)} V` : "--.- V";
   const onroad = Boolean(osObj.is_onroad);
+  const pp = osObj.poll_progress || {};
+  const ppRunning = Boolean(pp.running);
+  const ppPct = pp.total > 0 ? Math.max(0, Math.min(100, Math.round((Number(pp.done || 0) / Number(pp.total)) * 100))) : 0;
+  const smLbl = osObj.safety_model && osObj.safety_model !== "unknown" ? osObj.safety_model : "-";
 
   obdCard.innerHTML = `<div class="card-head">
       <div>
         <div class="card-title">⚡ comma power v3 하네스 OBD 직결 &amp; 주행 전체 CAN 수집</div>
-        <div class="card-desc">외부 동글 없이 정품 하네스 OBD 직결(CAN_MODE_OBD_CAN2) · 읽기전용 UDS 0x22 화이트리스트 · 성공 ${osObj.poll_ok_count || 0}회</div>
+        <div class="card-desc">외부 동글 없이 정품 하네스 OBD 직결(CAN_MODE_OBD_CAN2) · 읽기전용 UDS 0x22 · safety: <code>${escHtml(smLbl)}</code> · 성공 ${osObj.poll_ok_count || 0}회</div>
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-        <span class="val-badge" style="color:${cpOk ? "var(--ok)" : "var(--muted)"};">${cpOk ? "⚡ comma power 감지됨" : "하네스 대기"}</span>
+        <span class="val-badge" style="color:${cpOk ? "var(--ok)" : "var(--muted)"};">${cpOk ? "⚡ comma power 감지됨" : (osObj.harness_connected ? "하네스 연결됨" : "하네스 미연결")}</span>
         <span class="val-badge" style="color:${vCol};">12V: ${escHtml(vTxt)}</span>
         <span class="val-badge" style="color:${ostCol};">${escHtml(ostLbl)}</span>
       </div>
@@ -5414,6 +5430,13 @@ function renderObdTab(root){
       <div><strong>🛣️ 주행 중 (Onroad):</strong> OBD 전환 없음 (Bus 1 레이더 52트랙 · 안전 100% 보호). 대신 <code>loggerd</code>가 <strong>Bus 0(265종) · Bus 1(73종) · Bus 2(251종) 전체 원시 CAN-FD 프레임</strong>을 <code>rlog</code>에 100% 자동 기록합니다.</div>
       <div style="margin-top:4px;"><strong>🅿️ 오프로드 (주행 종료 직후 · 충전 중 · 정차):</strong> <code>comma power v3</code> 직결 OBD로 <strong>SOH · 93셀 · 누적 충방전 · ICCU · TPMS · 공조 14개 ECU</strong>를 읽기전용 수집합니다.</div>
     </div>
+    ${ppRunning ? `<div style="margin-top:10px;padding:9px 11px;border-radius:10px;border:1px solid var(--accent-border);background:var(--surface2);">
+      <div style="display:flex;justify-content:space-between;gap:8px;font-size:12.5px;font-weight:700;">
+        <span>정밀 진단 진행중: <code>${escHtml(pp.step || "-")}</code> (${pp.done || 0}/${pp.total || 0})</span>
+        <span style="color:var(--accent);">${ppPct}% · 수신 ${pp.got || 0}</span>
+      </div>
+      <div style="height:7px;background:var(--surface);border-radius:999px;overflow:hidden;margin-top:7px;border:1px solid var(--border);"><div style="height:100%;width:${ppPct}%;background:var(--accent);transition:width .2s;"></div></div>
+    </div>` : ""}
     ${osObj.last_error ? `<div style="margin-top:8px;font-size:12px;color:var(--danger);font-weight:700;">최근 오류: ${escHtml(osObj.last_error)}</div>` : ""}
     <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;">
       <button type="button" class="btn primary" id="btn-obd-poll" ${onroad ? "disabled" : ""}>${onroad ? "주행 중 잠금 (오프로드 실행)" : "⚡ 지금 정밀 진단 (1회)"}</button>
@@ -5463,8 +5486,11 @@ function renderObdTab(root){
   obdCard.querySelector("#btn-obd-poll").onclick = async () => {
     try {
       const r = await api("/api/obd/poll", {});
+      if(r && r.status) obdStatus = r.status;
+      _syncObdTimer();
+      renderBody();
       showToast(r && r.ok ? "comma power v3 하네스 OBD 정밀 진단을 시작합니다" : ((r && r.error) || "실행 불가"), r && r.ok ? "ok" : "err");
-      setTimeout(() => loadObdStatus(true, false), 1200);
+      if(r && r.ok) setTimeout(() => loadObdStatus(true, false), 400);
     } catch(e) { showToast("진단 요청 실패: " + e.message, "err"); }
   };
   obdCard.querySelector("#btn-obd-save").onclick = async () => {
@@ -5504,7 +5530,7 @@ function renderObdTab(root){
           <button type="button" class="btn danger obd-log-del" data-name="${escHtml(d.name)}" style="min-height:32px;padding:4px 9px;font-size:12px;">삭제</button>
         </div>
       </div>`).join("")
-    : `<div class="card-desc" style="margin-top:8px;">아직 저장된 ECU 원본 덤프가 없습니다. 정차 시동 ON 상태에서 위 스캔 버튼을 1회 실행하면 EV4의 모든 응답 ECU/DID 원본 HEX가 저장됩니다.</div>`;
+    : `<div class="card-desc" style="margin-top:8px;">아직 저장된 ECU 원본 덤프가 없습니다. 시동 OFF 직후(오프로드 전환 직후) 또는 충전 중(차량 하네스 연결)에 위 스캔 버튼을 1회 실행하면 EV4의 모든 응답 ECU/DID 원본 HEX가 저장됩니다.</div>`;
   let dumpInspectHtml = "";
   if(obdInspectData && obdInspectData.kind === "dump" && obdInspectData.dump){
     const dm = obdInspectData.dump;
@@ -5521,22 +5547,33 @@ function renderObdTab(root){
       </tbody></table></div>` : `<div class="card-desc" style="margin-top:6px;">응답한 ECU가 없습니다. 오프로드 상태와 comma power v3 연결을 확인해 주세요.</div>`}
     </div>`;
   }
+  const traceList = (osObj.trace && osObj.trace.length ? osObj.trace : (ecuScan.trace || []));
+  const traceHtml = traceList.length
+    ? `<div style="margin-top:10px;border-radius:10px;border:1px solid #1e293b;background:#0b1120;color:#cbd5e1;padding:8px 10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;max-height:190px;overflow-y:auto;line-height:1.55;">
+      <div style="color:#94a3b8;font-weight:700;margin-bottom:4px;font-size:11px;">실시간 진행 로그 (최근 ${traceList.length}건)</div>
+      ${traceList.map(tr => {
+        const c = tr.level === "ok" ? "#4ade80" : (tr.level === "err" ? "#f87171" : (tr.level === "warn" ? "#fbbf24" : "#94a3b8"));
+        return `<div style="color:${c};"><span style="color:#64748b;">[${escHtml(tr.t || "--:--:--")}]</span> ${escHtml(tr.msg || "")}</div>`;
+      }).join("")}
+    </div>`
+    : "";
   ecuCard.innerHTML = `<div class="card-head">
       <div>
         <div class="card-title">🔎 EV4 전체 ECU 읽기전용 원본 스캔 (ICCU · OBC · VCU · 공조 · BMS)</div>
-        <div class="card-desc">100% 읽기전용(UDS 0x22)으로 EV4 14개 ECU의 응답 가능한 모든 DID 원본 HEX를 덤프 저장합니다 (약 15~30초 · 추후 숨은 신호 해독용).</div>
+        <div class="card-desc">100% 읽기전용(UDS 0x22)으로 EV4 14개 ECU의 응답 가능한 모든 DID 원본 HEX를 덤프 저장합니다 (시동 OFF 직후·충전 중 실행, 약 15~30초).</div>
       </div>
       ${scanRunning
         ? `<button type="button" class="btn danger" id="btn-obd-ecu-cancel">⏹ 스캔 중지</button>`
         : `<button type="button" class="btn primary" id="btn-obd-ecu-scan">🔎 전체 ECU 원본 스캔</button>`}
     </div>
-    ${scanRunning || ecuScan.error || ecuScan.last_file ? `<div style="margin-top:10px;padding:9px 11px;border-radius:10px;border:1px solid var(--border);background:var(--surface2);">
-      <div style="display:flex;justify-content:space-between;gap:8px;font-size:12.5px;font-weight:700;">
-        <span>${scanRunning ? `스캔 진행중: ${escHtml(ecuScan.current_ecu || "-")} (${ecuScan.ecu_index || 0}/${ecuScan.ecu_total || 14})` : (ecuScan.error ? `오류: ${escHtml(ecuScan.error)}` : `최근 완료: ${escHtml(ecuScan.last_file)} (ECU ${ecuScan.last_ecus_found || 0}종 · DID ${ecuScan.last_dids_found || 0}개)`)}</span>
+    ${scanRunning || ecuScan.error || ecuScan.last_file ? `<div style="margin-top:10px;padding:9px 11px;border-radius:10px;border:1px solid ${ecuScan.error ? "var(--danger)" : "var(--border)"};background:var(--surface2);">
+      <div style="display:flex;justify-content:space-between;gap:8px;font-size:12.5px;font-weight:700;flex-wrap:wrap;">
+        <span style="color:${ecuScan.error && !scanRunning ? "var(--danger)" : "var(--text)"};">${scanRunning ? `스캔 진행중: ${escHtml(ecuScan.current_ecu || "-")}${ecuScan.current_did ? ` · ${escHtml(ecuScan.current_did)}` : ""} (${ecuScan.ecu_index || 0}/${ecuScan.ecu_total || 14} · 조회 ${ecuScan.probed || 0})` : (ecuScan.error ? `오류: ${escHtml(ecuScan.error)}` : `최근 완료: ${escHtml(ecuScan.last_file)} (ECU ${ecuScan.last_ecus_found || 0}종 · DID ${ecuScan.last_dids_found || 0}개)`)}</span>
         <span style="color:var(--accent);">${scanRunning ? `${scanPct}% · 발견 ${ecuScan.found || 0}` : ""}</span>
       </div>
       ${scanRunning ? `<div style="height:7px;background:var(--surface);border-radius:999px;overflow:hidden;margin-top:7px;border:1px solid var(--border);"><div style="height:100%;width:${scanPct}%;background:var(--accent);transition:width .25s;"></div></div>` : ""}
     </div>` : ""}
+    ${traceHtml}
     <div style="display:flex;flex-direction:column;gap:7px;margin-top:10px;">${dumpRowsHtml}</div>
     ${dumpInspectHtml}`;
   const btnScanStart = ecuCard.querySelector("#btn-obd-ecu-scan");
@@ -5544,8 +5581,16 @@ function renderObdTab(root){
     btnScanStart.onclick = async () => {
       try {
         const r = await api("/api/obd/ecu_scan", {action: "start"});
+        if(r && r.ecu_scan){
+          if(!obdLogsData) obdLogsData = {};
+          obdLogsData.ecu_scan = r.ecu_scan;
+          if(obdStatus) obdStatus.ecu_scan = r.ecu_scan;
+          if(obdStatus && r.ecu_scan.trace) obdStatus.trace = r.ecu_scan.trace;
+        }
+        _syncObdTimer();
+        renderBody();
         showToast(r && r.ok ? "EV4 전체 ECU 읽기전용 원본 스캔을 시작했습니다" : ((r && r.error) || "스캔 시작 실패"), r && r.ok ? "ok" : "err");
-        setTimeout(() => loadObdStatus(true, false), 600);
+        if(r && r.ok) setTimeout(() => loadObdStatus(true, false), 350);
       } catch(e) { showToast("스캔 시작 실패: " + e.message, "err"); }
     };
   }
@@ -5553,9 +5598,10 @@ function renderObdTab(root){
   if(btnScanCancel){
     btnScanCancel.onclick = async () => {
       try {
-        await api("/api/obd/ecu_scan", {action: "cancel"});
+        const r = await api("/api/obd/ecu_scan", {action: "cancel"});
+        if(r && r.ecu_scan && obdStatus) obdStatus.ecu_scan = r.ecu_scan;
         showToast("스캔 중지를 요청했습니다", "ok");
-        setTimeout(() => loadObdStatus(true, false), 600);
+        setTimeout(() => loadObdStatus(true, false), 350);
       } catch(e) { showToast("중지 실패: " + e.message, "err"); }
     };
   }
@@ -6964,9 +7010,15 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       act = str(body.get("action") or "start").strip().lower()
       if act == "cancel":
         st_scan = self.server.obd_controller.cancel_ecu_dump()
+        self._send_json(200, {"ok": True, "ecu_scan": st_scan})
       else:
         st_scan = self.server.obd_controller.request_ecu_dump()
-      self._send_json(200, {"ok": True, "ecu_scan": st_scan})
+        err_msg = str(st_scan.get("error") or "")
+        ok_flag = bool(st_scan.get("running")) or (not err_msg)
+        payload = {"ok": ok_flag, "ecu_scan": st_scan}
+        if err_msg and not ok_flag:
+          payload["error"] = err_msg
+        self._send_json(200, payload)
       return
     if path == "/api/agy/config":
       self._handle_agy_config_update(body)

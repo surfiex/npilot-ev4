@@ -273,7 +273,7 @@ def _safety_model_is_elm327(safety_model: Any) -> bool:
   if "elm327" in s:
     return True
   raw = getattr(safety_model, "raw", None)
-  return raw == 19  # fallback safety check if enum prints numeric value
+  return raw == 3  # CarParams.SafetyModel.elm327 == 3 (19 is noOutput!)
 
 
 class CerealHarnessCanIo:
@@ -299,6 +299,9 @@ class CerealHarnessCanIo:
     car_voltage_v: float | None = None
     ignition_line = False
     safety_elm327 = False
+    safety_model_name = "unknown"
+    safety_param = 0
+    power_save = False
     if self._state_sm.alive["pandaStates"]:
       pss = self._state_sm["pandaStates"]
       if len(pss) > 0:
@@ -306,13 +309,19 @@ class CerealHarnessCanIo:
         car_voltage_v = round(float(ps0.voltage) / 1000.0, 2)
         ignition_line = bool(ps0.ignitionLine)
         harness_connected = ps0.harnessStatus != self._log.PandaState.HarnessStatus.notConnected
-        safety_elm327 = _safety_model_is_elm327(ps0.safetyModel)
+        safety_model_name = str(ps0.safetyModel)
+        safety_param = int(getattr(ps0, "safetyParam", 0) or 0)
+        power_save = bool(getattr(ps0, "powerSaveEnabled", False))
+        safety_elm327 = _safety_model_is_elm327(ps0.safetyModel) and (safety_param == 0) and (not power_save)
     return {
       "is_onroad": is_onroad,
       "harness_connected": harness_connected,
       "car_voltage_v": car_voltage_v,
       "ignition_line": ignition_line,
       "safety_elm327": safety_elm327,
+      "safety_model": safety_model_name,
+      "safety_param": safety_param,
+      "power_save": power_save,
     }
 
   def drain_can_rx(self) -> None:
@@ -357,24 +366,42 @@ class HarnessObdClient:
     self.transport_used = "harness"
     self._opened = False
 
-  def open(self, wait_elm_s: float = 2.5) -> None:
+  def open(
+    self,
+    wait_elm_s: float = 2.5,
+    *,
+    on_trace: Callable[[str, str], None] | None = None,
+  ) -> None:
     st = self.can_io.read_state()
     if st.get("is_onroad"):
       raise RuntimeError("주행 중(Onroad)에는 하네스 OBD를 켤 수 없습니다")
+    if on_trace is not None:
+      on_trace("1단계: pandad 오프로드 OBD 리스 발급 → SAFETY_ELM327(OBD_CAN2) 전환 대기...", "info")
     self.lease.refresh()
     self._opened = True
     deadline = time.monotonic() + max(0.1, float(wait_elm_s))
+    last_sm = st.get("safety_model", "?")
+    last_sp = st.get("safety_param", "?")
+    last_ps = st.get("power_save", "?")
     try:
       while time.monotonic() < deadline:
         st = self.can_io.read_state()
+        last_sm = st.get("safety_model", last_sm)
+        last_sp = st.get("safety_param", last_sp)
+        last_ps = st.get("power_save", last_ps)
         if st.get("is_onroad"):
           raise RuntimeError("주행 중(Onroad) 전환 감지 — 하네스 OBD 즉시 중단")
         if st.get("safety_elm327"):
+          if on_trace is not None:
+            v_str = f"{float(st['car_voltage_v']):.2f}V" if st.get("car_voltage_v") is not None else "--V"
+            on_trace(f"2단계: pandad ELM327(OBD_CAN2) 전환 완료 (전압 {v_str})", "ok")
           self.can_io.drain_can_rx()
           return
         self.lease.refresh()
         time.sleep(0.05)
-      raise TimeoutError("pandad ELM327(OBD_CAN2) 모드 전환 대기 시간 초과 (pandad 재빌드 또는 오프로드 상태 확인)")
+      raise TimeoutError(
+        f"pandad ELM327(OBD_CAN2) 모드 전환 시간 초과 (현재 safety={last_sm}, param={last_sp}, powerSave={last_ps})"
+      )
     except Exception:
       self.close()
       raise
@@ -883,6 +910,7 @@ def run_ecu_discovery_scan(
   profiles: tuple[dict[str, Any], ...] = EV4_ECU_DISCOVERY_PROFILES,
   cancel_ev: threading.Event | None = None,
   on_progress: Callable[[dict[str, Any]], None] | None = None,
+  on_trace: Callable[[str, str], None] | None = None,
 ) -> dict[str, Any]:
   """Run a 100% read-only (UDS 0x22) EV4 ECU discovery sweep and persist raw HEX dump JSON."""
   started_wall = time.time()
@@ -892,9 +920,14 @@ def run_ecu_discovery_scan(
   found_total = 0
   cancelled = False
 
+  if on_trace is not None:
+    on_trace(f"3단계: 총 {total_ecus}개 ECU 읽기전용(UDS 0x22) 스캔 시작", "info")
+
   for idx, prof in enumerate(profiles):
     if cancel_ev is not None and cancel_ev.is_set():
       cancelled = True
+      if on_trace is not None:
+        on_trace("사용자 요청으로 스캔 중지됨", "warn")
       break
     ecu = int(prof["ecu"])
     name = str(prof.get("name") or f"0x{ecu:03X}")
@@ -902,17 +935,20 @@ def run_ecu_discovery_scan(
     if not dids:
       continue
 
-    if on_progress is not None:
-      on_progress({
-        "running": True,
-        "progress_pct": int(round((idx / max(1, total_ecus)) * 100)),
-        "current_ecu": f"0x{ecu:03X} {name}",
-        "ecu_index": idx + 1,
-        "ecu_total": total_ecus,
-        "probed": probed_total,
-        "found": found_total,
-      })
+    def _emit_prog(cur_did: int = 0) -> None:
+      if on_progress is not None:
+        on_progress({
+          "running": True,
+          "progress_pct": int(round((idx / max(1, total_ecus)) * 100)),
+          "current_ecu": f"0x{ecu:03X} {name}",
+          "current_did": f"0x{cur_did:04X}" if cur_did else "",
+          "ecu_index": idx + 1,
+          "ecu_total": total_ecus,
+          "probed": probed_total,
+          "found": found_total,
+        })
 
+    _emit_prog(dids[0])
     probe_order: list[int] = [dids[0]]
     if 0xF187 in dids and 0xF187 != dids[0]:
       probe_order.append(0xF187)
@@ -926,17 +962,22 @@ def run_ecu_discovery_scan(
         break
       seen_dids.add(pdid)
       probed_total += 1
+      _emit_prog(pdid)
       raw = client.read_did(ecu, pdid, wait_s=0.9)
       if raw:
         alive = True
         found_total += 1
         body = raw[3:] if len(raw) > 3 else b""
+        asc = _try_decode_ascii(body)
         hits.append({
           "did": f"0x{pdid:04X}",
           "len": len(raw),
           "hex": raw.hex(),
-          "ascii": _try_decode_ascii(body),
+          "ascii": asc,
         })
+        if on_trace is not None:
+          asc_tag = f" [{asc}]" if asc else ""
+          on_trace(f"✓ 0x{ecu:03X} {name} · DID 0x{pdid:04X} ({len(raw)}B){asc_tag}", "ok")
 
     if cancelled:
       break
@@ -950,16 +991,21 @@ def run_ecu_discovery_scan(
           break
         seen_dids.add(did)
         probed_total += 1
+        _emit_prog(did)
         raw = client.read_did(ecu, did, wait_s=1.2)
         if raw:
           found_total += 1
           body = raw[3:] if len(raw) > 3 else b""
+          asc = _try_decode_ascii(body)
           hits.append({
             "did": f"0x{did:04X}",
             "len": len(raw),
             "hex": raw.hex(),
-            "ascii": _try_decode_ascii(body),
+            "ascii": asc,
           })
+          if on_trace is not None:
+            asc_tag = f" [{asc}]" if asc else ""
+            on_trace(f"✓ 0x{ecu:03X} {name} · DID 0x{did:04X} ({len(raw)}B){asc_tag}", "ok")
       if hits:
         hits.sort(key=lambda h: h["did"])
         ecus_out.append({
@@ -969,6 +1015,8 @@ def run_ecu_discovery_scan(
           "dids_found": len(hits),
           "dids": hits,
         })
+    elif on_trace is not None:
+      on_trace(f"· 0x{ecu:03X} {name} 응답 없음 (건너뜀)", "info")
 
   ended_wall = time.time()
   dump = {
@@ -995,6 +1043,12 @@ def run_ecu_discovery_scan(
     json.dump(dump, f, ensure_ascii=False, indent=2)
   os.replace(tmp, fp)
   prune_obd_logs(log_dir)
+  if on_trace is not None:
+    lvl = "ok" if found_total > 0 else "warn"
+    on_trace(
+      f"스캔 {'중지' if cancelled else '완료'}: ECU {len(ecus_out)}종 · DID {found_total}개 → {fn}",
+      lvl,
+    )
   return {"filename": fn, "filepath": fp, "dump": dump}
 
 
@@ -1039,10 +1093,22 @@ class Ev4ObdController:
     self._harness_connected: bool = False
     self._car_voltage_v: float | None = None
     self._ignition_line: bool = False
+    self._safety_model: str = "unknown"
+    self._safety_elm327: bool = False
+    self._state_seen: bool = False
+    self._trace: list[dict[str, Any]] = []
+    self._poll_progress: dict[str, Any] = {
+      "running": False,
+      "step": "",
+      "done": 0,
+      "total": 0,
+      "got": 0,
+    }
     self._ecu_scan_status: dict[str, Any] = {
       "running": False,
       "progress_pct": 0,
       "current_ecu": "",
+      "current_did": "",
       "ecu_index": 0,
       "ecu_total": len(EV4_ECU_DISCOVERY_PROFILES),
       "probed": 0,
@@ -1053,6 +1119,17 @@ class Ev4ObdController:
       "error": "",
     }
 
+  def _push_trace(self, msg: str, level: str = "info") -> None:
+    entry = {
+      "t": datetime.now().strftime("%H:%M:%S"),
+      "level": level if level in ("info", "ok", "warn", "err") else "info",
+      "msg": str(msg)[:220],
+    }
+    with self._lock:
+      self._trace.append(entry)
+      if len(self._trace) > 40:
+        del self._trace[:-40]
+
   def _make_can_io(self) -> Any:
     if self._can_io_factory is not None:
       return self._can_io_factory()
@@ -1060,11 +1137,14 @@ class Ev4ObdController:
 
   def _update_vehicle_state(self, st: dict[str, Any]) -> None:
     with self._lock:
+      self._state_seen = True
       self._is_onroad = bool(st.get("is_onroad", False))
       self._harness_connected = bool(st.get("harness_connected", False))
       v = st.get("car_voltage_v")
       self._car_voltage_v = float(v) if v is not None else None
       self._ignition_line = bool(st.get("ignition_line", False))
+      self._safety_model = str(st.get("safety_model") or "unknown")
+      self._safety_elm327 = bool(st.get("safety_elm327", False))
 
   def _comma_power_detected_locked(self) -> bool:
     if not self._harness_connected or self._car_voltage_v is None or self._car_voltage_v < 9.0:
@@ -1112,8 +1192,21 @@ class Ev4ObdController:
   def request_manual_poll(self) -> dict[str, Any]:
     with self._lock:
       if self._is_onroad:
-        return {"ok": False, "error": "주행 중(Onroad)에는 OBD 진단을 실행할 수 없습니다 (정차/오프로드에서 실행하세요)"}
-      self._last_error = ""
+        msg = "주행 중(Onroad)에는 OBD 진단을 실행할 수 없습니다 (정차/오프로드에서 실행하세요)"
+        self._last_error = msg
+        return {"ok": False, "error": msg}
+      if self._state_seen and (not self._harness_connected or (self._car_voltage_v is not None and self._car_voltage_v < 9.0)):
+        v_txt = f"{self._car_voltage_v:.1f}V" if self._car_voltage_v is not None else "--V"
+        msg = f"차량 하네스 미연결 (현재 {v_txt} · 차량에 콤마 파워 v3 연결 후 오프로드에서 실행하세요)"
+        self._last_error = msg
+        err_out = True
+      else:
+        self._last_error = ""
+        err_out = False
+    if err_out:
+      self._push_trace(msg, "err")
+      return {"ok": False, "error": msg}
+    self._push_trace("정밀 진단(1회) 요청 접수 — 하네스 OBD 대기열 진입", "info")
     self._manual_poll_req_ev.set()
     self._wake_ev.set()
     self.start()
@@ -1122,23 +1215,34 @@ class Ev4ObdController:
   def request_ecu_dump(self) -> dict[str, Any]:
     with self._lock:
       if self._is_onroad:
-        return {
-          **self._ecu_scan_status,
-          "running": False,
-          "error": "주행 중(Onroad)에는 14개 ECU 스캔을 실행할 수 없습니다 (정차/오프로드에서 실행하세요)",
-        }
+        msg = "주행 중(Onroad)에는 14개 ECU 스캔을 실행할 수 없습니다 (정차/오프로드에서 실행하세요)"
+        self._ecu_scan_status.update({"running": False, "error": msg})
+        return {**self._ecu_scan_status, "trace": list(self._trace)}
+      if self._state_seen and (not self._harness_connected or (self._car_voltage_v is not None and self._car_voltage_v < 9.0)):
+        v_txt = f"{self._car_voltage_v:.1f}V" if self._car_voltage_v is not None else "--V"
+        msg = f"차량 하네스 미연결 (현재 {v_txt} · 차량에 콤마 파워 v3 연결 후 오프로드에서 실행하세요)"
+        self._ecu_scan_status.update({"running": False, "current_ecu": "하네스 미연결", "current_did": "", "error": msg})
+        err_out = True
+      else:
+        err_out = False
+    if err_out:
+      self._push_trace(msg, "err")
+      return self.get_ecu_scan_status()
+    with self._lock:
       if self._ecu_scan_status.get("running"):
-        return dict(self._ecu_scan_status)
+        return {**self._ecu_scan_status, "trace": list(self._trace)}
       self._ecu_scan_status.update({
         "running": True,
         "progress_pct": 0,
         "current_ecu": "하네스 OBD 연결 준비중...",
+        "current_did": "",
         "ecu_index": 0,
         "ecu_total": len(EV4_ECU_DISCOVERY_PROFILES),
         "probed": 0,
         "found": 0,
         "error": "",
       })
+    self._push_trace("14개 ECU 전체 읽기전용 스캔 요청 접수", "info")
     self._ecu_scan_cancel_ev.clear()
     self._ecu_scan_req_ev.set()
     self._wake_ev.set()
@@ -1148,11 +1252,12 @@ class Ev4ObdController:
   def cancel_ecu_dump(self) -> dict[str, Any]:
     self._ecu_scan_cancel_ev.set()
     self._ecu_scan_req_ev.clear()
+    self._push_trace("스캔 중지 요청됨", "warn")
     return self.get_ecu_scan_status()
 
   def get_ecu_scan_status(self) -> dict[str, Any]:
     with self._lock:
-      return dict(self._ecu_scan_status)
+      return {**self._ecu_scan_status, "trace": list(self._trace)}
 
   def list_logs(self) -> dict[str, Any]:
     active_fn = self._logger.get_active_filename()
@@ -1185,6 +1290,8 @@ class Ev4ObdController:
         "harness_connected": self._harness_connected,
         "car_voltage_v": self._car_voltage_v,
         "ignition_line": self._ignition_line,
+        "safety_model": self._safety_model,
+        "safety_elm327": self._safety_elm327,
         "comma_power_detected": cp_det,
         "last_error": self._last_error,
         "last_poll_wall": self._last_poll_wall,
@@ -1198,7 +1305,9 @@ class Ev4ObdController:
         "hvac_indoor_c": self._decoder.obd_hvac_indoor_c,
         "hvac_outdoor_c": self._decoder.obd_hvac_outdoor_c,
         "logger": self._logger.get_state(),
+        "poll_progress": dict(self._poll_progress),
         "ecu_scan": dict(self._ecu_scan_status),
+        "trace": list(self._trace),
       }
 
   def poll_once(
@@ -1214,52 +1323,83 @@ class Ev4ObdController:
       queries.extend(EV4_OBD_MED_QUERIES)
     if include_slow:
       queries.extend(EV4_OBD_SLOW_QUERIES)
+    total_q = len(queries)
     got = 0
     raw_frames: dict[str, str] = {}
     with self._lock:
       log_on = bool(self._config.get("logging_enabled", True))
       dev_name = self._device_name or HARNESS_OBD_DEVICE_NAME
       self._decoder.load_uds_cache(only_if_newer=True)
-    for ecu, did in queries:
-      if self._stop_ev.is_set():
-        break
-      retries = 1 if (ecu, did) in EV4_OBD_FAST_QUERIES else 0
-      raw = client.read_did(ecu, did, wait_s=1.2, retries=retries)
-      if raw:
-        raw_frames[f"{ecu:03x}:{did:04x}"] = raw.hex()
+      self._poll_progress = {"running": True, "step": "시작", "done": 0, "total": total_q, "got": 0}
+    self._push_trace(f"3단계: 정밀 진단 시작 (총 {total_q}개 DID 조회)", "info")
+    try:
+      for idx, (ecu, did) in enumerate(queries):
+        if self._stop_ev.is_set():
+          break
+        step_lbl = f"0x{ecu:03X}:0x{did:04X}"
         with self._lock:
-          if self._decoder.ingest_uds_reply(ecu, did, raw, source=source, save=False):
-            got += 1
-    if got > 0:
-      with self._lock:
-        self._decoder.save_uds_cache()
-        self._last_poll_wall = time.time()
-        self._poll_ok_count += 1
-        snap = self._decoder.to_dict()
-      if log_on:
-        self._logger.record(
-          raw_frames,
-          snap,
-          source=source,
-          device=dev_name,
-          elm_version=getattr(client, "elm_version", HARNESS_OBD_ELM_VERSION),
+          self._poll_progress = {"running": True, "step": step_lbl, "done": idx, "total": total_q, "got": got}
+        retries = 1 if (ecu, did) in EV4_OBD_FAST_QUERIES else 0
+        raw = client.read_did(ecu, did, wait_s=1.2, retries=retries)
+        if raw:
+          raw_frames[f"{ecu:03x}:{did:04x}"] = raw.hex()
+          with self._lock:
+            if self._decoder.ingest_uds_reply(ecu, did, raw, source=source, save=False):
+              got += 1
+          self._push_trace(f"✓ 응답 수신 {step_lbl} ({len(raw)}B)", "ok")
+        else:
+          self._push_trace(f"· 무응답 {step_lbl}", "info")
+        with self._lock:
+          self._poll_progress = {"running": True, "step": step_lbl, "done": idx + 1, "total": total_q, "got": got}
+      if got > 0:
+        with self._lock:
+          self._decoder.save_uds_cache()
+          self._last_poll_wall = time.time()
+          self._poll_ok_count += 1
+          snap = self._decoder.to_dict()
+        if log_on:
+          self._logger.record(
+            raw_frames,
+            snap,
+            source=source,
+            device=dev_name,
+            elm_version=getattr(client, "elm_version", HARNESS_OBD_ELM_VERSION),
+          )
+        if self.on_update is not None:
+          with suppress(Exception):
+            self.on_update(snap)
+        self._push_trace(f"정밀 진단 완료: {got}/{total_q}개 DID 수신 및 저장됨", "ok")
+      else:
+        self._push_trace(
+          "응답 없음 (차량 ECU 슬립 상태 — 시동 OFF 직후 1~2분 내 또는 충전 중 재시도)",
+          "warn",
         )
-      if self.on_update is not None:
-        with suppress(Exception):
-          self.on_update(snap)
-    return got
+      return got
+    finally:
+      with self._lock:
+        self._poll_progress["running"] = False
 
   def _run_with_lease(self, can_io: Any, fn: Callable[[HarnessObdClient], None], *, mode_state: str) -> None:
+    st0 = can_io.read_state()
+    if not st0.get("harness_connected", True) or (st0.get("car_voltage_v") is not None and float(st0["car_voltage_v"]) < 9.0):
+      msg = f"차량 하네스 미연결 (현재 {st0.get('car_voltage_v')}V · 차량 연결 후 오프로드에서 실행)"
+      self._push_trace(msg, "err")
+      with self._lock:
+        self._state = "error"
+        self._last_error = msg[:180]
+        self._poll_err_count += 1
+      raise RuntimeError(msg)
     client = HarnessObdClient(can_io, lease_path=self.lease_path)
     with self._lock:
       self._state = mode_state
       self._last_error = ""
     try:
-      client.open(wait_elm_s=2.5)
+      client.open(wait_elm_s=2.5, on_trace=self._push_trace)
       fn(client)
       with self._lock:
         self._state = "idle"
     except Exception as exc:
+      self._push_trace(f"오류: {str(exc)[:180]}", "err")
       with self._lock:
         self._state = "error"
         self._last_error = str(exc)[:180]
@@ -1281,6 +1421,7 @@ class Ev4ObdController:
         device=HARNESS_OBD_DEVICE_NAME,
         cancel_ev=self._ecu_scan_cancel_ev,
         on_progress=_cb,
+        on_trace=self._push_trace,
       )
       dump = res["dump"]
       with self._lock:
@@ -1288,6 +1429,7 @@ class Ev4ObdController:
           "running": False,
           "progress_pct": 100,
           "current_ecu": "완료" if not dump.get("cancelled") else "중지됨",
+          "current_did": "",
           "probed": int(dump.get("dids_probed", 0)),
           "found": int(dump.get("dids_found", 0)),
           "last_file": res["filename"],
@@ -1296,10 +1438,12 @@ class Ev4ObdController:
           "error": "",
         })
     except Exception as exc:
+      self._push_trace(f"ECU 스캔 오류: {str(exc)[:180]}", "err")
       with self._lock:
         self._ecu_scan_status.update({
           "running": False,
           "current_ecu": "오류",
+          "current_did": "",
           "error": str(exc)[:180],
         })
 
