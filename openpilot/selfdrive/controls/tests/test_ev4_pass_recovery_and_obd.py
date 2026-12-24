@@ -814,6 +814,103 @@ class TestEv4BatteryCcncAndObdEngine(unittest.TestCase):
       self.assertTrue(any("ELM327(OBD_CAN2) 전환 완료" in m for _, m in traces))
       self.assertTrue(any("DID 0x0101" in m for _, m in traces))
 
+  def test_park_onroad_temporary_offroad_obd_poll_and_scan(self):
+    from unittest.mock import patch
+
+    class _ParkPauseMockCanIo(_MockHarnessCanIo):
+      def __init__(self, responses, park_lease_path, *, park_ready=True, drop_park_after=None):
+        super().__init__(responses, is_onroad=True, voltage_v=14.4)
+        self._park_lease_path = park_lease_path
+        self._park_ready = park_ready
+        self._drop_park_after = drop_park_after
+        self._reads = 0
+        self.saw_park_lease_active = False
+
+      def read_state(self):
+        self._reads += 1
+        pause_active = HarnessObdLease(path=self._park_lease_path).is_active()
+        if pause_active:
+          self.saw_park_lease_active = True
+        if self._drop_park_after is not None and self._reads >= self._drop_park_after:
+          self._park_ready = False
+        if pause_active and self._park_ready and self._reads >= 2:
+          self.is_onroad = False
+        elif not pause_active:
+          self.is_onroad = True
+        return {
+          "is_onroad": self.is_onroad,
+          "harness_connected": True,
+          "car_voltage_v": self.voltage_v,
+          "ignition_line": True,
+          "safety_elm327": (not self.is_onroad),
+          "safety_model": "elm327" if not self.is_onroad else "hyundaiCanfd",
+          "safety_param": 0,
+          "power_save": False,
+          "gear_park": self._park_ready,
+          "standstill": self._park_ready,
+          "engaged": not self._park_ready,
+          "park_diag_ready": self.is_onroad and self._park_ready,
+        }
+
+    with tempfile.TemporaryDirectory() as td:
+      conf_p = os.path.join(td, "obd.json")
+      uds_p = os.path.join(td, "uds.json")
+      log_d = os.path.join(td, "obd_logs")
+      lease_p = os.path.join(td, "obd_lease")
+      park_lp = os.path.join(td, "park_pause_lease")
+      resp = {(0x7E4, 0x0101): _sample_220101(), (0x7E4, 0x0105): _sample_220105()}
+
+      # 1) Driving / non-Park rejected cleanly
+      ctrl_blk = Ev4ObdController(conf_path=conf_p, uds_cache_path=uds_p, log_dir=log_d, lease_path=lease_p, park_pause_lease_path=park_lp)
+      ctrl_blk._update_vehicle_state({"is_onroad": True, "harness_connected": True, "car_voltage_v": 14.4, "park_diag_ready": False})
+      self.assertFalse(ctrl_blk.request_manual_poll()["ok"])
+      self.assertFalse(ctrl_blk.request_ecu_dump()["running"])
+
+      # 2) Park + IG-ON poll succeeds and releases both leases
+      io_poll = _ParkPauseMockCanIo(resp, park_lp, park_ready=True)
+      ctrl = Ev4ObdController(conf_path=conf_p, uds_cache_path=uds_p, log_dir=log_d, lease_path=lease_p, park_pause_lease_path=park_lp, can_io_factory=lambda: io_poll)
+      ctrl._update_vehicle_state({"is_onroad": True, "harness_connected": True, "car_voltage_v": 14.4, "park_diag_ready": True})
+      self.assertTrue(ctrl.request_manual_poll()["park_pause"])
+      with patch("openpilot.selfdrive.controls.neokii.ev4_obd.time.sleep"):
+        used_pause = ctrl._run_with_optional_park_pause(
+          io_poll,
+          lambda c: ctrl.poll_once(c, "harness", include_med=False, include_slow=False),
+          mode_state="polling",
+        )
+      self.assertTrue(used_pause)
+      self.assertTrue(io_poll.saw_park_lease_active)
+      self.assertFalse(os.path.exists(lease_p))
+      self.assertFalse(os.path.exists(park_lp))
+      self.assertEqual(ctrl.get_status()["poll_ok_count"], 1)
+      self.assertFalse(ctrl.get_status()["park_pause_active"])
+
+      # 3) Mid-wait gear shift out of Park aborts cleanly and releases park_pause_lease
+      io_abort = _ParkPauseMockCanIo(resp, park_lp, park_ready=True, drop_park_after=3)
+      def _read_wait_only():
+        io_abort._reads += 1
+        if io_abort._reads >= 3:
+          io_abort._park_ready = False
+        return {
+          "is_onroad": True,
+          "harness_connected": True,
+          "car_voltage_v": 14.4,
+          "ignition_line": True,
+          "safety_elm327": False,
+          "safety_model": "hyundaiCanfd",
+          "safety_param": 0,
+          "power_save": False,
+          "gear_park": io_abort._park_ready,
+          "standstill": io_abort._park_ready,
+          "engaged": False,
+          "park_diag_ready": io_abort._park_ready,
+        }
+      io_abort.read_state = _read_wait_only
+      with patch("openpilot.selfdrive.controls.neokii.ev4_obd.time.sleep"):
+        with self.assertRaises(RuntimeError):
+          ctrl._run_with_optional_park_pause(io_abort, lambda c: None, mode_state="polling")
+      self.assertFalse(os.path.exists(park_lp))
+      self.assertFalse(os.path.exists(lease_p))
+
 
 if __name__ == "__main__":
   unittest.main()

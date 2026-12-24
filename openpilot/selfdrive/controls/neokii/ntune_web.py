@@ -5324,7 +5324,7 @@ function renderBatteryTab(root){
       <div><div class="card-title">EV4 BMS 생애 진단 · SOH · 잔여 에너지 · 충전 횟수 · TPMS</div><div class="card-desc">${escHtml(udsDesc)}</div></div>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         <span class="val-badge" style="color:${sohCol};">SOH ${sohBadge}</span>
-        <button type="button" class="btn" id="btn-bms-uds-poll">오프로드 정밀 조회</button>
+        <button type="button" class="btn" id="btn-bms-uds-poll">정밀 조회 (P단·오프로드)</button>
         <button type="button" class="btn ${obdConnected ? "ok" : "primary"}" id="btn-batt-go-obd">${escHtml(obdLinkLbl)}</button>
       </div>
     </div>
@@ -5371,7 +5371,7 @@ function _isObdActive(){
   const os = obdStatus || {};
   const es = (obdLogsData && obdLogsData.ecu_scan) || os.ecu_scan || {};
   const pp = os.poll_progress || {};
-  return os.state === "scanning" || os.state === "polling" || Boolean(es.running) || Boolean(pp.running);
+  return os.state === "scanning" || os.state === "polling" || Boolean(es.running) || Boolean(pp.running) || Boolean(os.park_pause_active);
 }
 function _syncObdTimer(){
   const want = _isObdActive() ? 700 : 2500;
@@ -5404,16 +5404,29 @@ function renderObdTab(root){
     error: ["오류", "var(--danger)"],
     off: ["꺼짐", "var(--muted)"],
   };
-  const [ostLbl, ostCol] = ostMap[ost] || [ost, "var(--muted)"];
+  const [ostLbl, ostCol] = (() => {
+    if (Boolean(osObj.park_pause_active)) return ["🅿️ P단 일시 오프로드 진단중", "var(--accent)"];
+    if (Boolean(osObj.is_onroad) && Boolean(osObj.park_diag_ready)) return ["🅿️ P단 정차 · 진단 가능", "var(--ok)"];
+    return ostMap[ost] || [ost, "var(--muted)"];
+  })();
   const cpOk = Boolean(osObj.comma_power_detected);
   const vNum = osObj.car_voltage_v != null ? Number(osObj.car_voltage_v) : null;
   const vCol = vNum == null ? "var(--muted)" : (vNum < 12.0 ? "var(--warn)" : "var(--ok)");
   const vTxt = vNum != null ? `${vNum.toFixed(1)} V` : "--.- V";
   const onroad = Boolean(osObj.is_onroad);
+  const parkReady = Boolean(osObj.park_diag_ready);
+  const parkPaused = Boolean(osObj.park_pause_active);
   const pp = osObj.poll_progress || {};
   const ppRunning = Boolean(pp.running);
   const ppPct = pp.total > 0 ? Math.max(0, Math.min(100, Math.round((Number(pp.done || 0) / Number(pp.total)) * 100))) : 0;
   const smLbl = osObj.safety_model && osObj.safety_model !== "unknown" ? osObj.safety_model : "-";
+  const pollDisabled = onroad && !parkReady;
+  const pollBtnLbl = onroad
+    ? (parkReady ? "🅿️ P단 시동 ON 정밀 진단 (1회)" : "주행 중 잠금 (P단 정차·시동 OFF)")
+    : "⚡ 지금 정밀 진단 (1회)";
+  const scanBtnLbl = onroad
+    ? (parkReady ? "🔎 P단 시동 ON 전체 ECU 스캔" : "주행 중 잠금 (P단 정차·시동 OFF)")
+    : "🔎 전체 ECU 원본 스캔";
 
   obdCard.innerHTML = `<div class="card-head">
       <div>
@@ -5428,7 +5441,8 @@ function renderObdTab(root){
     </div>
     <div style="padding:10px 12px;border-radius:10px;background:rgba(37,99,235,.08);border:1px solid rgba(37,99,235,.28);font-size:12.5px;margin-top:10px;line-height:1.55;">
       <div><strong>🛣️ 주행 중 (Onroad):</strong> OBD 전환 없음 (Bus 1 레이더 52트랙 · 안전 100% 보호). 대신 <code>loggerd</code>가 <strong>Bus 0(265종) · Bus 1(73종) · Bus 2(251종) 전체 원시 CAN-FD 프레임</strong>을 <code>rlog</code>에 100% 자동 기록합니다.</div>
-      <div style="margin-top:4px;"><strong>🅿️ 오프로드 (주행 종료 직후 · 충전 중 · 정차):</strong> <code>comma power v3</code> 직결 OBD로 <strong>SOH · 93셀 · 누적 충방전 · ICCU · TPMS · 공조 14개 ECU</strong>를 읽기전용 수집합니다.</div>
+      <div style="margin-top:4px;"><strong>🅿️ P단 시동 ON 정차 (자동 일시 오프로드):</strong> 기어 P단 정차 + 오픈파일럿 해제 시 약 10~30초간 주행 데몬만 내려 릴레이를 순정 직결한 뒤 <strong>EV4 CGW 활성 상태</strong>에서 정밀 진단·14개 ECU 스캔을 실행하고 자동 복귀합니다.</div>
+      <div style="margin-top:4px;"><strong>🌙 오프로드 (시동 OFF 직후 · 충전 중):</strong> <code>comma power v3</code> 직결 OBD로 <strong>SOH · 93셀 · 누적 충방전 · ICCU · TPMS · 공조 14개 ECU</strong>를 읽기전용 수집합니다.</div>
     </div>
     ${ppRunning ? `<div style="margin-top:10px;padding:9px 11px;border-radius:10px;border:1px solid var(--accent-border);background:var(--surface2);">
       <div style="display:flex;justify-content:space-between;gap:8px;font-size:12.5px;font-weight:700;">
@@ -5439,7 +5453,7 @@ function renderObdTab(root){
     </div>` : ""}
     ${osObj.last_error ? `<div style="margin-top:8px;font-size:12px;color:var(--danger);font-weight:700;">최근 오류: ${escHtml(osObj.last_error)}</div>` : ""}
     <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;">
-      <button type="button" class="btn primary" id="btn-obd-poll" ${onroad ? "disabled" : ""}>${onroad ? "주행 중 잠금 (오프로드 실행)" : "⚡ 지금 정밀 진단 (1회)"}</button>
+      <button type="button" class="btn primary" id="btn-obd-poll" ${pollDisabled ? "disabled" : ""}>${escHtml(pollBtnLbl)}</button>
       <button type="button" class="btn ok" id="btn-obd-go-batt">🔋 EV4 배터리 결과 보기 →</button>
       <button type="button" class="btn" id="btn-obd-go-can-top">🔬 CAN 분석 탭 →</button>
       <button type="button" class="btn" id="btn-obd-refresh">새로고침</button>
@@ -5564,7 +5578,7 @@ function renderObdTab(root){
       </div>
       ${scanRunning
         ? `<button type="button" class="btn danger" id="btn-obd-ecu-cancel">⏹ 스캔 중지</button>`
-        : `<button type="button" class="btn primary" id="btn-obd-ecu-scan">🔎 전체 ECU 원본 스캔</button>`}
+        : `<button type="button" class="btn primary" id="btn-obd-ecu-scan" ${pollDisabled ? "disabled" : ""}>${escHtml(scanBtnLbl)}</button>`}
     </div>
     ${scanRunning || ecuScan.error || ecuScan.last_file ? `<div style="margin-top:10px;padding:9px 11px;border-radius:10px;border:1px solid ${ecuScan.error ? "var(--danger)" : "var(--border)"};background:var(--surface2);">
       <div style="display:flex;justify-content:space-between;gap:8px;font-size:12.5px;font-weight:700;flex-wrap:wrap;">

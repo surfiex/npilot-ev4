@@ -39,6 +39,8 @@ from openpilot.selfdrive.controls.neokii.ev4_battery import (
 )
 
 HARNESS_OBD_LEASE_PATH = "/dev/shm/ev4_harness_obd_lease"
+HARNESS_OBD_PARK_PAUSE_PATH = "/dev/shm/ev4_obd_park_pause_lease"
+HARNESS_OBD_PARK_PAUSE_TTL_S = 15.0
 HARNESS_OBD_BUS = 1
 HARNESS_OBD_LEASE_TTL_S = 15.0
 HARNESS_OBD_FC_FRAME = b"\x30\x00\x19\x00\x00\x00\x00\x00"
@@ -286,7 +288,7 @@ class CerealHarnessCanIo:
     self._log = log
     self._messaging = messaging
     self._can_list_to_can_capnp = can_list_to_can_capnp
-    self._state_sm = messaging.SubMaster(["pandaStates", "deviceState"])
+    self._state_sm = messaging.SubMaster(["pandaStates", "deviceState", "carState", "selfdriveState"])
     self._can_sock = messaging.sub_sock("can", conflate=False)
     self._sendcan_pm = messaging.PubMaster(["sendcan"])
 
@@ -313,6 +315,23 @@ class CerealHarnessCanIo:
         safety_param = int(getattr(ps0, "safetyParam", 0) or 0)
         power_save = bool(getattr(ps0, "powerSaveEnabled", False))
         safety_elm327 = _safety_model_is_elm327(ps0.safetyModel) and (safety_param == 0) and (not power_save)
+    gear_park = False
+    standstill = False
+    engaged = False
+    if is_onroad and self._state_sm.alive["carState"] and self._state_sm.valid["carState"]:
+      cs = self._state_sm["carState"]
+      gear_park = cs.gearShifter == self._log.CarState.GearShifter.park
+      standstill = bool(cs.standstill) and abs(float(cs.vEgo)) < 0.1
+    if is_onroad and self._state_sm.alive["selfdriveState"]:
+      engaged = bool(self._state_sm["selfdriveState"].enabled)
+    park_diag_ready = bool(
+      is_onroad
+      and harness_connected
+      and gear_park
+      and standstill
+      and (not engaged)
+      and (car_voltage_v is None or car_voltage_v >= 9.0)
+    )
     return {
       "is_onroad": is_onroad,
       "harness_connected": harness_connected,
@@ -322,6 +341,10 @@ class CerealHarnessCanIo:
       "safety_model": safety_model_name,
       "safety_param": safety_param,
       "power_save": power_save,
+      "gear_park": gear_park,
+      "standstill": standstill,
+      "engaged": engaged,
+      "park_diag_ready": park_diag_ready,
     }
 
   def drain_can_rx(self) -> None:
@@ -357,14 +380,21 @@ class HarnessObdClient:
     lease_path: str = HARNESS_OBD_LEASE_PATH,
     bus: int = HARNESS_OBD_BUS,
     ttl_s: float = HARNESS_OBD_LEASE_TTL_S,
+    on_keepalive: Callable[[], Any] | None = None,
   ) -> None:
     self.can_io = can_io
     self.lease = HarnessObdLease(path=lease_path, ttl_s=ttl_s)
+    self._on_keepalive = on_keepalive
     self.bus = int(bus)
     self.elm_version = HARNESS_OBD_ELM_VERSION
     self.name = HARNESS_OBD_DEVICE_NAME
     self.transport_used = "harness"
     self._opened = False
+
+  def _refresh_leases(self) -> None:
+    self.lease.refresh()
+    if self._on_keepalive is not None:
+      self._on_keepalive()
 
   def open(
     self,
@@ -377,7 +407,7 @@ class HarnessObdClient:
       raise RuntimeError("주행 중(Onroad)에는 하네스 OBD를 켤 수 없습니다")
     if on_trace is not None:
       on_trace("1단계: pandad 오프로드 OBD 리스 발급 → SAFETY_ELM327(OBD_CAN2) 전환 대기...", "info")
-    self.lease.refresh()
+    self._refresh_leases()
     self._opened = True
     deadline = time.monotonic() + max(0.1, float(wait_elm_s))
     last_sm = st.get("safety_model", "?")
@@ -397,7 +427,7 @@ class HarnessObdClient:
             on_trace(f"2단계: pandad ELM327(OBD_CAN2) 전환 완료 (전압 {v_str})", "ok")
           self.can_io.drain_can_rx()
           return
-        self.lease.refresh()
+        self._refresh_leases()
         time.sleep(0.05)
       raise TimeoutError(
         f"pandad ELM327(OBD_CAN2) 모드 전환 시간 초과 (현재 safety={last_sm}, param={last_sp}, powerSave={last_ps})"
@@ -433,7 +463,7 @@ class HarnessObdClient:
       st = self.can_io.read_state()
       if st.get("is_onroad"):
         raise RuntimeError("주행 중(Onroad) 전환 감지 — 하네스 OBD 즉시 중단")
-      self.lease.refresh()
+      self._refresh_leases()
       self.can_io.drain_can_rx()
       self.can_io.send_can_frame(ecu_i, req_frame, self.bus)
 
@@ -1064,6 +1094,7 @@ class Ev4ObdController:
     on_update: Callable[[dict[str, Any]], None] | None = None,
     can_io_factory: Callable[[], Any] | None = None,
     lease_path: str = HARNESS_OBD_LEASE_PATH,
+    park_pause_lease_path: str = HARNESS_OBD_PARK_PAUSE_PATH,
   ) -> None:
     self.conf_path = conf_path
     self.uds_cache_path = uds_cache_path
@@ -1071,6 +1102,8 @@ class Ev4ObdController:
     self.on_update = on_update
     self._can_io_factory = can_io_factory
     self.lease_path = lease_path
+    self.park_pause_lease_path = park_pause_lease_path
+    self._park_pause_lease = HarnessObdLease(path=self.park_pause_lease_path, ttl_s=HARNESS_OBD_PARK_PAUSE_TTL_S)
     self._lock = threading.Lock()
     self._config: dict[str, Any] = load_obd_config(conf_path)
     self._stop_ev = threading.Event()
@@ -1095,6 +1128,11 @@ class Ev4ObdController:
     self._ignition_line: bool = False
     self._safety_model: str = "unknown"
     self._safety_elm327: bool = False
+    self._gear_park: bool = False
+    self._standstill: bool = False
+    self._engaged: bool = False
+    self._park_diag_ready: bool = False
+    self._park_pause_active: bool = False
     self._state_seen: bool = False
     self._trace: list[dict[str, Any]] = []
     self._poll_progress: dict[str, Any] = {
@@ -1145,6 +1183,10 @@ class Ev4ObdController:
       self._ignition_line = bool(st.get("ignition_line", False))
       self._safety_model = str(st.get("safety_model") or "unknown")
       self._safety_elm327 = bool(st.get("safety_elm327", False))
+      self._gear_park = bool(st.get("gear_park", False))
+      self._standstill = bool(st.get("standstill", False))
+      self._engaged = bool(st.get("engaged", False))
+      self._park_diag_ready = bool(st.get("park_diag_ready", False))
 
   def _comma_power_detected_locked(self) -> bool:
     if not self._harness_connected or self._car_voltage_v is None or self._car_voltage_v < 9.0:
@@ -1173,6 +1215,7 @@ class Ev4ObdController:
       t.join(timeout=3.0)
     self._thread = None
     HarnessObdLease(path=self.lease_path).release()
+    self._park_pause_lease.release()
     self._logger.close()
 
   def get_config(self) -> dict[str, Any]:
@@ -1190,12 +1233,18 @@ class Ev4ObdController:
     return nxt
 
   def request_manual_poll(self) -> dict[str, Any]:
+    park_pause = False
     with self._lock:
       if self._is_onroad:
-        msg = "주행 중(Onroad)에는 OBD 진단을 실행할 수 없습니다 (정차/오프로드에서 실행하세요)"
-        self._last_error = msg
-        return {"ok": False, "error": msg}
-      if self._state_seen and (not self._harness_connected or (self._car_voltage_v is not None and self._car_voltage_v < 9.0)):
+        if self._park_diag_ready:
+          park_pause = True
+          self._last_error = ""
+          err_out = False
+        else:
+          msg = "주행 중에는 OBD 진단을 실행할 수 없습니다 (기어 P단 정차 + 오픈파일럿 해제 또는 시동 OFF에서 실행하세요)"
+          self._last_error = msg
+          err_out = True
+      elif self._state_seen and (not self._harness_connected or (self._car_voltage_v is not None and self._car_voltage_v < 9.0)):
         v_txt = f"{self._car_voltage_v:.1f}V" if self._car_voltage_v is not None else "--V"
         msg = f"차량 하네스 미연결 (현재 {v_txt} · 차량에 콤마 파워 v3 연결 후 오프로드에서 실행하세요)"
         self._last_error = msg
@@ -1206,19 +1255,27 @@ class Ev4ObdController:
     if err_out:
       self._push_trace(msg, "err")
       return {"ok": False, "error": msg}
-    self._push_trace("정밀 진단(1회) 요청 접수 — 하네스 OBD 대기열 진입", "info")
+    if park_pause:
+      self._push_trace("0단계: P단 정차(시동 ON) 확인 — 일시 오프로드 전환 후 OBD 진단 대기열 진입", "info")
+    else:
+      self._push_trace("정밀 진단(1회) 요청 접수 — 하네스 OBD 대기열 진입", "info")
     self._manual_poll_req_ev.set()
     self._wake_ev.set()
     self.start()
-    return {"ok": True, "queued": True}
+    return {"ok": True, "queued": True, "park_pause": park_pause}
 
   def request_ecu_dump(self) -> dict[str, Any]:
+    park_pause = False
     with self._lock:
       if self._is_onroad:
-        msg = "주행 중(Onroad)에는 14개 ECU 스캔을 실행할 수 없습니다 (정차/오프로드에서 실행하세요)"
-        self._ecu_scan_status.update({"running": False, "error": msg})
-        return {**self._ecu_scan_status, "trace": list(self._trace)}
-      if self._state_seen and (not self._harness_connected or (self._car_voltage_v is not None and self._car_voltage_v < 9.0)):
+        if self._park_diag_ready:
+          park_pause = True
+          err_out = False
+        else:
+          msg = "주행 중에는 OBD 진단을 실행할 수 없습니다 (기어 P단 정차 + 오픈파일럿 해제 또는 시동 OFF에서 실행하세요)"
+          self._ecu_scan_status.update({"running": False, "error": msg})
+          err_out = True
+      elif self._state_seen and (not self._harness_connected or (self._car_voltage_v is not None and self._car_voltage_v < 9.0)):
         v_txt = f"{self._car_voltage_v:.1f}V" if self._car_voltage_v is not None else "--V"
         msg = f"차량 하네스 미연결 (현재 {v_txt} · 차량에 콤마 파워 v3 연결 후 오프로드에서 실행하세요)"
         self._ecu_scan_status.update({"running": False, "current_ecu": "하네스 미연결", "current_did": "", "error": msg})
@@ -1234,7 +1291,7 @@ class Ev4ObdController:
       self._ecu_scan_status.update({
         "running": True,
         "progress_pct": 0,
-        "current_ecu": "하네스 OBD 연결 준비중...",
+        "current_ecu": "P단 일시 오프로드 전환 준비중..." if park_pause else "하네스 OBD 연결 준비중...",
         "current_did": "",
         "ecu_index": 0,
         "ecu_total": len(EV4_ECU_DISCOVERY_PROFILES),
@@ -1242,7 +1299,10 @@ class Ev4ObdController:
         "found": 0,
         "error": "",
       })
-    self._push_trace("14개 ECU 전체 읽기전용 스캔 요청 접수", "info")
+    if park_pause:
+      self._push_trace("0단계: P단 정차(시동 ON) 확인 — 일시 오프로드 전환 후 OBD 진단 대기열 진입", "info")
+    else:
+      self._push_trace("14개 ECU 전체 읽기전용 스캔 요청 접수", "info")
     self._ecu_scan_cancel_ev.clear()
     self._ecu_scan_req_ev.set()
     self._wake_ev.set()
@@ -1292,6 +1352,11 @@ class Ev4ObdController:
         "ignition_line": self._ignition_line,
         "safety_model": self._safety_model,
         "safety_elm327": self._safety_elm327,
+        "gear_park": self._gear_park,
+        "standstill": self._standstill,
+        "engaged": self._engaged,
+        "park_diag_ready": self._park_diag_ready,
+        "park_pause_active": self._park_pause_active,
         "comma_power_detected": cp_det,
         "last_error": self._last_error,
         "last_poll_wall": self._last_poll_wall,
@@ -1379,7 +1444,14 @@ class Ev4ObdController:
       with self._lock:
         self._poll_progress["running"] = False
 
-  def _run_with_lease(self, can_io: Any, fn: Callable[[HarnessObdClient], None], *, mode_state: str) -> None:
+  def _run_with_lease(
+    self,
+    can_io: Any,
+    fn: Callable[[HarnessObdClient], None],
+    *,
+    mode_state: str,
+    on_keepalive: Callable[[], Any] | None = None,
+  ) -> None:
     st0 = can_io.read_state()
     if not st0.get("harness_connected", True) or (st0.get("car_voltage_v") is not None and float(st0["car_voltage_v"]) < 9.0):
       msg = f"차량 하네스 미연결 (현재 {st0.get('car_voltage_v')}V · 차량 연결 후 오프로드에서 실행)"
@@ -1389,7 +1461,7 @@ class Ev4ObdController:
         self._last_error = msg[:180]
         self._poll_err_count += 1
       raise RuntimeError(msg)
-    client = HarnessObdClient(can_io, lease_path=self.lease_path)
+    client = HarnessObdClient(can_io, lease_path=self.lease_path, on_keepalive=on_keepalive)
     with self._lock:
       self._state = mode_state
       self._last_error = ""
@@ -1407,6 +1479,78 @@ class Ev4ObdController:
       raise
     finally:
       client.close()
+
+  def _run_with_optional_park_pause(
+    self,
+    can_io: Any,
+    fn: Callable[[HarnessObdClient], None],
+    *,
+    mode_state: str,
+    cancel_ev: threading.Event | None = None,
+  ) -> bool:
+    st0 = can_io.read_state()
+    self._update_vehicle_state(st0)
+    if not st0.get("is_onroad"):
+      self._run_with_lease(can_io, fn, mode_state=mode_state)
+      return False
+
+    if not st0.get("park_diag_ready"):
+      msg = "기어 P단 정차 · 미주행 상태에서만 시동 ON OBD 진단이 가능합니다"
+      self._push_trace(msg, "err")
+      with self._lock:
+        self._state = "error"
+        self._last_error = msg
+        self._poll_err_count += 1
+      raise RuntimeError(msg)
+
+    with self._lock:
+      self._park_pause_active = True
+      self._state = mode_state
+      self._last_error = ""
+    self._push_trace("0단계: P단 정차 확인 → 일시 오프로드 전환 대기 (시동 ON 유지 · 릴레이 순정 직결)...", "info")
+    try:
+      self._park_pause_lease.refresh()
+      deadline = time.monotonic() + 10.0
+      entered_offroad = False
+      while time.monotonic() < deadline:
+        if self._stop_ev.is_set() or (cancel_ev is not None and cancel_ev.is_set()):
+          raise RuntimeError("사용자에 의해 P단 OBD 진단이 중단되었습니다")
+        self._park_pause_lease.refresh()
+        st = can_io.read_state()
+        self._update_vehicle_state(st)
+        if not st.get("is_onroad"):
+          entered_offroad = True
+          break
+        if not st.get("park_diag_ready"):
+          raise RuntimeError("기어/정차 상태 변경 감지 — 안전을 위해 P단 OBD 진단을 중단했습니다")
+        time.sleep(0.1)
+      if not entered_offroad:
+        raise TimeoutError("일시 오프로드 전환 시간 초과 (콤마4 재부팅 후 다시 시도하세요)")
+      self._push_trace("0단계 완료: 일시 오프로드 전환 완료 (시동 ON · EV4 CGW 활성)", "ok")
+      if self._stop_ev.is_set() or (cancel_ev is not None and cancel_ev.is_set()):
+        raise RuntimeError("사용자에 의해 P단 OBD 진단이 중단되었습니다")
+      time.sleep(0.3)
+      if self._stop_ev.is_set() or (cancel_ev is not None and cancel_ev.is_set()):
+        raise RuntimeError("사용자에 의해 P단 OBD 진단이 중단되었습니다")
+      self._run_with_lease(
+        can_io,
+        fn,
+        mode_state=mode_state,
+        on_keepalive=self._park_pause_lease.refresh,
+      )
+      return True
+    except Exception as exc:
+      self._push_trace(f"P단 진단 중단/오류: {str(exc)[:180]}", "err")
+      with self._lock:
+        self._state = "error"
+        self._last_error = str(exc)[:180]
+        self._poll_err_count += 1
+      raise
+    finally:
+      self._park_pause_lease.release()
+      with self._lock:
+        self._park_pause_active = False
+      self._push_trace("종료: P단 일시 오프로드 해제 → 정상 주행 대기(Onroad) 자동 복귀", "info")
 
   def _execute_ecu_dump_on_client(self, client: HarnessObdClient) -> None:
     def _cb(prog: dict[str, Any]) -> None:
@@ -1502,6 +1646,7 @@ class Ev4ObdController:
     can_io: Any = None
     prev_onroad = False
     post_drive_due_mono: float | None = None
+    suppress_post_drive_until = 0.0
     last_periodic_mono = 0.0
     last_ldc_wake_wall = 0.0
 
@@ -1529,23 +1674,65 @@ class Ev4ObdController:
         cfg = self.get_config()
 
         # Detect onroad -> offroad transition and schedule a prompt 1-shot post-drive snapshot (0.5s settle before BMS sleeps)
-        if prev_onroad and not is_onroad and cfg.get("enabled") and cfg.get("post_drive_scan", True):
+        if (
+          prev_onroad
+          and not is_onroad
+          and cfg.get("enabled")
+          and cfg.get("post_drive_scan", True)
+          and time.monotonic() >= suppress_post_drive_until
+          and not self._park_pause_lease.is_active()
+        ):
           post_drive_due_mono = time.monotonic() + 0.5
         if is_onroad:
           post_drive_due_mono = None
           self._logger.close()
-          if self._manual_poll_req_ev.is_set():
-            self._manual_poll_req_ev.clear()
-            with self._lock:
-              self._last_error = "주행 중(Onroad)에는 OBD 진단을 실행할 수 없습니다"
           if self._ecu_scan_req_ev.is_set():
             self._ecu_scan_req_ev.clear()
-            with self._lock:
-              self._ecu_scan_status.update({
-                "running": False,
-                "current_ecu": "주행 중 차단",
-                "error": "주행 중(Onroad)에는 14개 ECU 스캔을 실행할 수 없습니다",
-              })
+            if st.get("park_diag_ready"):
+              try:
+                self._run_with_optional_park_pause(
+                  can_io,
+                  self._execute_ecu_dump_on_client,
+                  mode_state="scanning",
+                  cancel_ev=self._ecu_scan_cancel_ev,
+                )
+              except Exception as exc:
+                with self._lock:
+                  self._ecu_scan_status.update({
+                    "running": False,
+                    "current_ecu": "P단 스캔 실패",
+                    "error": str(exc)[:180],
+                  })
+              suppress_post_drive_until = time.monotonic() + 5.0
+              prev_onroad = False
+              continue
+            else:
+              msg = "주행 중에는 14개 ECU 스캔을 실행할 수 없습니다 (기어 P단 정차 + 오픈파일럿 해제 또는 시동 OFF에서 실행하세요)"
+              self._push_trace(msg, "err")
+              with self._lock:
+                self._ecu_scan_status.update({
+                  "running": False,
+                  "current_ecu": "주행 중 차단",
+                  "error": msg,
+                })
+          if self._manual_poll_req_ev.is_set():
+            self._manual_poll_req_ev.clear()
+            if st.get("park_diag_ready"):
+              with suppress(Exception):
+                self._run_with_optional_park_pause(
+                  can_io,
+                  lambda c: self.poll_once(c, "harness", include_med=True, include_slow=True),
+                  mode_state="polling",
+                )
+              last_periodic_mono = time.monotonic()
+              suppress_post_drive_until = time.monotonic() + 5.0
+              prev_onroad = False
+              continue
+            else:
+              msg = "주행 중에는 OBD 진단을 실행할 수 없습니다 (기어 P단 정차 + 오픈파일럿 해제 또는 시동 OFF에서 실행하세요)"
+              self._push_trace(msg, "err")
+              with self._lock:
+                self._last_error = msg
           with self._lock:
             self._state = "onroad_locked"
           prev_onroad = True
@@ -1622,6 +1809,7 @@ class Ev4ObdController:
         self._wake_ev.clear()
     finally:
       HarnessObdLease(path=self.lease_path).release()
+      self._park_pause_lease.release()
       self._logger.close()
       if can_io is not None:
         with suppress(Exception):

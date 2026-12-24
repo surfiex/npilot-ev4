@@ -14,7 +14,13 @@ from openpilot.selfdrive.controls.neokii.navi_controller import (
   extract_road_limit_dict,
 )
 from openpilot.selfdrive.selfdrived.selfdrived import AVG_FREQ_IGNORED_SERVICES, _collect_comm_issue_logs
-from openpilot.system.hardware.hardwared import CanSilentIgnitionGuard, DeviceStateCadence, _panda_logical_bus01_rx_totals
+from openpilot.system.hardware.hardwared import (
+  CanSilentIgnitionGuard,
+  DeviceStateCadence,
+  ObdParkPauseGate,
+  _has_valid_obd_park_pause_lease,
+  _panda_logical_bus01_rx_totals,
+)
 
 
 def _lead(present=False, d_rel=100.0):
@@ -1059,6 +1065,58 @@ class TestCanHotPathAndRelayBurstFixes:
     assert g.update(now=t_off + 250.5, raw_ignition=True, ignition_can=False, in_car=True,
                     bus01_rx_total=c2 + c1, bus1_rx_total=c1, started=False, can_valid=None, v_ego=0.0) is True
     assert g.suppressed is False
+
+
+class TestObdParkPauseGate:
+  def test_park_pause_gate_safety_and_hold(self):
+    g = ObdParkPauseGate()
+    # No lease -> inactive
+    assert not g.update(lease_active=False, started=True, cs_alive=True, gear_park=True, standstill=True, v_ego=0.0, engaged=False)
+    # Reject entry when not in Park, moving, engaged, or carState stale
+    assert not g.update(lease_active=True, started=True, cs_alive=True, gear_park=False, standstill=True, v_ego=0.0, engaged=False)
+    assert not g.update(lease_active=True, started=True, cs_alive=True, gear_park=True, standstill=False, v_ego=0.0, engaged=False)
+    assert not g.update(lease_active=True, started=True, cs_alive=True, gear_park=True, standstill=True, v_ego=0.5, engaged=False)
+    assert not g.update(lease_active=True, started=True, cs_alive=True, gear_park=True, standstill=True, v_ego=0.0, engaged=True)
+    assert not g.update(lease_active=True, started=True, cs_alive=False, gear_park=True, standstill=True, v_ego=0.0, engaged=False)
+    assert not g.active
+
+    # Valid Park + standstill + disengaged + alive -> enters temporary offroad
+    assert g.update(lease_active=True, started=True, cs_alive=True, gear_park=True, standstill=True, v_ego=0.0, engaged=False)
+    assert g.active
+
+    # Holds offroad even after card stops (started=False, cs_alive=False) while lease stays valid
+    assert g.update(lease_active=True, started=False, cs_alive=False, gear_park=False, standstill=False, v_ego=0.0, engaged=False)
+    assert g.active
+
+    # Lease expires/released -> immediately exits pause and resumes onroad
+    assert not g.update(lease_active=False, started=False, cs_alive=False, gear_park=False, standstill=False, v_ego=0.0, engaged=False)
+    assert not g.active
+
+    # Already offroad with valid lease -> holds offroad cleanly until lease released
+    assert g.update(lease_active=True, started=False, cs_alive=False, gear_park=False, standstill=False, v_ego=0.0, engaged=False)
+    assert g.active
+    assert not g.update(lease_active=False, started=False, cs_alive=False, gear_park=False, standstill=False, v_ego=0.0, engaged=False)
+
+  def test_obd_park_pause_lease_ttl_validation(self):
+    import os
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+      lp = os.path.join(td, "park_pause_lease")
+      assert not _has_valid_obd_park_pause_lease(lp, now_boot_s=100.0)
+      with open(lp, "w", encoding="utf-8") as fp:
+        fp.write("115.0\n")
+      assert _has_valid_obd_park_pause_lease(lp, now_boot_s=100.0)
+      # Expired
+      assert not _has_valid_obd_park_pause_lease(lp, now_boot_s=115.0)
+      # Excessive TTL (> 30s) rejected fail-safe
+      with open(lp, "w", encoding="utf-8") as fp:
+        fp.write("200.0\n")
+      assert not _has_valid_obd_park_pause_lease(lp, now_boot_s=100.0)
+      # Corrupt content rejected
+      with open(lp, "w", encoding="utf-8") as fp:
+        fp.write("not-a-float\n")
+      assert not _has_valid_obd_park_pause_lease(lp, now_boot_s=100.0)
 
 
 

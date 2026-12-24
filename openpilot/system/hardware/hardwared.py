@@ -48,6 +48,56 @@ CAN_WAKE_MIN_DELTA = 50
 CAN_WAKE_CONFIRM_TICKS = 2
 CAN_SUPPRESS_HOLD_S = 3.5
 
+OBD_PARK_PAUSE_LEASE_PATH = "/dev/shm/ev4_obd_park_pause_lease"
+OBD_PARK_PAUSE_MAX_TTL_S = 30.0
+
+
+def _has_valid_obd_park_pause_lease(path: str = OBD_PARK_PAUSE_LEASE_PATH, now_boot_s: float | None = None) -> bool:
+  try:
+    with open(path, "r", encoding="utf-8") as fp:
+      expiry_s = float(fp.read().strip())
+    if now_boot_s is None:
+      if hasattr(time, "CLOCK_BOOTTIME"):
+        now_s = float(time.clock_gettime(time.CLOCK_BOOTTIME))
+      else:
+        now_s = float(time.monotonic())
+    else:
+      now_s = float(now_boot_s)
+    return (expiry_s > now_s) and ((expiry_s - now_s) <= OBD_PARK_PAUSE_MAX_TTL_S)
+  except Exception:
+    return False
+
+
+class ObdParkPauseGate:
+  """Fail-safe gate allowing temporary offroad OBD diagnostics only while parked in P with openpilot disengaged."""
+
+  def __init__(self) -> None:
+    self.active: bool = False
+
+  def update(
+    self,
+    *,
+    lease_active: bool,
+    started: bool,
+    cs_alive: bool,
+    gear_park: bool,
+    standstill: bool,
+    v_ego: float,
+    engaged: bool,
+  ) -> bool:
+    if not lease_active:
+      self.active = False
+      return False
+    if self.active:
+      return True
+    if not started:
+      self.active = True
+      return True
+    if cs_alive and gear_park and standstill and abs(float(v_ego)) < 0.1 and (not engaged):
+      self.active = True
+      return True
+    return False
+
 
 class DeviceStateCadence:
   """Maintains a stable 2Hz deviceState publish cadence even when pandaStates jitters or times out."""
@@ -434,6 +484,7 @@ def hardware_thread(end_event, hw_queue) -> None:
   pm = messaging.PubMaster(['deviceState'])
   sm = messaging.SubMaster(["peripheralState", "gpsLocationExternal", "selfdriveState", "pandaStates", "chestnutState", "carState"], poll="pandaStates")
   can_ign_guard = CanSilentIgnitionGuard()
+  obd_park_gate = ObdParkPauseGate()
   device_state_cadence = DeviceStateCadence(DT_HW)
 
   count = 0
@@ -441,6 +492,7 @@ def hardware_thread(end_event, hw_queue) -> None:
   onroad_conditions: dict[str, bool] = {
     "ignition": False,
     "not_onroad_cycle": True,
+    "not_obd_diag": True,
     "device_temp_good": True,
   }
   startup_conditions: dict[str, bool] = {}
@@ -499,6 +551,25 @@ def hardware_thread(end_event, hw_queue) -> None:
       offroad_cycle_count = sm.frame
     onroad_conditions["not_onroad_cycle"] = (sm.frame - offroad_cycle_count) >= ONROAD_CYCLE_TIME * SERVICE_LIST['pandaStates'].frequency
 
+    cs_alive_gate = sm.alive['carState'] and (started_ts is not None)
+    gear_park_gate = (sm['carState'].gearShifter == log.CarState.GearShifter.park) if cs_alive_gate else False
+    standstill_gate = bool(sm['carState'].standstill) if cs_alive_gate else False
+    v_ego_gate = float(sm['carState'].vEgo) if cs_alive_gate else 0.0
+    engaged_gate = bool(sm['selfdriveState'].enabled) if (sm.alive['selfdriveState'] and (started_ts is not None)) else False
+    prev_obd_paused = obd_park_gate.active
+    obd_park_paused = obd_park_gate.update(
+      lease_active=_has_valid_obd_park_pause_lease(),
+      started=started_ts is not None,
+      cs_alive=cs_alive_gate,
+      gear_park=gear_park_gate,
+      standstill=standstill_gate,
+      v_ego=v_ego_gate,
+      engaged=engaged_gate,
+    )
+    if obd_park_paused != prev_obd_paused:
+      cloudlog.warning(f"ObdParkPauseGate {'entered temporary offroad (Park OBD diag)' if obd_park_paused else 'released (resuming onroad)'}")
+    onroad_conditions["not_obd_diag"] = not obd_park_paused
+
     if sm.updated['pandaStates'] and len(pandaStates) > 0:
 
       # Set ignition based on any panda connected
@@ -511,26 +582,29 @@ def hardware_thread(end_event, hw_queue) -> None:
 
       in_car = pandaState.harnessStatus != log.PandaState.HarnessStatus.notConnected
 
-      cs_alive = sm.alive['carState'] and (started_ts is not None)
-      can_valid = bool(sm['carState'].canValid) if cs_alive else None
-      v_ego = float(sm['carState'].vEgo) if cs_alive else 0.0
-      prev_suppressed = can_ign_guard.suppressed
-      onroad_conditions["ignition"] = can_ign_guard.update(
-        now=time.monotonic(),
-        raw_ignition=raw_ignition,
-        ignition_can=ignition_can,
-        in_car=in_car,
-        bus01_rx_total=bus01_rx_total,
-        started=started_ts is not None,
-        can_valid=can_valid,
-        v_ego=v_ego,
-        bus1_rx_total=bus1_rx_total,
-      )
-      if can_ign_guard.suppressed != prev_suppressed:
-        cloudlog.warning(
-          f"CanSilentIgnitionGuard {'suppressed ghost ignition' if can_ign_guard.suppressed else 'cleared (CAN resumed)'} "
-          f"(bus01={bus01_rx_total}, bus1={bus1_rx_total}, wake_bus1={can_ign_guard._wake_requires_bus1})"
+      if obd_park_paused:
+        onroad_conditions["ignition"] = raw_ignition
+      else:
+        cs_alive = sm.alive['carState'] and (started_ts is not None)
+        can_valid = bool(sm['carState'].canValid) if cs_alive else None
+        v_ego = float(sm['carState'].vEgo) if cs_alive else 0.0
+        prev_suppressed = can_ign_guard.suppressed
+        onroad_conditions["ignition"] = can_ign_guard.update(
+          now=time.monotonic(),
+          raw_ignition=raw_ignition,
+          ignition_can=ignition_can,
+          in_car=in_car,
+          bus01_rx_total=bus01_rx_total,
+          started=started_ts is not None,
+          can_valid=can_valid,
+          v_ego=v_ego,
+          bus1_rx_total=bus1_rx_total,
         )
+        if can_ign_guard.suppressed != prev_suppressed:
+          cloudlog.warning(
+            f"CanSilentIgnitionGuard {'suppressed ghost ignition' if can_ign_guard.suppressed else 'cleared (CAN resumed)'} "
+            f"(bus01={bus01_rx_total}, bus1={bus1_rx_total}, wake_bus1={can_ign_guard._wake_requires_bus1})"
+          )
 
     elif (time.monotonic() - sm.recv_time['pandaStates']) > DISCONNECT_TIMEOUT:
       if onroad_conditions["ignition"]:
@@ -681,7 +755,7 @@ def hardware_thread(end_event, hw_queue) -> None:
         only_onroad_cycle = (
           all(startup_conditions.values())
           and onroad_conditions.get("device_temp_good", True)
-          and not onroad_conditions.get("not_onroad_cycle", True)
+          and (not onroad_conditions.get("not_onroad_cycle", True) or not onroad_conditions.get("not_obd_diag", True))
         )
         startup_blocked_is_error = not only_onroad_cycle
         cloudlog.event("Startup blocked", startup_conditions=startup_conditions,
