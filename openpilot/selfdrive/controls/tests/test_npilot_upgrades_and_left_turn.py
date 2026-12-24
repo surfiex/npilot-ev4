@@ -10,7 +10,7 @@ from opendbc.car.hyundai.carcontroller import (
   SPAS_ASSIST_RATE_DEG_PER_TICK,
   apply_steer_angle_limits_physics,
 )
-from opendbc.car.structs import CarParams, car
+from opendbc.car.structs import CarParams
 from openpilot.cereal import log
 from openpilot.common.realtime import DT_CTRL, DT_MDL
 from openpilot.selfdrive.controls.lib.desire_helper import (
@@ -63,7 +63,7 @@ def _make_cs(*, v_ego=5.0, a_ego=0.0, brake_pressed=False, standstill=False,
     steeringAngleDeg=steering_angle_deg,
     steeringPressed=steering_pressed,
     steeringTorque=steering_torque,
-    gearShifter=car.CarState.GearShifter.drive,
+    gearShifter="drive",
     canValid=True,
     cruiseState=SimpleNamespace(standstill=standstill, enabled=True, available=True),
   )
