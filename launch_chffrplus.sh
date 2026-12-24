@@ -24,9 +24,8 @@ function agnos_init {
   # set success flag for current boot slot
   sudo abctl --set_success
 
-  # Check if AGNOS update is required (accept both stock AGNOS and Bluetooth-enabled carrot-bt1 variant)
-  CUR_AGNOS_VER="$(< /VERSION)"
-  if [ "$CUR_AGNOS_VER" != "$AGNOS_VERSION" ] && [ "$CUR_AGNOS_VER" != "${AGNOS_VERSION}-carrot-bt1" ]; then
+  # Check if AGNOS update is required
+  if [ "$(< /VERSION)" != "$AGNOS_VERSION" ]; then
     AGNOS_PY="$DIR/openpilot/common/hardware/comma/agnos.py"
     MANIFEST="$DIR/openpilot/system/hardware/comma/agnos.json"
     if "$AGNOS_PY" --verify "$MANIFEST"; then

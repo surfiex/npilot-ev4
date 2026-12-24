@@ -537,13 +537,13 @@ class TestEv4BatteryCcncAndObdEngine(unittest.TestCase):
       self.assertAlmostEqual(st["hvac_indoor_c"], 22.5, places=1)
       self.assertTrue(os.path.isfile(uds_p))
 
-      # Verify launch_chffrplus.sh keeps -carrot-bt1 tolerance & agnos-bt.json remains intact
+      # Verify stock AGNOS manifest is used and carrot-bt1/agnos-bt.json remnants are removed
       repo_root = Path(__file__).resolve().parents[4]
       lsh = (repo_root / "launch_chffrplus.sh").read_text(encoding="utf-8")
-      self.assertIn("-carrot-bt1", lsh)
-      bt_manifest = json.loads((repo_root / "openpilot/system/hardware/comma/agnos-bt.json").read_text(encoding="utf-8"))
-      self.assertEqual([p["name"] for p in bt_manifest], ["xbl", "xbl_config", "abl", "aop", "devcfg", "boot", "system"])
-      self.assertIn("agnos-20.8-carrot-bt1", bt_manifest[-1]["url"])
+      self.assertNotIn("-carrot-bt1", lsh)
+      self.assertFalse((repo_root / "openpilot/system/hardware/comma/agnos-bt.json").exists())
+      stock_manifest = json.loads((repo_root / "openpilot/system/hardware/comma/agnos.json").read_text(encoding="utf-8"))
+      self.assertIn("commadist.azureedge.net", stock_manifest[-1]["url"])
 
       # Verify comma power PNG icons exist with valid 56x40 RGBA dimensions
       from PIL import Image
