@@ -268,6 +268,25 @@ class HarnessObdLease:
       return False
 
 
+try:
+  from opendbc.car import structs as _car_structs
+  _GEAR_SHIFTER_PARK = _car_structs.CarState.GearShifter.park
+except Exception:
+  _GEAR_SHIFTER_PARK = None
+
+
+def _is_gear_park(gear_shifter: Any) -> bool:
+  if gear_shifter is None:
+    return False
+  if _GEAR_SHIFTER_PARK is not None:
+    try:
+      if gear_shifter == _GEAR_SHIFTER_PARK:
+        return True
+    except Exception:
+      pass
+  return str(gear_shifter).lower() == "park"
+
+
 def _safety_model_is_elm327(safety_model: Any) -> bool:
   if safety_model is None:
     return False
@@ -319,11 +338,18 @@ class CerealHarnessCanIo:
     standstill = False
     engaged = False
     if is_onroad and self._state_sm.alive["carState"] and self._state_sm.valid["carState"]:
-      cs = self._state_sm["carState"]
-      gear_park = cs.gearShifter == self._log.CarState.GearShifter.park
-      standstill = bool(cs.standstill) and abs(float(cs.vEgo)) < 0.1
+      try:
+        cs = self._state_sm["carState"]
+        gear_park = _is_gear_park(cs.gearShifter)
+        standstill = bool(cs.standstill) and abs(float(cs.vEgo)) < 0.1
+      except Exception:
+        gear_park = False
+        standstill = False
     if is_onroad and self._state_sm.alive["selfdriveState"]:
-      engaged = bool(self._state_sm["selfdriveState"].enabled)
+      try:
+        engaged = bool(self._state_sm["selfdriveState"].enabled)
+      except Exception:
+        engaged = False
     park_diag_ready = bool(
       is_onroad
       and harness_connected
@@ -1646,6 +1672,7 @@ class Ev4ObdController:
     can_io: Any = None
     prev_onroad = False
     post_drive_due_mono: float | None = None
+    offroad_since_mono: float | None = None
     suppress_post_drive_until = 0.0
     last_periodic_mono = 0.0
     last_ldc_wake_wall = 0.0
@@ -1666,7 +1693,12 @@ class Ev4ObdController:
         try:
           st = can_io.read_state()
         except Exception:
-          st = {"is_onroad": False, "harness_connected": False, "car_voltage_v": None, "ignition_line": False}
+          st = {
+            "is_onroad": prev_onroad,
+            "harness_connected": False,
+            "car_voltage_v": None,
+            "ignition_line": False,
+          }
 
         self._update_vehicle_state(st)
         is_onroad = bool(st.get("is_onroad", False))
@@ -1685,6 +1717,7 @@ class Ev4ObdController:
           post_drive_due_mono = time.monotonic() + 0.5
         if is_onroad:
           post_drive_due_mono = None
+          offroad_since_mono = None
           self._logger.close()
           if self._ecu_scan_req_ev.is_set():
             self._ecu_scan_req_ev.clear()
@@ -1742,6 +1775,8 @@ class Ev4ObdController:
 
         prev_onroad = False
         now = time.monotonic()
+        if offroad_since_mono is None:
+          offroad_since_mono = now
 
         # 1) Manual 14-ECU discovery dump
         if self._ecu_scan_req_ev.is_set():
@@ -1777,11 +1812,19 @@ class Ev4ObdController:
             last_periodic_mono = time.monotonic()
             continue
 
-        # 3.5) 12V LDC / Charging Wake 1-shot auto-poll (safe for 12V battery: requires >=13.5V & 30min cooldown)
+        # 3.5) 12V LDC / Charging Wake 1-shot auto-poll (safe for 12V battery & avoids premature boot-time firing)
         if cfg.get("enabled") and cfg.get("post_drive_scan", True) and not cfg.get("charging_poll_enabled", False):
           now_wall = time.time()
           last_ok_wall = max(self._last_poll_wall, last_ldc_wake_wall)
-          if car_v is not None and float(car_v) >= 13.5 and (now_wall - last_ok_wall) >= 1800.0:
+          stable_offroad_req_s = 60.0 if st.get("ignition_line", False) else 15.0
+          if (
+            st.get("harness_connected", False)
+            and offroad_since_mono is not None
+            and (now - offroad_since_mono) >= stable_offroad_req_s
+            and car_v is not None
+            and float(car_v) >= 13.5
+            and (now_wall - last_ok_wall) >= 1800.0
+          ):
             last_ldc_wake_wall = now_wall
             self._run_post_drive_snapshot(can_io)
             last_periodic_mono = time.monotonic()

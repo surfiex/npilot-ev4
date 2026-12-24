@@ -913,6 +913,29 @@ class TestEv4BatteryCcncAndObdEngine(unittest.TestCase):
       self.assertFalse(os.path.exists(park_lp))
       self.assertFalse(os.path.exists(lease_p))
 
+  def test_is_gear_park_real_cereal_and_no_log_carstate_regression(self):
+    from opendbc.car import structs
+    from openpilot.cereal import messaging
+    from openpilot.selfdrive.controls.neokii.ev4_obd import _is_gear_park
+
+    m_park = messaging.new_message("carState")
+    m_park.carState.gearShifter = structs.CarState.GearShifter.park
+    self.assertTrue(_is_gear_park(m_park.carState.gearShifter))
+
+    m_drive = messaging.new_message("carState")
+    m_drive.carState.gearShifter = structs.CarState.GearShifter.drive
+    self.assertFalse(_is_gear_park(m_drive.carState.gearShifter))
+    self.assertTrue(_is_gear_park("park"))
+    self.assertFalse(_is_gear_park(None))
+
+    repo_root = Path(__file__).resolve().parents[4]
+    for rel in (
+      "openpilot/system/hardware/hardwared.py",
+      "openpilot/selfdrive/controls/neokii/ev4_obd.py",
+    ):
+      src = (repo_root / rel).read_text(encoding="utf-8")
+      self.assertNotIn("log.CarState", src, f"{rel} must not reference nonexistent log.CarState")
+
 
 if __name__ == "__main__":
   unittest.main()

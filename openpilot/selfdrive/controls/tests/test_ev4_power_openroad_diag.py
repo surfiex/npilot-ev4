@@ -19,6 +19,7 @@ from openpilot.system.hardware.hardwared import (
   DeviceStateCadence,
   ObdParkPauseGate,
   _has_valid_obd_park_pause_lease,
+  _is_gear_park,
   _panda_logical_bus01_rx_totals,
 )
 
@@ -1117,6 +1118,22 @@ class TestObdParkPauseGate:
       with open(lp, "w", encoding="utf-8") as fp:
         fp.write("not-a-float\n")
       assert not _has_valid_obd_park_pause_lease(lp, now_boot_s=100.0)
+
+  def test_is_gear_park_with_real_cereal_carstate(self):
+    from opendbc.car import structs
+    from openpilot.cereal import messaging
+
+    m_park = messaging.new_message("carState")
+    m_park.carState.gearShifter = structs.CarState.GearShifter.park
+    assert _is_gear_park(m_park.carState.gearShifter) is True
+
+    m_drive = messaging.new_message("carState")
+    m_drive.carState.gearShifter = structs.CarState.GearShifter.drive
+    assert _is_gear_park(m_drive.carState.gearShifter) is False
+
+    assert _is_gear_park("park") is True
+    assert _is_gear_park("drive") is False
+    assert _is_gear_park(None) is False
 
 
 

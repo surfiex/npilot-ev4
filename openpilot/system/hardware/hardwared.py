@@ -51,6 +51,24 @@ CAN_SUPPRESS_HOLD_S = 3.5
 OBD_PARK_PAUSE_LEASE_PATH = "/dev/shm/ev4_obd_park_pause_lease"
 OBD_PARK_PAUSE_MAX_TTL_S = 30.0
 
+try:
+  from opendbc.car import structs as _car_structs
+  _GEAR_SHIFTER_PARK = _car_structs.CarState.GearShifter.park
+except Exception:
+  _GEAR_SHIFTER_PARK = None
+
+
+def _is_gear_park(gear_shifter) -> bool:
+  if gear_shifter is None:
+    return False
+  if _GEAR_SHIFTER_PARK is not None:
+    try:
+      if gear_shifter == _GEAR_SHIFTER_PARK:
+        return True
+    except Exception:
+      pass
+  return str(gear_shifter).lower() == "park"
+
 
 def _has_valid_obd_park_pause_lease(path: str = OBD_PARK_PAUSE_LEASE_PATH, now_boot_s: float | None = None) -> bool:
   try:
@@ -551,23 +569,28 @@ def hardware_thread(end_event, hw_queue) -> None:
       offroad_cycle_count = sm.frame
     onroad_conditions["not_onroad_cycle"] = (sm.frame - offroad_cycle_count) >= ONROAD_CYCLE_TIME * SERVICE_LIST['pandaStates'].frequency
 
-    cs_alive_gate = sm.alive['carState'] and (started_ts is not None)
-    gear_park_gate = (sm['carState'].gearShifter == log.CarState.GearShifter.park) if cs_alive_gate else False
-    standstill_gate = bool(sm['carState'].standstill) if cs_alive_gate else False
-    v_ego_gate = float(sm['carState'].vEgo) if cs_alive_gate else 0.0
-    engaged_gate = bool(sm['selfdriveState'].enabled) if (sm.alive['selfdriveState'] and (started_ts is not None)) else False
-    prev_obd_paused = obd_park_gate.active
-    obd_park_paused = obd_park_gate.update(
-      lease_active=_has_valid_obd_park_pause_lease(),
-      started=started_ts is not None,
-      cs_alive=cs_alive_gate,
-      gear_park=gear_park_gate,
-      standstill=standstill_gate,
-      v_ego=v_ego_gate,
-      engaged=engaged_gate,
-    )
-    if obd_park_paused != prev_obd_paused:
-      cloudlog.warning(f"ObdParkPauseGate {'entered temporary offroad (Park OBD diag)' if obd_park_paused else 'released (resuming onroad)'}")
+    try:
+      cs_alive_gate = sm.alive['carState'] and (started_ts is not None)
+      gear_park_gate = _is_gear_park(sm['carState'].gearShifter) if cs_alive_gate else False
+      standstill_gate = bool(sm['carState'].standstill) if cs_alive_gate else False
+      v_ego_gate = float(sm['carState'].vEgo) if cs_alive_gate else 0.0
+      engaged_gate = bool(sm['selfdriveState'].enabled) if (sm.alive['selfdriveState'] and (started_ts is not None)) else False
+      prev_obd_paused = obd_park_gate.active
+      obd_park_paused = obd_park_gate.update(
+        lease_active=_has_valid_obd_park_pause_lease(),
+        started=started_ts is not None,
+        cs_alive=cs_alive_gate,
+        gear_park=gear_park_gate,
+        standstill=standstill_gate,
+        v_ego=v_ego_gate,
+        engaged=engaged_gate,
+      )
+      if obd_park_paused != prev_obd_paused:
+        cloudlog.warning(f"ObdParkPauseGate {'entered temporary offroad (Park OBD diag)' if obd_park_paused else 'released (resuming onroad)'}")
+    except Exception:
+      cloudlog.exception("ObdParkPauseGate update failed")
+      obd_park_gate.active = False
+      obd_park_paused = False
     onroad_conditions["not_obd_diag"] = not obd_park_paused
 
     if sm.updated['pandaStates'] and len(pandaStates) > 0:
