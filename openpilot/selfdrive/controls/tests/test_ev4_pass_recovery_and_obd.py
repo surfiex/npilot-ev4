@@ -840,7 +840,7 @@ class TestEv4BatteryCcncAndObdEngine(unittest.TestCase):
         return {
           "is_onroad": self.is_onroad,
           "harness_connected": True,
-          "car_voltage_v": self.voltage_v,
+          "car_voltage_v": self.car_voltage_v,
           "ignition_line": True,
           "safety_elm327": (not self.is_onroad),
           "safety_model": "elm327" if not self.is_onroad else "hyundaiCanfd",
