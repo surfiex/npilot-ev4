@@ -1197,10 +1197,11 @@ class Ev4AtcController:
       lane_pos_valid_l = bool(lane_cam.get("lane_pos_valid", False))
       solid_yellow_center = left_yellow and (left_solid or left_style in ("solid_yellow", "double_yellow"))
       lane1_no_left = bool(lane_cam.get("available", False)) and lane_pos_valid_l and cur_lane_l == 1 and not geom_available
-      tbt_d = str(ctx.get("tbt_dir") or (ev4.get("tbt", {}).get("dir") if isinstance(ev4, dict) and isinstance(ev4.get("tbt"), dict) else "") or "")
+      tbt_d_obj = ev4.get("tbt") if isinstance(ev4, dict) and isinstance(ev4.get("tbt"), dict) else {}
+      tbt_d = str(ctx.get("tbt_dir") or tbt_d_obj.get("direction") or tbt_d_obj.get("dir") or "")
       tbt_dist_l = float(ctx.get("tbt_dist_m", 0.0) or 0.0)
-      if tbt_dist_l <= 0.0 and isinstance(ev4, dict) and isinstance(ev4.get("tbt"), dict):
-        tbt_dist_l = float(ev4["tbt"].get("dist_m", 0.0) or 0.0)
+      if tbt_dist_l <= 0.0 and tbt_d_obj:
+        tbt_dist_l = float(tbt_d_obj.get("dist_m", 0.0) or 0.0)
       approaching_tbt_left = (tbt_d == "left" and 0.0 < tbt_dist_l <= 85.0)
       if solid_yellow_center or lane1_no_left or approaching_tbt_left:
         return False, "중앙선/교차로 좌회전 보호", True

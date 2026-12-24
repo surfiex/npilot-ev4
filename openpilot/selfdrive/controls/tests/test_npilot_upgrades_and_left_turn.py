@@ -125,9 +125,10 @@ def _make_ev4_shm(*, left_style="dashed", left_yellow=False, left_solid=False,
     },
     "tbt": {
       "active": tbt_active,
-      "dir": tbt_dir,
+      "direction": tbt_dir,
       "dist_m": tbt_dist_m,
       "label": "좌회전" if tbt_dir == "left" else "",
+      "mode": "stock",
     },
     "adasis": {
       "available": True,
