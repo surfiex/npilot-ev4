@@ -36,6 +36,20 @@ from openpilot.selfdrive.controls.neokii.drive_summary import (
 from openpilot.selfdrive.controls.neokii.ev4_battery import EV4_BMS_UDS_CACHE_PATH
 from openpilot.selfdrive.controls.neokii.ev4_can_catalog import Ev4CanLabController
 from openpilot.selfdrive.controls.neokii.ev4_obd import Ev4ObdController
+from openpilot.selfdrive.controls.neokii.npilot_cli import (
+  cleanup_all_storage,
+  cleanup_caches_and_logs,
+  cleanup_old_realdata,
+  get_command_catalog,
+  get_storage_breakdown,
+)
+from openpilot.selfdrive.controls.neokii.npilot_terminal import (
+  WebTerminalManager,
+  add_github_ssh_keys,
+  clear_ssh_keys,
+  get_ssh_key_status,
+  set_ssh_enabled,
+)
 from openpilot.selfdrive.controls.neokii.turzx_hud import TurzxHudController
 from openpilot.selfdrive.controls.ntune import (
   CONF_PATH,
@@ -1875,7 +1889,8 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#2563eb">
+<meta name="theme-color" id="meta-theme-color" content="#2563eb">
+<meta name="color-scheme" content="light dark">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -1886,7 +1901,9 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 <title>nPilot 제어 센터</title>
 <style>
 :root{
+  color-scheme:light dark;
   --bg:#f4f6fa;--surface:#ffffff;--surface2:#f8fafc;--border:#e2e8f0;--border-strong:#cbd5e1;
+  --header-bg:rgba(255,255,255,.94);--bnav-bg:rgba(255,255,255,.96);
   --text:#0f172a;--text-sub:#475569;--muted:#64748b;
   --accent:#2563eb;--accent-soft:#eff6ff;--accent-border:#bfdbfe;
   --ok:#059669;--ok-soft:#ecfdf5;--ok-border:#a7f3d0;
@@ -1894,14 +1911,77 @@ _HTML_PAGE = r"""<!DOCTYPE html>
   --danger:#dc2626;--danger-soft:#fef2f2;--danger-border:#fecaca;
   --shadow:0 1px 3px rgba(15,23,42,.06),0 1px 2px rgba(15,23,42,.04);
 }
+[data-theme="dark"]{
+  color-scheme:dark;
+  --bg:#0b1120;--surface:#111827;--surface2:#1e293b;--border:#263244;--border-strong:#334155;
+  --header-bg:rgba(11,17,32,.92);--bnav-bg:rgba(15,23,42,.95);
+  --text:#f1f5f9;--text-sub:#cbd5e1;--muted:#94a3b8;
+  --accent:#3b82f6;--accent-soft:rgba(59,130,246,.16);--accent-border:rgba(59,130,246,.42);
+  --ok:#10b981;--ok-soft:rgba(16,185,129,.16);--ok-border:rgba(16,185,129,.42);
+  --warn:#f59e0b;--warn-soft:rgba(245,158,11,.16);--warn-border:rgba(245,158,11,.42);
+  --danger:#f87171;--danger-soft:rgba(239,68,68,.16);--danger-border:rgba(239,68,68,.42);
+  --shadow:0 2px 8px rgba(0,0,0,.35);
+}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
-body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Noto Sans KR","Segoe UI",sans-serif;font-size:15px;line-height:1.45;padding-bottom:calc(84px + env(safe-area-inset-bottom,0px));overscroll-behavior-y:contain;word-break:keep-all;overflow-wrap:break-word;}
-header{position:sticky;top:0;z-index:30;background:rgba(255,255,255,.94);backdrop-filter:blur(10px);border-bottom:1px solid var(--border);box-shadow:0 1px 2px rgba(15,23,42,.04);padding-top:env(safe-area-inset-top,0px);}
-.header-inner{max-width:1140px;margin:0 auto;padding:12px 16px 10px;}
-.top-row{display:flex;align-items:center;justify-content:space-between;gap:10px;}
-.brand{display:flex;align-items:center;gap:10px;}
-.brand-dot{width:10px;height:10px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 4px var(--accent-soft);}
-.title{font-size:17px;font-weight:800;letter-spacing:-.3px;color:var(--text);}
+body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Noto Sans KR","Segoe UI",sans-serif;font-size:15px;line-height:1.45;padding-bottom:calc(84px + env(safe-area-inset-bottom,0px));overscroll-behavior-y:contain;word-break:keep-all;overflow-wrap:break-word;transition:background .15s,color .15s;}
+header{position:sticky;top:0;z-index:30;background:var(--header-bg);backdrop-filter:blur(12px);border-bottom:1px solid var(--border);box-shadow:0 1px 2px rgba(15,23,42,.04);padding-top:env(safe-area-inset-top,0px);}
+.header-inner{max-width:1140px;margin:0 auto;padding:10px 14px 9px;}
+.top-row{display:flex;align-items:center;justify-content:space-between;gap:8px;}
+.brand{display:flex;align-items:center;gap:9px;min-width:0;flex:1;}
+.brand-dot{width:10px;height:10px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 4px var(--accent-soft);flex-shrink:0;}
+.brand-dot.onroad{background:var(--ok);box-shadow:0 0 0 4px var(--ok-soft);}
+.title{font-size:16.5px;font-weight:800;letter-spacing:-.3px;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.m-head-title{display:none;font-size:16px;font-weight:800;letter-spacing:-.2px;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.m-status-chip{display:none;padding:4px 9px;border-radius:999px;font-size:11.5px;font-weight:800;border:1px solid var(--border);background:var(--surface2);color:var(--text-sub);white-space:nowrap;flex-shrink:0;}
+.m-status-chip.onroad{color:var(--ok);border-color:var(--ok-border);background:var(--ok-soft);}
+.m-status-chip.offroad{color:var(--accent);border-color:var(--accent-border);background:var(--accent-soft);}
+.m-status-chip.warn{color:var(--warn);border-color:var(--warn-border);background:var(--warn-soft);}
+.icon-btn{border:1px solid var(--border-strong);background:var(--surface);color:var(--text);border-radius:10px;min-width:36px;height:36px;padding:0 9px;font-size:14px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:4px;touch-action:manipulation;flex-shrink:0;}
+.icon-btn:active{transform:scale(.95);}
+.bottom-nav{display:none;}
+.drive-sub-bar{display:none;}
+.low-disk-banner{display:none;align-items:center;justify-content:space-between;gap:10px;padding:10px 13px;margin-bottom:12px;border-radius:12px;background:var(--warn-soft);border:1px solid var(--warn-border);color:var(--warn);font-size:12.5px;font-weight:700;}
+.low-disk-banner.show{display:flex;}
+.disk-bar{display:flex;height:12px;border-radius:999px;overflow:hidden;background:var(--surface2);border:1px solid var(--border);margin:10px 0;}
+.disk-seg{height:100%;min-width:2px;}
+.disk-rows{display:flex;flex-direction:column;gap:6px;margin-top:8px;}
+.disk-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-radius:10px;background:var(--surface2);border:1px solid var(--border);font-size:12.5px;}
+.disk-dot{width:9px;height:9px;border-radius:50%;flex-shrink:0;}
+.term-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;}
+.term-chip{padding:7px 11px;min-height:36px;border-radius:10px;border:1px solid var(--border-strong);background:var(--surface2);color:var(--text);font-size:12.5px;font-weight:700;cursor:pointer;touch-action:manipulation;}
+.term-chip:hover:not(:disabled){border-color:var(--accent);color:var(--accent);}
+.term-screen{margin-top:10px;background:#090e1a;color:#e2e8f0;border:1px solid #1e293b;border-radius:12px;padding:11px 12px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.5;min-height:240px;max-height:400px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;}
+.term-entry{margin-bottom:4px;}
+.term-entry.cmd{color:#60a5fa;font-weight:700;}
+.term-entry.err{color:#f87171;}
+.term-entry.warn{color:#fbbf24;}
+.term-entry.info{color:#94a3b8;}
+.term-input-row{display:flex;gap:8px;margin-top:10px;align-items:center;}
+.term-input-row input{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:#090e1a;color:#e2e8f0;border-color:#334155;}
+@media (max-width:899px){
+  body{padding-bottom:calc(82px + env(safe-area-inset-bottom,0px));}
+  .header-inner{padding:8px 12px;}
+  .meta{display:none !important;}
+  .desk-only{display:none !important;}
+  .m-head-title{display:block;}
+  .m-status-chip{display:inline-flex;align-items:center;gap:4px;}
+  .title.desk-brand{display:none;}
+  .mobile-back-bar{display:none !important;}
+  input[type=text],input[type=search],input[type=number],select,textarea{font-size:16px !important;}
+  .btn{min-height:44px;}
+  .bottom-nav{position:fixed;left:0;right:0;bottom:0;z-index:40;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));background:var(--bnav-bg);backdrop-filter:blur(14px);border-top:1px solid var(--border);padding:6px 6px calc(6px + env(safe-area-inset-bottom,0px));box-shadow:0 -4px 16px rgba(15,23,42,.08);}
+  .bnav-btn{border:none;background:transparent;color:var(--muted);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:5px 2px;border-radius:11px;cursor:pointer;touch-action:manipulation;font-family:inherit;min-height:50px;}
+  .bnav-btn .bi{font-size:19px;line-height:1.1;}
+  .bnav-btn .bl{font-size:10.5px;font-weight:800;letter-spacing:-.2px;white-space:nowrap;}
+  .bnav-btn.active{color:var(--accent);background:var(--accent-soft);}
+  .drive-sub-bar{display:flex;gap:6px;overflow-x:auto;padding-bottom:10px;margin-bottom:4px;scrollbar-width:none;}
+  .drive-sub-bar::-webkit-scrollbar{display:none;}
+  .drive-pill{flex-shrink:0;padding:7px 12px;border-radius:999px;border:1px solid var(--border-strong);background:var(--surface);color:var(--text-sub);font-size:12.5px;font-weight:800;cursor:pointer;touch-action:manipulation;}
+  .drive-pill.active{background:var(--accent);border-color:var(--accent);color:#fff;}
+  #toast{bottom:calc(78px + env(safe-area-inset-bottom,0px)) !important;}
+  .term-chips{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));}
+  .row-btns .btn{flex:1 1 calc(50% - 4px);}
+}
 .meta{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap;font-size:12px;color:var(--muted);}
 .pill{display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;font-weight:700;font-size:12px;background:var(--surface2);border:1px solid var(--border);color:var(--text-sub);}
 .pill.onroad{color:var(--ok);border-color:var(--ok-border);background:var(--ok-soft);}
@@ -2142,13 +2222,16 @@ select{min-height:44px;font-weight:600;}
   <div class="header-inner">
     <div class="top-row">
       <div class="brand">
-        <span class="brand-dot"></span>
-        <div class="title">nPilot 제어 센터</div>
+        <span class="brand-dot" id="brand-dot"></span>
+        <div class="title desk-brand">nPilot 제어 센터</div>
+        <div class="m-head-title" id="m-head-title">nPilot</div>
       </div>
-      <div style="display:flex;align-items:center;gap:6px">
-        <button class="btn" id="btn-dev-keys" type="button" onclick="toggleDevKeys()" style="padding:6px 10px;min-height:36px;font-size:12px">개발자 키: OFF</button>
-        <button class="btn primary" id="btn-pwa-install" style="display:none" onclick="triggerPwaInstall()">앱 설치</button>
-        <button class="btn" onclick="loadState(true)" style="padding:6px 11px;min-height:36px;font-size:12.5px">새로고침</button>
+      <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+        <span class="m-status-chip offroad" id="m-status-chip">대기</span>
+        <button class="icon-btn" id="btn-theme-toggle" type="button" onclick="cycleTheme()" title="테마 전환 (자동/다크/라이트)" aria-label="테마 전환">🌓</button>
+        <button class="btn desk-only" id="btn-dev-keys" type="button" onclick="toggleDevKeys()" style="padding:6px 10px;min-height:36px;font-size:12px">개발자 키: OFF</button>
+        <button class="btn primary desk-only" id="btn-pwa-install" style="display:none" onclick="triggerPwaInstall()">앱 설치</button>
+        <button class="icon-btn" type="button" onclick="loadState(true)" title="새로고침" aria-label="새로고침">↻</button>
       </div>
     </div>
     <div class="meta">
@@ -2167,6 +2250,10 @@ select{min-height:44px;font-weight:600;}
     <div class="vmenu-groups" id="tabs"></div>
   </nav>
   <main class="content">
+    <div class="low-disk-banner" id="low-disk-banner">
+      <span id="low-disk-text">⚠️ 저장 공간이 부족합니다</span>
+      <button type="button" class="btn warn" style="min-height:34px;padding:4px 10px;font-size:12px;flex-shrink:0" onclick="navigateToTab('device')">디스크 정리 →</button>
+    </div>
     <div class="mobile-back-bar" id="mobile-back-bar">
       <button type="button" class="mobile-back-btn" onclick="openMobileMenu()">← 메뉴</button>
       <div class="mobile-back-meta">
@@ -2175,12 +2262,20 @@ select{min-height:44px;font-weight:600;}
       </div>
       <span style="width:62px;flex-shrink:0"></span>
     </div>
+    <div class="drive-sub-bar" id="drive-sub-bar" style="display:none"></div>
     <div class="search-row" id="search-row" style="display:none">
       <input type="search" id="setting-search" placeholder="설정 빠르게 찾기 (예: 추월, 실선, 복귀, 볼륨, 정차, 커브...)" oninput="onSettingSearch(this.value)">
     </div>
     <div id="app"><div class="card">불러오는 중...</div></div>
   </main>
 </div>
+<nav class="bottom-nav" id="bottom-nav" aria-label="하단 주 메뉴">
+  <button type="button" class="bnav-btn" data-btab="drive" onclick="navigateToTab('lane_ot')"><span class="bi">🚗</span><span class="bl">주행</span></button>
+  <button type="button" class="bnav-btn" data-btab="battery" onclick="navigateToTab('battery')"><span class="bi">🔋</span><span class="bl">배터리</span></button>
+  <button type="button" class="bnav-btn" data-btab="obd_diag" onclick="navigateToTab('obd_diag')"><span class="bi">📡</span><span class="bl">OBD</span></button>
+  <button type="button" class="bnav-btn" data-btab="terminal" onclick="navigateToTab('terminal')"><span class="bi">💻</span><span class="bl">터미널</span></button>
+  <button type="button" class="bnav-btn" data-btab="menu" onclick="openMobileMenu()"><span class="bi">☰</span><span class="bl">전체</span></button>
+</nav>
 <div id="toast"></div>
 <script>
 const NAV_GROUPS = [
@@ -2213,6 +2308,7 @@ const NAV_GROUPS = [
     tabs: [
       {id:"obd_diag", icon:"📡", label:"EV4 OBD 진단"},
       {id:"can_lab", icon:"🔬", label:"CAN 분석"},
+      {id:"terminal", icon:"💻", label:"터미널 · CLI · SSH"},
       {id:"device", icon:"⚡", label:"장치 · 업데이트"},
       {id:"base_backup", icon:"💾", label:"기본설정 · 백업"},
     ],
@@ -2220,9 +2316,40 @@ const NAV_GROUPS = [
 ];
 const TABS = NAV_GROUPS.flatMap(g => g.tabs.map(t => ({...t, groupId: g.id, groupTitle: g.title})));
 let activeTab = "lane_ot";
-let mobileMenuOpen = window.innerWidth < 900;
+let mobileMenuOpen = false;
 let menuQuery = "";
 let showLegacyTorque = false;
+let diskBreakdown = null;
+let diskKeepSegments = 40;
+let termState = null;
+let termHistory = (function(){ try{ return JSON.parse(localStorage.getItem("npilot_term_hist") || "[]"); }catch(_e){ return []; } })();
+let termHistIdx = -1;
+let sshKeyState = null;
+let themeMode = (function(){ try{ return localStorage.getItem("npilot_theme") || "auto"; }catch(_e){ return "auto"; } })();
+function applyTheme(mode){
+  themeMode = (mode === "dark" || mode === "light") ? mode : "auto";
+  const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  const eff = themeMode === "auto" ? (prefersDark ? "dark" : "light") : themeMode;
+  document.documentElement.dataset.theme = eff;
+  const meta = document.getElementById("meta-theme-color");
+  if(meta) meta.setAttribute("content", eff === "dark" ? "#0b1120" : "#2563eb");
+  const tb = document.getElementById("btn-theme-toggle");
+  if(tb){
+    tb.textContent = themeMode === "dark" ? "🌙" : (themeMode === "light" ? "☀️" : "🌓");
+    tb.title = "테마: " + (themeMode === "dark" ? "다크" : (themeMode === "light" ? "라이트" : "자동"));
+  }
+}
+function cycleTheme(){
+  const next = themeMode === "auto" ? "dark" : (themeMode === "dark" ? "light" : "auto");
+  try{ localStorage.setItem("npilot_theme", next); }catch(_e){}
+  applyTheme(next);
+  showToast("화면 테마: " + (next === "dark" ? "다크 (야간용)" : (next === "light" ? "라이트" : "시스템 자동")), "ok");
+}
+applyTheme(themeMode);
+if(window.matchMedia){
+  const mq = window.matchMedia("(prefers-color-scheme: dark)");
+  if(mq.addEventListener) mq.addEventListener("change", () => { if(themeMode === "auto") applyTheme("auto"); });
+}
 document.body.classList.toggle("mobile-menu-open", mobileMenuOpen);
 let showDevKeys = (function(){ try{ return localStorage.getItem("npilot_dev_keys") === "1"; }catch(_e){ return false; } })();
 let settingQuery = "";
@@ -2243,6 +2370,7 @@ function openMobileMenu(){
   mobileMenuOpen = true;
   document.body.classList.add("mobile-menu-open");
   renderTabs();
+  updateBottomNav();
   window.scrollTo({top: 0, behavior: "instant"});
 }
 function onMenuSearch(val){
@@ -2862,6 +2990,7 @@ function renderHeader(){
   const d = state.device;
   const g = (state.system && state.system.git) || {};
   const gu = (state.system && state.system.git_updater && state.system.git_updater.status) || {};
+  const st = (state.system && state.system.storage) || {};
   const sp = document.getElementById("status-pill");
   const gearSuffix = (d.onroad && d.gear && d.gear !== "-") ? (" · " + d.gear + "단") : "";
   sp.textContent = (d.onroad ? "주행 중 (Onroad)" : "오프로드 (Offroad)") + gearSuffix;
@@ -2872,7 +3001,7 @@ function renderHeader(){
     gp.textContent = "Git: " + (gu.boot_commit || "-") + " → " + (gu.head_commit || g.commit || "-") + " (재부팅 대기)";
     gp.style.background = "var(--warn-soft)";
     gp.style.borderColor = "var(--warn-border)";
-    gp.style.color = "#92400e";
+    gp.style.color = "var(--warn)";
   }else{
     gp.textContent = "Git: " + (g.branch || "-") + (g.commit ? " (" + g.commit + ")" : "");
     gp.style.background = "";
@@ -2880,6 +3009,85 @@ function renderHeader(){
     gp.style.color = "";
   }
   document.getElementById("url-text").textContent = d.url || window.location.origin;
+
+  // Slim 1-row mobile header updates
+  const bd = document.getElementById("brand-dot");
+  if(bd) bd.className = "brand-dot" + (d.onroad ? " onroad" : "");
+  const mchip = document.getElementById("m-status-chip");
+  if(mchip){
+    const vTxt = (obdStatus && obdStatus.car_voltage_v != null) ? (" · " + Number(obdStatus.car_voltage_v).toFixed(1) + "V") : "";
+    if(d.onroad && obdStatus && obdStatus.park_diag_ready){
+      mchip.textContent = "P단 진단가능" + vTxt;
+      mchip.className = "m-status-chip onroad";
+    }else if(d.onroad){
+      mchip.textContent = "주행" + (d.gear && d.gear !== "-" ? " " + d.gear : "") + vTxt;
+      mchip.className = "m-status-chip onroad";
+    }else{
+      mchip.textContent = "오프로드" + vTxt;
+      mchip.className = "m-status-chip offroad";
+    }
+  }
+
+  // Global low-disk warning banner (< 20% free)
+  const ldb = document.getElementById("low-disk-banner");
+  const ldt = document.getElementById("low-disk-text");
+  if(ldb && ldt){
+    const freePct = st.free_pct != null ? Number(st.free_pct) : 100;
+    if(st.total_gb > 0 && freePct < 20){
+      ldb.classList.add("show");
+      ldt.textContent = `⚠️ /data 저장 공간 부족: 여유 ${st.free_gb} GB (${freePct}%)`;
+    }else{
+      ldb.classList.remove("show");
+    }
+  }
+  updateBottomNav();
+}
+
+function updateBottomNav(){
+  const bnav = document.getElementById("bottom-nav");
+  if(!bnav) return;
+  const driveSet = new Set(["lane_ot","scc_v3","steer","sound_ui","lat_extra"]);
+  let activeKey = "menu";
+  if(!mobileMenuOpen){
+    if(driveSet.has(activeTab)) activeKey = "drive";
+    else if(activeTab === "battery") activeKey = "battery";
+    else if(activeTab === "obd_diag") activeKey = "obd_diag";
+    else if(activeTab === "terminal") activeKey = "terminal";
+    else activeKey = "menu";
+  }
+  bnav.querySelectorAll(".bnav-btn").forEach(btn => {
+    const isAct = btn.getAttribute("data-btab") === activeKey;
+    btn.classList.toggle("active", isAct);
+    if(isAct) btn.setAttribute("aria-current", "page");
+    else btn.removeAttribute("aria-current");
+  });
+  const mTitle = document.getElementById("m-head-title");
+  if(mTitle){
+    if(mobileMenuOpen){
+      mTitle.textContent = "전체 메뉴";
+    }else{
+      const tm = TABS.find(t => t.id === activeTab);
+      mTitle.textContent = tm ? `${tm.icon} ${tm.label}` : "nPilot";
+    }
+  }
+  const dsb = document.getElementById("drive-sub-bar");
+  if(dsb){
+    const showDriveSub = !mobileMenuOpen && driveSet.has(activeTab);
+    if(showDriveSub && window.innerWidth < 900){
+      const dTabs = [
+        ["lane_ot","🛣️ 차선·추월"],
+        ["scc_v3","🚦 가감속·안전"],
+        ["steer","🛞 조향·중앙"],
+        ["sound_ui","🔊 소리·화면"],
+      ];
+      dsb.style.display = "flex";
+      dsb.innerHTML = dTabs.map(([id, lbl]) =>
+        `<button type="button" class="drive-pill${activeTab === id ? " active" : ""}" onclick="navigateToTab('${id}')">${lbl}</button>`
+      ).join("");
+    }else{
+      dsb.style.display = "none";
+    }
+  }
 }
 
 function getTabSummary(tabId){
@@ -2933,6 +3141,7 @@ function getTabSummary(tabId){
     return "comma power v3 하네스 직결 · ECU 스캔";
   }
   if(tabId === "can_lab") return "EV4 7대 카테고리 · Bit-Diff 탐지";
+  if(tabId === "terminal") return "웹 쉘 · npilot CLI · GitHub SSH 키";
   if(tabId === "device"){
     const g = state && state.system && state.system.git;
     return g && g.commit ? `${g.branch || "hkg_mici"} (${g.commit}) · 업데이트/재부팅` : "시스템 상태 · Git 업데이트 · 전원";
@@ -2971,8 +3180,10 @@ function navigateToTab(tabId, opts){
   if(activeTab !== "report" && timers._advAuto){ clearInterval(timers._advAuto); timers._advAuto = null; }
   if(activeTab !== "can_lab" && timers._canPoll){ clearInterval(timers._canPoll); timers._canPoll = null; }
   if(activeTab !== "agy_live" && timers._agyPoll){ clearInterval(timers._agyPoll); timers._agyPoll = null; }
+  if(activeTab !== "terminal" && timers._termPoll){ clearInterval(timers._termPoll); timers._termPoll = null; }
   renderTabs();
   updateMobileBackBar();
+  updateBottomNav();
   window.scrollTo({top: 0, behavior: "instant"});
   if(tabId === "report"){
     loadReports();
@@ -2988,7 +3199,11 @@ function navigateToTab(tabId, opts){
   }else if(tabId === "obd_diag"){
     loadObdStatus(true);
     renderBody();
+  }else if(tabId === "terminal"){
+    loadTerminalData(true);
+    renderBody();
   }else if(tabId === "device"){
+    loadDiskBreakdown();
     loadState(false);
     if(!timers._devAuto){
       timers._devAuto = setInterval(() => {
@@ -4565,31 +4780,69 @@ function renderDeviceTab(root){
   const tempCol = tempVal >= 78 ? "var(--danger)" : (tempVal >= 68 ? "var(--warn)" : "var(--ok)");
   const healthCard = document.createElement("div");
   healthCard.className = "card span-2";
+  const bd = diskBreakdown || {total_gb: st.total_gb || 0, used_gb: st.used_gb || 0, free_gb: st.free_gb || 0, used_pct: st.used_pct || 0, free_pct: st.free_pct || 0, items: []};
+  const segColors = ["#3b82f6", "#8b5cf6", "#f59e0b", "#10b981", "#ec4899", "#06b6d4", "#f97316", "#64748b"];
+  const barHtml = (bd.items && bd.items.length)
+    ? `<div class="disk-bar">${bd.items.map((it, i) => `<div class="disk-seg" style="width:${Math.max(1, Number(it.pct_of_total || 0))}%;background:${segColors[i % segColors.length]}" title="${escHtml(it.label)}: ${it.gb >= 1 ? it.gb + 'GB' : it.mb + 'MB'}"></div>`).join("")}</div>`
+    : `<div class="disk-bar"><div class="disk-seg" style="width:${Number(bd.used_pct || 0)}%;background:${Number(bd.free_pct || 100) < 20 ? "var(--warn)" : "var(--accent)"}"></div></div>`;
+  const rowsHtml = (bd.items && bd.items.length)
+    ? `<div class="disk-rows">${bd.items.map((it, i) => `<div class="disk-row">
+        <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">
+          <span class="disk-dot" style="background:${segColors[i % segColors.length]}"></span>
+          <div style="min-width:0">
+            <div style="font-weight:700;color:var(--text)">${escHtml(it.label)}${it.cleanable ? ' <span style="font-size:10.5px;color:var(--ok);font-weight:800">[정리가능]</span>' : ""}</div>
+            <div style="font-size:11px;color:var(--muted)">${it.count}개 · ${escHtml(it.note || "")}</div>
+          </div>
+        </div>
+        <div style="font-weight:800;font-variant-numeric:tabular-nums;white-space:nowrap">${it.gb >= 1 ? it.gb.toFixed(2) + " GB" : it.mb.toFixed(1) + " MB"}</div>
+      </div>`).join("")}</div>`
+    : `<div class="card-desc">상세 용량 분석을 불러오는 중입니다...</div>`;
+
   healthCard.innerHTML = `
-    <div class="card-title">실시간 발열 · CPU 코어 격리 · 저장소 진단</div>
-    <div class="stat-grid">
+    <div class="card-head">
+      <div>
+        <div class="card-title">저장소 (/data) 분석 · 발열 · 코어 격리</div>
+        <div class="card-desc">여유 <strong style="color:${Number(bd.free_pct || 100) < 20 ? "var(--warn)" : "var(--ok)"}">${bd.free_gb || 0} GB (${bd.free_pct || 0}%)</strong> · 사용 ${bd.used_gb || 0} / ${bd.total_gb || 0} GB</div>
+      </div>
+      <button type="button" class="btn" id="btn-disk-refresh" style="min-height:34px;padding:4px 10px;font-size:12px">재분석</button>
+    </div>
+    ${barHtml}
+    ${rowsHtml}
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px;padding-top:10px;border-top:1px dashed var(--border)">
+      <label style="font-size:12px;font-weight:700;color:var(--text-sub);display:flex;align-items:center;gap:6px">유지 세그먼트
+        <select id="disk-keep-sel" style="width:auto;min-height:36px;padding:4px 10px;font-size:13px">
+          <option value="20" ${diskKeepSegments === 20 ? "selected" : ""}>최근 20개</option>
+          <option value="40" ${diskKeepSegments === 40 ? "selected" : ""}>최근 40개</option>
+          <option value="80" ${diskKeepSegments === 80 ? "selected" : ""}>최근 80개</option>
+        </select>
+      </label>
+    </div>
+    <div class="row-btns">
+      <button type="button" class="btn" id="btn-clean-logs" ${curBusy ? "disabled" : ""}>🧹 캐시·로그 정리</button>
+      <button type="button" class="btn warn" id="btn-clean-routes" ${(onroad || curBusy) ? "disabled" : ""}>🎬 주행영상 정리</button>
+      <button type="button" class="btn primary" id="btn-clean-all" ${(onroad || curBusy) ? "disabled" : ""}>⚡ 원클릭 전체 정리</button>
+    </div>
+    <div class="stat-grid" style="margin-top:12px">
       <div class="stat-box">
         <div class="stat-k">CPU 온도 · 시스템 부하</div>
         <div class="stat-v" style="color:${tempCol}">${tempVal > 0 ? tempVal + "°C" : "-"} · Load ${hl.load_1m ?? "-"}</div>
         <div class="stat-sub">메모리 ${mem.used_mb || 0} / ${mem.total_mb || 0} MB (${mem.used_pct || 0}%) · 활성 코어 ${escHtml(hl.online_cpus || "-")}</div>
       </div>
       <div class="stat-box">
-        <div class="stat-k">프로세스 CPU 코어 격리</div>
+        <div class="stat-k">프로세스 CPU 코어 격리 · 개발자 옵션</div>
         <div class="stat-v" style="font-size:13px">${escHtml(corePairs)}</div>
-        <div class="stat-sub">pandad(CPU 3) · HUD/웹/내비(CPU 0–2) 격리 상태</div>
+        <div class="stat-sub" style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-top:6px">
+          <span>pandad(3) · HUD/웹(0–2)</span>
+          <button type="button" class="link-btn" id="btn-dev-keys-mobile">개발자 키: ${showDevKeys ? "ON" : "OFF"}</button>
+        </div>
       </div>
-      <div class="stat-box">
-        <div class="stat-k">진단 로그 · 주행 영상 세그먼트</div>
-        <div class="stat-v">에러/진단 ${hl.error_log_kb || 0} KB (${hl.error_log_count || 0}개)</div>
-        <div class="stat-sub">저장된 realdata 세그먼트 ${hl.realdata_segments || 0}개 · 남은 공간 ${st.free_gb || 0} GB</div>
-      </div>
-    </div>
-    <div class="row-btns">
-      <button class="btn" id="btn-clean-logs" ${curBusy ? "disabled" : ""}>오래된 에러·임시 로그 정리</button>
-      <button class="btn warn" id="btn-clean-routes" ${(onroad || curBusy) ? "disabled" : ""}>오래된 주행영상 정리 (최근 40개 유지)</button>
     </div>`;
-  healthCard.querySelector("#btn-clean-logs").onclick = () => runAction("cleanup_logs", "최근 3개만 남기고 오래된 에러/진단/임시 로그를 정리할까요?");
-  healthCard.querySelector("#btn-clean-routes").onclick = () => runAction("cleanup_old_routes", "최근 주행 세그먼트 40개를 제외하고 오래된 주행 영상(realdata)을 삭제해 저장 공간을 확보할까요?");
+  healthCard.querySelector("#btn-disk-refresh").onclick = () => loadDiskBreakdown(true);
+  healthCard.querySelector("#disk-keep-sel").onchange = (e) => { diskKeepSegments = Number(e.target.value || 40); };
+  healthCard.querySelector("#btn-clean-logs").onclick = () => runDiskAction("cleanup_caches", "빌드 캐시(scons_cache), 구버전 백업, 오래된 에러·임시 로그를 정리할까요? (주행 중에도 안전)");
+  healthCard.querySelector("#btn-clean-routes").onclick = () => runDiskAction("cleanup_old_routes", `최근 주행 세그먼트 ${diskKeepSegments}개를 제외하고 오래된 주행 영상(realdata)을 삭제할까요?`, {keep_segments: diskKeepSegments});
+  healthCard.querySelector("#btn-clean-all").onclick = () => runDiskAction("cleanup_all", `캐시·오래된 로그 + 최근 ${diskKeepSegments}개를 제외한 주행 영상을 한 번에 정리할까요?`, {keep_segments: diskKeepSegments});
+  healthCard.querySelector("#btn-dev-keys-mobile").onclick = () => { toggleDevKeys(); renderBody(); };
   grid.appendChild(healthCard);
 
   if(onroad){
@@ -6520,6 +6773,8 @@ function renderBody(){
     renderCanLabTab(root);
   }else if(activeTab === "base_backup" || activeTab === "settings" || activeTab === "backup"){
     renderBaseBackupTab(root);
+  }else if(activeTab === "terminal"){
+    renderTerminalTab(root);
   }else if(activeTab === "device"){
     renderDeviceTab(root);
   }else if(activeTab === "lat_extra"){
@@ -6530,6 +6785,223 @@ function renderBody(){
     root.appendChild(b);
     renderGroupGrid(root, "lat_torque_v4", "토크 조향 (lat_torque_v4)");
   }
+}
+
+async function loadDiskBreakdown(notify){
+  try{
+    const r = await api("/api/storage/breakdown");
+    if(r && r.ok){
+      diskBreakdown = r;
+      if(state && state.system){
+        state.system.storage = {
+          free_gb: r.free_gb, used_gb: r.used_gb, total_gb: r.total_gb,
+          free_pct: r.free_pct, used_pct: r.used_pct,
+        };
+        renderHeader();
+      }
+      if(activeTab === "device") renderBody();
+      if(notify) showToast("디스크 용량 분석을 갱신했습니다", "ok");
+    }
+  }catch(e){
+    if(notify) showToast("용량 분석 실패: " + e.message, "err");
+  }
+}
+
+async function runDiskAction(action, confirmMsg, extra){
+  if(confirmMsg && !confirm(confirmMsg)) return;
+  try{
+    const r = await api("/api/action", Object.assign({action}, extra || {}));
+    if(r && r.storage) diskBreakdown = r.storage;
+    showToast((r && r.message) || "정리 완료", "ok");
+    await loadState(false);
+    await loadDiskBreakdown(false);
+  }catch(e){
+    showToast("정리 실패: " + e.message, "err");
+  }
+}
+
+async function loadTerminalData(fetchSsh){
+  try{
+    const tasks = [api("/api/terminal/state").then(r => { if(r && r.ok) termState = r; }).catch(() => {})];
+    if(fetchSsh) tasks.push(api("/api/ssh_keys").then(r => { if(r && r.ok) sshKeyState = r; }).catch(() => {}));
+    await Promise.all(tasks);
+    if(activeTab === "terminal"){
+      renderBody();
+      const scr = document.getElementById("term-screen");
+      if(scr) scr.scrollTop = scr.scrollHeight;
+      if(termState && termState.running && !timers._termPoll){
+        timers._termPoll = setInterval(() => {
+          if(activeTab !== "terminal" || !(termState && termState.running)){
+            clearInterval(timers._termPoll); timers._termPoll = null; return;
+          }
+          loadTerminalData(false);
+        }, 800);
+      }else if((!termState || !termState.running) && timers._termPoll){
+        clearInterval(timers._termPoll); timers._termPoll = null;
+      }
+    }
+  }catch(_e){}
+}
+
+function renderTerminalTab(root){
+  if(!termState) loadTerminalData(true);
+  const grid = document.createElement("div");
+  grid.className = "grid";
+  const ts = termState || {cwd: "/data/openpilot", running: false, is_onroad: false, entries: [], commands: []};
+  const onroad = Boolean((state && state.device && state.device.onroad) || ts.is_onroad);
+
+  // Card 1: Interactive Web Terminal + Quick npilot CLI buttons
+  const tCard = document.createElement("div");
+  tCard.className = "card span-2";
+  const quickButtons = [
+    ["status", [], "📊 상태 요약"],
+    ["disk", [], "💾 디스크 분석"],
+    ["disk", ["clean", "--caches-only"], "🧹 캐시 정리"],
+    ["obd", ["status"], "📡 OBD 상태"],
+    ["logs", ["--errors", "--lines", "30"], "⚠️ 에러 로그"],
+    ["git", ["status"], "🌿 Git 상태"],
+    ["__tmux__", [], "📺 openpilot 콘솔"],
+    ["restart", ["web"], "🔄 웹 재시작"],
+  ];
+  const entriesHtml = (ts.entries || []).map(en =>
+    `<div class="term-entry ${escHtml(en.kind || "out")}">${escHtml(en.text || "")}</div>`
+  ).join("") || `<div class="term-entry info">준비됨 — 위 빠른 버튼을 누르거나 아래에 명령을 입력하세요.</div>`;
+
+  tCard.innerHTML = `<div class="card-head">
+      <div>
+        <div class="card-title">💻 웹 터미널 &amp; npilot 전용 CLI</div>
+        <div class="card-desc">작업 폴더: <code>${escHtml(ts.cwd || "-")}</code> · ${ts.running ? "실행 중: " + escHtml(ts.active_command || "") : (onroad ? "주행 중 안전 잠금 (npilot 진단 명령만 허용)" : "오프로드 전체 쉘 사용 가능")}</div>
+      </div>
+      <span class="val-badge" style="color:${ts.running ? "var(--accent)" : (onroad ? "var(--warn)" : "var(--ok)")}">${ts.running ? "실행 중" : (onroad ? "읽기전용" : "준비됨")}</span>
+    </div>
+    ${onroad ? `<div class="banner warn" style="margin-top:8px">주행 중(Onroad)에는 임의 bash 명령이 잠깁니다. <code>npilot status / disk / obd / logs / git</code> 같은 진단 명령만 실행할 수 있습니다.</div>` : ""}
+    <div class="term-chips">
+      ${quickButtons.map((qb, idx) => `<button type="button" class="term-chip" data-qb="${idx}">${qb[2]}</button>`).join("")}
+    </div>
+    <div class="term-screen" id="term-screen">${entriesHtml}</div>
+    <div class="term-input-row">
+      <input type="text" id="term-cmd-input" placeholder="${onroad ? "예: npilot status, npilot disk" : "예: npilot status, df -h, git log -n 5"}" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <button type="button" class="btn primary" id="btn-term-run" style="flex-shrink:0">실행</button>
+    </div>
+    <div class="row-btns">
+      <button type="button" class="btn danger" id="btn-term-ctrlc" ${ts.running ? "" : "disabled"}>⏹ Ctrl+C</button>
+      <button type="button" class="btn" id="btn-term-clear">🧹 화면 지우기</button>
+      <button type="button" class="btn" id="btn-term-refresh">↻ 새로고침</button>
+    </div>`;
+
+  tCard.querySelectorAll(".term-chip").forEach(btn => {
+    btn.onclick = async () => {
+      const qb = quickButtons[Number(btn.getAttribute("data-qb"))];
+      try{
+        let r;
+        if(qb[0] === "__tmux__"){
+          r = await api("/api/terminal/tmux", {session: "comma"});
+        }else{
+          r = await api("/api/terminal/command", {command: qb[0], args: qb[1]});
+        }
+        if(r && r.state) termState = r.state;
+        renderBody();
+        const scr = document.getElementById("term-screen");
+        if(scr) scr.scrollTop = scr.scrollHeight;
+      }catch(e){
+        showToast(e.message || "명령 실행 실패", "err");
+        loadTerminalData(false);
+      }
+    };
+  });
+
+  const inp = tCard.querySelector("#term-cmd-input");
+  const runTyped = async () => {
+    const cmd = (inp.value || "").trim();
+    if(!cmd) return;
+    termHistory = termHistory.filter(x => x !== cmd);
+    termHistory.unshift(cmd);
+    if(termHistory.length > 30) termHistory.length = 30;
+    termHistIdx = -1;
+    try{ localStorage.setItem("npilot_term_hist", JSON.stringify(termHistory)); }catch(_e){}
+    inp.value = "";
+    try{
+      const r = await api("/api/terminal/exec", {command: cmd});
+      if(r && r.state) termState = r.state;
+      renderBody();
+      const scr = document.getElementById("term-screen");
+      if(scr) scr.scrollTop = scr.scrollHeight;
+      if(termState && termState.running) loadTerminalData(false);
+    }catch(e){
+      showToast(e.message || "실행 실패", "err");
+      loadTerminalData(false);
+    }
+  };
+  tCard.querySelector("#btn-term-run").onclick = runTyped;
+  inp.onkeydown = (e) => {
+    if(e.key === "Enter"){ e.preventDefault(); runTyped(); }
+    else if(e.key === "ArrowUp"){
+      if(termHistory.length){
+        e.preventDefault();
+        termHistIdx = Math.min(termHistory.length - 1, termHistIdx + 1);
+        inp.value = termHistory[termHistIdx] || "";
+      }
+    }else if(e.key === "ArrowDown"){
+      if(termHistIdx >= 0){
+        e.preventDefault();
+        termHistIdx--;
+        inp.value = termHistIdx >= 0 ? (termHistory[termHistIdx] || "") : "";
+      }
+    }
+  };
+  tCard.querySelector("#btn-term-ctrlc").onclick = async () => {
+    try{ const r = await api("/api/terminal/interrupt", {}); showToast(r.message || "중지 신호 전송", "ok"); loadTerminalData(false); }
+    catch(e){ showToast(e.message, "err"); }
+  };
+  tCard.querySelector("#btn-term-clear").onclick = async () => {
+    try{ const r = await api("/api/terminal/clear", {}); if(r && r.state) termState = r.state; renderBody(); }
+    catch(e){ showToast(e.message, "err"); }
+  };
+  tCard.querySelector("#btn-term-refresh").onclick = () => loadTerminalData(true);
+  grid.appendChild(tCard);
+
+  // Card 2: GitHub SSH Key Management (carrot ssh_keys style)
+  const sk = sshKeyState || {ssh_enabled: false, username: "", key_count: 0, keys_preview: []};
+  const sCard = document.createElement("div");
+  sCard.className = "card span-2";
+  sCard.innerHTML = `<div class="switch-row">
+      <div>
+        <div class="card-title">🔑 SSH 접속 &amp; GitHub 공개키 관리</div>
+        <div class="card-desc">GitHub 사용자 아이디로 공개 SSH 키를 불러와 콤마4에 등록합니다 (Tailscale SSH 별도 유지).</div>
+      </div>
+      <button type="button" class="toggle ${sk.ssh_enabled ? "on" : ""}" id="ssh-enable-toggle" aria-label="SSH 활성화"></button>
+    </div>
+    <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">
+      <input type="text" id="ssh-gh-user" value="${escHtml(sk.username || "")}" placeholder="GitHub 아이디 (예: surfiex)" style="flex:1;min-width:180px">
+      <button type="button" class="btn primary" id="btn-ssh-add">키 등록 · 갱신</button>
+      <button type="button" class="btn danger" id="btn-ssh-rm" ${sk.key_count ? "" : "disabled"}>키 삭제</button>
+    </div>
+    <div class="card-desc" style="margin-top:8px">등록된 공개키: <strong>${sk.key_count || 0}개</strong>${sk.username ? " (" + escHtml(sk.username) + ")" : ""}</div>
+    ${(sk.keys_preview && sk.keys_preview.length) ? `<pre class="log-box" style="max-height:110px">${escHtml(sk.keys_preview.join("\n"))}</pre>` : ""}`;
+  sCard.querySelector("#ssh-enable-toggle").onclick = async () => {
+    try{
+      const r = await api("/api/ssh_keys", {action: "toggle", enabled: !sk.ssh_enabled});
+      if(r && r.ok){ sshKeyState = r; showToast(r.ssh_enabled ? "SSH 켜짐" : "SSH 꺼짐", "ok"); renderBody(); }
+    }catch(e){ showToast(e.message, "err"); }
+  };
+  sCard.querySelector("#btn-ssh-add").onclick = async () => {
+    const u = (sCard.querySelector("#ssh-gh-user").value || "").trim();
+    if(!u){ showToast("GitHub 아이디를 입력하세요", "err"); return; }
+    try{
+      const r = await api("/api/ssh_keys", {action: "add", username: u});
+      if(r && r.ok){ sshKeyState = r; showToast(`SSH 공개키 ${r.key_count}개 등록 완료`, "ok"); renderBody(); }
+    }catch(e){ showToast(e.message || "키 등록 실패", "err"); }
+  };
+  sCard.querySelector("#btn-ssh-rm").onclick = async () => {
+    if(!confirm("등록된 GitHub SSH 키를 삭제할까요?")) return;
+    try{
+      const r = await api("/api/ssh_keys", {action: "remove"});
+      if(r && r.ok){ sshKeyState = r; showToast("GitHub SSH 키가 삭제되었습니다", "ok"); renderBody(); }
+    }catch(e){ showToast(e.message, "err"); }
+  };
+  grid.appendChild(sCard);
+
+  root.appendChild(grid);
 }
 
 let deferredPwaPrompt = null;
@@ -6627,6 +7099,7 @@ class NTuneWebServer(ThreadingHTTPServer):
       summary_collector=self.summary_collector,
     )
     self.agy_bridge = AgyLiveBridge(conf_path=self.conf_path)
+    self.terminal = WebTerminalManager(repo_path=self.repo_path)
     super().__init__(server_address, RequestHandlerClass)
     self.bind_port = int(self.server_address[1])
     if start_collector:
@@ -6935,6 +7408,18 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       sid = (query.get("id") or [""])[0]
       self._handle_agy_session_get(sid)
       return
+    if path == "/api/storage/breakdown":
+      self._send_json(200, {"ok": True, **get_storage_breakdown()})
+      return
+    if path == "/api/terminal/state":
+      self._send_json(200, {"ok": True, **self.server.terminal.get_state(is_onroad=_is_onroad(self.server.params))})
+      return
+    if path == "/api/terminal/commands":
+      self._send_json(200, {"ok": True, "commands": get_command_catalog()})
+      return
+    if path == "/api/ssh_keys":
+      self._send_json(200, {"ok": True, **get_ssh_key_status(self.server.params)})
+      return
     self._send_json(404, {"ok": False, "error": "Not found"})
 
   def do_POST(self) -> None:
@@ -7033,6 +7518,48 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
         if err_msg and not ok_flag:
           payload["error"] = err_msg
         self._send_json(200, payload)
+      return
+    if path == "/api/terminal/exec":
+      cmd = str(body.get("command") or "")
+      res = self.server.terminal.exec_line(cmd, is_onroad=_is_onroad(self.server.params))
+      code = 409 if res.get("blocked_onroad") else 200
+      self._send_json(code, res)
+      return
+    if path == "/api/terminal/command":
+      cname = str(body.get("command") or "help")
+      cargs = body.get("args") if isinstance(body.get("args"), list) else []
+      res = self.server.terminal.run_cli_command(cname, cargs, is_onroad=_is_onroad(self.server.params))
+      code = 409 if res.get("blocked_onroad") else 200
+      self._send_json(code, res)
+      return
+    if path == "/api/terminal/interrupt":
+      self._send_json(200, self.server.terminal.interrupt())
+      return
+    if path == "/api/terminal/clear":
+      self._send_json(200, {"ok": True, "state": self.server.terminal.clear()})
+      return
+    if path == "/api/terminal/tmux":
+      sess = str(body.get("session") or "comma")
+      self._send_json(200, self.server.terminal.capture_tmux(sess))
+      return
+    if path == "/api/ssh_keys":
+      act = str(body.get("action") or "").strip().lower()
+      try:
+        if act == "toggle":
+          st_k = set_ssh_enabled(self.server.params, bool(body.get("enabled", False)))
+        elif act == "remove":
+          st_k = clear_ssh_keys(self.server.params)
+        elif act in ("add", "refresh"):
+          uname = str(body.get("username") or self.server.params.get("GithubUsername") or "")
+          st_k = add_github_ssh_keys(self.server.params, uname)
+        else:
+          self._send_json(400, {"ok": False, "error": f"Unsupported action: {act!r}"})
+          return
+        self._send_json(200, {"ok": True, **st_k})
+      except ValueError as exc:
+        self._send_json(400, {"ok": False, "error": str(exc)})
+      except Exception as exc:
+        self._send_json(502, {"ok": False, "error": str(exc)})
       return
     if path == "/api/agy/config":
       self._handle_agy_config_update(body)
@@ -7200,13 +7727,13 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
 
   def _handle_device_action(self, body: dict[str, Any]) -> None:
     action = body.get("action")
-    if action not in ("git_check", "git_pull", "reset_calibration", "reboot", "poweroff", "cleanup_logs", "cleanup_old_routes"):
+    if action not in ("git_check", "git_pull", "reset_calibration", "reboot", "poweroff", "cleanup_logs", "cleanup_caches", "cleanup_old_routes", "cleanup_all"):
       self._send_json(400, {"ok": False, "error": f"Unsupported action: {action!r}"})
       return
 
-    # Allow manual git_check, git_pull, cleanup_logs, and user-chosen reboot even while onroad;
-    # keep reset_calibration, cleanup_old_routes, and poweroff strictly offroad-only for safety.
-    if action in ("reset_calibration", "poweroff", "cleanup_old_routes") and _is_onroad(self.server.params):
+    # Allow manual git_check, git_pull, cleanup_logs, cleanup_caches, and user-chosen reboot even while onroad;
+    # keep reset_calibration, cleanup_old_routes, cleanup_all, and poweroff strictly offroad-only for safety.
+    if action in ("reset_calibration", "poweroff", "cleanup_old_routes", "cleanup_all") and _is_onroad(self.server.params):
       self._send_json(409, {"ok": False, "error": "주행 중(Onroad)에는 해당 유지보수 작업을 실행할 수 없습니다."})
       return
 
@@ -7249,21 +7776,40 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
         with self.server.write_lock:
           self.server.params.put_bool("DoShutdown", True, block=True)
         status, payload = 200, {"ok": True, "action": "poweroff", "message": "콤마4 전원 종료를 요청했습니다."}
-      elif action == "cleanup_logs":
-        res = _cleanup_error_and_tmp_logs(keep_per_group=3)
+      elif action in ("cleanup_logs", "cleanup_caches"):
+        res = cleanup_caches_and_logs(keep_per_group=3)
         status, payload = 200, {
           "ok": True,
-          "action": "cleanup_logs",
+          "action": action,
           **res,
-          "message": f"오래된 로그 {res['removed_files']}개 정리 완료 ({res['freed_mb']} MB 확보).",
+          "storage": get_storage_breakdown(),
+          "message": f"캐시·오래된 로그 {res['removed_items']}개 정리 완료 ({res['freed_mb']} MB 확보).",
         }
       elif action == "cleanup_old_routes":
-        res = _cleanup_old_realdata_routes(keep_segments=40)
+        try:
+          keep_n = max(10, min(500, int(body.get("keep_segments", 40))))
+        except Exception:
+          keep_n = 40
+        res = cleanup_old_realdata(keep_segments=keep_n)
         status, payload = 200, {
           "ok": True,
           "action": "cleanup_old_routes",
           **res,
-          "message": f"오래된 주행 세그먼트 {res['removed_segments']}개 정리 완료 ({res['freed_gb']} GB 확보).",
+          "storage": get_storage_breakdown(),
+          "message": f"오래된 주행 세그먼트 {res['removed_segments']}개 정리 완료 ({res['freed_gb']} GB 확보 · 최근 {keep_n}개 유지).",
+        }
+      elif action == "cleanup_all":
+        try:
+          keep_n = max(10, min(500, int(body.get("keep_segments", 40))))
+        except Exception:
+          keep_n = 40
+        res = cleanup_all_storage(keep_segments=keep_n, is_onroad=False)
+        status, payload = 200, {
+          "ok": True,
+          "action": "cleanup_all",
+          **res,
+          "storage": get_storage_breakdown(),
+          "message": f"전체 정리 완료: 캐시·로그 {res['removed_items']}개 + 주행영상 {res['removed_segments']}개 삭제 ({res['freed_mb']} MB / {res['freed_gb']} GB 확보).",
         }
     finally:
       self.server.action_lock.release()
