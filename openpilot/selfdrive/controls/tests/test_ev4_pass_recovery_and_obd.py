@@ -870,7 +870,9 @@ class TestEv4BatteryCcncAndObdEngine(unittest.TestCase):
       io_poll = _ParkPauseMockCanIo(resp, park_lp, park_ready=True)
       ctrl = Ev4ObdController(conf_path=conf_p, uds_cache_path=uds_p, log_dir=log_d, lease_path=lease_p, park_pause_lease_path=park_lp, can_io_factory=lambda: io_poll)
       ctrl._update_vehicle_state({"is_onroad": True, "harness_connected": True, "car_voltage_v": 14.4, "park_diag_ready": True})
-      self.assertTrue(ctrl.request_manual_poll()["park_pause"])
+      with patch.object(ctrl, "start"):
+        self.assertTrue(ctrl.request_manual_poll()["park_pause"])
+        ctrl._manual_poll_req_ev.clear()
       with patch("openpilot.selfdrive.controls.neokii.ev4_obd.time.sleep"):
         used_pause = ctrl._run_with_optional_park_pause(
           io_poll,
