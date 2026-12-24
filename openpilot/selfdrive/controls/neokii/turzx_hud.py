@@ -133,7 +133,7 @@ HUD_CONFIG_DEFAULTS: dict[str, Any] = {
   "page": 1,
   "theme": "auto",
   "brightness": 80,
-  "fps": 15,
+  "fps": 12,
   "rotate_180": False,
   "auto_park_summary": True,
   "offroad_output": False,
@@ -952,6 +952,15 @@ class HudTelemetryState:
     self.road_edge_right_m: float = 0.0
     self.road_edge_left_std: float = 9.9
     self.road_edge_right_std: float = 9.9
+    self.mv_l2_prob: float = 0.0
+    self.mv_l1_prob: float = 0.0
+    self.mv_r1_prob: float = 0.0
+    self.mv_r2_prob: float = 0.0
+    self.mv_l2_y: float = 0.0
+    self.mv_l1_y: float = 0.0
+    self.mv_r1_y: float = 0.0
+    self.mv_r2_y: float = 0.0
+    self._smooth_lane_center_m: float = 0.0
     self.mr_max_left_lat_m: float = 0.0
     self.mr_max_right_lat_m: float = 0.0
     self.atc_lane_cur: int = 0
@@ -961,7 +970,7 @@ class HudTelemetryState:
     self.atc_lane_conf: float = 0.0
     self.atc_lane_source: str = "none"
     self.atc_lane_label: str = ""
-    self._lane_estimator = HybridLaneEstimator(hysteresis_frames=2) if HybridLaneEstimator is not None else None
+    self._lane_estimator = HybridLaneEstimator(hysteresis_frames=4) if HybridLaneEstimator is not None else None
     self._prev_hud_lc_state: str = "off"
     self._prev_hud_lc_dir: int = 0
 
@@ -1728,6 +1737,20 @@ class HudTelemetryState:
 
     if model_v2 is not None:
       try:
+        lls = getattr(model_v2, "laneLines", None)
+        llp = getattr(model_v2, "laneLineProbs", None)
+        if lls is not None and len(lls) >= 4 and llp is not None and len(llp) >= 4:
+          self.mv_l2_prob = max(0.0, min(1.0, _finite(llp[0], 0.0)))
+          self.mv_l1_prob = max(0.0, min(1.0, _finite(llp[1], 0.0)))
+          self.mv_r1_prob = max(0.0, min(1.0, _finite(llp[2], 0.0)))
+          self.mv_r2_prob = max(0.0, min(1.0, _finite(llp[3], 0.0)))
+          def _ll_y0(idx: int) -> float:
+            ys = getattr(lls[idx], "y", None)
+            return _finite(ys[0], 0.0) if (ys is not None and len(ys) > 0) else 0.0
+          self.mv_l2_y = _ll_y0(0)
+          self.mv_l1_y = _ll_y0(1)
+          self.mv_r1_y = _ll_y0(2)
+          self.mv_r2_y = _ll_y0(3)
         re = getattr(model_v2, "roadEdges", None)
         re_stds = getattr(model_v2, "roadEdgeStds", None)
         if re is not None and len(re) >= 2 and re_stds is not None and len(re_stds) >= 2:
@@ -1735,16 +1758,37 @@ class HudTelemetryState:
           ry = getattr(re[1], "y", None)
           if ly is not None and len(ly) > 0 and ry is not None and len(ry) > 0:
             raw_l = abs(_finite(ly[0], 0.0))
+            if len(ly) > 10:
+              raw_l = 0.65 * raw_l + 0.35 * abs(_finite(ly[10], raw_l))
             raw_r = abs(_finite(ry[0], 0.0))
+            if len(ry) > 10:
+              raw_r = 0.65 * raw_r + 0.35 * abs(_finite(ry[10], raw_r))
             std_l = max(0.0, _finite(re_stds[0], 9.9))
             std_r = max(0.0, _finite(re_stds[1], 9.9))
-            alpha_re = min(1.0, dt / (0.18 + dt)) if 0.0 < dt < 0.5 else 1.0
-            self.road_edge_left_m = raw_l if self.road_edge_left_m <= 0.1 else (self.road_edge_left_m + (raw_l - self.road_edge_left_m) * alpha_re)
-            self.road_edge_right_m = raw_r if self.road_edge_right_m <= 0.1 else (self.road_edge_right_m + (raw_r - self.road_edge_right_m) * alpha_re)
+            if std_l < 2.40:
+              tau_l = 0.45 if std_l > 1.35 else 0.18
+              alpha_l = min(1.0, dt / (tau_l + dt)) if 0.0 < dt < 0.5 else 1.0
+              self.road_edge_left_m = raw_l if self.road_edge_left_m <= 0.1 else (self.road_edge_left_m + (raw_l - self.road_edge_left_m) * alpha_l)
+            if std_r < 2.40:
+              tau_r = 0.45 if std_r > 1.35 else 0.18
+              alpha_r = min(1.0, dt / (tau_r + dt)) if 0.0 < dt < 0.5 else 1.0
+              self.road_edge_right_m = raw_r if self.road_edge_right_m <= 0.1 else (self.road_edge_right_m + (raw_r - self.road_edge_right_m) * alpha_r)
             self.road_edge_left_std = std_l
             self.road_edge_right_std = std_r
       except Exception:
         pass
+
+    # Smooth real-time ego lateral offset inside current lane (prefers inner drivingModelData meta, falls back to modelV2)
+    l1_p = self.lane_left_prob if self.lane_left_prob > 0.0 else self.mv_l1_prob
+    r1_p = self.lane_right_prob if self.lane_right_prob > 0.0 else self.mv_r1_prob
+    if self.mv_l1_prob >= 0.45 and self.mv_r1_prob >= 0.45 and 2.5 <= abs(self.mv_r1_y - self.mv_l1_y) <= 4.6:
+      raw_center_m = max(-1.6, min(1.6, 0.5 * (self.mv_l1_y + self.mv_r1_y)))
+    elif l1_p >= 0.45 and r1_p >= 0.45 and 2.5 <= abs(self.lane_right_y - self.lane_left_y) <= 4.6:
+      raw_center_m = max(-1.6, min(1.6, 0.5 * (self.lane_left_y + self.lane_right_y)))
+    else:
+      raw_center_m = 0.0
+    alpha_lc = min(1.0, dt / (0.22 + dt)) if 0.0 < dt < 0.5 else 0.25
+    self._smooth_lane_center_m += (raw_center_m - self._smooth_lane_center_m) * alpha_lc
 
     if radar_state is not None:
       l1 = getattr(radar_state, "leadOne", None)
@@ -1838,8 +1882,8 @@ class HudTelemetryState:
       return (cur, tot, max(0, cur - 1), max(0, tot - cur), src_tag)
 
     # 3) Local HybridLaneEstimator fallback (standalone HUD / simulator / pre-modeld)
-    valid_l = (0.5 < self.road_edge_left_m < 24.0) and (self.road_edge_left_std < 1.35)
-    valid_r = (0.5 < self.road_edge_right_m < 24.0) and (self.road_edge_right_std < 1.35)
+    valid_l = (0.5 < self.road_edge_left_m < 24.0) and (self.road_edge_left_std < 2.40)
+    valid_r = (0.5 < self.road_edge_right_m < 24.0) and (self.road_edge_right_std < 2.40)
     left_blue = bool(self.lane_left_blue or self.lane_left_style in ("blue_solid", "blue_dashed"))
     right_blue = bool(self.lane_right_blue or self.lane_right_style in ("blue_solid", "blue_dashed"))
 
@@ -1850,8 +1894,10 @@ class HudTelemetryState:
       rad_r = max(rad_r, sv_r)
 
     if self._lane_estimator is not None:
-      left_avail = (self.road_edge_left_m >= 2.85) if valid_l else None
-      right_avail = (self.road_edge_right_m >= 2.85) if valid_r else None
+      l2_ok = bool(self.mv_l2_prob >= 0.35 and abs(self.mv_l1_y - self.mv_l2_y) >= 2.2)
+      r2_ok = bool(self.mv_r2_prob >= 0.35 and abs(self.mv_r2_y - self.mv_r1_y) >= 2.2)
+      left_avail: bool | None = True if l2_ok else ((self.road_edge_left_m >= 2.85) if valid_l else None)
+      right_avail: bool | None = True if r2_ok else ((self.road_edge_right_m >= 2.85) if valid_r else None)
       est = self._lane_estimator.update(
         navi_current_lane=0,
         navi_lane_count=0,
@@ -1860,6 +1906,8 @@ class HudTelemetryState:
         lane_width_m=lane_w,
         left_road_edge_m=self.road_edge_left_m if valid_l else 0.0,
         right_road_edge_m=self.road_edge_right_m if valid_r else 0.0,
+        left_edge_std=self.road_edge_left_std,
+        right_edge_std=self.road_edge_right_std,
         left_lane_available=left_avail,
         right_lane_available=right_avail,
         left_line_yellow=bool(self.lane_left_yellow or self.lane_left_style in ("solid_yellow", "dashed_yellow")),
@@ -2089,16 +2137,17 @@ class _SSAA2Draw:
 
 
 class _Stage2xDraw:
-  """Unified 2x RGB 3D stage canvas — draws vectors, 2x gradients, and 2x sprites with
-  ZERO intermediate flushes and ONE fast 3-channel RGB .reduce(2, box=...) commit."""
+  """Unified RGB 3D stage canvas supporting both 2x SSAA and fast 1x native mode — draws
+  vectors, gradients, and sprites with zero intermediate flushes and a single commit."""
 
-  __slots__ = ("_stage2", "_draw", "_x0", "_x0_2", "_w", "_h", "_min_y", "_max_y")
+  __slots__ = ("_stage2", "_draw", "_x0", "_x0_2", "_w", "_h", "_min_y", "_max_y", "_scale")
 
-  def __init__(self, stage_rgb_2x: Image.Image | None, x0: int, w: int, h: int, *, min_y: float = 104.0) -> None:
+  def __init__(self, stage_rgb_2x: Image.Image | None, x0: int, w: int, h: int, *, min_y: float = 104.0, scale: int = 2) -> None:
+    self._scale = 1 if int(scale) <= 1 else 2
     self._stage2 = stage_rgb_2x
     self._draw = ImageDraw.Draw(stage_rgb_2x, "RGBA") if stage_rgb_2x is not None else None
     self._x0 = int(x0)
-    self._x0_2 = float(x0) * 2.0
+    self._x0_2 = float(x0) * float(self._scale)
     self._w = int(w)
     self._h = int(h)
     self._min_y = float(min_y)
@@ -2117,62 +2166,78 @@ class _Stage2xDraw:
       self._max_y = y1
 
   def _scale_xy(self, xy: Any) -> Any:
-    x0_2 = self._x0_2
+    x0_s = self._x0_2
+    s = self._scale
     if not xy:
       return xy
     first = xy[0]
+    if s == 1:
+      if type(first) is tuple:
+        return [(p[0] - x0_s, p[1]) for p in xy]
+      if isinstance(first, (int, float)):
+        if len(xy) == 4:
+          return (xy[0] - x0_s, xy[1], xy[2] - x0_s, xy[3])
+        n = len(xy)
+        out = [0.0] * n
+        for i in range(0, n - 1, 2):
+          out[i] = xy[i] - x0_s
+          out[i + 1] = xy[i + 1]
+        return out
+      return [(p[0] - x0_s, p[1]) for p in xy]
     if type(first) is tuple:
-      return [(p[0] * 2.0 - x0_2, p[1] * 2.0) for p in xy]
+      return [(p[0] * 2.0 - x0_s, p[1] * 2.0) for p in xy]
     if isinstance(first, (int, float)):
       if len(xy) == 4:
-        return (xy[0] * 2.0 - x0_2, xy[1] * 2.0, xy[2] * 2.0 - x0_2, xy[3] * 2.0)
+        return (xy[0] * 2.0 - x0_s, xy[1] * 2.0, xy[2] * 2.0 - x0_s, xy[3] * 2.0)
       n = len(xy)
       out = [0.0] * n
       for i in range(0, n - 1, 2):
-        out[i] = xy[i] * 2.0 - x0_2
+        out[i] = xy[i] * 2.0 - x0_s
         out[i + 1] = xy[i + 1] * 2.0
       return out
-    return [(p[0] * 2.0 - x0_2, p[1] * 2.0) for p in xy]
+    return [(p[0] * 2.0 - x0_s, p[1] * 2.0) for p in xy]
 
   def line(self, xy: Any, fill: Any = None, width: int = 1, joint: str | None = None) -> None:
     w = width if width > 1 else 1
     sxy = self._scale_xy(xy)
     if joint is not None:
-      self._draw.line(sxy, fill=fill, width=w * 2, joint=joint)
+      self._draw.line(sxy, fill=fill, width=w * self._scale, joint=joint)
     else:
-      self._draw.line(sxy, fill=fill, width=w * 2)
+      self._draw.line(sxy, fill=fill, width=w * self._scale)
 
   def polygon(self, xy: Any, fill: Any = None, outline: Any = None, width: int = 1) -> None:
     w = width if width > 1 else 1
-    self._draw.polygon(self._scale_xy(xy), fill=fill, outline=outline, width=w * 2)
+    self._draw.polygon(self._scale_xy(xy), fill=fill, outline=outline, width=w * self._scale)
 
   def ellipse(self, xy: Any, fill: Any = None, outline: Any = None, width: int = 1) -> None:
     w = width if width > 1 else 1
-    self._draw.ellipse(self._scale_xy(xy), fill=fill, outline=outline, width=w * 2)
+    self._draw.ellipse(self._scale_xy(xy), fill=fill, outline=outline, width=w * self._scale)
 
   def rectangle(self, xy: Any, fill: Any = None, outline: Any = None, width: int = 1) -> None:
     w = width if width > 1 else 1
-    self._draw.rectangle(self._scale_xy(xy), fill=fill, outline=outline, width=w * 2)
+    self._draw.rectangle(self._scale_xy(xy), fill=fill, outline=outline, width=w * self._scale)
 
   def rounded_rectangle(self, xy: Any, radius: float = 0, fill: Any = None, outline: Any = None, width: int = 1, corners: Any = None) -> None:
     w = width if width > 1 else 1
     sxy = self._scale_xy(xy)
+    r_s = float(radius) * float(self._scale)
     if corners is not None:
-      self._draw.rounded_rectangle(sxy, radius=float(radius) * 2.0, fill=fill, outline=outline, width=w * 2, corners=corners)
+      self._draw.rounded_rectangle(sxy, radius=r_s, fill=fill, outline=outline, width=w * self._scale, corners=corners)
     else:
-      self._draw.rounded_rectangle(sxy, radius=float(radius) * 2.0, fill=fill, outline=outline, width=w * 2)
+      self._draw.rounded_rectangle(sxy, radius=r_s, fill=fill, outline=outline, width=w * self._scale)
 
   def arc(self, xy: Any, start: float, end: float, fill: Any = None, width: int = 1) -> None:
     w = width if width > 1 else 1
-    self._draw.arc(self._scale_xy(xy), start=start, end=end, fill=fill, width=w * 2)
+    self._draw.arc(self._scale_xy(xy), start=start, end=end, fill=fill, width=w * self._scale)
 
   def pieslice(self, xy: Any, start: float, end: float, fill: Any = None, outline: Any = None, width: int = 1) -> None:
     w = width if width > 1 else 1
-    self._draw.pieslice(self._scale_xy(xy), start=start, end=end, fill=fill, outline=outline, width=w * 2)
+    self._draw.pieslice(self._scale_xy(xy), start=start, end=end, fill=fill, outline=outline, width=w * self._scale)
 
   def paste_rgba_2x(self, spr_2x: Image.Image, x_1x: float, y_1x: float) -> None:
-    px = int(round((x_1x - self._x0) * 2.0))
-    py = int(round(y_1x * 2.0))
+    s = self._scale
+    px = int(round((x_1x - self._x0) * s))
+    py = int(round(y_1x * s))
     if y_1x - 1.0 < self._min_y:
       self._min_y = y_1x - 1.0
     self._stage2.paste(spr_2x, (px, py), spr_2x)
@@ -2187,8 +2252,11 @@ class _Stage2xDraw:
     by1 = min(self._h, int(math.ceil(self._max_y)))
     if by1 - by0 <= 0:
       return
-    aa = self._stage2.reduce(2, box=(0, by0 * 2, self._w * 2, by1 * 2))
-    target_im.paste(aa, (self._x0, by0))
+    if self._scale == 1:
+      target_im.paste(self._stage2.crop((0, by0, self._w, by1)), (self._x0, by0))
+    else:
+      aa = self._stage2.reduce(2, box=(0, by0 * 2, self._w * 2, by1 * 2))
+      target_im.paste(aa, (self._x0, by0))
 
 
 class TurzxHudRenderer:
@@ -2580,18 +2648,21 @@ class TurzxHudRenderer:
     fade_start: float = 0.70,
     fade_pow: float = 1.45,
     bake_bg_col: list[tuple[int, int, int]] | None = None,
+    scale: int = 2,
   ) -> tuple[Image.Image, Image.Image | None]:
-    """Cached 2x-resolution smooth vertical RGB gradient + optional L alpha mask for unified 2x RGB stage."""
+    """Cached smooth vertical RGB gradient + optional L alpha mask for unified RGB stage (1x or 2x)."""
+    sc = 1 if int(scale) <= 1 else 2
     baked = bake_bg_col is not None
     def _build() -> tuple[Image.Image, Image.Image | None]:
-      w2, h2 = stage_w * 2, stage_h * 2
+      w2, h2 = stage_w * sc, stage_h * sc
+      inv_sc = 1.0 / float(sc)
       col_rgb = Image.new("RGB", (1, h2))
       col_a = None if baked else Image.new("L", (1, h2))
       px_rgb: list[tuple[int, int, int]] = []
       px_a: list[int] = []
       span = max(1.0, bot_y - horizon_y)
       for ry2 in range(h2):
-        y = stage_y0 + ry2 * 0.5
+        y = stage_y0 + ry2 * inv_sc
         if y < horizon_y - 2.0:
           if baked and bake_bg_col is not None:
             px_rgb.append(bake_bg_col[ry2])
@@ -2625,7 +2696,7 @@ class TurzxHudRenderer:
       else:
         a_full = None
       return (rgb_full, a_full)
-    return self._sprite(("vgrad2x", key, stage_w, stage_h, baked), _build)
+    return self._sprite(("vgrad_sc", sc, key, stage_w, stage_h, baked), _build)
 
   def _get_stage_wing_feathers(self, theme: str, base_ro: Image.Image, stage_x0: int, stage_w: int, fw: int = 56) -> tuple[Image.Image, Image.Image]:
     """Cached 56px S-curve RGBA wing-fade overlays blending 3D stage edges seamlessly into left/right wings (0.6ms!)."""
@@ -3569,10 +3640,11 @@ class TurzxHudRenderer:
     """Cached soft Gaussian-blurred ambient-occlusion ground contact shadow beneath 3D vehicles."""
     sh = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
     ds = ImageDraw.Draw(sh, "RGBA")
-    pad_x, pad_y = max(12, w2 // 8), max(8, h2 // 5)
+    pad_x = max(2, min(w2 // 8, max(2, w2 // 2 - 2)))
+    pad_y = max(1, min(h2 // 5, max(1, h2 // 2 - 2)))
     al = 210 if theme == "dark" else 118
-    ds.ellipse((pad_x, pad_y, w2 - pad_x, h2 - pad_y), fill=(4, 8, 16, al))
-    return sh.filter(ImageFilter.GaussianBlur(max(6, h2 // 5)))
+    ds.ellipse((pad_x, pad_y, max(pad_x + 1, w2 - pad_x), max(pad_y + 1, h2 - pad_y)), fill=(4, 8, 16, al))
+    return sh.filter(ImageFilter.GaussianBlur(max(2, h2 // 5)))
 
   def _make_top_amber_glow(self) -> Image.Image:
     # Subtle glowing amber top bar (1920x20 RGBA) for active camera alert
@@ -4916,29 +4988,46 @@ class TurzxHudRenderer:
     def _road_t(y: float) -> float:
       return max(0.0, min(1.0, (bot_y - y) / (bot_y - horizon_y)))
 
+    # Precompute 1D road perspective & centerline LUT once per frame (~17ms -> <1.5ms)
+    _span_bh = max(1e-6, bot_y - horizon_y)
+    _span_yb = max(1e-6, y_bend - horizon_y)
+    _persp_lut: list[float] = []
+    _cx_lut: list[float] = []
+    for _yi in range(HUD_H + 1):
+      _tv = (_bot := bot_y - _yi) / _span_bh
+      if _tv < 0.0:
+        _tv = 0.0
+      elif _tv > 1.0:
+        _tv = 1.0
+      _persp_lut.append(0.20 + 0.80 * (((1.0 - _tv) ** 1.18) * 0.78 + (1.0 - _tv) * 0.22))
+      if _yi >= y_bend:
+        _cx_lut.append(cx_mid)
+      else:
+        _u = (y_bend - _yi) / _span_yb
+        if _u < 0.0:
+          _u = 0.0
+        elif _u > 1.0:
+          _u = 1.0
+        _px_c = -c_val * 24000.0 * (_u ** 1.62)
+        if has_model_path:
+          _ta = _u * 4.2
+          _ya = c1_p * _ta + c2_p * (_ta * _ta) + c3_p * (_ta * _ta * _ta)
+          _raw = 0.78 * (_ya * 16.5) + 0.22 * _px_c
+        else:
+          _raw = _px_c
+        _cx_lut.append(cx_mid + 315.0 * math.tanh(_raw / 315.0))
+
     def _road_persp(y: float) -> float:
-      t = _road_t(y)
-      persp = (1.0 - t) ** 1.18 * 0.78 + (1.0 - t) * 0.22
-      return 0.20 + 0.80 * persp
+      yi = 0 if y <= 0.0 else (HUD_H if y >= HUD_H else int(y))
+      return _persp_lut[yi]
 
     def _road_center_x(y: float) -> float:
-      if y >= y_bend:
-        return cx_mid
-      u = max(0.0, min(1.0, (y_bend - y) / (y_bend - horizon_y)))
-      px_curv = -c_val * 24000.0 * (u ** 1.62)
-      if has_model_path:
-        t_ahead = u * 4.2
-        y_ahead_m = c1_p * t_ahead + c2_p * (t_ahead ** 2) + c3_p * (t_ahead ** 3)
-        px_model = y_ahead_m * 16.5
-        raw = 0.78 * px_model + 0.22 * px_curv
-      else:
-        raw = px_curv
-      # Smooth non-linear saturation up to ±315px so sharp IC corners fill the viewport cleanly
-      shift = 315.0 * math.tanh(raw / 315.0)
-      return cx_mid + shift
+      yi = 0 if y <= 0.0 else (HUD_H if y >= HUD_H else int(y))
+      return _cx_lut[yi]
 
     def _lane_x(lane_offset_w: float, y: float) -> float:
-      return _road_center_x(y) + (lane_offset_w + road_lat_shift_w) * _road_persp(y)
+      yi = 0 if y <= 0.0 else (HUD_H if y >= HUD_H else int(y))
+      return _cx_lut[yi] + (lane_offset_w + road_lat_shift_w) * _persp_lut[yi]
 
     far_shift = _road_center_x(horizon_y + 10.0) - cx_mid
     mid_shift = _road_center_x(230.0) - cx_mid
@@ -5083,6 +5172,9 @@ class TurzxHudRenderer:
         center_m = 0.5 * (_finite(st.lane_left_y, -1.75) + _finite(st.lane_right_y, 1.75))
         if abs(center_m) > 0.14:
           model_slide_lanes = max(-0.58, min(0.58, center_m / 3.45))
+      elif abs(st._smooth_lane_center_m) > 0.08:
+        # Reflect real-time in-lane lateral position smoothly even during normal lane-keeping driving
+        model_slide_lanes = max(-0.26, min(0.26, st._smooth_lane_center_m / 3.45))
 
     cur_pair = (ego_lane_cur, ego_lane_tot) if (use_dyn_lanes and ego_lane_tot >= 2 and 1 <= ego_lane_cur <= ego_lane_tot) else (0, 0)
     if abs(explicit_slide) > 1e-4:
@@ -5107,30 +5199,29 @@ class TurzxHudRenderer:
     lane_pitch_w = ego_lane_hw + 0.5 * adj_w
     road_lat_shift_w = total_slide_lanes * lane_pitch_w
 
-    # --- UNIFIED SINGLE-PASS 2x RGB 3D STAGE COMPOSITOR (ZERO intermediate flushes, ONE fast RGB .reduce(2)!) ---
+    # --- UNIFIED SINGLE-PASS 1x NATIVE RGB 3D STAGE COMPOSITOR (ZERO .reduce(2), 4x faster fills!) ---
     stage_x0, stage_y0, stage_w, stage_h = 528, 106, 864, 356
-    def _build_stage_base_2x() -> Image.Image:
-      sb = base_ro.crop((stage_x0, 0, stage_x0 + stage_w, HUD_H)).resize((stage_w * 2, HUD_H * 2), Image.Resampling.BILINEAR)
-      # Bake subtle atmospheric horizon depth glow directly into cached 2x stage base (0.00ms per-frame, zero dark-fringe!)
+    def _build_stage_base_1x() -> Image.Image:
+      sb = base_ro.crop((stage_x0, 0, stage_x0 + stage_w, HUD_H))
+      # Bake subtle atmospheric horizon depth glow directly into cached 1x stage base (0.00ms per-frame, zero dark-fringe!)
       if theme == "dark":
-        hb = Image.new("RGBA", (stage_w * 2, 260), (10, 15, 24, 0))
+        hb = Image.new("RGBA", (stage_w, 130), (10, 15, 24, 0))
         dhb = ImageDraw.Draw(hb, "RGBA")
-        dhb.ellipse((stage_w - 640, 56, stage_w + 640, 210), fill=(30, 68, 104, 46))
-        dhb.ellipse((stage_w - 360, 84, stage_w + 360, 184), fill=(56, 132, 182, 40))
-        hb = hb.filter(ImageFilter.GaussianBlur(34))
-        sb.paste(hb, (0, int(horizon_y * 2) - 134), hb)
+        dhb.ellipse((stage_w // 2 - 320, 28, stage_w // 2 + 320, 105), fill=(30, 68, 104, 46))
+        dhb.ellipse((stage_w // 2 - 180, 42, stage_w // 2 + 180, 92), fill=(56, 132, 182, 40))
+        hb = hb.filter(ImageFilter.GaussianBlur(17))
+        sb.paste(hb, (0, int(horizon_y) - 67), hb)
       else:
-        # Use sky-matching transparent base (242,247,253,0) so GaussianBlur NEVER introduces gray fringe on Light theme!
-        hb = Image.new("RGBA", (stage_w * 2, 260), (242, 247, 253, 0))
+        hb = Image.new("RGBA", (stage_w, 130), (242, 247, 253, 0))
         dhb = ImageDraw.Draw(hb, "RGBA")
-        dhb.ellipse((stage_w - 620, 66, stage_w + 620, 206), fill=(255, 255, 255, 135))
-        dhb.ellipse((stage_w - 340, 92, stage_w + 340, 182), fill=(236, 247, 255, 115))
-        hb = hb.filter(ImageFilter.GaussianBlur(32))
-        sb.paste(hb, (0, int(horizon_y * 2) - 134), hb)
+        dhb.ellipse((stage_w // 2 - 310, 33, stage_w // 2 + 310, 103), fill=(255, 255, 255, 135))
+        dhb.ellipse((stage_w // 2 - 170, 46, stage_w // 2 + 170, 91), fill=(236, 247, 255, 115))
+        hb = hb.filter(ImageFilter.GaussianBlur(16))
+        sb.paste(hb, (0, int(horizon_y) - 67), hb)
       return sb
-    stage_base_2x = self._sprite(("stage_base_2x_v3", theme), _build_stage_base_2x)
+    stage_base_2x = self._sprite(("stage_base_1x_v3", theme), _build_stage_base_1x)
     in_tunnel_3d = bool(st.adasis_tunnel_active and not is_stop_hold)
-    da: Any = _Stage2xDraw(None, stage_x0, stage_w, HUD_H, min_y=104.0)
+    da: Any = _Stage2xDraw(None, stage_x0, stage_w, HUD_H, min_y=104.0, scale=1)
     stage_post_ui: list[Any] = []
     car_boxes: list[tuple[float, float, float, float]] = []
     reserved_ui_rects: list[tuple[float, float, float, float]] = []
@@ -5251,33 +5342,32 @@ class TurzxHudRenderer:
       bg_col: list[tuple[int, int, int]] | None = None
       if bake_sky:
         def _extract_sky_col() -> list[tuple[int, int, int]]:
-          col_im = stage_base_2x.crop((stage_w, stage_y0 * 2, stage_w + 1, (stage_y0 + stage_h) * 2))
+          col_im = stage_base_2x.crop((stage_w // 2, stage_y0, stage_w // 2 + 1, stage_y0 + stage_h))
           fn_flat = getattr(col_im, "get_flattened_data", None)
           return list(fn_flat() if fn_flat is not None else col_im.getdata())
-        bg_col = self._sprite(("stage_sky_col_2x", theme), _extract_sky_col)
+        bg_col = self._sprite(("stage_sky_col_1x", theme), _extract_sky_col)
       grad_rgb2, grad_a2 = self._get_stage_vgrad_2x(
         vgrad_key, stage_w, stage_h, stage_y0, horizon_y, bot_y,
         c_bot, c_mid, c_top, a_bot, mid_t=mid_t, fade_start=fade_start, fade_pow=fade_pow,
-        bake_bg_col=bg_col,
+        bake_bg_col=bg_col, scale=1,
       )
-      m2 = Image.new("L", (bw * 2, bh * 2), 0)
+      m2 = Image.new("L", (bw, bh), 0)
       dm = ImageDraw.Draw(m2)
-      box2 = (bx0 * 2, by0 * 2, bx1 * 2, by1 * 2)
-      full_box2 = (0, 0, stage_w * 2, stage_h * 2)
+      box2 = (bx0, by0, bx1, by1)
+      full_box2 = (0, 0, stage_w, stage_h)
       is_full = (box2 == full_box2)
       if bake_sky:
-        # Horizon fade is already baked into grad_rgb2 -> scale polygon weight by a_bot and SKIP ImageChops.multiply!
         for lpts, wt in local_layers:
           w_eff = max(1, min(255, int(round(wt * a_bot / 255.0))))
-          dm.polygon([((lx - bx0) * 2.0, (ly - by0) * 2.0) for (lx, ly) in lpts], fill=w_eff)
+          dm.polygon([(lx - bx0, ly - by0) for (lx, ly) in lpts], fill=w_eff)
         cm2 = m2
       else:
         for lpts, wt in local_layers:
-          dm.polygon([((lx - bx0) * 2.0, (ly - by0) * 2.0) for (lx, ly) in lpts], fill=wt)
+          dm.polygon([(lx - bx0, ly - by0) for (lx, ly) in lpts], fill=wt)
         ga_crop2 = (grad_a2 if is_full else grad_a2.crop(box2)) if grad_a2 is not None else m2
         cm2 = ImageChops.multiply(m2, ga_crop2) if use_mult else ImageChops.darker(m2, ga_crop2)
       rgb_src2 = grad_rgb2 if is_full else grad_rgb2.crop(box2)
-      da._stage2.paste(rgb_src2, (bx0 * 2, (stage_y0 + by0) * 2), cm2)
+      da._stage2.paste(rgb_src2, (bx0, stage_y0 + by0), cm2)
 
     def _paste_vgrad_polys(
       polys: list[list[tuple[float, float]]],
@@ -5585,12 +5675,12 @@ class TurzxHudRenderer:
         _dk_mode = ("hwy",)
       deck_cache_key = (
         theme,
-        round(c_val, 4),
-        (round(c1_p, 3), round(c2_p, 4), round(c3_p, 5)) if has_model_path else None,
-        round(road_lat_shift_w, 1),
-        round(road_l_off, 1),
-        round(road_r_off, 1),
-        round(ego_lane_hw, 1),
+        round(c_val, 3),
+        (round(c1_p, 2), round(c2_p, 3), round(c3_p, 4)) if has_model_path else None,
+        round(road_lat_shift_w / 4.0) * 4.0,
+        round(road_l_off, 0),
+        round(road_r_off, 0),
+        round(ego_lane_hw, 0),
         _dk_mode,
       )
       if self._p1_deck_stage_cache is not None and self._p1_deck_stage_cache[0] == deck_cache_key:
@@ -6307,13 +6397,11 @@ class TurzxHudRenderer:
           curb_face, curb_top, curb_hi = (78, 88, 104), (114, 126, 144), (218, 228, 240)
           lamp_tint = (255, 218, 152)
 
-        tube_rgb2 = Image.new("RGB", (tw * 2, th_img * 2), c_near)
+        tube_rgb2 = Image.new("RGB", (tw, th_img), c_near)
         dt2 = ImageDraw.Draw(tube_rgb2, "RGBA")
 
         def _s2(pts: Any) -> Any:
-          if isinstance(pts[0], (int, float)):
-            return [float(v) * 2.0 for v in pts]
-          return [(float(p[0]) * 2.0, float(p[1]) * 2.0) for p in pts]
+          return pts
 
         # 22 smooth geometric depth slices from close foreground (p=1.42) to distant arched exit portal (p=0.135)
         n_slices = 22
@@ -6375,9 +6463,9 @@ class TurzxHudRenderer:
           dado_cap = [(_tun_cx(cx_base, pv, float(vx_q)) + t_side * 452.0 * pv, horizon_y + 178.0 * pv) for pv in p_slices]
           dado_mid = [(_tun_cx(cx_base, pv, float(vx_q)) + t_side * 452.0 * pv, horizon_y + 250.0 * pv) for pv in p_slices]
           curb_lip = [(_tun_cx(cx_base, pv, float(vx_q)) + t_side * 414.0 * pv, horizon_y + 324.0 * pv) for pv in p_slices]
-          dt2.line(_s2(dado_cap), fill=(14, 20, 30, 170), width=6)
-          dt2.line(_s2(dado_mid), fill=(*curb_hi, 75), width=2)
-          dt2.line(_s2(curb_lip), fill=(*curb_hi, 225), width=4)
+          dt2.line(_s2(dado_cap), fill=(14, 20, 30, 170), width=3)
+          dt2.line(_s2(dado_mid), fill=(*curb_hi, 75), width=1)
+          dt2.line(_s2(curb_lip), fill=(*curb_hi, 225), width=2)
 
         # 3) Distant Sunlit Arched Horseshoe Exit Portal + Multi-Ring Daylight Atmospheric Bloom!
         cx_end = _tun_cx(cx_base, p_far_s, float(vx_q))
@@ -6393,13 +6481,12 @@ class TurzxHudRenderer:
         # 4) Continuous Perspective Ceiling Light Channels & Warm LED Rail Glows (2x SSAA!)
         for th_l in (math.radians(130.0), math.radians(50.0)):
           r_pts = _s2([_tun_vault_pt(_tun_cx(cx_base, pv, float(vx_q)), pv, th_l) for pv in p_slices])
-          dt2.line(r_pts, fill=(*lamp_tint, 44), width=28)
-          dt2.line(r_pts, fill=(18, 24, 34, 155), width=10)
-          dt2.line(r_pts, fill=(*lamp_tint, 138), width=6)
-          dt2.line(r_pts, fill=(255, 248, 232, 165), width=2)
+          dt2.line(r_pts, fill=(*lamp_tint, 44), width=14)
+          dt2.line(r_pts, fill=(18, 24, 34, 155), width=5)
+          dt2.line(r_pts, fill=(*lamp_tint, 138), width=3)
+          dt2.line(r_pts, fill=(255, 248, 232, 165), width=1)
 
         # 5) Bake crisp dark tunnel asphalt directly onto tube_rgb2 BEFORE horizontal edge feathering!
-        # Use exact curb-foot profile (cx_base ± 406*pv, horizon_y + 344*pv) in stage-local coordinates (ZERO x-offset bug!).
         tun_fl_l = [(_tun_cx(cx_base, pv, float(vx_q)) - 406.0 * pv, horizon_y + 344.0 * pv) for pv in p_slices]
         tun_fl_r = [(_tun_cx(cx_base, pv, float(vx_q)) + 406.0 * pv, horizon_y + 344.0 * pv) for pv in p_slices]
         fl_poly = tun_fl_l + list(reversed(tun_fl_r))
@@ -6408,16 +6495,16 @@ class TurzxHudRenderer:
           (24, 29, 39) if theme == "dark" else (48, 56, 68),
           (17, 22, 31) if theme == "dark" else (38, 46, 58),
           (12, 17, 26) if theme == "dark" else (34, 42, 54),
-          250, mid_t=0.52, fade_start=0.82, fade_pow=1.55,
+          250, mid_t=0.52, fade_start=0.82, fade_pow=1.55, scale=1,
         )
-        m2_t = Image.new("L", (stage_w * 2, stage_h * 2), 0)
-        ImageDraw.Draw(m2_t).polygon([(x * 2.0, (y - stage_y0) * 2.0) for (x, y) in fl_poly], fill=255)
+        m2_t = Image.new("L", (stage_w, stage_h), 0)
+        ImageDraw.Draw(m2_t).polygon([(x, y - stage_y0) for (x, y) in fl_poly], fill=255)
         cm2_t = ImageChops.darker(m2_t, grad_a2) if grad_a2 is not None else m2_t
-        tube_rgb2.paste(grad_rgb2, (0, stage_y0 * 2), cm2_t)
+        tube_rgb2.paste(grad_rgb2, (0, stage_y0), cm2_t)
 
-        # 6) Bake 88px horizontal S-curve feather straight onto stage_base_2x -> cached RGB (1.8ms copy per frame!)
-        feather_w2 = 88 * 2
-        tw2 = tw * 2
+        # 6) Bake 88px horizontal S-curve feather straight onto stage_base_2x -> cached RGB
+        feather_w2 = 88
+        tw2 = tw
         f_mask = Image.new("L", (tw2, 1), 255)
         fpx = [255] * tw2
         for fx_i in range(feather_w2):
@@ -6427,10 +6514,10 @@ class TurzxHudRenderer:
           fpx[tw2 - 1 - fx_i] = v_a
         f_mask.putdata(fpx)
         out_2x = stage_base_2x.copy()
-        out_2x.paste(tube_rgb2, (0, 0), f_mask.resize((tw2, th_img * 2), Image.Resampling.NEAREST))
+        out_2x.paste(tube_rgb2, (0, 0), f_mask.resize((tw2, th_img), Image.Resampling.NEAREST))
         return out_2x
 
-      tun_tube_2x = self._sprite(("tun_tube_2x_v8", theme, vx_q), _build_tunnel_tube_2x_rgb)
+      tun_tube_2x = self._sprite(("tun_tube_1x_v1", theme, vx_q), _build_tunnel_tube_2x_rgb)
       da.replace_canvas(tun_tube_2x.copy())
 
       # 6) Speed-Synced Architectural Vault Lining Joints + Ceramic Tile Seams + Bright LED Ceiling Bars + Cat's-Eyes + 비상!
@@ -7605,14 +7692,14 @@ class TurzxHudRenderer:
         sh_m = max(32, int(m_base.height * sw_m / m_base.width))
         m_tilt = -5.5 if m_side < 0 else 5.5
         m_spr2 = self._sprite(
-          ("side_car_mut2x", theme, sw_m, m_tilt),
-          lambda b=m_base, w=sw_m * 2, h=sh_m * 2, ang=m_tilt: b.resize((w, h), Image.Resampling.LANCZOS).rotate(ang, resample=Image.Resampling.BICUBIC, expand=True),
+          ("side_car_mut1x", theme, sw_m, m_tilt),
+          lambda b=m_base, w=sw_m, h=sh_m, ang=m_tilt: b.resize((w, h), Image.Resampling.LANCZOS).rotate(ang, resample=Image.Resampling.BICUBIC, expand=True),
         )
         m_car_x = max(596.0, min(1324.0, _lane_x(outer_lane_c, y_m_tire - sh_m * 0.28)))
         m_car_y0 = int(round(y_m_tire - sh_m * 0.86))
         rx_mh, ry_mh = sw_m * 0.52, max(7.0, sh_m * 0.23)
         da.ellipse((m_car_x - rx_mh, y_m_tire - ry_mh, m_car_x + rx_mh, y_m_tire + ry_mh * 0.65), fill=(244, 63, 94, int(round(44 + 24 * m_pulse))), outline=(251, 113, 133, int(round(165 + 65 * m_pulse))), width=2)
-        da.paste_rgba_2x(m_spr2, m_car_x - m_spr2.width * 0.25, m_car_y0 - (m_spr2.height * 0.5 - sh_m) * 0.5)
+        da.paste_rgba_2x(m_spr2, m_car_x - m_spr2.width * 0.5, m_car_y0 - (m_spr2.height - sh_m) * 0.5)
         if int(phase_m * 0.42) % 2 == 0 or (m_pulse > 0.35):
           bx_sig = m_car_x + (-m_side) * (sw_m * 0.36)
           by_sig = y_m_tire - sh_m * 0.34
@@ -7677,8 +7764,8 @@ class TurzxHudRenderer:
         sw_c = max(46, min(98, sw_c))
         sh_c = max(32, int(sv_base.height * sw_c / sv_base.width))
         sv_spr2 = self._sprite(
-          ("side_car_sc2x", theme, alert_lvl, sv_kind, sw_c),
-          lambda b=sv_base, w=sw_c * 2, h=sh_c * 2: b.resize((w, h), Image.Resampling.LANCZOS),
+          ("side_car_sc1x", theme, alert_lvl, sv_kind, sw_c),
+          lambda b=sv_base, w=sw_c, h=sh_c: b.resize((w, h), Image.Resampling.LANCZOS),
         )
         sx_c = _lane_x(side * adj_lane_mid_offset, sv_tire_y - sh_c * 0.28)
         if 545.0 <= sx_c <= 1375.0:
@@ -7727,7 +7814,7 @@ class TurzxHudRenderer:
           sv_base = self._sprite(("side_car", theme, b_lvl, "sedan"), lambda al=b_lvl: self._make_side_car_sprite(theme, alert=al, kind="sedan"))
           sw_b = 94
           sh_b = int(sv_base.height * sw_b / sv_base.width)
-          sv_spr2 = self._sprite(("side_car_sc2x", theme, b_lvl, "sedan", sw_b), lambda b=sv_base, w=sw_b * 2, h=sh_b * 2: b.resize((w, h), Image.Resampling.LANCZOS))
+          sv_spr2 = self._sprite(("side_car_sc1x", theme, b_lvl, "sedan", sw_b), lambda b=sv_base, w=sw_b, h=sh_b: b.resize((w, h), Image.Resampling.LANCZOS))
           bsd_tire_y = 372.0
           sx_b = _lane_x(side * adj_lane_mid_offset, bsd_tire_y - sh_b * 0.28)
           car_y0 = int(round(bsd_tire_y - sh_b * 0.91))
@@ -7740,9 +7827,9 @@ class TurzxHudRenderer:
             bsd_lbl = "사각지대"
           side_badge_queue.append({"x": sx_b, "y": car_y0 - 4.0, "side": side, "d": max(2.0, rr_d if rr_d > 0 else 4.0), "alert": b_lvl, "text": bsd_lbl})
 
-        wave_spr2 = self._sprite(("bsd_wave2x", side, b_lvl, theme), lambda s=side, lv=b_lvl: (lambda sp: sp.resize((sp.width * 2, sp.height * 2), Image.Resampling.LANCZOS))(self._make_bsd_wave_sprite(s, lv, theme)))
-        wx_b = ex_ref + side * 100 - wave_spr2.width * 0.25
-        wy_b = 344.0 - wave_spr2.height * 0.25
+        wave_spr2 = self._sprite(("bsd_wave1x", side, b_lvl, theme), lambda s=side, lv=b_lvl: self._make_bsd_wave_sprite(s, lv, theme))
+        wx_b = ex_ref + side * 100 - wave_spr2.width * 0.5
+        wy_b = 344.0 - wave_spr2.height * 0.5
         da.paste_rgba_2x(wave_spr2, wx_b, wy_b)
 
       # FSD v3: Adjacent-lane Convoy Badge (e.g. "군집 2대")
@@ -7850,20 +7937,20 @@ class TurzxHudRenderer:
       lw = int(round((lane_w_lead * 0.58) / 4.0) * 4)
       lw = max(68, min(102, lw))
       lh = int(lead_spr.height * lw / lead_spr.width)
-      lead_scaled2 = self._sprite(("lead_scaled2x", theme, True, lw), lambda: lead_spr.resize((lw * 2, lh * 2), Image.Resampling.LANCZOS))
+      lead_scaled2 = self._sprite(("lead_scaled1x", theme, True, lw), lambda: lead_spr.resize((lw, lh), Image.Resampling.LANCZOS))
       lx = _road_center_x(lead_tire_y)
       da.paste_rgba_2x(lead_scaled2, lx - lw / 2.0, lead_tire_y - lh * 0.91)
 
       # Glowing concentric cyan/emerald stop-distance arcs centered between ego EV4 and lead
-      waves2 = self._sprite(("radar_waves2x", theme), lambda: (lambda sp: sp.resize((sp.width * 2, sp.height * 2), Image.Resampling.LANCZOS))(self._make_radar_waves_sprite(theme)))
+      waves2 = self._sprite(("radar_waves1x", theme), lambda: self._make_radar_waves_sprite(theme))
       wx_mid = _road_center_x(254.0)
-      da.paste_rgba_2x(waves2, wx_mid - waves2.width * 0.25, 220.0)
+      da.paste_rgba_2x(waves2, wx_mid - waves2.width * 0.5, 220.0)
 
       # Ego Kia EV4 Fastback rear sprite dead-center in foreground (braking lights ON, 80% studio scale!)
       ego_spr = self._sprite(("ev4_rear", theme, True), lambda: self._make_ev4_rear_sprite(theme, braking=True))
       ew = 112
       eh = int(ego_spr.height * ew / ego_spr.width)
-      ego_scaled2 = self._sprite(("ev4_rear_sc2x", theme, True, ew), lambda: ego_spr.resize((ew * 2, eh * 2), Image.Resampling.LANCZOS))
+      ego_scaled2 = self._sprite(("ev4_rear_sc1x", theme, True, ew), lambda: ego_spr.resize((ew, eh), Image.Resampling.LANCZOS))
       ex = _road_center_x(ego_tire_y)
       da.paste_rgba_2x(ego_scaled2, ex - ew / 2.0, ego_tire_y - eh * 0.91)
 
@@ -8753,8 +8840,8 @@ class TurzxHudRenderer:
         scale_w = max(50, min(106, scale_w))
         scale_h = max(36, int(lead_base.height * scale_w / lead_base.width))
         lead_spr2 = self._sprite(
-          ("lead_scaled2x", theme, braking, scale_w),
-          lambda: lead_base.resize((scale_w * 2, scale_h * 2), Image.Resampling.LANCZOS),
+          ("lead_scaled1x", theme, braking, scale_w),
+          lambda: lead_base.resize((scale_w, scale_h), Image.Resampling.LANCZOS),
         )
         # Anchor horizontal center to the lane centerline (tracks smooth road slide so lead car never straddles a lane line!)
         lx = _lane_x(0.0, lead_tire_y - scale_h * 0.28)
@@ -8792,9 +8879,9 @@ class TurzxHudRenderer:
             fill=(244, 63, 94, 58),
           )
         # Soft ambient-occlusion ground contact shadow directly under Lead Vehicle tires!
-        lsh_w2, lsh_h2 = int(round(scale_w * 2.15)), max(22, int(round(scale_h * 0.42)))
-        lead_sh2 = self._sprite(("car_sh2x", lsh_w2, lsh_h2, theme), lambda w=lsh_w2, h=lsh_h2: self._make_car_shadow_2x(w, h, theme))
-        da.paste_rgba_2x(lead_sh2, lx - lsh_w2 * 0.25, lead_tire_y - lsh_h2 * 0.28)
+        lsh_w2, lsh_h2 = max(16, int(round(scale_w * 1.075))), max(11, int(round(scale_h * 0.21)))
+        lead_sh2 = self._sprite(("car_sh1x", lsh_w2, lsh_h2, theme), lambda w=lsh_w2, h=lsh_h2: self._make_car_shadow_2x(w, h, theme))
+        da.paste_rgba_2x(lead_sh2, lx - lsh_w2 * 0.5, lead_tire_y - lsh_h2 * 0.56)
         da.paste_rgba_2x(lead_spr2, lx - scale_w / 2.0, car_top)
 
         # Luxury Smoked-Glass Floating Callout Pill above Lead Vehicle (2x SSAA Genesis / Tesla Highland finish!)
@@ -8867,11 +8954,11 @@ class TurzxHudRenderer:
       tilt_deg = round(max(-3.5, min(3.5, -_finite(st.act_angle_deg, 0.0) * 0.065)) * 2.0) / 2.0
       if abs(tilt_deg) >= 0.5:
         ego_spr2 = self._sprite(
-          ("ev4_rear_rot2x", theme, ego_braking, ew, tilt_deg),
-          lambda: ego_base.resize((ew * 2, eh * 2), Image.Resampling.LANCZOS).rotate(-tilt_deg, resample=Image.Resampling.BICUBIC, expand=True),
+          ("ev4_rear_rot1x", theme, ego_braking, ew, tilt_deg),
+          lambda: ego_base.resize((ew, eh), Image.Resampling.LANCZOS).rotate(-tilt_deg, resample=Image.Resampling.BICUBIC, expand=True),
         )
       else:
-        ego_spr2 = self._sprite(("ev4_rear_sc2x", theme, ego_braking, ew), lambda: ego_base.resize((ew * 2, eh * 2), Image.Resampling.LANCZOS))
+        ego_spr2 = self._sprite(("ev4_rear_sc1x", theme, ego_braking, ew), lambda: ego_base.resize((ew, eh), Image.Resampling.LANCZOS))
       ex = _road_center_x(ego_tire_y) + steer_shift + shy_shift_px
       if abs(shy_m) >= 0.05:
         shy_cm = int(round(abs(shy_m) * 100.0))
@@ -8885,17 +8972,17 @@ class TurzxHudRenderer:
       # 1) Volumetric Soft Gaussian-Feathered EV4 LED Headlight Projector Beams (cached 0.4ms — ZERO sharp flat triangles!)
       if theme == "dark":
         hl_y0 = ego_tire_y - eh * 0.36
-        beam_base2 = self._sprite(("hl_beam_2x", bool(st.adasis_tunnel_active)), lambda: self._make_headlight_beam_2x(bool(st.adasis_tunnel_active)))
+        beam_base2 = self._sprite(("hl_beam_1x", bool(st.adasis_tunnel_active)), lambda: self._make_headlight_beam_2x(bool(st.adasis_tunnel_active)).resize((320, 160), Image.Resampling.LANCZOS))
         # Subtle AFLS adaptive corner-bending swivel along road curve (quantized to 3 deg -> cached 0.00ms!)
         swivel_deg = int(round(max(-12.0, min(12.0, mid_shift * 0.08)) / 3.0) * 3)
         if swivel_deg != 0:
           beam_spr2 = self._sprite(
-            ("hl_beam_2x_rot", bool(st.adasis_tunnel_active), swivel_deg),
+            ("hl_beam_1x_rot", bool(st.adasis_tunnel_active), swivel_deg),
             lambda b=beam_base2, ang=swivel_deg: b.rotate(-ang, resample=Image.Resampling.BICUBIC, expand=False),
           )
         else:
           beam_spr2 = beam_base2
-        da.paste_rgba_2x(beam_spr2, ex - beam_spr2.width * 0.25, hl_y0 - beam_spr2.height * 0.5 + 14.0)
+        da.paste_rgba_2x(beam_spr2, ex - beam_spr2.width * 0.5, hl_y0 - beam_spr2.height + 14.0)
       # 2) Tesla-Style EV4 Ground Autopilot Halo Ring + Deep Ambient-Occlusion Contact Shadow!
       if ego_braking:
         ego_ring_rgb = (244, 63, 94)
@@ -8913,11 +9000,11 @@ class TurzxHudRenderer:
       )
       if ego_braking and theme == "dark":
         da.ellipse((ex - 56, ego_tire_y - 9, ex + 56, ego_tire_y + 13), fill=(244, 63, 94, 58))
-      ego_sh2 = self._sprite(("car_sh2x_ego", theme), lambda: self._make_car_shadow_2x(316, 48, theme))
-      da.paste_rgba_2x(ego_sh2, ex - ego_sh2.width * 0.25, ego_tire_y - 13.0)
+      ego_sh2 = self._sprite(("car_sh1x_ego", theme), lambda: self._make_car_shadow_2x(158, 24, theme))
+      da.paste_rgba_2x(ego_sh2, ex - ego_sh2.width * 0.5, ego_tire_y - 13.0)
 
-      ey0 = ego_tire_y - (ego_spr2.height * 0.5) * 0.91 + ego_heave_px
-      da.paste_rgba_2x(ego_spr2, ex - ego_spr2.width * 0.25, ey0)
+      ey0 = ego_tire_y - ego_spr2.height * 0.91 + ego_heave_px
+      da.paste_rgba_2x(ego_spr2, ex - ego_spr2.width * 0.5, ey0)
       car_boxes.append((ex - ew * 0.5, float(ey0), float(ew), float(eh)))
 
       # 3) Active Amber LED Rear Turn Signal Blinkers on EV4 tail corners (manual OR ATC auto-blinker)!
@@ -11168,18 +11255,18 @@ class TurzxHudController:
       return 0.20, "보조 페이지"
     if self.telemetry.standstill and self.telemetry.v_kph < 0.5:
       return 0.20, "정차 절전"
-    req_fps = int(cfg.get("fps", 15))
-    # Cap auto/MAX mode (fps == 0) at crisp 15 FPS so HUD leaves ample CPU sleep headroom instead of pinning a core at 100%
-    base_fps = 15 if req_fps == 0 else max(1, req_fps)
+    req_fps = int(cfg.get("fps", 12))
+    # Cap auto/MAX mode (fps == 0) at crisp 12 FPS so HUD leaves ample CPU sleep headroom instead of pinning Core 4 at 100%
+    base_fps = 12 if req_fps == 0 else max(1, req_fps)
     temp_c = float(self.telemetry.max_temp_c)
-    if temp_c >= 82.0:
+    if temp_c >= 80.0:
       eff_fps = min(base_fps, 5)
       return 1.0 / max(1, eff_fps), f"고온 보호 {eff_fps}FPS"
-    if temp_c >= 75.0:
-      eff_fps = min(base_fps, 8)
+    if temp_c >= 74.0:
+      eff_fps = min(base_fps, 7)
       return 1.0 / max(1, eff_fps), f"고온 보호 {eff_fps}FPS"
     if temp_c >= 68.0:
-      eff_fps = min(base_fps, 12)
+      eff_fps = min(base_fps, 10)
       return 1.0 / max(1, eff_fps), f"온도 조절 {eff_fps}FPS"
     if req_fps == 0:
       return 1.0 / float(base_fps), f"실시간 {base_fps}FPS"
@@ -11426,7 +11513,7 @@ class TurzxHudController:
             portrait_jpg = encode_portrait_jpeg(
               img,
               portrait_size=p_size,
-              quality=84,
+              quality=78,
               subsampling=2,
               rotate_180=bool(cfg["rotate_180"]),
               buf=self._portrait_buf,
@@ -11466,6 +11553,9 @@ class TurzxHudController:
         if interval > 0.0:
           elapsed = time.monotonic() - frame_start
           rem = interval - elapsed
+          if usb_active and rem < 0.008:
+            # Always give Core 4 a brief breather sleep so HUD never pins a big core at 100% continuously
+            rem = 0.008
           if rem > 0.002:
             self._wake_event.wait(rem)
             self._wake_event.clear()

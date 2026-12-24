@@ -27,6 +27,7 @@ DEFAULT_LANE_W = 3.45
 MAX_SENSOR_LANES = 6
 MAX_TOTAL_LANES = 10
 ROAD_EDGE_MAX_STD = 1.35
+ROAD_EDGE_SOFT_MAX_STD = 2.40
 HYSTERESIS_FRAMES = 4
 
 
@@ -110,12 +111,12 @@ def extract_model_lane_geometry(modeldata: Any) -> dict[str, Any]:
     out["left_edge_std"] = le_std
     out["right_edge_std"] = re_std
 
-    if le0 is not None and le_std < ROAD_EDGE_MAX_STD:
+    if le0 is not None and le_std < ROAD_EDGE_SOFT_MAX_STD:
       le10 = _first_y(road_edges[0], 10)
       l_dist = -le0 if le10 is None else (0.65 * (-le0) + 0.35 * (-le10))
       if 0.5 <= l_dist <= 24.0:
         out["left_road_edge_m"] = l_dist
-    if re0 is not None and re_std < ROAD_EDGE_MAX_STD:
+    if re0 is not None and re_std < ROAD_EDGE_SOFT_MAX_STD:
       re10 = _first_y(road_edges[1], 10)
       r_dist = re0 if re10 is None else (0.65 * re0 + 0.35 * re10)
       if 0.5 <= r_dist <= 24.0:
@@ -317,6 +318,8 @@ class HybridLaneEstimator:
     lane_width_m: float = DEFAULT_LANE_W,
     left_road_edge_m: float = 0.0,
     right_road_edge_m: float = 0.0,
+    left_edge_std: float = 0.5,
+    right_edge_std: float = 0.5,
     left_lane_available: Optional[bool] = None,
     right_lane_available: Optional[bool] = None,
     left_line_yellow: bool = False,
@@ -423,7 +426,12 @@ class HybridLaneEstimator:
         raw_left_m = min(max(raw_left_m, 1.35 * w), 1.65 * w)
 
       if raw_left_m is not None:
-        alpha_l = 0.45 if (left_line_yellow or left_line_blue or left_lane_available is False) else 0.20
+        if left_line_yellow or left_line_blue or left_lane_available is False:
+          alpha_l = 0.45
+        elif left_edge_valid and left_edge_std > ROAD_EDGE_MAX_STD:
+          alpha_l = 0.08
+        else:
+          alpha_l = 0.20
         self._ema_left_m = raw_left_m if self._ema_left_m is None else (alpha_l * raw_left_m + (1.0 - alpha_l) * self._ema_left_m)
 
     if not freeze_tunnel or (right_lane_available is False and right_line_solid):
@@ -443,13 +451,18 @@ class HybridLaneEstimator:
         raw_right_m = min(raw_right_m, 0.6 * w)
 
       if raw_right_m is not None:
-        alpha_r = 0.45 if (right_lane_available is False) else 0.20
+        if right_lane_available is False:
+          alpha_r = 0.45
+        elif right_edge_valid and right_edge_std > ROAD_EDGE_MAX_STD:
+          alpha_r = 0.08
+        else:
+          alpha_r = 0.20
         self._ema_right_m = raw_right_m if self._ema_right_m is None else (alpha_r * raw_right_m + (1.0 - alpha_r) * self._ema_right_m)
 
     n_left = max(0, int(round((self._ema_left_m - 0.5 * w) / w))) if self._ema_left_m is not None else 0
     n_right = max(0, int(round((self._ema_right_m - 0.5 * w) / w))) if self._ema_right_m is not None else 0
 
-    # Apply hard physical/legal anchors + same-direction radar lower bounds
+    # Apply hard physical/legal anchors + outer-lane (L2/R2) & same-direction radar lower bounds
     if left_line_yellow:
       n_left = 0
     elif left_line_blue:
@@ -457,12 +470,14 @@ class HybridLaneEstimator:
     elif left_lane_available is False and (not left_edge_valid or (self._ema_left_m is not None and self._ema_left_m < 0.90 * w)):
       n_left = 0
     elif left_lane_available is not False:
+      if left_lane_available is True:
+        n_left = max(1, n_left)
       n_left = max(n_left, r_left)
 
     if right_lane_available is False and (right_line_solid or not right_edge_valid or (self._ema_right_m is not None and self._ema_right_m < 0.90 * w)):
       n_right = 0
     else:
-      if right_line_blue:
+      if right_line_blue or right_lane_available is True:
         n_right = max(1, n_right)
       if right_lane_available is not False:
         n_right = max(n_right, r_right)

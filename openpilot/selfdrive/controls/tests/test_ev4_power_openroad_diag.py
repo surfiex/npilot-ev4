@@ -1010,8 +1010,9 @@ class TestCanHotPathAndRelayBurstFixes:
                     bus01_rx_total=bus01, bus1_rx_total=bus1, started=False, can_valid=None, v_ego=0.0) is True
     assert g.suppressed is False
 
-  def test_ev4_post_drive_shutdown_suppresses_at_12s_and_ignores_late_iccu_bus0_wake(self):
+  def test_ev4_post_drive_shutdown_suppresses_at_6s_and_ignores_late_iccu_bus0_wake(self):
     # Reproduces 2026-12-21 000000b3--45/46 (canError + 200k err0) & 000000b4 (late ICCU wake after silence)
+    # and catches EV4 BMS (0x7E4) awake right after IG-OFF for offroad harness OBD-II snapshot.
     g = CanSilentIgnitionGuard()
     c0, c1, c2 = 1000, 1000, 1000
     # 1) Normal driving with active Bus 1 (~1900 fps)
@@ -1025,22 +1026,22 @@ class TestCanHotPathAndRelayBurstFixes:
 
     # 2) Driver parks and turns car OFF: Bus 1 freezes, canValid becomes False, Bus 0 ICCU still ticking
     t_off = 5.0
-    for step in range(24):  # 0..11.5s -> stays onroad
+    for step in range(12):  # 0..5.5s -> stays onroad
       c2 += 530
       assert g.update(now=t_off + step * 0.5, raw_ignition=True, ignition_can=False, in_car=True,
                       bus01_rx_total=c2 + c1, bus1_rx_total=c1, started=True, can_valid=False, v_ego=0.0) is True
     assert not g.suppressed
 
-    # At >= 12.0s post-drive Bus 1 silence + canValid=False -> suppresses promptly BEFORE Bus 2 TX NAK storm!
+    # At >= 6.0s post-drive Bus 1 silence + canValid=False -> suppresses promptly BEFORE BMS sleep & Bus 2 TX NAK storm!
     c2 += 530
-    assert g.update(now=t_off + 12.0, raw_ignition=True, ignition_can=False, in_car=True,
+    assert g.update(now=t_off + 6.0, raw_ignition=True, ignition_can=False, in_car=True,
                     bus01_rx_total=c2 + c1, bus1_rx_total=c1, started=True, can_valid=False, v_ego=0.0) is False
     assert g.suppressed is True
     assert g._wake_requires_bus1 is True
 
     # 3) Car goes totally silent for 3 minutes, then ICCU 12V saver wakes ONLY Bus 0 (c1 stays frozen!) -> MUST NOT WAKE!
     for step in range(1, 20):
-      assert g.update(now=t_off + 12.0 + step * 10.0, raw_ignition=True, ignition_can=False, in_car=True,
+      assert g.update(now=t_off + 6.0 + step * 10.0, raw_ignition=True, ignition_can=False, in_car=True,
                       bus01_rx_total=c2 + c1, bus1_rx_total=c1, started=False, can_valid=None, v_ego=0.0) is False
     for step in range(1, 20):
       c2 += 600

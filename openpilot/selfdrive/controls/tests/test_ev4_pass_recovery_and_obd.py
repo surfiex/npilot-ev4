@@ -740,6 +740,34 @@ class TestEv4BatteryCcncAndObdEngine(unittest.TestCase):
       self.assertEqual(bo["tpms_end"][0]["psi"], 36.6)
       self.assertAlmostEqual(bo["hvac_indoor_c"], 22.5, places=1)
 
+  def test_post_drive_retry_and_diag_log_on_no_reply(self):
+    with tempfile.TemporaryDirectory() as td:
+      uds_p = os.path.join(td, "uds.json")
+      conf_p = os.path.join(td, "obd.json")
+      lease_p = os.path.join(td, "lease")
+      log_d = os.path.join(td, "obd_logs")
+      io_empty = _MockHarnessCanIo({}, is_onroad=False, voltage_v=12.8)
+      ctrl = Ev4ObdController(
+        conf_path=conf_p,
+        uds_cache_path=uds_p,
+        log_dir=log_d,
+        can_io_factory=lambda: io_empty,
+        lease_path=lease_p,
+      )
+      from unittest.mock import patch
+      with patch("openpilot.selfdrive.controls.neokii.ev4_obd.time.sleep"):
+        ok = ctrl._run_post_drive_snapshot(io_empty)
+      self.assertFalse(ok)
+      self.assertIn("응답 없음", ctrl.get_status()["last_error"])
+      diag_file = os.path.join(log_d, "ev4_obd_diag.jsonl")
+      self.assertTrue(os.path.isfile(diag_file))
+      with open(diag_file, "r", encoding="utf-8") as fp:
+        rows = [json.loads(ln) for ln in fp if ln.strip()]
+      self.assertEqual(len(rows), 2)
+      self.assertEqual(rows[0]["status"], "no_reply")
+      self.assertEqual(rows[0]["attempt"], 1)
+      self.assertEqual(rows[1]["attempt"], 2)
+
 
 if __name__ == "__main__":
   unittest.main()

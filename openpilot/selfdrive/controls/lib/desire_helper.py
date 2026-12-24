@@ -557,6 +557,8 @@ class DesireHelper:
         lane_width_m=self._last_lane_w,
         left_road_edge_m=float(geom["left_road_edge_m"]),
         right_road_edge_m=float(geom["right_road_edge_m"]),
+        left_edge_std=float(geom["left_edge_std"]),
+        right_edge_std=float(geom["right_edge_std"]),
         left_lane_available=geom["left_lane_available"],
         right_lane_available=geom["right_lane_available"],
         left_line_yellow=bool(lc_d.get("left_yellow", False)),

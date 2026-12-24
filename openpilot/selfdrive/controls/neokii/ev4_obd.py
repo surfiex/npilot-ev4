@@ -1303,11 +1303,63 @@ class Ev4ObdController:
           "error": str(exc)[:180],
         })
 
+  def _run_post_drive_snapshot(self, can_io: Any) -> bool:
+    """Run post-drive UDS snapshot promptly before EV4 BMS sleeps, with 1 retry and explicit diagnostic logging."""
+    for attempt in (1, 2):
+      if self._stop_ev.is_set():
+        return False
+      try:
+        got_ref = [0]
+        def _do_poll(c: HarnessObdClient) -> None:
+          got_ref[0] = self.poll_once(c, "harness", include_med=True, include_slow=True)
+        self._run_with_lease(can_io, _do_poll, mode_state="polling")
+        if got_ref[0] > 0:
+          return True
+        msg = f"오프로드 OBD 응답 없음 (attempt {attempt}/2, car_v={self._car_voltage_v})"
+        with self._lock:
+          self._last_error = msg
+        self._record_diag_event("no_reply", msg, attempt=attempt)
+      except Exception as exc:
+        msg = f"오프로드 OBD 실패 (attempt {attempt}/2): {str(exc)[:140]}"
+        with self._lock:
+          self._last_error = msg
+        self._record_diag_event("error", msg, attempt=attempt)
+      if attempt == 1:
+        time.sleep(1.5)
+    return False
+
+  def _record_diag_event(self, status: str, detail: str, *, attempt: int = 1) -> None:
+    """Persist non-silent OBD attempt diagnostics when logging is enabled."""
+    with suppress(Exception):
+      from openpilot.common.swaglog import cloudlog
+      cloudlog.warning(f"ev4_obd {status}: {detail}")
+    with self._lock:
+      log_on = bool(self._config.get("logging_enabled", True))
+      car_v = self._car_voltage_v
+      ign = self._ignition_line
+    if not log_on:
+      return
+    with suppress(Exception):
+      os.makedirs(self.log_dir, exist_ok=True)
+      diag_path = os.path.join(self.log_dir, "ev4_obd_diag.jsonl")
+      rec = {
+        "at": datetime.now().isoformat(timespec="seconds"),
+        "wall": round(time.time(), 3),
+        "status": status,
+        "attempt": attempt,
+        "car_voltage_v": car_v,
+        "ignition_line": ign,
+        "detail": detail[:200],
+      }
+      with open(diag_path, "a", encoding="utf-8") as fp:
+        fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
   def _run_loop(self) -> None:
     can_io: Any = None
     prev_onroad = False
     post_drive_due_mono: float | None = None
     last_periodic_mono = 0.0
+    last_ldc_wake_wall = 0.0
 
     try:
       while not self._stop_ev.is_set():
@@ -1332,9 +1384,9 @@ class Ev4ObdController:
         car_v = st.get("car_voltage_v")
         cfg = self.get_config()
 
-        # Detect onroad -> offroad transition and schedule a 1-shot post-drive snapshot (2.0s settle)
+        # Detect onroad -> offroad transition and schedule a prompt 1-shot post-drive snapshot (0.5s settle before BMS sleeps)
         if prev_onroad and not is_onroad and cfg.get("enabled") and cfg.get("post_drive_scan", True):
-          post_drive_due_mono = time.monotonic() + 2.0
+          post_drive_due_mono = time.monotonic() + 0.5
         if is_onroad:
           post_drive_due_mono = None
           self._logger.close()
@@ -1386,16 +1438,21 @@ class Ev4ObdController:
           last_periodic_mono = time.monotonic()
           continue
 
-        # 3) Post-drive auto 1-shot snapshot
+        # 3) Post-drive auto 1-shot snapshot (with 1 retry & non-silent diagnostic logging)
         if post_drive_due_mono is not None and now >= post_drive_due_mono:
           post_drive_due_mono = None
           if cfg.get("enabled") and cfg.get("post_drive_scan", True):
-            with suppress(Exception):
-              self._run_with_lease(
-                can_io,
-                lambda c: self.poll_once(c, "harness", include_med=True, include_slow=True),
-                mode_state="polling",
-              )
+            self._run_post_drive_snapshot(can_io)
+            last_periodic_mono = time.monotonic()
+            continue
+
+        # 3.5) 12V LDC / Charging Wake 1-shot auto-poll (safe for 12V battery: requires >=13.5V & 30min cooldown)
+        if cfg.get("enabled") and cfg.get("post_drive_scan", True) and not cfg.get("charging_poll_enabled", False):
+          now_wall = time.time()
+          last_ok_wall = max(self._last_poll_wall, last_ldc_wake_wall)
+          if car_v is not None and float(car_v) >= 13.5 and (now_wall - last_ok_wall) >= 1800.0:
+            last_ldc_wake_wall = now_wall
+            self._run_post_drive_snapshot(can_io)
             last_periodic_mono = time.monotonic()
             continue
 
