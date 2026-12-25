@@ -42,6 +42,7 @@ ONROAD_CYCLE_TIME = 1  # seconds to wait offroad after requesting an onroad cycl
 
 CAN_SILENT_OFFROAD_S = 45.0
 CAN_INVALID_OFFROAD_S = 45.0
+CAN_COLD_ICCU_OFFROAD_S = 15.0
 CAN_POST_DRIVE_INVALID_OFFROAD_S = 6.0
 CAN_POST_DRIVE_BUS1_SILENT_S = 4.0
 CAN_WAKE_MIN_DELTA = 50
@@ -149,9 +150,11 @@ class CanSilentIgnitionGuard:
                invalid_offroad_s: float = CAN_INVALID_OFFROAD_S,
                suppress_hold_s: float = CAN_SUPPRESS_HOLD_S,
                post_drive_invalid_offroad_s: float = CAN_POST_DRIVE_INVALID_OFFROAD_S,
-               post_drive_bus1_silent_s: float = CAN_POST_DRIVE_BUS1_SILENT_S):
+               post_drive_bus1_silent_s: float = CAN_POST_DRIVE_BUS1_SILENT_S,
+               cold_iccu_offroad_s: float = CAN_COLD_ICCU_OFFROAD_S):
     self.silent_offroad_s = float(silent_offroad_s)
     self.invalid_offroad_s = float(invalid_offroad_s)
+    self.cold_iccu_offroad_s = float(cold_iccu_offroad_s)
     self.post_drive_invalid_offroad_s = float(post_drive_invalid_offroad_s)
     self.post_drive_bus1_silent_s = float(post_drive_bus1_silent_s)
     self.wake_min_delta = int(wake_min_delta)
@@ -290,7 +293,14 @@ class CanSilentIgnitionGuard:
       and can_invalid_s >= self.post_drive_invalid_offroad_s
       and bus1_silent_s >= self.post_drive_bus1_silent_s
     )
-    cold_iccu_charging = (
+    cold_iccu_fast = (
+      bus1_rx_total is not None
+      and not self._saw_bus1_traffic
+      and self._saw_bus01_traffic
+      and can_invalid_s >= self.cold_iccu_offroad_s
+      and bus1_silent_s >= self.cold_iccu_offroad_s
+    )
+    cold_iccu_charging = cold_iccu_fast or (
       can_invalid_s >= self.invalid_offroad_s
       and (bus1_rx_total is None or bus1_silent_s >= self.silent_offroad_s)
     )

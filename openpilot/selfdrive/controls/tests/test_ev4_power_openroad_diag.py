@@ -97,6 +97,22 @@ class TestCanSilentIgnitionGuard:
                     bus01_rx_total=0, started=True, can_valid=False, v_ego=0.0) is False
     assert g.suppressed
 
+  def test_cold_iccu_charging_bus0_active_bus1_dead_suppresses_after_15s(self):
+    g = CanSilentIgnitionGuard(silent_offroad_s=45.0, cold_iccu_offroad_s=15.0)
+    rx = 100
+    assert g.update(now=0.0, raw_ignition=True, ignition_can=False, in_car=True,
+                    bus01_rx_total=rx, bus1_rx_total=0, started=True, can_valid=False, v_ego=0.0) is True
+    # Active Bus 0 frames with zero Bus 1 traffic -> still onroad at 14s
+    rx += 500
+    assert g.update(now=14.0, raw_ignition=True, ignition_can=False, in_car=True,
+                    bus01_rx_total=rx, bus1_rx_total=0, started=True, can_valid=False, v_ego=0.0) is True
+    assert not g.suppressed
+    # At 15.5s -> suppresses ghost onroad cleanly
+    rx += 500
+    assert g.update(now=15.5, raw_ignition=True, ignition_can=False, in_car=True,
+                    bus01_rx_total=rx, bus1_rx_total=0, started=True, can_valid=False, v_ego=0.0) is False
+    assert g.suppressed
+
 
 class TestOpenRoadCruiseGuard:
   def _call(self, g, **overrides):

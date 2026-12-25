@@ -1198,7 +1198,7 @@ def normalize_git_updater_config(
 
 
 def _atomic_write_json_file(path: str, payload: dict[str, Any]) -> None:
-  parent = os.path.dirname(path)
+  parent = os.path.dirname(os.path.abspath(path))
   if parent:
     os.makedirs(parent, exist_ok=True)
   fd, tmp = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=parent or ".")
@@ -1208,6 +1208,14 @@ def _atomic_write_json_file(path: str, payload: dict[str, Any]) -> None:
       fh.flush()
       os.fsync(fh.fileno())
     os.replace(tmp, path)
+    try:
+      dir_fd = os.open(parent, os.O_RDONLY)
+      try:
+        os.fsync(dir_fd)
+      finally:
+        os.close(dir_fd)
+    except (OSError, AttributeError):
+      pass
   except Exception:
     try:
       os.unlink(tmp)
@@ -1959,7 +1967,7 @@ header{position:sticky;top:0;z-index:30;background:var(--header-bg);backdrop-fil
 .term-input-row{display:flex;gap:8px;margin-top:10px;align-items:center;}
 .term-input-row input{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:#090e1a;color:#e2e8f0;border-color:#334155;}
 @media (max-width:899px){
-  body{padding-bottom:calc(82px + env(safe-area-inset-bottom,0px));}
+  body{padding-bottom:calc(96px + env(safe-area-inset-bottom,0px));}
   .header-inner{padding:8px 12px;}
   .meta{display:none !important;}
   .desk-only{display:none !important;}
@@ -1967,6 +1975,10 @@ header{position:sticky;top:0;z-index:30;background:var(--header-bg);backdrop-fil
   .m-status-chip{display:inline-flex;align-items:center;gap:4px;}
   .title.desk-brand{display:none;}
   .mobile-back-bar{display:none !important;}
+  .m-only{display:inline-flex !important;}
+  body.mobile-menu-open #btn-m-menu-back{display:none !important;}
+  .card-head{flex-wrap:wrap;}
+  .tbl td:last-child{white-space:normal;word-break:break-word;}
   input[type=text],input[type=search],input[type=number],select,textarea{font-size:16px !important;}
   .btn{min-height:44px;}
   .bottom-nav{position:fixed;left:0;right:0;bottom:0;z-index:40;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));background:var(--bnav-bg);backdrop-filter:blur(14px);border-top:1px solid var(--border);padding:6px 6px calc(6px + env(safe-area-inset-bottom,0px));box-shadow:0 -4px 16px rgba(15,23,42,.08);}
@@ -1982,6 +1994,7 @@ header{position:sticky;top:0;z-index:30;background:var(--header-bg);backdrop-fil
   .term-chips{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));}
   .row-btns .btn{flex:1 1 calc(50% - 4px);}
 }
+.m-only{display:none;}
 .meta{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap;font-size:12px;color:var(--muted);}
 .pill{display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;font-weight:700;font-size:12px;background:var(--surface2);border:1px solid var(--border);color:var(--text-sub);}
 .pill.onroad{color:var(--ok);border-color:var(--ok-border);background:var(--ok-soft);}
@@ -2042,7 +2055,7 @@ header{position:sticky;top:0;z-index:30;background:var(--header-bg);backdrop-fil
   .content{padding-top:0;}
   .grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;}
 }
-.card{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:15px 16px;box-shadow:var(--shadow);display:flex;flex-direction:column;transition:opacity .15s ease;}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:15px 16px;box-shadow:var(--shadow);display:flex;flex-direction:column;min-width:0;transition:opacity .15s ease;}
 .card.inactive-hint{opacity:.62;background:var(--surface2);}
 .card.dimmed{opacity:.46;pointer-events:none;background:var(--surface2);}
 .card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;}
@@ -2126,7 +2139,7 @@ body.hide-dev-keys .card-key{display:none;}
 .trip-main{min-width:0;flex:1;}
 .trip-title{font-weight:700;font-size:13.5px;color:var(--text);}
 .trip-sub{font-size:12px;color:var(--text-sub);margin-top:2px;}
-.tbl-wrap{overflow-x:auto;margin-top:10px;}
+.tbl-wrap{overflow-x:auto;max-width:100%;margin-top:10px;}
 .tbl{width:100%;border-collapse:collapse;font-size:12.5px;}
 .tbl th,.tbl td{padding:7px 8px;border-bottom:1px solid var(--border);text-align:right;white-space:nowrap;}
 .tbl th:first-child,.tbl td:first-child{text-align:left;font-weight:700;}
@@ -2222,6 +2235,7 @@ select{min-height:44px;font-weight:600;}
   <div class="header-inner">
     <div class="top-row">
       <div class="brand">
+        <button class="icon-btn m-only" id="btn-m-menu-back" type="button" onclick="openMobileMenu()" aria-label="전체 메뉴" title="전체 메뉴">←</button>
         <span class="brand-dot" id="brand-dot"></span>
         <div class="title desk-brand">nPilot 제어 센터</div>
         <div class="m-head-title" id="m-head-title">nPilot</div>
@@ -3203,6 +3217,7 @@ function navigateToTab(tabId, opts){
     loadTerminalData(true);
     renderBody();
   }else if(tabId === "device"){
+    renderBody();
     loadDiskBreakdown();
     loadState(false);
     if(!timers._devAuto){
@@ -3314,20 +3329,69 @@ function renderTabs(){
   });
 }
 
-function scheduleSave(group, key, val){
-  const tk = group + ":" + key;
+const pendingSaves = {};
+
+async function flushPendingSaves(useKeepalive){
+  const entries = Object.entries(pendingSaves);
+  if(!entries.length) return;
+  const tasks = [];
+  for(const [tk, info] of entries){
+    clearTimeout(timers[tk]);
+    delete timers[tk];
+    delete pendingSaves[tk];
+    if(!info) continue;
+    if(useKeepalive && navigator.sendBeacon){
+      try{
+        const blob = new Blob([JSON.stringify(info.body)], {type: "application/json"});
+        navigator.sendBeacon(info.path, blob);
+      }catch(_e){
+        try{ fetch(info.path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(info.body), keepalive: true}); }catch(__e){}
+      }
+    }else if(useKeepalive){
+      try{ fetch(info.path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(info.body), keepalive: true}); }catch(_e){}
+    }else{
+      tasks.push(
+        api(info.path, info.body).then(r => {
+          if(info.onDone) info.onDone(r);
+        }).catch(e => {
+          showToast("저장 실패: " + e.message, "err");
+        })
+      );
+    }
+  }
+  if(tasks.length) await Promise.all(tasks);
+}
+
+window.addEventListener("pagehide", () => { flushPendingSaves(true); });
+window.addEventListener("beforeunload", () => { flushPendingSaves(true); });
+
+function scheduleSave(group, key, val, immediate){
+  const tk = "ntune:" + group + ":" + key;
   clearTimeout(timers[tk]);
-  timers[tk] = setTimeout(async () => {
+  const payload = {group, values: {[key]: val}};
+  const execSave = async () => {
+    delete timers[tk];
+    delete pendingSaves[tk];
     try{
-      const r = await api("/api/ntune", {group, values: {[key]: val}});
-      state.ntune[group] = r.values;
+      const r = await api("/api/ntune", payload);
+      if(state && state.ntune) state.ntune[group] = r.values;
       renderTabs();
-      showToast("실시간 반영됨 (" + key + ")", "ok");
+      showToast("저장됨 (" + key + ")", "ok");
     }catch(e){
       showToast("저장 실패: " + e.message, "err");
       loadState(false);
     }
-  }, 120);
+  };
+  if(immediate){
+    execSave();
+    return;
+  }
+  pendingSaves[tk] = {
+    path: "/api/ntune",
+    body: payload,
+    onDone: (r) => { if(state && state.ntune && r && r.values) state.ntune[group] = r.values; },
+  };
+  timers[tk] = setTimeout(execSave, 120);
 }
 
 function makeFieldCard(group, spec, opts){
@@ -3349,7 +3413,7 @@ function makeFieldCard(group, spec, opts){
       const nv = state.ntune[group][spec.key] >= 0.5 ? 0.0 : 1.0;
       state.ntune[group][spec.key] = nv;
       btn.classList.toggle("on", nv >= 0.5);
-      scheduleSave(group, spec.key, nv);
+      scheduleSave(group, spec.key, nv, true);
       if(group === "common" && ["useLiveSteerRatio","autoOvertakeEnabled"].includes(spec.key)){
         renderBody();
       }
@@ -3372,7 +3436,7 @@ function makeFieldCard(group, spec, opts){
         const nv = Number(cval);
         state.ntune[group][spec.key] = nv;
         buttons.forEach((b, bIdx) => b.classList.toggle("active", bIdx === idx));
-        scheduleSave(group, spec.key, nv);
+        scheduleSave(group, spec.key, nv, true);
         if(group === "common" && ["atcMode","autoOvertakeProfile"].includes(spec.key)){
           renderBody();
         }
@@ -3922,8 +3986,16 @@ function makeParamCard(spec, disabled){
         state.params[spec.key] = rounded;
         badge.textContent = rounded + (spec.unit ? " " + spec.unit : "");
         badge.classList.toggle("changed", rounded !== def);
-        clearTimeout(timers["p:" + spec.key]);
-        timers["p:" + spec.key] = setTimeout(() => {
+        const tk = "p:" + spec.key;
+        clearTimeout(timers[tk]);
+        pendingSaves[tk] = {
+          path: "/api/params",
+          body: {key: spec.key, value: rounded},
+          onDone: (r) => { if(state && state.params && r) state.params[spec.key] = r.value; },
+        };
+        timers[tk] = setTimeout(() => {
+          delete timers[tk];
+          delete pendingSaves[tk];
           saveParam(spec.key, rounded, spec.label + ": " + rounded + (spec.unit ? " " + spec.unit : ""))
             .catch(e => { showToast(e.message, "err"); loadState(false); });
         }, 150);
@@ -4070,6 +4142,9 @@ function renderBaseBackupTab(root){
 
 async function runAction(action, confirmMsg){
   if(confirmMsg && !confirm(confirmMsg)) return;
+  if(action === "reboot" || action === "poweroff"){
+    await flushPendingSaves(false);
+  }
   gitBusy = true;
   renderBody();
   try{
@@ -5526,7 +5601,7 @@ function renderBatteryTab(root){
     <div class="tbl-wrap"><table class="tbl"><tbody>
       <tr><td>최고 / 최저 셀 전압</td><td>${b.cell_max_mv ? (b.cell_max_mv/1000).toFixed(3) + " V" : "-"} / ${b.cell_min_mv ? (b.cell_min_mv/1000).toFixed(3) + " V" : "-"}</td></tr>
       <tr><td>배터리 최저 / 최고 온도</td><td>${b.temp_min_c != null ? Number(b.temp_min_c).toFixed(cTemps.length ? 2 : 1) + "°C" : "-"} / ${b.temp_max_c != null ? Number(b.temp_max_c).toFixed(cTemps.length ? 2 : 1) + "°C" : "-"}</td></tr>
-      <tr><td>13채널 정밀 온도 (0x215)</td><td>${cTempTxt}${cTempDetail ? `<div style="font-size:11px;color:var(--muted);margin-top:2px;">${escHtml(cTempDetail)}</div>` : ""}</td></tr>
+      <tr><td>13채널 정밀 온도 (0x215)</td><td>${cTempTxt}${cTempDetail ? `<div style="font-size:11px;color:var(--muted);margin-top:2px;white-space:normal;word-break:break-word;line-height:1.45;">${escHtml(cTempDetail)}</div>` : ""}</td></tr>
       <tr><td>모듈 센서 4채널 (0x150)</td><td>${mods}</td></tr>
       <tr><td>12V 보조배터리</td><td>${b.aux_12v != null ? Number(b.aux_12v).toFixed(2) + " V" : "-"}</td></tr>
     </tbody></table></div>`;
@@ -6075,9 +6150,19 @@ function renderHudTab(root){
       </div>
     </div>
     <div class="hud-preview-box"><img class="hud-preview-img" id="hud-prev-img" src="/api/hud/preview.jpg?t=${hudPreviewTs}" alt="TURZX HUD 미리보기"></div>`;
+  const prevImg = prevCard.querySelector("#hud-prev-img");
+  let prevRetried = false;
+  prevImg.onerror = () => {
+    if(prevRetried) return;
+    prevRetried = true;
+    setTimeout(() => {
+      if(activeTab === "hud") prevImg.src = "/api/hud/preview.jpg?t=" + Date.now();
+    }, 600);
+  };
   prevCard.querySelector("#btn-hud-ref").onclick = () => {
+    prevRetried = false;
     hudPreviewTs = Date.now();
-    prevCard.querySelector("#hud-prev-img").src = "/api/hud/preview.jpg?t=" + hudPreviewTs;
+    prevImg.src = "/api/hud/preview.jpg?t=" + hudPreviewTs;
   };
   prevCard.querySelector("#btn-hud-auto").onclick = () => {
     hudAutoPreview = !hudAutoPreview;
@@ -7271,7 +7356,25 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
     self._send_common_headers("application/json; charset=utf-8", 0)
     self.end_headers()
 
+  def end_headers(self) -> None:
+    self._resp_started = True
+    super().end_headers()
+
   def do_GET(self) -> None:
+    self._resp_started = False
+    try:
+      self._dispatch_GET()
+    except (BrokenPipeError, ConnectionResetError):
+      return
+    except Exception as exc:
+      cloudlog.exception(f"ntune_web GET error on {self.path}: {exc}")
+      if not getattr(self, "_resp_started", False):
+        try:
+          self._send_json(500, {"ok": False, "error": str(exc)})
+        except Exception:
+          pass
+
+  def _dispatch_GET(self) -> None:
     parsed = urlparse(self.path)
     path = parsed.path
     query = parse_qs(parsed.query)
@@ -7423,6 +7526,20 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
     self._send_json(404, {"ok": False, "error": "Not found"})
 
   def do_POST(self) -> None:
+    self._resp_started = False
+    try:
+      self._dispatch_POST()
+    except (BrokenPipeError, ConnectionResetError):
+      return
+    except Exception as exc:
+      cloudlog.exception(f"ntune_web POST error on {self.path}: {exc}")
+      if not getattr(self, "_resp_started", False):
+        try:
+          self._send_json(500, {"ok": False, "error": str(exc)})
+        except Exception:
+          pass
+
+  def _dispatch_POST(self) -> None:
     path = urlparse(self.path).path
     try:
       body = self._read_json_body()
@@ -7769,10 +7886,20 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
           self.server.summary_collector.save_current_snapshot()
         except Exception:
           pass
+        if hasattr(os, "sync"):
+          try:
+            os.sync()
+          except OSError:
+            pass
         with self.server.write_lock:
           self.server.params.put_bool("DoReboot", True, block=True)
         status, payload = 200, {"ok": True, "action": "reboot", "message": "콤마4 재부팅을 요청했습니다. 잠시 후 다시 접속해 주세요."}
       elif action == "poweroff":
+        if hasattr(os, "sync"):
+          try:
+            os.sync()
+          except OSError:
+            pass
         with self.server.write_lock:
           self.server.params.put_bool("DoShutdown", True, block=True)
         status, payload = 200, {"ok": True, "action": "poweroff", "message": "콤마4 전원 종료를 요청했습니다."}

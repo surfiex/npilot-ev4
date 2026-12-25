@@ -230,13 +230,28 @@ class TestSpasSteerFrameAndAssist(unittest.TestCase):
     owns_cd, _, _ = ctrl.update(f_mid, cc, cs_ok, 220.0, now=t_mid, max_kph_override=25.0)
     self.assertFalse(owns_cd)
 
-    # After cooldown expires, can re-enter cleanly
+    # After cooldown expires, 2nd attempt can re-enter; 2nd consecutive MDPS reject locks out session
     f_after = f_rej + SPAS_ASSIST_REJECT_COOLDOWN_FRAMES + 1
     t_after = now + f_after * 0.01
-    cs_ok.spas_monitor = _make_ready_monitor(t_after)
-    owns_after, _, msgs_after = ctrl.update(f_after, cc, cs_ok, 220.0, now=t_after, max_kph_override=25.0)
+    cs_rej2 = _make_cs(v_kph=15.0, angle_deg=160.0, pa_mode=3, monitor=_make_ready_monitor(t_after))
+    owns_after, _, msgs_after = ctrl.update(f_after, cc, cs_rej2, 220.0, now=t_after, max_kph_override=25.0)
     self.assertTrue(owns_after)
     self.assertEqual(msgs_after[0].dat[11], 0x10)
+    for k in range(1, SPAS_ASSIST_ECHO_WAIT_FRAMES + 2):
+      tk = t_after + k * 0.01
+      if k % 2 == 0:
+        _refresh_monitor(cs_rej2.spas_monitor, tk)
+      owns_k, _, _ = ctrl.update(f_after + k, cc, cs_rej2, 220.0, now=tk, max_kph_override=25.0)
+    self.assertFalse(owns_k)
+    self.assertTrue(ctrl.session_rejected)
+
+    # Even after cooldown expires with MDPS mode 4, session remains locked out
+    f_lock = f_after + SPAS_ASSIST_ECHO_WAIT_FRAMES + SPAS_ASSIST_REJECT_COOLDOWN_FRAMES + 10
+    t_lock = now + f_lock * 0.01
+    cs_ok = _make_cs(v_kph=15.0, angle_deg=160.0, pa_mode=4, monitor=_make_ready_monitor(t_lock))
+    owns_lock, _, msgs_lock = ctrl.update(f_lock, cc, cs_ok, 220.0, now=t_lock, max_kph_override=25.0)
+    self.assertFalse(owns_lock)
+    self.assertEqual(msgs_lock, [])
 
   def test_spas_assist_driver_override_debounce_and_gas_instant_exit(self):
     cp = _make_ev4_cp()
@@ -370,7 +385,7 @@ class TestEv4ReverseAutoHazard(unittest.TestCase):
 
   def test_ntune_schema_and_web_sections_expose_new_options(self):
     defaults = ntune_defaults(GroupType.COMMON)
-    self.assertEqual(defaults["ev4SpasSteerMaxKph"], 25.0)
+    self.assertEqual(defaults["ev4SpasSteerMaxKph"], 0.0)
     self.assertEqual(defaults["ev4ReverseAutoHazard"], 1.0)
     specs = {s["key"]: s for s in NTUNE_SCHEMA[GroupType.COMMON]}
     self.assertEqual(specs["ev4SpasSteerMaxKph"]["max"], 25.0)

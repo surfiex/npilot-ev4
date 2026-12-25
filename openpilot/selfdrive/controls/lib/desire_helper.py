@@ -85,6 +85,8 @@ MANUAL_TURN_TARGET_KPH = 21.0
 MANUAL_TURN_PEAK_COMMIT_DEG = 65.0
 MANUAL_TURN_UNWIND_DROP_DEG = 45.0
 MANUAL_TURN_UNWIND_DONE_DEG = 55.0
+MANUAL_TURN_OPP_TORQUE_DEBOUNCE_S = 0.25
+MANUAL_TURN_OPP_TORQUE_INSTANT_ABS = 650.0
 AUTO_LANE_MIN_EDGE_DIST_M = 2.2
 AUTO_LANE_MIN_EDGE_DIST_FAR_M = 2.2
 AUTO_LANE_OPENING_NEAR_M = 1.6
@@ -210,6 +212,8 @@ class DesireHelper:
     self._manual_turn_latched_dir = LaneChangeDirection.none
     self._manual_turn_peak_steer_deg: float = 0.0
     self._manual_turn_done_dir = LaneChangeDirection.none
+    self._manual_turn_opp_timer: float = 0.0
+    self._blinker_ignore_low_speed: bool = False
     self.lane_estimator = HybridLaneEstimator() if HybridLaneEstimator is not None else None
     self.last_lane_estimate = LanePositionEstimate() if LanePositionEstimate is not None else None
     self._last_lane_w: float = DEFAULT_LANE_W
@@ -394,6 +398,7 @@ class DesireHelper:
     self.manual_turn_dir = LaneChangeDirection.none
     self._manual_turn_latched_dir = LaneChangeDirection.none
     self._manual_turn_peak_steer_deg = 0.0
+    self._manual_turn_opp_timer = 0.0
 
   def _is_intersection_turn_context(
     self,
@@ -457,6 +462,7 @@ class DesireHelper:
     self.manual_blocked_reason = ""
     self._clear_manual_turn()
     self._manual_turn_done_dir = LaneChangeDirection.none
+    self._blinker_ignore_low_speed = False
     self.queued_dir = LaneChangeDirection.none
     self._opp_torque_timer = 0.0
     self._post_cross_timer = 0.0
@@ -580,6 +586,7 @@ class DesireHelper:
 
     if not one_blinker or blinker_direction != self.prev_blinker_direction:
       self.blinker_ignore = False
+      self._blinker_ignore_low_speed = False
       self.next_lane_change = False
       self._clear_manual_turn()
       self._manual_turn_done_dir = LaneChangeDirection.none
@@ -732,6 +739,8 @@ class DesireHelper:
           not self.prev_one_blinker or blinker_direction != self.prev_blinker_direction
         )
         geom_avail_turn = self._side_geom_available(modeldata, blinker_direction) if one_blinker else True
+        if one_blinker and self.blinker_ignore and not self._blinker_ignore_low_speed and v_ego < MANUAL_LOW_SPEED_TURN_MAX_MS:
+          self.blinker_ignore = False
         turn_context = one_blinker and not self.blinker_ignore and self._is_intersection_turn_context(
           blinker_direction, v_ego, geom_avail_turn, curvature, ev4_eff, atc_dec,
         )
@@ -740,10 +749,21 @@ class DesireHelper:
           # so EV4 never changes lanes across a solid yellow centerline into oncoming traffic.
           steer_deg = float(getattr(carstate, "steeringAngleDeg", 0.0) or 0.0)
           signed_steer = steer_deg if blinker_direction == LaneChangeDirection.left else -steer_deg
-          opp_turn_torque = steering_pressed and (
+          opp_turn_raw = steering_pressed and (
             (steering_torque < 0 and blinker_direction == LaneChangeDirection.left) or
             (steering_torque > 0 and blinker_direction == LaneChangeDirection.right)
           )
+          if opp_turn_raw:
+            self._manual_turn_opp_timer += DT_MDL
+          else:
+            self._manual_turn_opp_timer = 0.0
+          if self._manual_turn_latched_dir == blinker_direction:
+            opp_turn_torque = opp_turn_raw and (
+              abs(steering_torque) >= MANUAL_TURN_OPP_TORQUE_INSTANT_ABS
+              or (self._manual_turn_opp_timer + 1e-6 >= MANUAL_TURN_OPP_TORQUE_DEBOUNCE_S)
+            )
+          else:
+            opp_turn_torque = opp_turn_raw
           try:
             spas_max_kph = max(0.0, float(ntune_common_get("ev4SpasSteerMaxKph")))
           except Exception:
@@ -768,10 +788,13 @@ class DesireHelper:
             elif not opp_turn_torque and abs(steer_deg) < eff_max_steer and v_ego < MANUAL_TURN_CONTEXT_MAX_MS:
               self.manual_turn_dir = blinker_direction
             else:
+              if opp_turn_torque:
+                self._blinker_ignore_low_speed = True
               self._clear_manual_turn()
           elif v_ego >= MANUAL_LOW_SPEED_TURN_MIN_MS and not opp_turn_torque and abs(steer_deg) < eff_max_steer:
             self._manual_turn_latched_dir = blinker_direction
             self._manual_turn_peak_steer_deg = max(0.0, signed_steer)
+            self._manual_turn_opp_timer = 0.0
             self.manual_turn_dir = blinker_direction
         elif fresh_blinker and not below_lane_change_speed and not self.blinker_ignore:
           self.lane_change_state = LaneChangeState.preLaneChange

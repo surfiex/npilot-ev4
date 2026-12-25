@@ -216,6 +216,18 @@ def load_obd_config(conf_path: str | None = None) -> dict[str, Any]:
   return dict(EV4_OBD_CONFIG_DEFAULTS)
 
 
+def _fsync_dir(path: str) -> None:
+  dir_path = os.path.dirname(os.path.abspath(path))
+  if not dir_path:
+    return
+  with suppress(OSError, AttributeError):
+    fd = os.open(dir_path, os.O_RDONLY)
+    try:
+      os.fsync(fd)
+    finally:
+      os.close(fd)
+
+
 def save_obd_config(updates: dict[str, Any], conf_path: str | None = None) -> dict[str, Any]:
   cur = load_obd_config(conf_path)
   nxt = normalize_obd_config(updates, cur)
@@ -226,7 +238,11 @@ def save_obd_config(updates: dict[str, Any], conf_path: str | None = None) -> di
   tmp = f"{p}.tmp.{os.getpid()}"
   with open(tmp, "w", encoding="utf-8") as f:
     json.dump(nxt, f, indent=2)
+    f.flush()
+    with suppress(OSError):
+      os.fsync(f.fileno())
   os.replace(tmp, p)
+  _fsync_dir(p)
   return nxt
 
 
@@ -309,7 +325,7 @@ class CerealHarnessCanIo:
     self._can_list_to_can_capnp = can_list_to_can_capnp
     self._state_sm = messaging.SubMaster(["pandaStates", "deviceState", "carState", "selfdriveState"])
     self._can_sock = messaging.sub_sock("can", conflate=False)
-    self._sendcan_pm = messaging.PubMaster(["sendcan"])
+    self._sendcan_pm: Any | None = None
 
   def read_state(self) -> dict[str, Any]:
     self._state_sm.update(0)
@@ -387,11 +403,38 @@ class CerealHarnessCanIo:
         out.append((int(frame.address), bytes(frame.dat), int(frame.src)))
     return out
 
+  def open_sendcan(self) -> None:
+    if self._sendcan_pm is None:
+      self._sendcan_pm = self._messaging.PubMaster(["sendcan"])
+
+  def close_sendcan(self) -> None:
+    pm = self._sendcan_pm
+    self._sendcan_pm = None
+    if pm is not None:
+      with suppress(Exception):
+        del pm
+
   def send_can_frame(self, addr: int, dat: bytes, bus: int) -> None:
     msg = self._can_list_to_can_capnp([(int(addr), bytes(dat), int(bus))], msgtype="sendcan", valid=True)
-    self._sendcan_pm.send("sendcan", msg)
+    self.open_sendcan()
+    try:
+      self._sendcan_pm.send("sendcan", msg)
+    except Exception as exc:
+      ename = type(exc).__name__
+      etext = str(exc)
+      if ("Address already in use" in etext) or ("EADDRINUSE" in etext) or ("MultiplePublishersError" in ename):
+        st = self.read_state()
+        if st.get("is_onroad"):
+          raise
+        self.close_sendcan()
+        time.sleep(0.15)
+        self.open_sendcan()
+        self._sendcan_pm.send("sendcan", msg)
+      else:
+        raise
 
   def close(self) -> None:
+    self.close_sendcan()
     with suppress(Exception):
       del self._can_sock
 
@@ -451,6 +494,8 @@ class HarnessObdClient:
           if on_trace is not None:
             v_str = f"{float(st['car_voltage_v']):.2f}V" if st.get("car_voltage_v") is not None else "--V"
             on_trace(f"2단계: pandad ELM327(OBD_CAN2) 전환 완료 (전압 {v_str})", "ok")
+          if hasattr(self.can_io, "open_sendcan"):
+            self.can_io.open_sendcan()
           self.can_io.drain_can_rx()
           return
         self._refresh_leases()
@@ -464,6 +509,9 @@ class HarnessObdClient:
 
   def close(self) -> None:
     self._opened = False
+    if hasattr(self.can_io, "close_sendcan"):
+      with suppress(Exception):
+        self.can_io.close_sendcan()
     self.lease.release()
 
   def read_did(
@@ -1553,11 +1601,12 @@ class Ev4ObdController:
       if not entered_offroad:
         raise TimeoutError("일시 오프로드 전환 시간 초과 (콤마4 재부팅 후 다시 시도하세요)")
       self._push_trace("0단계 완료: 일시 오프로드 전환 완료 (시동 ON · EV4 CGW 활성)", "ok")
-      if self._stop_ev.is_set() or (cancel_ev is not None and cancel_ev.is_set()):
-        raise RuntimeError("사용자에 의해 P단 OBD 진단이 중단되었습니다")
-      time.sleep(0.3)
-      if self._stop_ev.is_set() or (cancel_ev is not None and cancel_ev.is_set()):
-        raise RuntimeError("사용자에 의해 P단 OBD 진단이 중단되었습니다")
+      settle_deadline = time.monotonic() + 1.5
+      while time.monotonic() < settle_deadline:
+        if self._stop_ev.is_set() or (cancel_ev is not None and cancel_ev.is_set()):
+          raise RuntimeError("사용자에 의해 P단 OBD 진단이 중단되었습니다")
+        self._park_pause_lease.refresh()
+        time.sleep(0.1)
       self._run_with_lease(
         can_io,
         fn,
@@ -1705,7 +1754,7 @@ class Ev4ObdController:
         car_v = st.get("car_voltage_v")
         cfg = self.get_config()
 
-        # Detect onroad -> offroad transition and schedule a prompt 1-shot post-drive snapshot (0.5s settle before BMS sleeps)
+        # Detect onroad -> offroad transition and schedule a 1-shot post-drive snapshot (2.0s settle so card releases sendcan)
         if (
           prev_onroad
           and not is_onroad
@@ -1714,7 +1763,7 @@ class Ev4ObdController:
           and time.monotonic() >= suppress_post_drive_until
           and not self._park_pause_lease.is_active()
         ):
-          post_drive_due_mono = time.monotonic() + 0.5
+          post_drive_due_mono = time.monotonic() + 2.0
         if is_onroad:
           post_drive_due_mono = None
           offroad_since_mono = None

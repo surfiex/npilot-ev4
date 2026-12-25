@@ -117,8 +117,8 @@ NTUNE_SCHEMA: dict[str, list[dict]] = {
      "desc": "차선 안에서 목표 주행 위치를 왼쪽(-) 또는 오른쪽(+)으로 cm 단위 이동합니다."},
     {"key": "latSuspendAngleDeg", "label": "급회전 수동개입 일시정지 각도", "min": 0.0, "max": 175.0, "default": 0.0, "step": 5.0, "unit": "°", "kind": "float",
      "desc": "0이면 기본 보호(176.7° 자동 일시정지)만 사용합니다."},
-    {"key": "ev4SpasSteerMaxKph", "label": "저속 광각 조향 보조 최대 속도 (SPAS1)", "min": 0.0, "max": 25.0, "default": 25.0, "step": 1.0, "unit": "km/h", "kind": "float",
-     "desc": "0=끄기, 1~25 km/h(Panda 하드웨어 상한 27 km/h): 저속 급회전·유턴 시 176.7°를 넘어 SPAS1(0x165)로 최대 ±450°까지 보조합니다. MDPS 미응답 시 0.15초 내 0x0CB로 자동 복귀하며 Panda 하드웨어 각속도(3.5°/프레임)·실제각 검증이 상시 작동합니다."},
+    {"key": "ev4SpasSteerMaxKph", "label": "저속 광각 조향 보조 최대 속도 (SPAS1)", "min": 0.0, "max": 25.0, "default": 0.0, "step": 1.0, "unit": "km/h", "kind": "float",
+     "desc": "기본 0(끄기 권장): EV4 ccNC MDPS가 주행(D) 중 단독 SPAS1(0x165) 조향을 거부해 토크 공백·반동이 발생할 수 있습니다. 테스트 시에만 1~25 km/h로 설정하세요(2회 연속 거부 시 해당 주행 자동 잠금)."},
     {"key": "ev4ReverseAutoHazard", "label": "후진(R) 시 자동 비상등", "min": 0.0, "max": 2.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "choice", "rec": "권장",
      "choices": [0.0, 1.0, 2.0],
      "labels": ["끄기", "자동 0x1EA (권장)", "보조 0x16A (SPAS2)"],
@@ -257,6 +257,14 @@ def _atomic_write_json(path: str, conf: dict) -> None:
     os.chmod(tmp_path, 0o666)
     os.replace(tmp_path, path)
     tmp_path = None
+    try:
+      dir_fd = os.open(parent, os.O_RDONLY)
+      try:
+        os.fsync(dir_fd)
+      finally:
+        os.close(dir_fd)
+    except (OSError, AttributeError):
+      pass
   finally:
     if tmp_path is not None and os.path.exists(tmp_path):
       try:

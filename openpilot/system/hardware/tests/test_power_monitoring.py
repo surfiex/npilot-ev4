@@ -229,3 +229,25 @@ class TestPowerMonitoring(OpenpilotTestCase):
     assert not pm.should_shutdown(False, True, offroad_timestamp, True)
     set_mock_time(offroad_timestamp + 180)
     assert pm.should_shutdown(False, True, offroad_timestamp, True)
+
+  def test_external_iccu_charging_defers_shutdown_until_voltage_drops(self):
+    self.params.put("MaxTimeOffroadMin", 5, block=True)
+    pm = PowerMonitoring()
+    pm.car_battery_capacity_uWh = CAR_BATTERY_CAPACITY_uWh
+    offroad_timestamp = 10.
+    pm.car_voltage_mV = 14450.0
+    pm.car_voltage_instant_mV = 14450.0
+
+    # External ICCU/LDC charging (14.45V) defers timeout shutdown to prevent comma power v3 reboot loops
+    set_mock_time(offroad_timestamp + 600)
+    assert not pm.should_shutdown(False, True, offroad_timestamp, False)
+
+    # ForcePowerDown still overrides external charging deferral
+    self.params.put_bool("ForcePowerDown", True, block=True)
+    assert pm.should_shutdown(False, True, offroad_timestamp, False)
+    self.params.put_bool("ForcePowerDown", False, block=True)
+
+    # Once charging stops and voltage drops below 13.4V, normal timeout shutdown proceeds once
+    pm.car_voltage_mV = 12600.0
+    pm.car_voltage_instant_mV = 12600.0
+    assert pm.should_shutdown(False, True, offroad_timestamp, False)

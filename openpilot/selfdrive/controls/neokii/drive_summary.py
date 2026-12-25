@@ -2308,7 +2308,7 @@ def build_tuning_advisor(
       engaged_peak_lat_g = max(engaged_peak_lat_g, _finite(chassis.get("engaged_peak_lat_g"), 0.0))
     chassis_slip_events += int(_finite(chassis.get("slip_events"), 0))
     max_slip_pct = max(max_slip_pct, _finite(chassis.get("max_slip_pct"), 0.0))
-    cutin_obj = item.get("cutin") if isinstance(item.get("cutin"), dict) else {}
+    cutin_obj = rep.get("cutin") if isinstance(rep.get("cutin"), dict) else {}
     cutin_events += int(_finite(cutin_obj.get("events"), 0))
 
   # Derived aggregate metrics

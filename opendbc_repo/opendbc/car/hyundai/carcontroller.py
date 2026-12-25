@@ -60,7 +60,7 @@ CORNER_HEAVY_OVERRIDE_RATIO = 2.10
 CORNER_HEAVY_OVERRIDE_CONFIRM_FRAMES = 8
 CORNER_HEAVY_OVERRIDE_INSTANT_RATIO = 2.70
 COOP_ASSIST_MIN_ANGLE_DEG = 8.0
-COOP_HELP_MAX_ANGLE_DEG = 140.0
+COOP_HELP_MAX_ANGLE_DEG = 178.0
 COOP_YIELD_CLEAR_RATIO = 1.80
 COOP_RELEASE_TORQUE_RATIO = 1.25
 COOP_RECOVERY_RATIO_BP = (1.05, 1.55)
@@ -286,6 +286,8 @@ class Ev4SpasSteerAssist:
     self.cooldown_until = 0
     self.exit_tail_frames = 0
     self.last_mdps_rejected = False
+    self.consecutive_rejects = 0
+    self.session_rejected = False
 
   def _get_max_kph(self, now: float) -> float:
     if self._last_opt_mono < 0.0 or (now - self._last_opt_mono) >= 0.5:
@@ -331,6 +333,7 @@ class Ev4SpasSteerAssist:
 
     eligible = (
       enter_kph > 0.0
+      and not self.session_rejected
       and stock_ready
       and bool(getattr(CC, "latActive", False))
       and bool(getattr(CS.out, "canValid", False))
@@ -345,6 +348,8 @@ class Ev4SpasSteerAssist:
     if eligible:
       if self.active:
         age = frame - self.start_frame
+        if mdps_spas_mode in (4, 5):
+          self.consecutive_rejects = 0
         mdps_rejected = (
           mdps_spas_mode is not None
           and age > SPAS_ASSIST_ECHO_WAIT_FRAMES
@@ -352,6 +357,9 @@ class Ev4SpasSteerAssist:
         )
         if mdps_rejected:
           self.active = False
+          self.consecutive_rejects += 1
+          if self.consecutive_rejects >= 2:
+            self.session_rejected = True
           self.cooldown_until = frame + SPAS_ASSIST_REJECT_COOLDOWN_FRAMES
           self.last_mdps_rejected = True
         else:

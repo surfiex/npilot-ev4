@@ -12,6 +12,7 @@ CAR_BATTERY_CAPACITY_uWh = 30e6
 CAR_CHARGING_RATE_W = 45
 
 VBATT_PAUSE_CHARGING = 11.8           # Lower limit on the LPF car battery voltage
+VBATT_CHARGING_DEFER_SHUTDOWN = 13.4  # External ICCU/LDC active charging threshold (avoids comma power v3 reboot loops)
 MAX_TIME_OFFROAD_S = 30*3600
 MIN_ON_TIME_S = 3600
 DELAY_SHUTDOWN_TIME_S = 300 # Wait at least DELAY_SHUTDOWN_TIME_S seconds after offroad_time to shutdown.
@@ -128,6 +129,11 @@ class PowerMonitoring:
     should_shutdown &= (not self.params.get_bool("DisablePowerDown"))
     should_shutdown &= in_car
     should_shutdown &= offroad_time > effective_delay_s
+    external_charging = (
+      self.car_voltage_mV >= (VBATT_CHARGING_DEFER_SHUTDOWN * 1e3)
+      and self.car_voltage_instant_mV >= (VBATT_CHARGING_DEFER_SHUTDOWN * 1e3)
+    )
+    should_shutdown &= not external_charging
     should_shutdown |= self.params.get_bool("ForcePowerDown")
     should_shutdown &= started_seen or (now > effective_min_on_s)
     return should_shutdown

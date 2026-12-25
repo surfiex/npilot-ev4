@@ -133,7 +133,7 @@ HUD_CONFIG_DEFAULTS: dict[str, Any] = {
   "page": 1,
   "theme": "auto",
   "brightness": 80,
-  "fps": 12,
+  "fps": 15,
   "rotate_180": False,
   "auto_park_summary": True,
   "offroad_output": False,
@@ -221,52 +221,85 @@ def get_hud_config_path(conf_path: str | None = None) -> str:
   return os.path.join(base, "hud_turzx.json")
 
 
-def normalize_hud_config(raw: dict[str, Any], base: dict[str, Any] | None = None) -> dict[str, Any]:
+def normalize_hud_config(raw: dict[str, Any], base: dict[str, Any] | None = None, *, strict: bool = True) -> dict[str, Any]:
   if not isinstance(raw, dict):
     raise ValueError("HUD config must be a JSON object")
   out = dict(base if base is not None else HUD_CONFIG_DEFAULTS)
 
   if "enabled" in raw:
-    out["enabled"] = _parse_bool(raw["enabled"])
-  if "page" in raw:
-    if isinstance(raw["page"], bool):
-      raise ValueError("Invalid page number")
     try:
-      page = int(raw["page"])
-    except (TypeError, ValueError) as exc:
-      raise ValueError("Invalid page number") from exc
-    if page not in (1, 2, 3, 4, 5, 6):
-      raise ValueError("page must be 1, 2, 3, 4, 5, or 6")
-    out["page"] = page
+      out["enabled"] = _parse_bool(raw["enabled"])
+    except ValueError:
+      if strict:
+        raise
+  if "page" in raw:
+    try:
+      if isinstance(raw["page"], bool):
+        raise ValueError("Invalid page number")
+      try:
+        page = int(raw["page"])
+      except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid page number") from exc
+      if page not in (1, 2, 3, 4, 5, 6):
+        raise ValueError("page must be 1, 2, 3, 4, 5, or 6")
+      out["page"] = page
+    except ValueError:
+      if strict:
+        raise
   if "theme" in raw:
     theme = str(raw["theme"]).strip().lower()
-    if theme not in ("dark", "light", "auto"):
+    if theme in ("dark", "light", "auto"):
+      out["theme"] = theme
+    elif strict:
       raise ValueError("theme must be 'dark', 'light', or 'auto'")
-    out["theme"] = theme
   if "brightness" in raw:
-    if isinstance(raw["brightness"], bool):
-      raise ValueError("Invalid brightness")
     try:
-      bright = int(raw["brightness"])
-    except (TypeError, ValueError) as exc:
-      raise ValueError("Invalid brightness") from exc
-    out["brightness"] = max(10, min(100, bright))
+      if isinstance(raw["brightness"], bool):
+        raise ValueError("Invalid brightness")
+      try:
+        bright = int(raw["brightness"])
+      except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid brightness") from exc
+      out["brightness"] = max(10, min(100, bright))
+    except ValueError:
+      if strict:
+        raise
   if "fps" in raw:
-    if isinstance(raw["fps"], bool):
-      raise ValueError("Invalid fps")
     try:
-      fps = int(raw["fps"])
-    except (TypeError, ValueError) as exc:
-      raise ValueError("Invalid fps") from exc
-    if fps not in (0, 10, 15, 20):
-      raise ValueError("fps must be 0 (realtime max), 10, 15, or 20")
-    out["fps"] = fps
+      if isinstance(raw["fps"], bool):
+        raise ValueError("Invalid fps")
+      try:
+        fps = int(raw["fps"])
+      except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid fps") from exc
+      if fps == 12:
+        fps = 15
+      elif fps not in (0, 10, 15, 20):
+        if strict:
+          raise ValueError("fps must be 0 (realtime max), 10, 15, or 20")
+        fps = min((10, 15, 20), key=lambda c: (abs(c - fps), -c)) if fps > 0 else 0
+      out["fps"] = fps
+    except ValueError:
+      if strict:
+        raise
   if "rotate_180" in raw:
-    out["rotate_180"] = _parse_bool(raw["rotate_180"])
+    try:
+      out["rotate_180"] = _parse_bool(raw["rotate_180"])
+    except ValueError:
+      if strict:
+        raise
   if "auto_park_summary" in raw:
-    out["auto_park_summary"] = _parse_bool(raw["auto_park_summary"])
+    try:
+      out["auto_park_summary"] = _parse_bool(raw["auto_park_summary"])
+    except ValueError:
+      if strict:
+        raise
   if "offroad_output" in raw:
-    out["offroad_output"] = _parse_bool(raw["offroad_output"])
+    try:
+      out["offroad_output"] = _parse_bool(raw["offroad_output"])
+    except ValueError:
+      if strict:
+        raise
   return out
 
 
@@ -290,6 +323,14 @@ def _atomic_write_json(path: str, payload: dict[str, Any]) -> None:
     os.chmod(tmp_path, 0o666)
     os.replace(tmp_path, path)
     tmp_path = None
+    try:
+      dir_fd = os.open(parent, os.O_RDONLY)
+      try:
+        os.fsync(dir_fd)
+      finally:
+        os.close(dir_fd)
+    except (OSError, AttributeError):
+      pass
   finally:
     if tmp_path is not None and os.path.exists(tmp_path):
       try:
@@ -305,7 +346,7 @@ def load_hud_config(conf_path: str | None = None) -> dict[str, Any]:
       with open(path, "r", encoding="utf-8") as f:
         loaded = json.load(f)
       if isinstance(loaded, dict):
-        return normalize_hud_config(loaded)
+        return normalize_hud_config(loaded, strict=False)
     except Exception:
       pass
   return dict(HUD_CONFIG_DEFAULTS)
