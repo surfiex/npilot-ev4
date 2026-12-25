@@ -763,10 +763,10 @@ class TestEv4LaneChangeAndSmartOvertakeV2(unittest.TestCase):
         with self.subTest(case=name):
           dh = DesireHelper(enable_atc=True)
           t = 900.0
-          dh.update(_cs(v_ego=22.0), True, curv, modeldata=md, now=t, ev4_shm=ev, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+          dh.update(_cs(v_ego=22.0), True, 0.0, modeldata=md, now=t, ev4_shm=ev, nda_shm={}, blinker_shm={}, curvature=curv, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
           for _ in range(3):
             t += DT_MDL
-            dh.update(_cs(v_ego=22.0, right_blinker=True), True, curv, modeldata=md, now=t, ev4_shm=ev, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+            dh.update(_cs(v_ego=22.0, right_blinker=True), True, 0.0, modeldata=md, now=t, ev4_shm=ev, nda_shm={}, blinker_shm={}, curvature=curv, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
           self.assertEqual(dh.lane_change_state, LaneChangeState.preLaneChange)
           self.assertEqual(dh.manual_blocked_reason, expected_reason)
 
