@@ -321,7 +321,8 @@ class TestLongMpcStopDistanceFallback:
 
 class TestCruiseAntiSurgingAndMadDecel:
   def test_can_silent_guard_suppresses_ev4_charging_bus0_active_bus1_silent_and_wakes_on_bus1(self):
-    g = CanSilentIgnitionGuard(silent_offroad_s=45.0, invalid_offroad_s=90.0, wake_min_delta=50, wake_confirm_ticks=2)
+    g = CanSilentIgnitionGuard(silent_offroad_s=45.0, invalid_offroad_s=90.0, cold_iccu_offroad_s=90.0,
+                               wake_min_delta=50, wake_confirm_ticks=2)
     rx01 = 1000
     rx1 = 0
     # EV4 charging: bus 0 streams ~1000 fps (500/tick), bus 1 stays 0, canValid=False
@@ -630,7 +631,7 @@ class TestDeviceStateCadenceAndCommIssueLogs:
 
 class TestCanHotPathAndRelayBurstFixes:
   def test_can_silent_guard_ignores_relay_open_burst_during_suppress_hold(self):
-    g = CanSilentIgnitionGuard(silent_offroad_s=45.0, invalid_offroad_s=90.0,
+    g = CanSilentIgnitionGuard(silent_offroad_s=45.0, invalid_offroad_s=90.0, cold_iccu_offroad_s=90.0,
                                wake_min_delta=50, wake_confirm_ticks=2, suppress_hold_s=3.5)
     rx01 = 1000
     rx1 = 0
@@ -958,22 +959,31 @@ class TestCanHotPathAndRelayBurstFixes:
   def test_can_silent_guard_default_invalid_offroad_is_45s_for_post_shutdown_bus1_silence(self):
     g = CanSilentIgnitionGuard()
     assert g.invalid_offroad_s == 45.0
+    assert g.cold_iccu_offroad_s == 15.0
     rx01 = 1000
-    # Normal 15s EV4 cold start with canValid=False and bus 1 silent must stay onroad
+    # With Bus 1 present and silent (cold ICCU charging wake), suppresses cleanly at 15.0s
     for i in range(30):  # 0..14.5s
       rx01 += 500
       assert g.update(now=i * 0.5, raw_ignition=True, ignition_can=False, in_car=True,
                       bus01_rx_total=rx01, bus1_rx_total=0, started=True, can_valid=False, v_ego=0.0) is True
     assert not g.suppressed
-    # Continuing up to 44.5s stays armed, then suppresses cleanly at 45.5s (half the old 90s drain)
-    for i in range(30, 90):
-      rx01 += 500
-      assert g.update(now=i * 0.5, raw_ignition=True, ignition_can=False, in_car=True,
-                      bus01_rx_total=rx01, bus1_rx_total=0, started=True, can_valid=False, v_ego=0.0) is True
     rx01 += 500
-    assert g.update(now=45.5, raw_ignition=True, ignition_can=False, in_car=True,
+    assert g.update(now=15.0, raw_ignition=True, ignition_can=False, in_car=True,
                     bus01_rx_total=rx01, bus1_rx_total=0, started=True, can_valid=False, v_ego=0.0) is False
     assert g.suppressed
+
+    # Without bus1_rx_total telemetry, falls back to invalid_offroad_s == 45.0s
+    g2 = CanSilentIgnitionGuard()
+    rx02 = 1000
+    for i in range(90):  # 0..44.5s
+      rx02 += 500
+      assert g2.update(now=i * 0.5, raw_ignition=True, ignition_can=False, in_car=True,
+                       bus01_rx_total=rx02, bus1_rx_total=None, started=True, can_valid=False, v_ego=0.0) is True
+    assert not g2.suppressed
+    rx02 += 500
+    assert g2.update(now=45.5, raw_ignition=True, ignition_can=False, in_car=True,
+                     bus01_rx_total=rx02, bus1_rx_total=None, started=True, can_valid=False, v_ego=0.0) is False
+    assert g2.suppressed
 
   def test_ev4_flipped_harness_iccu_charging_never_cycles_on_relay_close(self):
     from openpilot.cereal import log
@@ -992,15 +1002,16 @@ class TestCanHotPathAndRelayBurstFixes:
 
     # Reproduce 2026-12-19 00000061..000000aa (74x 48.5s ICCU charging loop on EV4 flipped harness):
     # Onroad (relay open): canState0 (camera) frozen, canState1 (ADAS) = 0, canState2 (Bus 0) = +530/0.5s
+    # With CAN_COLD_ICCU_OFFROAD_S = 15.0 (commit 2d31f422e), suppresses cleanly at t >= 15.0s
     g = CanSilentIgnitionGuard()
     c0, c1, c2 = 1932, 0, 1868
-    for step in range(91):  # 0.0 .. 45.0s
+    for step in range(31):  # 0.0 .. 15.0s
       t = step * 0.5
       c2 += 530
       bus01, bus1 = _panda_logical_bus01_rx_totals([_ps(True, c0, c1, c2)])
       ign = g.update(now=t, raw_ignition=True, ignition_can=False, in_car=True,
                      bus01_rx_total=bus01, bus1_rx_total=bus1, started=True, can_valid=False, v_ego=0.0)
-      if t < 45.0:
+      if t < 15.0:
         assert ign is True
       else:
         assert ign is False
@@ -1010,7 +1021,7 @@ class TestCanHotPathAndRelayBurstFixes:
     # Offroad (relay closed): Bus 0 shorts onto canState0 (+530/tick on BOTH c0 and c2!), c1 stays 0.
     # Previously this woke comma 4 after 3.5s -> 74x loop; now it must stay offroad indefinitely!
     for step in range(1, 240):  # 2 full minutes offroad during ICCU charging
-      t = 45.0 + step * 0.5
+      t = 15.0 + step * 0.5
       c0 += 530
       c2 += 530
       bus01, bus1 = _panda_logical_bus01_rx_totals([_ps(True, c0, c1, c2)])

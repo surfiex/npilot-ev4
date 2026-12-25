@@ -549,6 +549,9 @@ class Ev4AtcController:
     self._fork_done_key: tuple[str, str] | None = None
     self._atc_turn_done_key: tuple[str, str] | None = None
     self._atc_turn_peak_steer_deg: float = 0.0
+    self._atc_turn_stopped_s: float = 0.0
+    self._atc_turn_rearm_on_go: bool = False
+    self._atc_turn_rearm_fired: bool = False
     self._last_tbt_dist_m: float = 0.0
     self._tbt_epoch: int = 0
     self._last_tbt_dir: str = "none"
@@ -616,6 +619,9 @@ class Ev4AtcController:
     self._active_blinker_key = None
     self._atc_turn_done_key = None
     self._atc_turn_peak_steer_deg = 0.0
+    self._atc_turn_stopped_s = 0.0
+    self._atc_turn_rearm_on_go = False
+    self._atc_turn_rearm_fired = False
     self._ot_manual_return_until = 0.0
     self._ot_low_qual_timer = 0.0
     self._lead_v_hist.clear()
@@ -1212,7 +1218,10 @@ class Ev4AtcController:
       tbt_dist_l = float(ctx.get("tbt_dist_m", 0.0) or 0.0)
       if tbt_dist_l <= 0.0 and tbt_d_obj:
         tbt_dist_l = float(tbt_d_obj.get("dist_m", 0.0) or 0.0)
-      approaching_tbt_left = (tbt_d == "left" and 0.0 < tbt_dist_l <= 85.0)
+      tbt_in_inter_l = bool(tbt_d_obj.get("in_intersection", False)) or (
+        bool(ctx.get("tbt_active", False)) and tbt_d == "left" and tbt_dist_l == 0.0
+      )
+      approaching_tbt_left = (tbt_d == "left" and ((0.0 < tbt_dist_l <= 85.0) or (tbt_in_inter_l and tbt_dist_l == 0.0)))
       if solid_yellow_center or lane1_no_left or approaching_tbt_left:
         return False, "중앙선/교차로 좌회전 보호", True
 
@@ -2769,6 +2778,9 @@ class Ev4AtcController:
       self._fork_done_key = None
       self._atc_turn_done_key = None
       self._atc_turn_peak_steer_deg = 0.0
+      self._atc_turn_stopped_s = 0.0
+      self._atc_turn_rearm_on_go = False
+      self._atc_turn_rearm_fired = False
       self._suppressed_key = None
     self._last_tbt_dir = tbt_dir
     self._last_tbt_dist_m = dist_m
@@ -3190,6 +3202,9 @@ class Ev4AtcController:
         ):
           self._atc_turn_done_key = maneuver_key
           self._atc_turn_peak_steer_deg = 0.0
+          self._atc_turn_stopped_s = 0.0
+          self._atc_turn_rearm_on_go = False
+          self._atc_turn_rearm_fired = False
           dec.hud_badge = f"ATC {side_kr} 회전완료"
           if publish_shm:
             self.publish_status(dec, "done", t)
@@ -3227,9 +3242,16 @@ class Ev4AtcController:
           dec.blocked_reason = "터널 대기"
         else:
           dec.gates_clear = True
+        if v_ego < 0.3 and not self._atc_turn_rearm_fired:
+          self._atc_turn_stopped_s = min(60.0, self._atc_turn_stopped_s + dt)
+          if self._atc_turn_stopped_s >= 2.0:
+            self._atc_turn_rearm_on_go = True
         if mode == ATC_MODE_FULL and vehicle_ready and not steering_pressed and not tunnel_active and v_ego <= ATC_CITY_TURN_MAX_SPEED_MS:
           dec.blinker_req = side
-          dec.blinker_req_id = self._next_blinker_id(dec.action, side)
+          if self._atc_turn_rearm_on_go and v_ego >= 0.5:
+            self._atc_turn_rearm_fired = True
+          blink_action = f"{dec.action}_go" if self._atc_turn_rearm_fired else dec.action
+          dec.blinker_req_id = self._next_blinker_id(blink_action, side)
         dec.hud_badge = f"ATC {side_kr} 회전" if dec.gates_clear else f"ATC {dec.blocked_reason or '회전 대기'}"
 
       elif pre_lane_on and (ATC_CITY_PRE_LANE_MIN_M < dist_m <= ATC_CITY_PRE_LANE_MAX_M) and lane_pos_valid and not already_edge:

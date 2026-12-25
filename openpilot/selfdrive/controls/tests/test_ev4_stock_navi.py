@@ -678,9 +678,20 @@ class TestEv4StockNavi:
     assert abs(snap["tbt"]["raw_dist_m"] - 42.0) < 1.0
     assert snap["tbt"]["in_intersection"] is False
 
-    # Advance 50m so remaining distance is -8m (inside intersection -25m..0m)
-    t_in = t_eval + 0.5
-    mgr.feed_frame(0, 0x363, _pack_363(pos_offset=150, range_avg=0, map_lanes=3), now=t_in)
+    # Minor CAN burst timestamp jitter (now < last_time by 0.05s / 1.0s) must NOT wipe path/points
+    mgr.feed_frame(0, 0x09A, _pack_09a(offset=42, path_idx=8, branch_type=0xA9, road_attr=8, angle_deg=90.0), now=t_eval - 0.05)
+    assert mgr.navi_turn.path == 8 and len(mgr.navi_turn.points) == 1
+    mgr.feed_frame(0, 0x363, _pack_363(pos_offset=100, range_avg=0, map_lanes=3), now=t_eval - 1.0)
+    assert mgr.to_dict(t_eval - 0.9)["tbt"]["active"] is True
+
+    # Seed odometry clock at t_eval, then advance 50m realistically (5 x 1.0s @ 10 m/s) -> remaining -8m
+    t_in = t_eval
+    mgr.update_vehicle_state(v_ego_ms=10.0, left_blinker=False, right_blinker=False, left_bsd_oem=False, right_bsd_oem=False, now=t_eval)
+    for step in range(1, 6):
+      t_in = t_eval + float(step)
+      mgr.update_vehicle_state(v_ego_ms=10.0, left_blinker=False, right_blinker=False, left_bsd_oem=False, right_bsd_oem=False, now=t_in)
+      mgr.feed_frame(0, 0x364, _pack_364(link_class=4, speed_limit=60), now=t_in)
+      mgr.feed_frame(0, 0x363, _pack_363(pos_offset=100 + step * 10, range_avg=0, map_lanes=3), now=t_in)
     snap_in = mgr.to_dict(t_in)
     assert snap_in["tbt"]["active"] is True
     assert snap_in["tbt"]["turn_source"] == 2
@@ -688,3 +699,7 @@ class TestEv4StockNavi:
     assert snap_in["tbt"]["dist_m"] == 0.0
     assert abs(snap_in["tbt"]["raw_dist_m"] - (-8.0)) < 1.0
     assert snap_in["tbt"]["in_intersection"] is True
+
+    # Genuine large clock rewind (> 2.5s) still resets navi_turn cleanly
+    mgr.navi_turn.evaluate(t_in - 3.5, mgr.adasis.total_dist_m, live=True, link_class=4, tbt_present=False)
+    assert mgr.navi_turn.path is None and len(mgr.navi_turn.points) == 0

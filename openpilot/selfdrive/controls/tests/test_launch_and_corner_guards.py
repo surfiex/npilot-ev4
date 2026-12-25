@@ -527,10 +527,14 @@ class TestHyundaiAngleAuthorityCornerFixes(unittest.TestCase):
       tq = self._step(cc, -80.0, -55.0, -680.0, True)
       self.assertGreater(tq, 0)
     self.assertLessEqual(tq, 90)
-    # Above 140 deg tight turn (00000540--113), manual steering yields cleanly to min torque instead of ramping to 150
+    # Below COOP_HELP_MAX_ANGLE_DEG (178.0, commit 2d31f422e), stays smoothly capped at <= 90 (not ramping to 150)
     for _ in range(30):
       tq_tight = self._step(cc, 175.0, 150.0, 520.0, True)
-    self.assertLessEqual(tq_tight, 50)
+    self.assertLessEqual(tq_tight, 90)
+    # Above 178.0 deg manual steering yields cleanly to min torque (<= 50)
+    for _ in range(30):
+      tq_over = self._step(cc, 185.0, 180.0, 520.0, True)
+    self.assertLessEqual(tq_over, 50)
 
   def test_hands_free_corner_never_starves_at_min_torque(self):
     cc = self._make_cc()

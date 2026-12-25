@@ -1543,13 +1543,15 @@ class Ev4NaviTurnDecoder:
     if not math.isfinite(distance):
       self.path, self.points = None, []
       return None
-    if ((self.last_time is not None and now < self.last_time) or
+    if ((self.last_time is not None and now < self.last_time - 2.5) or
         (self.last_distance is not None and distance < self.last_distance - 0.5)):
       self.path, self.points = None, []
       self.reset_time = now
+      self.last_time = now
       self.last_distance = distance
-    self.last_time = now
-    self.last_distance = max(distance, self.last_distance if self.last_distance is not None else distance)
+    else:
+      self.last_time = max(self.last_time, now) if self.last_time is not None else now
+      self.last_distance = max(distance, self.last_distance if self.last_distance is not None else distance)
     return self.last_distance
 
   def feed_segment_099(self, dat: bytes, now: float) -> None:
@@ -1637,17 +1639,18 @@ class Ev4NaviTurnDecoder:
     self.explicit_tbt_seen |= bool(tbt_present)
     if not live or self.explicit_tbt_seen:
       self.points = []
-    if self.path is None or not (0.0 <= now - self.route_time <= 600.0):
+    if self.path is None or not (-2.5 <= now - self.route_time <= 600.0):
       self.path, self.points = None, []
     if not live or self.explicit_tbt_seen:
       return None
 
+    eval_now = self.last_time if self.last_time is not None else now
     remaining: list[dict[str, Any]] = []
     for point in self.points:
       offset = point["target"] - dist
       if offset <= 0.0 and point["passed"] is None:
-        point["passed"] = now
-      if offset > -35.0 and (point["passed"] is None or (now - point["passed"]) < 8.0):
+        point["passed"] = eval_now
+      if offset > -35.0 and (point["passed"] is None or (eval_now - point["passed"]) < 8.0):
         remaining.append(point)
     self.points = remaining
 
@@ -1656,7 +1659,7 @@ class Ev4NaviTurnDecoder:
     point = self.points[0]
     rem = float(point["target"] - dist)
     min_age_s = 0.3 if rem <= 80.0 else 1.0
-    if (now - point["created"]) < min_age_s:
+    if (eval_now - point["created"]) < min_age_s:
       return None
     return int(point["side"]), rem
 

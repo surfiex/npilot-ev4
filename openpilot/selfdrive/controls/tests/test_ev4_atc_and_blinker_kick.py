@@ -761,7 +761,7 @@ class TestEv4AtcControllerAndDesireHelper(unittest.TestCase):
       self.assertEqual(jpg_p2_s, jpg_p2_f)
       self.assertEqual(zcache, {})
 
-    # 2. Verify smart 15 FPS auto cap and early stepped thermal throttling in _compute_pacing
+    # 2. Verify smart 12 FPS auto cap (commit 68856acd1) and stepped thermal throttling in _compute_pacing
     class _DummyParams:
       def get(self, *_a, **_k): return None
       def get_bool(self, *_a, **_k): return False
@@ -772,18 +772,18 @@ class TestEv4AtcControllerAndDesireHelper(unittest.TestCase):
     cfg_auto = {"page": 1, "fps": 0}
     ctrl.telemetry.max_temp_c = 52.0
     iv0, m0 = ctrl._compute_pacing(cfg_auto, in_park_grace=False, show_park=False)
-    self.assertAlmostEqual(iv0, 1.0 / 15.0, places=4)
-    self.assertIn("15FPS", m0)
+    self.assertAlmostEqual(iv0, 1.0 / 12.0, places=4)
+    self.assertIn("12FPS", m0)
 
     ctrl.telemetry.max_temp_c = 69.0
     iv1, m1 = ctrl._compute_pacing(cfg_auto, in_park_grace=False, show_park=False)
-    self.assertAlmostEqual(iv1, 1.0 / 12.0, places=4)
-    self.assertIn("12FPS", m1)
+    self.assertAlmostEqual(iv1, 1.0 / 10.0, places=4)
+    self.assertIn("10FPS", m1)
 
     ctrl.telemetry.max_temp_c = 76.0
     iv2, m2 = ctrl._compute_pacing(cfg_auto, in_park_grace=False, show_park=False)
-    self.assertAlmostEqual(iv2, 1.0 / 8.0, places=4)
-    self.assertIn("8FPS", m2)
+    self.assertAlmostEqual(iv2, 1.0 / 7.0, places=4)
+    self.assertIn("7FPS", m2)
 
     ctrl.telemetry.max_temp_c = 83.0
     iv3, m3 = ctrl._compute_pacing(cfg_auto, in_park_grace=False, show_park=False)
@@ -1094,6 +1094,91 @@ class TestEv4AtcControllerAndDesireHelper(unittest.TestCase):
     )
     self.assertFalse(d_stay_done.active)
     self.assertEqual(d_stay_done.blinker_req, "none")
+
+  def test_atc_turn_red_light_rearm_blinker_and_in_intersection_protection(self):
+    atc = Ev4AtcController()
+    t = 800.0
+    ev_in_inter = _make_ev4_shm(
+      tbt_active=True, tbt_dir="left", tbt_dist_m=0.0, tbt_label="좌회전(경로)",
+      link_class=4, current_lane=1, lane_count=3, left_style="dashed", right_style="dashed",
+    )
+    ev_in_inter["tbt"]["mode"] = "adasis"
+    ev_in_inter["tbt"]["turn_source"] = 2
+    ev_in_inter["tbt"]["raw_dist_m"] = -5.0
+    ev_in_inter["tbt"]["in_intersection"] = True
+
+    # Stopped at red light >= 2.0s: initial blinker req_id recorded
+    d_stop0 = atc.update(
+      _make_cs(v_ego=0.0), True,
+      now=t, ev4_shm=ev_in_inter, nda_shm={}, cits_shm={},
+      atc_mode=ATC_MODE_FULL, publish_shm=False,
+    )
+    init_req_id = d_stop0.blinker_req_id
+    self.assertGreater(init_req_id, 0)
+    self.assertEqual(d_stop0.blinker_req, "left")
+    for _ in range(12):  # 12 * 0.2s = 2.4s stopped
+      t += 0.2
+      d_stop = atc.update(
+        _make_cs(v_ego=0.0), True,
+        now=t, ev4_shm=ev_in_inter, nda_shm={}, cits_shm={},
+        atc_mode=ATC_MODE_FULL, publish_shm=False,
+      )
+      self.assertEqual(d_stop.blinker_req_id, init_req_id)
+
+    # Launch on green light (v_ego >= 0.5 m/s) -> issues a fresh req_id once so 12s kick resumes
+    t += 0.2
+    d_go1 = atc.update(
+      _make_cs(v_ego=2.0), True,
+      now=t, ev4_shm=ev_in_inter, nda_shm={}, cits_shm={},
+      atc_mode=ATC_MODE_FULL, publish_shm=False,
+    )
+    self.assertEqual(d_go1.blinker_req, "left")
+    self.assertNotEqual(d_go1.blinker_req_id, init_req_id)
+    go_req_id = d_go1.blinker_req_id
+    t += 0.2
+    d_go2 = atc.update(
+      _make_cs(v_ego=3.0), True,
+      now=t, ev4_shm=ev_in_inter, nda_shm={}, cits_shm={},
+      atc_mode=ATC_MODE_FULL, publish_shm=False,
+    )
+    self.assertEqual(d_go2.blinker_req_id, go_req_id)
+
+    # Stop-and-go creep inside intersection queue must NOT flip-flop req_id or re-arm infinitely
+    for _ in range(12):
+      t += 0.2
+      d_creep_stop = atc.update(
+        _make_cs(v_ego=0.0), True,
+        now=t, ev4_shm=ev_in_inter, nda_shm={}, cits_shm={},
+        atc_mode=ATC_MODE_FULL, publish_shm=False,
+      )
+      self.assertEqual(d_creep_stop.blinker_req_id, go_req_id)
+    t += 0.2
+    d_creep_go = atc.update(
+      _make_cs(v_ego=2.0), True,
+      now=t, ev4_shm=ev_in_inter, nda_shm={}, cits_shm={},
+      atc_mode=ATC_MODE_FULL, publish_shm=False,
+    )
+    self.assertEqual(d_creep_go.blinker_req_id, go_req_id)
+
+    # In-intersection (dist_m=0.0, in_intersection=True) keeps left-turn protection active
+    ok, reason, hard = atc.check_manual_side_shield(
+      side="left", bsd_active=False, bsd_hold_active=False, geom_available=True,
+      curvature=0.0, now=t, ev4_shm=ev_in_inter, nda_shm={}, cits_shm={}, manual_priority=True,
+    )
+    self.assertFalse(ok)
+    self.assertTrue(hard)
+    self.assertIn("좌회전", reason)
+
+    dh = DesireHelper(enable_atc=False)
+    self.assertTrue(dh._is_intersection_turn_context(
+      LaneChangeDirection.left, 8.5, True, 0.0, ev_in_inter, d_go2,
+    ))
+    self.assertTrue(dh._is_intersection_turn_context(
+      LaneChangeDirection.left, 8.5, True, 0.0, ev_in_inter, None,
+    ))
+    self.assertTrue(dh._is_intersection_turn_context(
+      LaneChangeDirection.left, 8.5, True, 0.0, {}, d_go2,
+    ))
 
 
 if __name__ == "__main__":

@@ -438,12 +438,15 @@ class DesireHelper:
       tbt_d = ev4_eff.get("tbt") if isinstance(ev4_eff.get("tbt"), dict) else {}
       tbt_dir_s = str(tbt_d.get("direction") or tbt_d.get("dir") or "")
       tbt_dist_v = float(tbt_d.get("dist_m", 0.0) or 0.0)
+      tbt_in_inter = bool(tbt_d.get("in_intersection", False))
       want_s = "left" if blinker_direction == LaneChangeDirection.left else "right"
-      if bool(tbt_d.get("active", False)) and tbt_dir_s == want_s and 0.0 < tbt_dist_v <= 85.0:
+      if bool(tbt_d.get("active", False)) and tbt_dir_s == want_s and ((0.0 < tbt_dist_v <= 85.0) or (tbt_in_inter and tbt_dist_v == 0.0)):
         return True
     if atc_dec is not None:
       want_s = "left" if blinker_direction == LaneChangeDirection.left else "right"
-      if str(getattr(atc_dec, "tbt_dir", "")) == want_s and 0.0 < float(getattr(atc_dec, "tbt_dist_m", 0.0) or 0.0) <= 85.0:
+      atc_dist_v = float(getattr(atc_dec, "tbt_dist_m", 0.0) or 0.0)
+      atc_turn_act = bool(getattr(atc_dec, "active", False)) and str(getattr(atc_dec, "desire_type", "")) == "turn"
+      if str(getattr(atc_dec, "tbt_dir", "")) == want_s and ((0.0 < atc_dist_v <= 85.0) or (atc_turn_act and atc_dist_v == 0.0)):
         return True
     return False
 
