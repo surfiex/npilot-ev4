@@ -245,6 +245,14 @@ class TestSpasSteerFrameAndAssist(unittest.TestCase):
     self.assertFalse(owns_k)
     self.assertTrue(ctrl.session_rejected)
 
+    # Drain remaining mode 3 exit tail frames
+    for m in range(1, 4):
+      tm = t_after + (SPAS_ASSIST_ECHO_WAIT_FRAMES + 1 + m) * 0.01
+      if m % 2 == 0:
+        _refresh_monitor(cs_rej2.spas_monitor, tm)
+      owns_t, _, _ = ctrl.update(f_after + SPAS_ASSIST_ECHO_WAIT_FRAMES + 1 + m, cc, cs_rej2, 220.0, now=tm, max_kph_override=25.0)
+      self.assertFalse(owns_t)
+
     # Even after cooldown expires with MDPS mode 4, session remains locked out
     f_lock = f_after + SPAS_ASSIST_ECHO_WAIT_FRAMES + SPAS_ASSIST_REJECT_COOLDOWN_FRAMES + 10
     t_lock = now + f_lock * 0.01
