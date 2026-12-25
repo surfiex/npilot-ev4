@@ -42,6 +42,9 @@ HARNESS_OBD_LEASE_PATH = "/dev/shm/ev4_harness_obd_lease"
 HARNESS_OBD_PARK_PAUSE_PATH = "/dev/shm/ev4_obd_park_pause_lease"
 HARNESS_OBD_PARK_PAUSE_TTL_S = 15.0
 HARNESS_OBD_BUS = 1
+CAN_RETURNED_BUS_OFFSET = 0x80
+CAN_REJECTED_BUS_OFFSET = 0xC0
+UDS_NRC_RESPONSE_PENDING = 0x78
 HARNESS_OBD_LEASE_TTL_S = 15.0
 HARNESS_OBD_FC_FRAME = b"\x30\x00\x19\x00\x00\x00\x00\x00"
 HARNESS_OBD_DEVICE_NAME = "comma power v3"
@@ -339,21 +342,46 @@ class CerealHarnessCanIo:
     safety_model_name = "unknown"
     safety_param = 0
     power_save = False
+    harness_status = "unknown"
+    safety_tx_blocked = 0
+    can1_tx_cnt: int | None = None
+    can1_rx_cnt: int | None = None
+    can1_err_cnt: int | None = None
+    can1_tx_lost_cnt: int | None = None
+    can1_tec: int | None = None
+    can1_rec: int | None = None
+    can1_last_err = "unknown"
+    can1_fd = False
+    can1_brs = False
     if self._state_sm.alive["pandaStates"]:
       pss = self._state_sm["pandaStates"]
       if len(pss) > 0:
         ps0 = pss[0]
         car_voltage_v = round(float(ps0.voltage) / 1000.0, 2)
         ignition_line = bool(ps0.ignitionLine)
+        harness_status = str(ps0.harnessStatus)
         harness_connected = ps0.harnessStatus != self._log.PandaState.HarnessStatus.notConnected
         safety_model_name = str(ps0.safetyModel)
         safety_param = int(getattr(ps0, "safetyParam", 0) or 0)
+        safety_tx_blocked = int(getattr(ps0, "safetyTxBlocked", 0) or 0)
         power_save = bool(getattr(ps0, "powerSaveEnabled", False))
         safety_elm327 = _safety_model_is_elm327(ps0.safetyModel) and (safety_param == 0) and (not power_save)
+        cs1 = getattr(ps0, "canState1", None)
+        if cs1 is not None:
+          can1_tx_cnt = int(getattr(cs1, "totalTxCnt", 0) or 0)
+          can1_rx_cnt = int(getattr(cs1, "totalRxCnt", 0) or 0)
+          can1_err_cnt = int(getattr(cs1, "totalErrorCnt", 0) or 0)
+          can1_tx_lost_cnt = int(getattr(cs1, "totalTxLostCnt", 0) or 0)
+          can1_tec = int(getattr(cs1, "transmitErrorCnt", 0) or 0)
+          can1_rec = int(getattr(cs1, "receiveErrorCnt", 0) or 0)
+          can1_last_err = str(getattr(cs1, "lastStoredError", "unknown"))
+          can1_fd = bool(getattr(cs1, "canfdEnabled", False))
+          can1_brs = bool(getattr(cs1, "brsEnabled", False))
     gear_park = False
     standstill = False
     engaged = False
-    if is_onroad and self._state_sm.alive["carState"] and self._state_sm.valid["carState"]:
+    car_state_valid = bool(is_onroad and self._state_sm.alive["carState"] and self._state_sm.valid["carState"])
+    if car_state_valid:
       try:
         cs = self._state_sm["carState"]
         gear_park = _is_gear_park(cs.gearShifter)
@@ -377,12 +405,24 @@ class CerealHarnessCanIo:
     return {
       "is_onroad": is_onroad,
       "harness_connected": harness_connected,
+      "harness_status": harness_status,
       "car_voltage_v": car_voltage_v,
       "ignition_line": ignition_line,
       "safety_elm327": safety_elm327,
       "safety_model": safety_model_name,
       "safety_param": safety_param,
+      "safety_tx_blocked": safety_tx_blocked,
       "power_save": power_save,
+      "can1_tx_cnt": can1_tx_cnt,
+      "can1_rx_cnt": can1_rx_cnt,
+      "can1_err_cnt": can1_err_cnt,
+      "can1_tx_lost_cnt": can1_tx_lost_cnt,
+      "can1_tec": can1_tec,
+      "can1_rec": can1_rec,
+      "can1_last_err": can1_last_err,
+      "can1_fd": can1_fd,
+      "can1_brs": can1_brs,
+      "car_state_valid": car_state_valid,
       "gear_park": gear_park,
       "standstill": standstill,
       "engaged": engaged,
@@ -403,9 +443,22 @@ class CerealHarnessCanIo:
         out.append((int(frame.address), bytes(frame.dat), int(frame.src)))
     return out
 
-  def open_sendcan(self) -> None:
-    if self._sendcan_pm is None:
-      self._sendcan_pm = self._messaging.PubMaster(["sendcan"])
+  def open_sendcan(self, wait_reader_s: float = 0.5) -> bool:
+    if self._sendcan_pm is not None:
+      return True
+    self._sendcan_pm = self._messaging.PubMaster(["sendcan"])
+    if hasattr(self._sendcan_pm, "all_readers_updated"):
+      deadline = time.monotonic() + max(0.0, float(wait_reader_s))
+      while time.monotonic() < deadline:
+        try:
+          if self._sendcan_pm.all_readers_updated("sendcan"):
+            return True
+        except Exception:
+          break
+        time.sleep(0.01)
+      return False
+    time.sleep(min(0.15, max(0.0, float(wait_reader_s))))
+    return True
 
   def close_sendcan(self) -> None:
     pm = self._sendcan_pm
@@ -414,8 +467,18 @@ class CerealHarnessCanIo:
       with suppress(Exception):
         del pm
 
+  def _build_sendcan_msg(self, addr: int, dat: bytes, bus: int) -> bytes:
+    if getattr(self, "_log", None) is not None:
+      evt = self._log.Event.new_message(valid=True, logMonoTime=int(boot_clock_s() * 1e9))
+      sc = evt.init("sendcan", 1)
+      sc[0].address = int(addr)
+      sc[0].dat = bytes(dat)
+      sc[0].src = int(bus)
+      return evt.to_bytes()
+    return self._can_list_to_can_capnp([(int(addr), bytes(dat), int(bus))], msgtype="sendcan", valid=True)
+
   def send_can_frame(self, addr: int, dat: bytes, bus: int) -> None:
-    msg = self._can_list_to_can_capnp([(int(addr), bytes(dat), int(bus))], msgtype="sendcan", valid=True)
+    msg = self._build_sendcan_msg(addr, dat, bus)
     self.open_sendcan()
     try:
       self._sendcan_pm.send("sendcan", msg)
@@ -427,8 +490,8 @@ class CerealHarnessCanIo:
         if st.get("is_onroad"):
           raise
         self.close_sendcan()
-        time.sleep(0.15)
-        self.open_sendcan()
+        time.sleep(0.1)
+        self.open_sendcan(wait_reader_s=0.5)
         self._sendcan_pm.send("sendcan", msg)
       else:
         raise
@@ -459,6 +522,15 @@ class HarnessObdClient:
     self.name = HARNESS_OBD_DEVICE_NAME
     self.transport_used = "harness"
     self._opened = False
+    self.sendcan_reader_ready = False
+    self.tx_attempts = 0
+    self.tx_echo_cnt = 0
+    self.tx_reject_cnt = 0
+    self.last_nrc: int | None = None
+    self.nrc_seen: dict[str, int] = {}
+    self.bus1_other_rx: dict[int, int] = {}
+    self._open_state: dict[str, Any] = {}
+    self._last_state: dict[str, Any] = {}
 
   def _refresh_leases(self) -> None:
     self.lease.refresh()
@@ -491,11 +563,17 @@ class HarnessObdClient:
         if st.get("is_onroad"):
           raise RuntimeError("주행 중(Onroad) 전환 감지 — 하네스 OBD 즉시 중단")
         if st.get("safety_elm327"):
+          self._open_state = dict(st)
+          self._last_state = dict(st)
+          reader_ok = True
+          if hasattr(self.can_io, "open_sendcan"):
+            reader_ok = bool(self.can_io.open_sendcan())
+          self.sendcan_reader_ready = reader_ok
           if on_trace is not None:
             v_str = f"{float(st['car_voltage_v']):.2f}V" if st.get("car_voltage_v") is not None else "--V"
-            on_trace(f"2단계: pandad ELM327(OBD_CAN2) 전환 완료 (전압 {v_str})", "ok")
-          if hasattr(self.can_io, "open_sendcan"):
-            self.can_io.open_sendcan()
+            h_str = st.get("harness_status", "?")
+            sc_str = "OK" if reader_ok else "WAIT-TIMEOUT"
+            on_trace(f"2단계: pandad ELM327(OBD_CAN2) 전환 완료 (전압 {v_str}, harness={h_str}, sendcan={sc_str})", "ok")
           self.can_io.drain_can_rx()
           return
         self._refresh_leases()
@@ -531,26 +609,42 @@ class HarnessObdClient:
     did_hi = (did_i >> 8) & 0xFF
     did_lo = did_i & 0xFF
     req_frame = build_uds_read_frame(did_i)
+    self.last_nrc = None
 
     attempts = max(1, int(retries) + 1)
     for attempt in range(attempts):
       st = self.can_io.read_state()
+      self._last_state = dict(st)
       if st.get("is_onroad"):
         raise RuntimeError("주행 중(Onroad) 전환 감지 — 하네스 OBD 즉시 중단")
       self._refresh_leases()
       self.can_io.drain_can_rx()
+      self.tx_attempts += 1
       self.can_io.send_can_frame(ecu_i, req_frame, self.bus)
 
       reasm = Ev4BmsIsoTpReassembler()
-      deadline = time.monotonic() + max(0.1, float(wait_s))
+      now0 = time.monotonic()
+      deadline = now0 + max(0.1, float(wait_s))
+      max_deadline = deadline + 4.0
       got_nrc = False
       while time.monotonic() < deadline:
         st = self.can_io.read_state()
+        self._last_state = dict(st)
         if st.get("is_onroad"):
           raise RuntimeError("주행 중(Onroad) 전환 감지 — 하네스 OBD 즉시 중단")
         frames = self.can_io.recv_can_frames(timeout_s=0.05)
         for addr, dat, src in frames:
-          if src != self.bus or addr != rx_addr:
+          if src == self.bus + CAN_RETURNED_BUS_OFFSET and addr == ecu_i:
+            self.tx_echo_cnt += 1
+            continue
+          if src == self.bus + CAN_REJECTED_BUS_OFFSET and addr == ecu_i:
+            self.tx_reject_cnt += 1
+            continue
+          if src != self.bus:
+            continue
+          if addr != rx_addr:
+            if len(self.bus1_other_rx) < 32 or addr in self.bus1_other_rx:
+              self.bus1_other_rx[addr] = self.bus1_other_rx.get(addr, 0) + 1
             continue
           payload = reasm.feed(dat, time.monotonic())
           if reasm.needs_fc:
@@ -558,8 +652,16 @@ class HarnessObdClient:
             self.can_io.send_can_frame(ecu_i, HARNESS_OBD_FC_FRAME, self.bus)
           if payload is None:
             continue
-          # Negative Response (0x7F): fast-skip immediately without waiting timeout
+          # Negative Response (0x7F): wait on 0x78 Response Pending; fast-skip on other NRCs
           if len(payload) >= 1 and payload[0] == 0x7F:
+            nrc = int(payload[2]) if len(payload) >= 3 else -1
+            if nrc == UDS_NRC_RESPONSE_PENDING:
+              deadline = min(max_deadline, max(deadline, time.monotonic() + 2.0))
+              reasm.reset()
+              continue
+            self.last_nrc = nrc
+            key = f"0x{ecu_i:03X}:0x{did_i:04X}->0x{nrc:02X}"
+            self.nrc_seen[key] = self.nrc_seen.get(key, 0) + 1
             got_nrc = True
             break
           if len(payload) >= 3 and payload[0] == 0x62 and payload[1] == did_hi and payload[2] == did_lo:
@@ -569,6 +671,39 @@ class HarnessObdClient:
       if got_nrc or attempt + 1 >= attempts:
         return b""
     return b""
+
+  def get_hw_diag_summary(self) -> dict[str, Any]:
+    try:
+      st_now = self.can_io.read_state()
+      self._last_state = dict(st_now)
+    except Exception:
+      st_now = dict(self._last_state)
+
+    def _delta(key: str) -> int | None:
+      a = self._open_state.get(key)
+      b = st_now.get(key)
+      if a is None or b is None:
+        return None
+      return max(0, int(b) - int(a))
+
+    other_addrs = [f"0x{a:03X}" for a in sorted(self.bus1_other_rx.keys())[:12]]
+    return {
+      "harness_status": st_now.get("harness_status", self._open_state.get("harness_status", "unknown")),
+      "sendcan_reader_ready": bool(self.sendcan_reader_ready),
+      "tx_attempts": int(self.tx_attempts),
+      "tx_delta": _delta("can1_tx_cnt"),
+      "tx_echo_cnt": int(self.tx_echo_cnt),
+      "tx_reject_cnt": int(self.tx_reject_cnt),
+      "rx_delta": _delta("can1_rx_cnt"),
+      "err_delta": _delta("can1_err_cnt"),
+      "blk_delta": _delta("safety_tx_blocked"),
+      "last_err": st_now.get("can1_last_err", "unknown"),
+      "tec": st_now.get("can1_tec"),
+      "rec": st_now.get("can1_rec"),
+      "can1_fd": bool(st_now.get("can1_fd", False)),
+      "nrc_seen": dict(self.nrc_seen),
+      "bus1_other_addrs": other_addrs,
+    }
 
 
 def get_obd_log_dir(uds_cache_path: str | None = None) -> str:
@@ -1207,6 +1342,7 @@ class Ev4ObdController:
     self._engaged: bool = False
     self._park_diag_ready: bool = False
     self._park_pause_active: bool = False
+    self._last_hw_diag: dict[str, Any] = {}
     self._state_seen: bool = False
     self._trace: list[dict[str, Any]] = []
     self._poll_progress: dict[str, Any] = {
@@ -1446,6 +1582,7 @@ class Ev4ObdController:
         "logger": self._logger.get_state(),
         "poll_progress": dict(self._poll_progress),
         "ecu_scan": dict(self._ecu_scan_status),
+        "last_hw_diag": dict(self._last_hw_diag),
         "trace": list(self._trace),
       }
 
@@ -1487,9 +1624,14 @@ class Ev4ObdController:
               got += 1
           self._push_trace(f"✓ 응답 수신 {step_lbl} ({len(raw)}B)", "ok")
         else:
-          self._push_trace(f"· 무응답 {step_lbl}", "info")
+          nrc = getattr(client, "last_nrc", None)
+          if nrc is not None:
+            self._push_trace(f"· NRC 0x{int(nrc):02X} 거부 {step_lbl}", "warn")
+          else:
+            self._push_trace(f"· 무응답 {step_lbl}", "info")
         with self._lock:
           self._poll_progress = {"running": True, "step": step_lbl, "done": idx + 1, "total": total_q, "got": got}
+      self._capture_hw_diag(client)
       if got > 0:
         with self._lock:
           self._decoder.save_uds_cache()
@@ -1595,7 +1737,7 @@ class Ev4ObdController:
         if not st.get("is_onroad"):
           entered_offroad = True
           break
-        if not st.get("park_diag_ready"):
+        if st.get("car_state_valid", True) and not st.get("park_diag_ready"):
           raise RuntimeError("기어/정차 상태 변경 감지 — 안전을 위해 P단 OBD 진단을 중단했습니다")
         time.sleep(0.1)
       if not entered_offroad:
@@ -1627,6 +1769,26 @@ class Ev4ObdController:
         self._park_pause_active = False
       self._push_trace("종료: P단 일시 오프로드 해제 → 정상 주행 대기(Onroad) 자동 복귀", "info")
 
+  def _capture_hw_diag(self, client: Any) -> None:
+    if not hasattr(client, "get_hw_diag_summary"):
+      return
+    try:
+      hw = client.get_hw_diag_summary()
+    except Exception:
+      return
+    with self._lock:
+      self._last_hw_diag = dict(hw)
+    msg = (
+      f"하드웨어 확인: TX +{hw.get('tx_delta')}(echo {hw.get('tx_echo_cnt', 0)}, 차단 {hw.get('blk_delta')}) · "
+      f"RX +{hw.get('rx_delta')} · ERR +{hw.get('err_delta')}({hw.get('last_err')}) · "
+      f"harness={hw.get('harness_status')}"
+    )
+    if hw.get("nrc_seen"):
+      msg += f" · NRC={hw['nrc_seen']}"
+    if hw.get("bus1_other_addrs"):
+      msg += f" · Bus1기타={hw['bus1_other_addrs']}"
+    self._push_trace(msg, "info")
+
   def _execute_ecu_dump_on_client(self, client: HarnessObdClient) -> None:
     def _cb(prog: dict[str, Any]) -> None:
       with self._lock:
@@ -1642,6 +1804,7 @@ class Ev4ObdController:
         on_progress=_cb,
         on_trace=self._push_trace,
       )
+      self._capture_hw_diag(client)
       dump = res["dump"]
       with self._lock:
         self._ecu_scan_status.update({
@@ -1700,6 +1863,7 @@ class Ev4ObdController:
       log_on = bool(self._config.get("logging_enabled", True))
       car_v = self._car_voltage_v
       ign = self._ignition_line
+      hw_diag = dict(self._last_hw_diag)
     if not log_on:
       return
     with suppress(Exception):
@@ -1714,6 +1878,8 @@ class Ev4ObdController:
         "ignition_line": ign,
         "detail": detail[:200],
       }
+      if hw_diag:
+        rec["hw"] = hw_diag
       with open(diag_path, "a", encoding="utf-8") as fp:
         fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
 

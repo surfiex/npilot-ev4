@@ -936,6 +936,247 @@ class TestEv4BatteryCcncAndObdEngine(unittest.TestCase):
       src = (repo_root / rel).read_text(encoding="utf-8")
       self.assertNotIn("log.CarState", src, f"{rel} must not reference nonexistent log.CarState")
 
+  def test_obd_nrc_0x78_waits_and_non_0x78_records_nrc(self):
+    full_220101 = _sample_220101()
+    iso_220101 = _format_isotp_can_frames(full_220101)
+
+    class _NrcCanIo(_MockHarnessCanIo):
+      def __init__(self, mode: str):
+        super().__init__({}, is_onroad=False, voltage_v=12.6)
+        self.mode = mode
+        self._step = 0
+
+      def send_can_frame(self, addr: int, dat: bytes, bus: int):
+        self.sent.append((addr, dat, bus))
+        if dat[0] == 0x30 and self._pending_cf is not None:
+          rx_addr, cfs = self._pending_cf
+          self._pending_cf = None
+          for cf in cfs:
+            self._rx_queue.append((rx_addr, cf, bus))
+          return
+        rx_addr = addr + 8
+        if self.mode == "pending_then_ok":
+          # First queue NRC 0x78 Response Pending, then multi-frame 62 01 01 response
+          self._rx_queue.append((rx_addr, b"\x03\x7F\x22\x78\x00\x00\x00\x00", bus))
+          self._step = 1
+        elif self.mode == "denied_33":
+          self._rx_queue.append((rx_addr, b"\x03\x7F\x22\x33\x00\x00\x00\x00", bus))
+
+      def recv_can_frames(self, timeout_s: float = 0.05):
+        if self.mode == "pending_then_ok" and self._step == 1 and not self._rx_queue:
+          self._step = 2
+          self._rx_queue.append((0x7EC, iso_220101[0], HARNESS_OBD_BUS))
+          self._pending_cf = (0x7EC, iso_220101[1:])
+        return super().recv_can_frames(timeout_s)
+
+    with tempfile.TemporaryDirectory() as td:
+      # 1) NRC 0x78 must NOT abort early and must return the subsequent full multi-frame reply
+      cli_ok = HarnessObdClient(_NrcCanIo("pending_then_ok"), lease_path=os.path.join(td, "lease1"))
+      cli_ok.open()
+      try:
+        res = cli_ok.read_did(0x7E4, 0x0101, wait_s=0.3)
+        self.assertEqual(res, full_220101)
+        self.assertIsNone(cli_ok.last_nrc)
+        self.assertEqual(cli_ok.nrc_seen, {})
+      finally:
+        cli_ok.close()
+
+      # 2) Non-0x78 NRC (0x33) fast-exits with b"" and records last_nrc + nrc_seen
+      cli_nrc = HarnessObdClient(_NrcCanIo("denied_33"), lease_path=os.path.join(td, "lease2"))
+      cli_nrc.open()
+      try:
+        res = cli_nrc.read_did(0x7E4, 0x0101, wait_s=1.0)
+        self.assertEqual(res, b"")
+        self.assertEqual(cli_nrc.last_nrc, 0x33)
+        self.assertEqual(cli_nrc.nrc_seen, {"0x7E4:0x0101->0x33": 1})
+      finally:
+        cli_nrc.close()
+
+  def test_open_sendcan_waits_for_reader_and_retries_after_eaddrinuse(self):
+    from unittest.mock import patch
+    from openpilot.selfdrive.controls.neokii.ev4_obd import CerealHarnessCanIo
+
+    events: list[str] = []
+
+    class _FakePubMaster:
+      def __init__(self, services):
+        assert services == ["sendcan"]
+        self.checks = 0
+        self.fail_once = False
+        events.append("open_pm")
+
+      def all_readers_updated(self, svc):
+        assert svc == "sendcan"
+        self.checks += 1
+        events.append(f"check_{self.checks}")
+        return self.checks >= 3
+
+      def send(self, svc, msg):
+        assert svc == "sendcan"
+        if self.fail_once:
+          self.fail_once = False
+          events.append("send_fail_eaddrinuse")
+          raise RuntimeError("Messaging failure : Address already in use")
+        events.append("send_ok")
+
+    created: list[_FakePubMaster] = []
+
+    def _make_pm(services):
+      pm = _FakePubMaster(services)
+      if len(created) == 0:
+        pm.fail_once = True
+      created.append(pm)
+      return pm
+
+    io = object.__new__(CerealHarnessCanIo)
+    io._log = None
+    io._messaging = NS(PubMaster=_make_pm)
+    io._can_list_to_can_capnp = lambda msgs, msgtype="sendcan", valid=True: b"FRAME"
+    io._sendcan_pm = None
+    io.read_state = lambda: {"is_onroad": False}
+
+    with patch("openpilot.selfdrive.controls.neokii.ev4_obd.time.sleep"):
+      ready = io.open_sendcan(wait_reader_s=0.5)
+      self.assertTrue(ready)
+      self.assertEqual(created[0].checks, 3)
+
+      # send_can_frame triggers EADDRINUSE once -> closes, reopens, waits for reader, then sends
+      io.send_can_frame(0x7E4, b"\x03\x22\x01\x01\x00\x00\x00\x00", HARNESS_OBD_BUS)
+
+    self.assertEqual(len(created), 2)
+    self.assertEqual(created[1].checks, 3)
+    self.assertEqual(
+      events,
+      [
+        "open_pm", "check_1", "check_2", "check_3",
+        "send_fail_eaddrinuse",
+        "open_pm", "check_1", "check_2", "check_3",
+        "send_ok",
+      ],
+    )
+
+  def test_park_pause_tolerates_carstate_teardown_and_aborts_on_valid_change(self):
+    from unittest.mock import patch
+
+    class _TeardownMockCanIo(_MockHarnessCanIo):
+      def __init__(self, states):
+        super().__init__({}, is_onroad=True, voltage_v=14.4)
+        self._states = list(states)
+        self._idx = 0
+
+      def read_state(self):
+        st = self._states[min(self._idx, len(self._states) - 1)]
+        self._idx += 1
+        return dict(st)
+
+    with tempfile.TemporaryDirectory() as td:
+      conf_p = os.path.join(td, "obd.json")
+      uds_p = os.path.join(td, "uds.json")
+      log_d = os.path.join(td, "obd_logs")
+      lease_p = os.path.join(td, "obd_lease")
+      park_lp = os.path.join(td, "park_pause_lease")
+      ctrl = Ev4ObdController(conf_path=conf_p, uds_cache_path=uds_p, log_dir=log_d, lease_path=lease_p, park_pause_lease_path=park_lp)
+
+      # 1) card stops (car_state_valid=False, park_diag_ready=False) right before is_onroad flips False -> MUST NOT abort!
+      io_teardown = _TeardownMockCanIo([
+        {"is_onroad": True, "harness_connected": True, "car_voltage_v": 14.4, "car_state_valid": True, "park_diag_ready": True, "safety_elm327": False},
+        {"is_onroad": True, "harness_connected": True, "car_voltage_v": 14.4, "car_state_valid": False, "park_diag_ready": False, "safety_elm327": False},
+        {"is_onroad": False, "harness_connected": True, "car_voltage_v": 14.4, "car_state_valid": False, "park_diag_ready": False, "safety_elm327": True},
+        {"is_onroad": False, "harness_connected": True, "car_voltage_v": 14.4, "car_state_valid": False, "park_diag_ready": False, "safety_elm327": True},
+      ])
+      ran = []
+      with patch("openpilot.selfdrive.controls.neokii.ev4_obd.time.sleep"):
+        used = ctrl._run_with_optional_park_pause(io_teardown, lambda c: ran.append(True), mode_state="polling")
+      self.assertTrue(used)
+      self.assertEqual(ran, [True])
+
+      # 2) Valid carState reporting NOT park_diag_ready MUST still abort immediately
+      io_shift = _TeardownMockCanIo([
+        {"is_onroad": True, "harness_connected": True, "car_voltage_v": 14.4, "car_state_valid": True, "park_diag_ready": True, "safety_elm327": False},
+        {"is_onroad": True, "harness_connected": True, "car_voltage_v": 14.4, "car_state_valid": True, "park_diag_ready": False, "safety_elm327": False},
+      ])
+      with patch("openpilot.selfdrive.controls.neokii.ev4_obd.time.sleep"):
+        with self.assertRaises(RuntimeError):
+          ctrl._run_with_optional_park_pause(io_shift, lambda c: None, mode_state="polling")
+
+  def test_hw_diag_summary_tracks_echo_reject_other_addrs_and_deltas(self):
+    class _DiagCanIo(_MockHarnessCanIo):
+      def __init__(self):
+        super().__init__({}, is_onroad=False, voltage_v=12.6)
+        self.tx_cnt = 10
+        self.rx_cnt = 20
+        self.err_cnt = 1
+        self.blk_cnt = 2
+
+      def read_state(self):
+        return {
+          "is_onroad": False,
+          "harness_connected": True,
+          "harness_status": "flipped",
+          "car_voltage_v": 12.6,
+          "ignition_line": False,
+          "safety_elm327": True,
+          "safety_model": "elm327",
+          "safety_param": 0,
+          "safety_tx_blocked": self.blk_cnt,
+          "power_save": False,
+          "can1_tx_cnt": self.tx_cnt,
+          "can1_rx_cnt": self.rx_cnt,
+          "can1_err_cnt": self.err_cnt,
+          "can1_tx_lost_cnt": 0,
+          "can1_tec": 3,
+          "can1_rec": 0,
+          "can1_last_err": "ackError",
+          "can1_fd": True,
+          "can1_brs": True,
+        }
+
+      def open_sendcan(self, wait_reader_s: float = 0.5) -> bool:
+        return True
+
+      def send_can_frame(self, addr: int, dat: bytes, bus: int):
+        self.sent.append((addr, dat, bus))
+        self.tx_cnt += 1
+        self.rx_cnt += 3
+        self.err_cnt += 1
+        self.blk_cnt += 1
+        # Simulate returned echo (129), rejected (193), other bus1 traffic (0x123), and valid reply (0x7EC)
+        self._rx_queue.extend([
+          (addr, dat, bus + 0x80),
+          (addr, dat, bus + 0xC0),
+          (0x123, b"\x01\x02\x03\x04\x05\x06\x07\x08", bus),
+          (0x7EC, b"\x03\x7F\x22\x31\x00\x00\x00\x00", bus),
+        ])
+
+    with tempfile.TemporaryDirectory() as td:
+      io = _DiagCanIo()
+      cli = HarnessObdClient(io, lease_path=os.path.join(td, "lease"))
+      traces: list[tuple[str, str]] = []
+      cli.open(on_trace=lambda m, l: traces.append((l, m)))
+      try:
+        self.assertTrue(cli.sendcan_reader_ready)
+        self.assertTrue(any("harness=flipped" in m and "sendcan=OK" in m for _, m in traces))
+        res = cli.read_did(0x7E4, 0x0101, wait_s=0.3)
+        self.assertEqual(res, b"")
+        hw = cli.get_hw_diag_summary()
+      finally:
+        cli.close()
+
+      self.assertEqual(hw["harness_status"], "flipped")
+      self.assertTrue(hw["sendcan_reader_ready"])
+      self.assertEqual(hw["tx_attempts"], 1)
+      self.assertEqual(hw["tx_delta"], 1)
+      self.assertEqual(hw["tx_echo_cnt"], 1)
+      self.assertEqual(hw["tx_reject_cnt"], 1)
+      self.assertEqual(hw["rx_delta"], 3)
+      self.assertEqual(hw["err_delta"], 1)
+      self.assertEqual(hw["blk_delta"], 1)
+      self.assertEqual(hw["last_err"], "ackError")
+      self.assertEqual(hw["tec"], 3)
+      self.assertTrue(hw["can1_fd"])
+      self.assertEqual(hw["bus1_other_addrs"], ["0x123"])
+      self.assertEqual(hw["nrc_seen"], {"0x7E4:0x0101->0x31": 1})
+
 
 if __name__ == "__main__":
   unittest.main()
