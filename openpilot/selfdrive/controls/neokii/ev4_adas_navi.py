@@ -1651,12 +1651,14 @@ class Ev4NaviTurnDecoder:
         remaining.append(point)
     self.points = remaining
 
-    if link_class not in (0, 5) or not self.points or self.points[0]["side"] == 0:
+    if link_class not in (0, 4, 5) or not self.points or self.points[0]["side"] == 0:
       return None
     point = self.points[0]
-    if (now - point["created"]) < 1.0:
+    rem = float(point["target"] - dist)
+    min_age_s = 0.3 if rem <= 80.0 else 1.0
+    if (now - point["created"]) < min_age_s:
       return None
-    return int(point["side"]), float(point["target"] - dist)
+    return int(point["side"]), rem
 
 
 class Ev4VehicleGpsDecoder:
@@ -3253,6 +3255,8 @@ class Ev4AdasNaviManager:
         tbt_d["direction"] = ht_dir
         tbt_d["label"] = ht_lbl
         tbt_d["dist_m"] = round(max(0.0, ht_dist), 1)
+        tbt_d["raw_dist_m"] = round(ht_dist, 1)
+        tbt_d["in_intersection"] = bool(ht_dist <= 0.0)
         tbt_d["mode"] = "adasis"
     else:
       adasis_d["horizon_turn"] = {"active": False, "side": 0, "turn_info": 0, "direction": "none", "label": "", "dist_m": 0.0}

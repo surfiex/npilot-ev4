@@ -651,3 +651,40 @@ class TestEv4StockNavi:
     mgr.feed_frame(0, 0x1EA, bytes(raw_1ea), now=t + 1.20)
     snap2 = mgr.to_dict(t + 1.25)
     assert snap2["adasis"]["fork_prep_lane"] == 2
+
+  def test_navi_turn_arterial_link_class_4_close_hold_and_in_intersection(self):
+    mgr = Ev4AdasNaviManager()
+    t = 400.0
+    mgr.feed_frame(0, 0x364, _pack_364(link_class=4, speed_limit=60), now=t)
+    mgr.feed_frame(0, 0x363, _pack_363(pos_offset=100, range_avg=0, map_lanes=3), now=t)
+    mgr.feed_frame(0, 0x099, _pack_099(path_idx=8, route_state=1, road_class=4), now=t)
+
+    # Close-range right turn at 42m on arterial city road (link_class=4)
+    t += 0.1
+    mgr.feed_frame(0, 0x09A, _pack_09a(offset=42, path_idx=8, branch_type=0xA9, road_attr=8, angle_deg=90.0), now=t)
+    # Still suppressed before 0.3s short close-range hold
+    assert mgr.to_dict(t + 0.15)["tbt"]["active"] is False
+
+    # Activates after 0.35s (< 1.0s far hold) on link_class=4
+    t_eval = t + 0.35
+    mgr.feed_frame(0, 0x363, _pack_363(pos_offset=100, range_avg=0, map_lanes=3), now=t_eval)
+    snap = mgr.to_dict(t_eval)
+    assert snap["adasis"]["horizon_turn"]["active"] is True
+    assert snap["tbt"]["active"] is True
+    assert snap["tbt"]["turn_source"] == 2
+    assert snap["tbt"]["mode"] == "adasis"
+    assert snap["tbt"]["direction"] == "right"
+    assert abs(snap["tbt"]["dist_m"] - 42.0) < 1.0
+    assert abs(snap["tbt"]["raw_dist_m"] - 42.0) < 1.0
+    assert snap["tbt"]["in_intersection"] is False
+
+    # Advance 50m so remaining distance is -8m (inside intersection -25m..0m)
+    t_in = t_eval + 0.5
+    mgr.feed_frame(0, 0x363, _pack_363(pos_offset=150, range_avg=0, map_lanes=3), now=t_in)
+    snap_in = mgr.to_dict(t_in)
+    assert snap_in["tbt"]["active"] is True
+    assert snap_in["tbt"]["turn_source"] == 2
+    assert snap_in["tbt"]["direction"] == "right"
+    assert snap_in["tbt"]["dist_m"] == 0.0
+    assert abs(snap_in["tbt"]["raw_dist_m"] - (-8.0)) < 1.0
+    assert snap_in["tbt"]["in_intersection"] is True

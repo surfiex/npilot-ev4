@@ -21,12 +21,14 @@ except Exception:
 try:
   from openpilot.selfdrive.controls.neokii.atc_controller import (
     ATC_PRE_BLINK_MAX_WAIT_S,
+    MANUAL_LC_MAX_CURVATURE,
     AtcDecision,
     Ev4AtcController,
     classify_blinker_inputs,
   )
 except Exception:
   ATC_PRE_BLINK_MAX_WAIT_S = 4.5
+  MANUAL_LC_MAX_CURVATURE = 0.0032
   AtcDecision = None
   Ev4AtcController = None
   classify_blinker_inputs = None
@@ -951,12 +953,43 @@ class DesireHelper:
                 hard_safety_block = blindspot_detected or self._extract_dynamic_side_threat(
                   self.lane_change_direction, ev4_shm=ev4_shm, mid_lc=True,
                 )
-                ev4_blocked = hard_safety_block
-                self.manual_blocked_reason = "후측방 대기" if blindspot_detected else ("측방차량 대기" if hard_safety_block else "")
+                soft_block_reason = ""
+                if not hard_safety_block:
+                  shm_fb = self._get_ev4_data(ev4_shm)
+                  lc_fb = shm_fb.get("lane_cam") if isinstance(shm_fb, dict) and isinstance(shm_fb.get("lane_cam"), dict) else {}
+                  ad_fb = shm_fb.get("adasis") if isinstance(shm_fb, dict) and isinstance(shm_fb.get("adasis"), dict) else {}
+                  lz_fb = nda_shm.get("law_zones") if isinstance(nda_shm, dict) and isinstance(nda_shm.get("law_zones"), dict) else {}
+                  style_fb = str(lc_fb.get("left_style" if cur_side == "left" else "right_style") or "none")
+                  bus_on_fb = _safe_ntune_enabled("ev4BusLaneBlock", default=True)
+                  solid_on_fb = _safe_ntune_enabled("ev4SolidLineBlock", default=True)
+                  tunnel_fb = (
+                    bool(ad_fb.get("tunnel_active", False))
+                    or bool(lz_fb.get("tunnel_zone", False))
+                    or bool(lz_fb.get("tunnel_no_lc_zone", False))
+                  )
+                  curv_abs_fb = abs(float(curvature)) if math.isfinite(float(curvature)) else 0.0
+                  if bus_on_fb and (style_fb in ("blue_solid", "blue_dashed") or bool(lc_fb.get("left_blue" if cur_side == "left" else "right_blue", False))):
+                    soft_block_reason = "버스전용차로 대기"
+                  elif solid_on_fb and (
+                    style_fb in ("solid_white", "solid_yellow", "blue_solid")
+                    or bool(lc_fb.get("left_solid" if cur_side == "left" else "right_solid", False))
+                  ):
+                    soft_block_reason = "실선 대기"
+                  elif tunnel_fb:
+                    soft_block_reason = "터널 대기"
+                  elif not geom_available:
+                    soft_block_reason = "차로 공간 대기"
+                  elif curv_abs_fb > MANUAL_LC_MAX_CURVATURE:
+                    soft_block_reason = "급커브 대기"
+                ev4_blocked = hard_safety_block or bool(soft_block_reason)
+                self.manual_blocked_reason = (
+                  "후측방 대기" if blindspot_detected
+                  else ("측방차량 대기" if hard_safety_block else soft_block_reason)
+                )
                 auto_ready = (
                   auto_lane_change
                   and not self.next_lane_change
-                  and not hard_safety_block
+                  and not ev4_blocked
                   and (self.lane_change_delay_timer + 1e-6 >= auto_delay)
                 )
               else:

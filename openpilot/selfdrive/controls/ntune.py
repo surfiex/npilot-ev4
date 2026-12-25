@@ -130,7 +130,7 @@ NTUNE_SCHEMA: dict[str, list[dict]] = {
     {"key": "autoLaneChange", "label": "깜빡이 자동 차선변경", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool", "rec": "권장",
      "desc": "25 km/h 이상에서 깜빡이를 켜고 옆이 비어 있으면 핸들을 밀지 않아도 자동으로 넘어갑니다."},
     {"key": "ev4ManualBlinkerPriority", "label": "수동 깜빡이 우선 차선변경", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool", "rec": "권장",
-     "desc": "사용자가 직접 깜빡이를 켤 때는 실선·중앙선·법규·원거리 차단을 생략하고 실제 사각지대/초근접 충돌 위험이 없을 때 즉시 부드럽게 차선변경을 실행합니다(자동 ATC/추월에는 법규 차단 유지)."},
+     "desc": "수동 깜빡이 자동 차선변경 시 사각지대·측방차량·실선·버스전용차로·터널·갓길·급커브만 안전 차단(대기)하고 불명확 차선·원거리·교량 등의 과잉 차단은 생략합니다. 비상 시 핸들 토크 입력으로 즉시 변경 가능합니다(OFF 시 전체 도로교통법 엄격 적용)."},
     {"key": "autoLaneChangeDelay", "label": "깜빡이 후 진입 대기시간", "min": 0.0, "max": 3.0, "default": 0.0, "step": 0.1, "unit": "s", "kind": "float",
      "desc": "깜빡이를 켠 뒤 차선변경을 시작할 때까지 기다리는 시간입니다 (0.0초 = 즉시)."},
     {"key": "ev4SolidLineBlock", "label": "실선 · 중앙선 차단", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool", "rec": "권장",

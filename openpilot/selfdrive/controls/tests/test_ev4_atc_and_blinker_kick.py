@@ -1026,6 +1026,75 @@ class TestEv4AtcControllerAndDesireHelper(unittest.TestCase):
       im = renderer.render(st, {"page": 1, "theme": theme})
       self.assertEqual(im.size, (1920, 462))
 
+  def test_atc_full_urban_turn_continuity_through_intersection_and_unwind_done(self):
+    atc = Ev4AtcController()
+    t = 700.0
+
+    def _ev4_turn(dist_m: float, raw_dist_m: float, in_inter: bool, direction: str = "left"):
+      d = _make_ev4_shm(
+        tbt_active=True,
+        tbt_dir=direction,
+        tbt_dist_m=dist_m,
+        tbt_label="좌회전(경로)" if direction == "left" else "우회전(경로)",
+        link_class=4,
+        current_lane=1,
+        lane_count=3,
+        left_style="dashed",
+        right_style="dashed",
+      )
+      d["tbt"]["mode"] = "adasis"
+      d["tbt"]["turn_source"] = 2
+      d["tbt"]["raw_dist_m"] = raw_dist_m
+      d["tbt"]["in_intersection"] = in_inter
+      return d
+
+    # 1. At dist_m=4.0m (previously dropped below 8.0m) -> turn + blinker remain active!
+    d4 = atc.update(
+      _make_cs(v_ego=20.0 / 3.6, steering_angle_deg=15.0), True,
+      now=t, ev4_shm=_ev4_turn(4.0, 4.0, False, "left"), nda_shm={}, cits_shm={},
+      atc_mode=ATC_MODE_FULL, publish_shm=False,
+    )
+    self.assertTrue(d4.active)
+    self.assertEqual(d4.action, "turn_left")
+    self.assertEqual(d4.desire_type, "turn")
+    self.assertTrue(d4.should_execute)
+    self.assertTrue(d4.gates_clear)
+    self.assertEqual(d4.blinker_req, "left")
+
+    # 2. Inside intersection (dist_m=0.0, raw_dist_m=-8.0, in_intersection=True) -> stays active & steering peaks 95 deg
+    t += 0.2
+    d0 = atc.update(
+      _make_cs(v_ego=18.0 / 3.6, steering_angle_deg=95.0), True,
+      now=t, ev4_shm=_ev4_turn(0.0, -8.0, True, "left"), nda_shm={}, cits_shm={},
+      atc_mode=ATC_MODE_FULL, publish_shm=False,
+    )
+    self.assertTrue(d0.active)
+    self.assertEqual(d0.action, "turn_left")
+    self.assertEqual(d0.desire_type, "turn")
+    self.assertTrue(d0.gates_clear)
+    self.assertEqual(d0.blinker_req, "left")
+
+    # 3. Straightening out after peak >= 60 deg (unwinds to 30 deg < 45 deg) -> marks done & releases blinker
+    t += 0.2
+    d_done = atc.update(
+      _make_cs(v_ego=22.0 / 3.6, steering_angle_deg=30.0), True,
+      now=t, ev4_shm=_ev4_turn(0.0, -12.0, True, "left"), nda_shm={}, cits_shm={},
+      atc_mode=ATC_MODE_FULL, publish_shm=False,
+    )
+    self.assertFalse(d_done.active)
+    self.assertEqual(d_done.blinker_req, "none")
+    self.assertIn("회전완료", d_done.hud_badge)
+
+    # 4. Stays done for the same maneuver until a new maneuver/reset occurs
+    t += 0.2
+    d_stay_done = atc.update(
+      _make_cs(v_ego=24.0 / 3.6, steering_angle_deg=5.0), True,
+      now=t, ev4_shm=_ev4_turn(0.0, -14.0, True, "left"), nda_shm={}, cits_shm={},
+      atc_mode=ATC_MODE_FULL, publish_shm=False,
+    )
+    self.assertFalse(d_stay_done.active)
+    self.assertEqual(d_stay_done.blinker_req, "none")
+
 
 if __name__ == "__main__":
   unittest.main()

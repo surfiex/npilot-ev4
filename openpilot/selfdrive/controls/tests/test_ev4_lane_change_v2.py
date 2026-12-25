@@ -743,6 +743,72 @@ class TestEv4LaneChangeAndSmartOvertakeV2(unittest.TestCase):
       self.assertEqual(dh_man.desire, log.Desire.laneChangeLeft)
     self.assertEqual(ntune_defaults(GroupType.COMMON)["ev4ManualBlinkerPriority"], 1.0)
 
+  def test_manual_blinker_priority_enforces_min_safety_solid_bus_tunnel_space_curve(self):
+    md_open = _model_geom(left_y0=-1.8, right_y0=1.6, left_open=True, right_open=True)
+    md_closed = _model_geom(left_y0=-1.8, right_y0=1.6, left_open=True, right_open=False)
+    on_keys = ("autoLaneChange", "ev4ManualBlinkerPriority", "ev4SolidLineBlock", "ev4BusLaneBlock", "ev4KoreaLawGuard")
+
+    cases = [
+      ("solid_white", _ev4_shm(right_style="solid_white", current_lane=2, lane_count=3), md_open, 0.0, "실선 대기"),
+      ("blue_solid", _ev4_shm(right_style="blue_solid", current_lane=2, lane_count=3), md_open, 0.0, "버스전용차로 대기"),
+      ("blue_dashed", _ev4_shm(right_style="blue_dashed", current_lane=2, lane_count=3), md_open, 0.0, "버스전용차로 대기"),
+      ("tunnel_active", _ev4_shm(right_style="dashed", current_lane=2, lane_count=3, tunnel_active=True), md_open, 0.0, "터널 대기"),
+      ("no_space", _ev4_shm(right_style="dashed", current_lane=2, lane_count=3), md_closed, 0.0, "차로 공간 대기"),
+      ("sharp_curve", _ev4_shm(right_style="dashed", current_lane=2, lane_count=3), md_open, 0.005, "급커브 대기"),
+    ]
+    with patch("openpilot.selfdrive.controls.lib.desire_helper.ntune_common_enabled", side_effect=lambda k: k in on_keys), \
+         patch("openpilot.selfdrive.controls.neokii.atc_controller.ntune_common_enabled", side_effect=lambda k: k in on_keys), \
+         patch("openpilot.selfdrive.controls.lib.desire_helper.ntune_common_get", return_value=0.0):
+      for name, ev, md, curv, expected_reason in cases:
+        with self.subTest(case=name):
+          dh = DesireHelper(enable_atc=True)
+          t = 900.0
+          dh.update(_cs(v_ego=22.0), True, curv, modeldata=md, now=t, ev4_shm=ev, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+          for _ in range(3):
+            t += DT_MDL
+            dh.update(_cs(v_ego=22.0, right_blinker=True), True, curv, modeldata=md, now=t, ev4_shm=ev, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+          self.assertEqual(dh.lane_change_state, LaneChangeState.preLaneChange)
+          self.assertEqual(dh.manual_blocked_reason, expected_reason)
+
+      # Intentional driver steering torque overrides solid_white immediately when BSD is clear...
+      dh_ovr = DesireHelper(enable_atc=True)
+      ev_solid = _ev4_shm(right_style="solid_white", current_lane=2, lane_count=3)
+      t = 950.0
+      dh_ovr.update(_cs(v_ego=22.0), True, 0.0, modeldata=md_open, now=t, ev4_shm=ev_solid, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      t += DT_MDL
+      dh_ovr.update(_cs(v_ego=22.0, right_blinker=True, steering_pressed=True, steering_torque=-5.0), True, 0.0, modeldata=md_open, now=t, ev4_shm=ev_solid, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      t += DT_MDL
+      dh_ovr.update(_cs(v_ego=22.0, right_blinker=True, steering_pressed=True, steering_torque=-5.0), True, 0.0, modeldata=md_open, now=t, ev4_shm=ev_solid, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      self.assertEqual(dh_ovr.lane_change_state, LaneChangeState.laneChangeStarting)
+
+      # ...but live OEM BSD STILL blocks even with driver steering torque!
+      dh_bsd = DesireHelper(enable_atc=True)
+      t = 970.0
+      dh_bsd.update(_cs(v_ego=22.0), True, 0.0, modeldata=md_open, now=t, ev4_shm=ev_solid, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      t += DT_MDL
+      dh_bsd.update(_cs(v_ego=22.0, right_blinker=True, right_bsd=True, steering_pressed=True, steering_torque=-5.0), True, 0.0, modeldata=md_open, now=t, ev4_shm=ev_solid, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      t += DT_MDL
+      dh_bsd.update(_cs(v_ego=22.0, right_blinker=True, right_bsd=True, steering_pressed=True, steering_torque=-5.0), True, 0.0, modeldata=md_open, now=t, ev4_shm=ev_solid, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      self.assertEqual(dh_bsd.lane_change_state, LaneChangeState.preLaneChange)
+
+      # Solid-line 1.2s hysteresis hold: clearing solid_white -> dashed holds <1.2s, then launches >=1.2s
+      dh_hold = DesireHelper(enable_atc=True)
+      ev_dashed = _ev4_shm(right_style="dashed", current_lane=2, lane_count=3)
+      t = 1000.0
+      dh_hold.update(_cs(v_ego=22.0), True, 0.0, modeldata=md_open, now=t, ev4_shm=ev_solid, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      t += DT_MDL
+      dh_hold.update(_cs(v_ego=22.0, right_blinker=True), True, 0.0, modeldata=md_open, now=t, ev4_shm=ev_solid, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      self.assertEqual(dh_hold.lane_change_state, LaneChangeState.preLaneChange)
+      # Switch to dashed: still inside 1.2s solid hold at t+0.5s
+      t += 0.5
+      dh_hold.update(_cs(v_ego=22.0, right_blinker=True), True, 0.0, modeldata=md_open, now=t, ev4_shm=ev_dashed, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      self.assertEqual(dh_hold.lane_change_state, LaneChangeState.preLaneChange)
+      self.assertEqual(dh_hold.manual_blocked_reason, "실선 대기")
+      # After >1.2s since solid was last seen -> launches smoothly!
+      t += 0.9
+      dh_hold.update(_cs(v_ego=22.0, right_blinker=True), True, 0.0, modeldata=md_open, now=t, ev4_shm=ev_dashed, nda_shm={}, blinker_shm={}, atc_mode=ATC_MODE_OFF, publish_atc_shm=False)
+      self.assertEqual(dh_hold.lane_change_state, LaneChangeState.laneChangeStarting)
+
 
 if __name__ == "__main__":
   unittest.main()

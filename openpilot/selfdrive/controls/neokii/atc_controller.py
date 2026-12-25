@@ -547,6 +547,8 @@ class Ev4AtcController:
     self._suppressed_key: tuple[str, str] | None = None
     self._suppressed_until: float = 0.0
     self._fork_done_key: tuple[str, str] | None = None
+    self._atc_turn_done_key: tuple[str, str] | None = None
+    self._atc_turn_peak_steer_deg: float = 0.0
     self._last_tbt_dist_m: float = 0.0
     self._tbt_epoch: int = 0
     self._last_tbt_dir: str = "none"
@@ -612,6 +614,8 @@ class Ev4AtcController:
 
   def reset_session(self) -> None:
     self._active_blinker_key = None
+    self._atc_turn_done_key = None
+    self._atc_turn_peak_steer_deg = 0.0
     self._ot_manual_return_until = 0.0
     self._ot_low_qual_timer = 0.0
     self._lead_v_hist.clear()
@@ -866,7 +870,11 @@ class Ev4AtcController:
       if isinstance(st_tbt, dict) and bool(st_tbt.get("active", False)):
         tdir = str(st_tbt.get("direction") or "none")
         dist_m = float(st_tbt.get("dist_m", 0.0) or 0.0)
-        if tdir != "none" and dist_m > 0.0:
+        raw_dist_m = float(st_tbt.get("raw_dist_m", dist_m) if st_tbt.get("raw_dist_m") is not None else dist_m)
+        in_inter = bool(st_tbt.get("in_intersection", False)) or (
+          -25.0 <= raw_dist_m <= 0.0 and int(st_tbt.get("turn_source", 0) or 0) == 2
+        )
+        if tdir != "none" and (dist_m > 0.0 or (tdir in ("left", "right") and in_inter)):
           ctrl = adasis_ctrl or (tdir in ("fork_left", "fork_right") and v_ego >= 19.4)
           src = str(st_tbt.get("mode") or "stock")
           lbl = str(st_tbt.get("label") or "")
@@ -1126,10 +1134,12 @@ class Ev4AtcController:
     """Evaluate unified 4-Zone Side Safety Shield + Korean Traffic Law for manual blinker auto lane change.
 
     Returns (clear, blocked_reason, hard_safety_block).
-    - When manual_priority=True (user explicitly turned on the blinker), only immediate physical
-      side-collision hazards (live OEM BSD, side-by-side <=6.5m / front-corner <=5.5m & lat<=2.6m,
-      fast-closing rear <18m) pause execution; soft law/solid/centerline/curve/far-target checks
-      are bypassed so manual blinker reliably executes the lane change.
+    - When manual_priority=True (user explicitly turned on the blinker), physical collision
+      hazards (live OEM BSD, side-by-side <=6.5m / front-corner <=5.5m & lat<=2.6m,
+      fast-closing rear <18m) hard-block, while clear solid lines, bus lanes, tunnels,
+      no adjacent lane/shoulder, and sharp curves pause automatic execution with
+      hard_safety_block=False (allowing intentional driver steering torque override when
+      BSD is clear). Ambiguous/dashed-yellow lines and extra strict law zones are bypassed.
     - When manual_priority=False (strict law mode), full Korean traffic law checks apply.
     """
     if side not in ("left", "right"):
@@ -1206,26 +1216,47 @@ class Ev4AtcController:
       if solid_yellow_center or lane1_no_left or approaching_tbt_left:
         return False, "중앙선/교차로 좌회전 보호", True
 
-    # User-priority manual blinker mode: immediate physical collision shield is clear -> execute lane change!
+    solid_on, bus_on, law_on = self._read_law_flags()
+    side_style = str(lane_cam.get("left_style" if side == "left" else "right_style") or "none")
+    tunnel_active = (
+      bool(adasis.get("tunnel_active", False))
+      or bool(law_zones.get("tunnel_zone", False))
+      or bool(law_zones.get("tunnel_no_lc_zone", False))
+    )
+    curv_abs = abs(float(curvature)) if math.isfinite(float(curvature)) else 0.0
+
+    # User-priority manual blinker mode: enforce minimum non-negotiable rules for automatic
+    # blinker LC (all hard_safety_block=False so driver steering torque can still override
+    # when BSD is clear), while bypassing extra strict checks (bridge/school/undecided/dashed_yellow/far BSD).
     if manual_priority:
+      if bus_on and (side_style in ("blue_solid", "blue_dashed") or bool(lane_cam.get("left_blue" if side == "left" else "right_blue", False))):
+        return False, "버스전용차로 대기", False
+      if solid_on and (
+        side_style in ("solid_white", "solid_yellow", "blue_solid")
+        or bool(lane_cam.get("left_solid" if side == "left" else "right_solid", False))
+        or (now - self._solid_last_seen[side]) < ATC_SOLID_HOLD_S
+      ):
+        return False, "실선 대기", False
+      if tunnel_active:
+        return False, "터널 대기", False
+      if not geom_available:
+        return False, "차로 공간 대기", False
+      if curv_abs > MANUAL_LC_MAX_CURVATURE:
+        return False, "급커브 대기", False
       return True, "", False
 
     # 2. Sharp curve guard for automatic blinker LC
-    curv_abs = abs(float(curvature)) if math.isfinite(float(curvature)) else 0.0
     if curv_abs > MANUAL_LC_MAX_CURVATURE:
       return False, "급커브 대기", False
 
     # 3. Korean Traffic Law rules (solid 1.2s hold, bus lane, centerline, tunnel/bridge/no-cutin/school/intersection)
-    solid_on, bus_on, law_on = self._read_law_flags()
     lc_avail = bool(lane_cam.get("available", False))
-    side_style = str(lane_cam.get("left_style" if side == "left" else "right_style") or "none")
     lane_pos_valid = bool(lane_cam.get("lane_pos_valid", False))
     cur_lane = int(lane_cam.get("current_lane", 0) or 0)
     lane_cnt = int(lane_cam.get("lane_count", 0) or 0)
     link_class = int(adasis.get("link_class", 0) or 0)
     road_class = int(adasis.get("road_class", 0) or 0)
     ctrl_access = (link_class in (1, 2, 3)) or (road_class in (1, 2)) or bool(nda.get("is_highway", False))
-    tunnel_active = bool(adasis.get("tunnel_active", False))
     cits_dist_m = float(cits.get("dist_m", 0.0) or 0.0) if (isinstance(cits, dict) and cits.get("active")) else 0.0
     tbt_active = bool(ctx.get("tbt_active", False))
     tbt_dist_m = float(ctx.get("tbt_dist_m", 0.0) or 0.0)
@@ -2736,6 +2767,8 @@ class Ev4AtcController:
     if tbt_dir != self._last_tbt_dir or (dist_m > self._last_tbt_dist_m + 150.0 and self._last_tbt_dist_m > 0.0):
       self._tbt_epoch += 1
       self._fork_done_key = None
+      self._atc_turn_done_key = None
+      self._atc_turn_peak_steer_deg = 0.0
       self._suppressed_key = None
     self._last_tbt_dir = tbt_dir
     self._last_tbt_dist_m = dist_m
@@ -3137,9 +3170,31 @@ class Ev4AtcController:
     elif mode in (ATC_MODE_GUIDE_ONLY, ATC_MODE_FULL):
       turn_exec_dist = max(45.0, min(75.0, v_ego * 4.5))
       turn_blink_dist = max(70.0, min(120.0, v_ego * 7.0))
-      steer_abs = abs(float(getattr(carstate, "steeringAngleDeg", 0.0) or 0.0))
+      steer_raw = float(getattr(carstate, "steeringAngleDeg", 0.0) or 0.0)
+      steer_abs = abs(steer_raw)
 
-      if 8.0 <= dist_m <= turn_blink_dist and tbt_dir in ("left", "right"):
+      if 0.0 <= dist_m <= turn_blink_dist and tbt_dir in ("left", "right"):
+        if self._atc_turn_done_key == maneuver_key:
+          dec.hud_badge = f"ATC {side_kr} 회전완료"
+          if publish_shm:
+            self.publish_status(dec, "done", t)
+          return dec
+        signed_steer = steer_raw if side == "left" else -steer_raw
+        if dist_m <= turn_exec_dist:
+          self._atc_turn_peak_steer_deg = max(self._atc_turn_peak_steer_deg, signed_steer)
+        if (
+          dist_m <= 15.0
+          and self._atc_turn_peak_steer_deg >= 60.0
+          and signed_steer <= max(25.0, self._atc_turn_peak_steer_deg - 40.0)
+          and signed_steer < 45.0
+        ):
+          self._atc_turn_done_key = maneuver_key
+          self._atc_turn_peak_steer_deg = 0.0
+          dec.hud_badge = f"ATC {side_kr} 회전완료"
+          if publish_shm:
+            self.publish_status(dec, "done", t)
+          return dec
+
         dec.active = True
         dec.action = f"turn_{side}"
         dec.desire_type = "turn"
