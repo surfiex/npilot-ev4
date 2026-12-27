@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import json
 from pathlib import Path
 import re
 import tempfile
@@ -9,6 +10,8 @@ import unittest
 from openpilot.selfdrive.controls.neokii.ev4_battery import (
   EV4_BATT_CAN_ADDRS,
   Ev4BatteryDecoder,
+  parse_hkmc_bms_uds_charge_counts,
+  read_ev4_battery_snapshot,
 )
 from openpilot.selfdrive.controls.neokii.ev4_passive_temp_scan import (
   analyze_tpms_3a0_samples,
@@ -74,6 +77,37 @@ class TestEv4Bus0PassiveHvacTemps(unittest.TestCase):
       self.assertAlmostEqual(d_obd["hvac_indoor_c"], 15.5, places=1)
       self.assertAlmostEqual(d_obd["hvac_outdoor_c"], 11.5, places=1)
       self.assertEqual(d_obd["hvac_source"], "obd")
+
+  def test_ev4_ccnc_0x0111_charge_counts_and_cache_backfill(self):
+    # Exact verified real Kia EV4 2026-12-25 0x7E4 22 01 11 response (AC normal=95, DC quick=23)
+    raw_0111_hex = (
+      "620111fbff00010000005f00000017000011180000018e861f00000000"
+      "06060606050000000000000000000000000000000000000000000000"
+    )
+    parsed = parse_hkmc_bms_uds_charge_counts(0x0111, bytes.fromhex(raw_0111_hex))
+    self.assertEqual(parsed, {"normal_charge_count": 95, "quick_charge_count": 23})
+
+    # Existing cached uds json with null charge counts + raw 0111 must auto-backfill on load & snapshot read
+    with tempfile.TemporaryDirectory() as td:
+      uds_p = Path(td) / "uds.json"
+      snap_p = Path(td) / "snap.json"
+      uds_p.write_text(json.dumps({
+        "soh_pct": 96.8,
+        "quick_charge_count": None,
+        "normal_charge_count": None,
+        "uds_status": "ok",
+        "uds_raw_dids": {"0111": raw_0111_hex},
+      }), encoding="utf-8")
+      snap_p.write_text(json.dumps({"soc_pct": 93.0, "updated_wall": 1798205964.0}), encoding="utf-8")
+
+      dec = Ev4BatteryDecoder(uds_cache_path=str(uds_p), snapshot_path=None)
+      self.assertEqual(dec.normal_charge_count, 95)
+      self.assertEqual(dec.quick_charge_count, 23)
+
+      snap = read_ev4_battery_snapshot(path=str(snap_p), uds_cache_path=str(uds_p))
+      self.assertIsNotNone(snap)
+      self.assertEqual(snap["normal_charge_count"], 95)
+      self.assertEqual(snap["quick_charge_count"], 23)
 
 
 class TestPassiveTempScannerAndPureHarnessRegressions(unittest.TestCase):

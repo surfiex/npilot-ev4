@@ -469,7 +469,7 @@ def parse_hkmc_hvac_0100(payload: bytes) -> dict[str, float]:
 
 
 def parse_hkmc_bms_uds_charge_counts(did: int, payload: bytes) -> dict[str, Any]:
-  """Decode HKMC / E-GMP DC quick & AC normal charge session counters when present in DID 0x0111 / 0x0106."""
+  """Decode HKMC / E-GMP / Kia EV4 ccNC DC quick & AC normal charge session counters from DID 0x0111."""
   if len(payload) < 12 or payload[0] != 0x62:
     return {}
   resp_did = (payload[1] << 8) | payload[2]
@@ -477,13 +477,21 @@ def parse_hkmc_bms_uds_charge_counts(did: int, payload: bytes) -> dict[str, Any]
     return {}
   d = payload[3:]
   out: dict[str, Any] = {}
-  # HKMC E-GMP extended charge counter block (DID 0x0111: after 4B 0xFFFFFFFF header, uint16_be normal/quick counts)
-  if did == 0x0111 and len(d) >= 12 and d[:4] == b"\xff\xff\xff\xff":
-    ac_cnt = _u16_be(d, 4)
-    dc_cnt = _u16_be(d, 6)
-    if ac_cnt is not None and dc_cnt is not None and ac_cnt <= 20000 and dc_cnt <= 20000 and (ac_cnt + dc_cnt) > 0:
-      out["normal_charge_count"] = int(ac_cnt)
-      out["quick_charge_count"] = int(dc_cnt)
+  if did == 0x0111 and len(d) >= 12:
+    # 1) Verified Kia EV4 ccNC BMS DID 0x0111: 4B header (0xFBFF0001) + uint32_be AC normal + uint32_be DC quick counts
+    if d[:2] == b"\xfb\xff":
+      ac_cnt = _u32_be(d, 4)
+      dc_cnt = _u32_be(d, 8)
+      if ac_cnt is not None and dc_cnt is not None and ac_cnt <= 50000 and dc_cnt <= 50000 and (ac_cnt + dc_cnt) > 0:
+        out["normal_charge_count"] = int(ac_cnt)
+        out["quick_charge_count"] = int(dc_cnt)
+    # 2) Legacy HKMC E-GMP extended charge counter block: 4B 0xFFFFFFFF header + uint16_be normal/quick counts
+    elif d[:4] == b"\xff\xff\xff\xff":
+      ac_cnt = _u16_be(d, 4)
+      dc_cnt = _u16_be(d, 6)
+      if ac_cnt is not None and dc_cnt is not None and ac_cnt <= 20000 and dc_cnt <= 20000 and (ac_cnt + dc_cnt) > 0:
+        out["normal_charge_count"] = int(ac_cnt)
+        out["quick_charge_count"] = int(dc_cnt)
   return out
 
 
@@ -740,6 +748,15 @@ class Ev4BatteryDecoder:
       for k, v in raw_d.items():
         if isinstance(k, str) and isinstance(v, str):
           self.uds_raw_dids[k] = v
+    if (self.normal_charge_count is None or self.quick_charge_count is None) and self.uds_raw_dids.get("0111"):
+      try:
+        parsed_111 = parse_hkmc_bms_uds_charge_counts(0x0111, bytes.fromhex(self.uds_raw_dids["0111"]))
+        if self.normal_charge_count is None and parsed_111.get("normal_charge_count") is not None:
+          self.normal_charge_count = int(parsed_111["normal_charge_count"])
+        if self.quick_charge_count is None and parsed_111.get("quick_charge_count") is not None:
+          self.quick_charge_count = int(parsed_111["quick_charge_count"])
+      except Exception:
+        pass
 
   def pop_pending_fc(self) -> bool:
     if self._uds_pending_fc:
@@ -1574,6 +1591,15 @@ def read_ev4_battery_snapshot(
         raw_d = uds.get("uds_raw_dids")
         if isinstance(raw_d, dict) and raw_d:
           data["uds_dids_seen"] = sorted(raw_d.keys())
+          if (data.get("normal_charge_count") is None or data.get("quick_charge_count") is None) and raw_d.get("0111"):
+            try:
+              p111 = parse_hkmc_bms_uds_charge_counts(0x0111, bytes.fromhex(str(raw_d["0111"])))
+              if data.get("normal_charge_count") is None and p111.get("normal_charge_count") is not None:
+                data["normal_charge_count"] = int(p111["normal_charge_count"])
+              if data.get("quick_charge_count") is None and p111.get("quick_charge_count") is not None:
+                data["quick_charge_count"] = int(p111["quick_charge_count"])
+            except Exception:
+              pass
     except Exception:
       pass
 
@@ -1639,6 +1665,15 @@ def read_ev4_battery_with_fallback(
           raw_d = uds.get("uds_raw_dids")
           if isinstance(raw_d, dict) and raw_d:
             out["uds_dids_seen"] = sorted(set(out.get("uds_dids_seen") or ()) | set(raw_d.keys()))
+            if (out.get("normal_charge_count") is None or out.get("quick_charge_count") is None) and raw_d.get("0111"):
+              try:
+                p111 = parse_hkmc_bms_uds_charge_counts(0x0111, bytes.fromhex(str(raw_d["0111"])))
+                if out.get("normal_charge_count") is None and p111.get("normal_charge_count") is not None:
+                  out["normal_charge_count"] = int(p111["normal_charge_count"])
+                if out.get("quick_charge_count") is None and p111.get("quick_charge_count") is not None:
+                  out["quick_charge_count"] = int(p111["quick_charge_count"])
+              except Exception:
+                pass
       except Exception:
         pass
     out["live"] = True
