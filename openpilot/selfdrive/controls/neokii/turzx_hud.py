@@ -4880,16 +4880,24 @@ class TurzxHudRenderer:
           out_pts.append((ux, vy))
       return out_pts
 
-    # 2x supersampled anti-aliased road-AR strip (eliminates jagged staircase lines on curves/lanes/chevrons)
-    aa_y0 = 156
-    aa_h = ch - aa_y0
-    aa_layer = Image.new("RGBA", (cw * 2, aa_h * 2), (0, 0, 0, 0))
-    ad = ImageDraw.Draw(aa_layer)
+    # Tight-bbox 1.5x supersampled road-AR layer (silky AA on curves/lanes/chevrons at ~1/4 CPU cost of full-strip 2x)
+    aa_scale = 1.5
+    aa_cmds: list[tuple[Any, ...]] = []
+    bb_x0, bb_y0, bb_x1, bb_y1 = float(cw), float(ch), 0.0, 0.0
 
-    def _to_aa(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
-      return [(px * 2.0, (py - aa_y0) * 2.0) for px, py in pts]
+    def _track_pts(pts: list[tuple[float, float]]) -> None:
+      nonlocal bb_x0, bb_y0, bb_x1, bb_y1
+      for px, py in pts:
+        if px < bb_x0:
+          bb_x0 = px
+        if px > bb_x1:
+          bb_x1 = px
+        if py < bb_y0:
+          bb_y0 = py
+        if py > bb_y1:
+          bb_y1 = py
 
-    # 1) AR lane lines from live modelV2 (Catmull-Rom smoothed + 2x AA)
+    # 1) AR lane lines from live modelV2 (Catmull-Rom smoothed + AA)
     lane_probs = (st.mv_l2_prob, st.mv_l1_prob, st.mv_r1_prob, st.mv_r2_prob)
     if st.ar_lanes_xyz:
       for li, lcol in ((1, (255, 255, 255)), (2, (255, 255, 255)), (0, (203, 213, 225)), (3, (203, 213, 225))):
@@ -4899,17 +4907,17 @@ class TurzxHudRenderer:
         if prob < 0.18:
           continue
         lx, ly, lz = st.ar_lanes_xyz[li]
-        slx, sly, slz = _ar_catmull_rom_resample(lx, ly, lz, spacing_m=2.0, max_pts=30)
+        slx, sly, slz = _ar_catmull_rom_resample(lx, ly, lz, spacing_m=2.0, max_pts=28)
         z_b = h_cam if (slz and abs(slz[0]) < 0.5) else 0.0
         pts = _proj(slx, sly, slz, z_bias=z_b)
         if len(pts) >= 2:
           al = int(min(220, max(55, prob * 220)))
-          aa_pts = _to_aa(pts)
+          _track_pts(pts)
           if li in (1, 2):
-            ad.line(aa_pts, fill=(lcol[0], lcol[1], lcol[2], max(30, al // 3)), width=12, joint="curve")
-            ad.line(aa_pts, fill=(lcol[0], lcol[1], lcol[2], al), width=6, joint="curve")
+            aa_cmds.append(("line", pts, (lcol[0], lcol[1], lcol[2], max(30, al // 3)), 9))
+            aa_cmds.append(("line", pts, (lcol[0], lcol[1], lcol[2], al), 5))
           else:
-            ad.line(aa_pts, fill=(lcol[0], lcol[1], lcol[2], al), width=4, joint="curve")
+            aa_cmds.append(("line", pts, (lcol[0], lcol[1], lcol[2], al), 3))
 
     # Determine TBT visual guidance mode (left=-1, right=+1, fork_right=2, fork_left=-2, roundabout=3)
     rb_clock = _parse_roundabout_clock(st.tbt_dir, st.tbt_label)
@@ -4945,7 +4953,7 @@ class TurzxHudRenderer:
     elif tbt_turn_mode == -2:
       raw_y = [y - (0.0 if x < 16.0 else ((x - 16.0) / 26.0) ** 1.6 * 2.6) for x, y in zip(raw_x, raw_y)]
 
-    use_x, use_y, use_z = _ar_catmull_rom_resample(raw_x, raw_y, raw_z, spacing_m=1.2, max_pts=38)
+    use_x, use_y, use_z = _ar_catmull_rom_resample(raw_x, raw_y, raw_z, spacing_m=1.25, max_pts=36)
 
     if has_cutin:
       r_rgb, e_rgb, ch_rgb = (244, 67, 102), (252, 165, 165), (254, 226, 226)
@@ -4965,7 +4973,6 @@ class TurzxHudRenderer:
 
     m_p = len(use_x)
     if m_p >= 2:
-      # Compute smooth arc length, unit tangent (tx, ty), and unit normal (nx, ny) at every point
       s_arc: list[float] = [0.0]
       for i in range(1, m_p):
         s_arc.append(s_arc[-1] + math.hypot(use_x[i] - use_x[i - 1], use_y[i] - use_y[i - 1]))
@@ -4984,7 +4991,6 @@ class TurzxHudRenderer:
         dy = use_y[i1] - use_y[i0]
         mag = math.hypot(dx, dy)
         tx, ty = (dx / mag, dy / mag) if mag > 1e-4 else (1.0, 0.0)
-        # Rightward normal in (X=forward, Y=right) frame: (-ty, tx)
         nx, ny = -ty, tx
         tans.append((tx, ty))
         norms.append((nx, ny))
@@ -4995,61 +5001,73 @@ class TurzxHudRenderer:
         rx_3.append(use_x[i] + nx * hw_m)
         ry_3.append(use_y[i] + ny * hw_m)
 
-      # Project pairs simultaneously so l_pts[k] and r_pts[k] always match index-for-index
       pair_l: list[tuple[float, float]] = []
       pair_r: list[tuple[float, float]] = []
-      pair_s: list[float] = []
       for i in range(m_p):
         pl = _proj([lx_3[i]], [ly_3[i]], [use_z[i]], z_bias=h_cam)
         pr = _proj([rx_3[i]], [ry_3[i]], [use_z[i]], z_bias=h_cam)
         if pl and pr:
           pair_l.append(pl[0])
           pair_r.append(pr[0])
-          pair_s.append(s_arc[i])
 
       if len(pair_l) >= 2:
-        aa_l = _to_aa(pair_l)
-        aa_r = _to_aa(pair_r)
-        # Draw smooth distance-faded ribbon quads (near solid -> far soft melt into asphalt)
-        n_q = len(aa_l) - 1
+        _track_pts(pair_l)
+        _track_pts(pair_r)
+        n_q = len(pair_l) - 1
         for qi in range(n_q):
           f_q = qi / float(max(1, n_q))
           fade = 1.0 if f_q < 0.60 else max(0.18, 1.0 - ((f_q - 0.60) / 0.40) * 0.82)
           qa = int(round(base_al * fade))
           ea = int(round(edge_al * fade))
-          ad.polygon([aa_l[qi], aa_l[qi + 1], aa_r[qi + 1], aa_r[qi]], fill=(r_rgb[0], r_rgb[1], r_rgb[2], qa))
-          # Soft glowing rail borders (outer halo + crisp core)
-          ad.line([aa_l[qi], aa_l[qi + 1]], fill=(e_rgb[0], e_rgb[1], e_rgb[2], max(16, ea // 3)), width=10)
-          ad.line([aa_r[qi], aa_r[qi + 1]], fill=(e_rgb[0], e_rgb[1], e_rgb[2], max(16, ea // 3)), width=10)
-          ad.line([aa_l[qi], aa_l[qi + 1]], fill=(e_rgb[0], e_rgb[1], e_rgb[2], ea), width=5)
-          ad.line([aa_r[qi], aa_r[qi + 1]], fill=(e_rgb[0], e_rgb[1], e_rgb[2], ea), width=5)
+          aa_cmds.append(("poly", [pair_l[qi], pair_l[qi + 1], pair_r[qi + 1], pair_r[qi]], (r_rgb[0], r_rgb[1], r_rgb[2], qa)))
+          aa_cmds.append(("line", [pair_l[qi], pair_l[qi + 1]], (e_rgb[0], e_rgb[1], e_rgb[2], max(16, ea // 3)), 8))
+          aa_cmds.append(("line", [pair_r[qi], pair_r[qi + 1]], (e_rgb[0], e_rgb[1], e_rgb[2], max(16, ea // 3)), 8))
+          aa_cmds.append(("line", [pair_l[qi], pair_l[qi + 1]], (e_rgb[0], e_rgb[1], e_rgb[2], ea), 4))
+          aa_cmds.append(("line", [pair_r[qi], pair_r[qi + 1]], (e_rgb[0], e_rgb[1], e_rgb[2], ea), 4))
 
-        # Tangent-aligned filled asphalt chevrons (100% locked inside curving ribbon even at -176 deg turns!)
-        if tbt_turn_mode != 0 and total_s >= 7.0:
+        # Tangent-aligned filled asphalt chevrons (strictly inside ribbon with tip clearance margin)
+        if tbt_turn_mode != 0 and total_s >= 8.5:
           for ci, s_ch in enumerate((5.8, 10.6, 15.8)):
-            if s_ch + 2.0 > total_s:
+            if s_ch + 2.8 > total_s:
               continue
             best_i = min(range(m_p), key=lambda ii: abs(s_arc[ii] - s_ch))
             bx_c, by_c, bz_c = use_x[best_i], use_y[best_i], use_z[best_i]
             tx, ty = tans[best_i]
             nx, ny = norms[best_i]
-            # Filled sleek chevron in local (tangent, normal) coordinates
             w_ch = 0.44
             c_pts_3d = [
-              (bx_c + tx * 1.45, by_c + ty * 1.45, bz_c),
+              (bx_c + tx * 1.40, by_c + ty * 1.40, bz_c),
               (bx_c - tx * 0.10 - nx * w_ch, by_c - ty * 0.10 - ny * w_ch, bz_c),
-              (bx_c - tx * 0.62 - nx * w_ch, by_c - ty * 0.62 - ny * w_ch, bz_c),
-              (bx_c + tx * 0.68, by_c + ty * 0.68, bz_c),
-              (bx_c - tx * 0.62 + nx * w_ch, by_c - ty * 0.62 + ny * w_ch, bz_c),
+              (bx_c - tx * 0.60 - nx * w_ch, by_c - ty * 0.60 - ny * w_ch, bz_c),
+              (bx_c + tx * 0.65, by_c + ty * 0.65, bz_c),
+              (bx_c - tx * 0.60 + nx * w_ch, by_c - ty * 0.60 + ny * w_ch, bz_c),
               (bx_c - tx * 0.10 + nx * w_ch, by_c - ty * 0.10 + ny * w_ch, bz_c),
             ]
             c_proj = _proj([p[0] for p in c_pts_3d], [p[1] for p in c_pts_3d], [p[2] for p in c_pts_3d], z_bias=h_cam)
             if len(c_proj) == 6:
+              _track_pts(c_proj)
               al_ch = 215 - ci * 38
-              ad.polygon(_to_aa(c_proj), fill=(ch_rgb[0], ch_rgb[1], ch_rgb[2], al_ch))
+              aa_cmds.append(("poly", c_proj, (ch_rgb[0], ch_rgb[1], ch_rgb[2], al_ch)))
 
-    # Downsample 2x road-AR strip with bilinear filtering and composite smoothly onto overlay
-    overlay.alpha_composite(aa_layer.resize((cw, aa_h), Image.Resampling.BILINEAR), (0, aa_y0))
+    # Rasterize ONLY the tight projected bounding box at 1.5x AA and composite onto overlay
+    if aa_cmds and bb_x1 > bb_x0 and bb_y1 > bb_y0:
+      rx0 = max(0, int(math.floor(bb_x0)) - 12)
+      ry0 = max(140, int(math.floor(bb_y0)) - 12)
+      rx1 = min(cw, int(math.ceil(bb_x1)) + 12)
+      ry1 = min(ch, int(math.ceil(bb_y1)) + 12)
+      rw, rh = rx1 - rx0, ry1 - ry0
+      if rw >= 8 and rh >= 8:
+        sw, sh = max(12, int(round(rw * aa_scale))), max(12, int(round(rh * aa_scale)))
+        aa_layer = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+        ad = ImageDraw.Draw(aa_layer)
+        sx_r = sw / float(rw)
+        sy_r = sh / float(rh)
+        for cmd in aa_cmds:
+          if cmd[0] == "poly":
+            ad.polygon([((px - rx0) * sx_r, (py - ry0) * sy_r) for px, py in cmd[1]], fill=cmd[2])
+          else:
+            ad.line([((px - rx0) * sx_r, (py - ry0) * sy_r) for px, py in cmd[1]], fill=cmd[2], width=cmd[3], joint="curve")
+        overlay.alpha_composite(aa_layer.resize((rw, rh), Image.Resampling.BILINEAR), (rx0, ry0))
 
     # 2b) Cached 2x Supersampled Neon-Glow Floating 3D AR Directional Turn Chevrons
     if tbt_turn_mode in (-2, -1, 1, 2, 3):
