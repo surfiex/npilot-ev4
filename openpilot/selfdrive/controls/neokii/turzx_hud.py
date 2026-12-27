@@ -367,6 +367,72 @@ def _ar_view_from_calib_matrix(roll: float, pitch: float, yaw: float) -> tuple[t
   )
 
 
+def _ar_catmull_rom_resample(
+  xs: list[float],
+  ys: list[float],
+  zs: list[float],
+  *,
+  spacing_m: float = 1.25,
+  max_pts: int = 44,
+) -> tuple[list[float], list[float], list[float]]:
+  """Smoothly densify a coarse 3D modelV2 polyline using centripetal-like Catmull-Rom interpolation."""
+  n = min(len(xs), len(ys), len(zs))
+  if n < 2:
+    return list(xs[:n]), list(ys[:n]), list(zs[:n])
+  # Filter consecutive duplicate points to keep tangents finite
+  px: list[float] = [float(xs[0])]
+  py: list[float] = [float(ys[0])]
+  pz: list[float] = [float(zs[0])]
+  for i in range(1, n):
+    dx = float(xs[i]) - px[-1]
+    dy = float(ys[i]) - py[-1]
+    if dx * dx + dy * dy >= 0.04:
+      px.append(float(xs[i]))
+      py.append(float(ys[i]))
+      pz.append(float(zs[i]))
+  m = len(px)
+  if m < 2:
+    return px, py, pz
+  if m == 2:
+    seg_len = math.hypot(px[1] - px[0], py[1] - py[0])
+    steps = max(2, min(max_pts, int(round(seg_len / max(0.4, spacing_m))) + 1))
+    ox = [px[0] + (px[1] - px[0]) * (k / float(steps - 1)) for k in range(steps)]
+    oy = [py[0] + (py[1] - py[0]) * (k / float(steps - 1)) for k in range(steps)]
+    oz = [pz[0] + (pz[1] - pz[0]) * (k / float(steps - 1)) for k in range(steps)]
+    return ox, oy, oz
+
+  ox: list[float] = []
+  oy: list[float] = []
+  oz: list[float] = []
+  for i in range(m - 1):
+    i0 = max(0, i - 1)
+    i1 = i
+    i2 = i + 1
+    i3 = min(m - 1, i + 2)
+    seg_len = math.hypot(px[i2] - px[i1], py[i2] - py[i1])
+    sub = max(1, min(8, int(round(seg_len / max(0.4, spacing_m)))))
+    for s in range(sub):
+      t = s / float(sub)
+      t2 = t * t
+      t3 = t2 * t
+      # Standard uniform Catmull-Rom basis
+      b0 = -0.5 * t3 + t2 - 0.5 * t
+      b1 = 1.5 * t3 - 2.5 * t2 + 1.0
+      b2 = -1.5 * t3 + 2.0 * t2 + 0.5 * t
+      b3 = 0.5 * t3 - 0.5 * t2
+      ox.append(b0 * px[i0] + b1 * px[i1] + b2 * px[i2] + b3 * px[i3])
+      oy.append(b0 * py[i0] + b1 * py[i1] + b2 * py[i2] + b3 * py[i3])
+      oz.append(b0 * pz[i0] + b1 * pz[i1] + b2 * pz[i2] + b3 * pz[i3])
+      if len(ox) >= max_pts - 1:
+        break
+    if len(ox) >= max_pts - 1:
+      break
+  ox.append(px[-1])
+  oy.append(py[-1])
+  oz.append(pz[-1])
+  return ox, oy, oz
+
+
 def nv12_planes_to_hud_rgb(
   y_plane: Any,
   u_plane: Any,
@@ -4672,6 +4738,83 @@ class TurzxHudRenderer:
     self._ar_vignette_cache[key] = ov
     return ov
 
+  def _make_ar_glass_pill_sprite(
+    self,
+    w: int,
+    h: int,
+    radius: int,
+    fill_rgba: tuple[int, int, int, int],
+    border_rgba: tuple[int, int, int, int],
+    border_w: int = 2,
+  ) -> Image.Image:
+    """2x supersampled anti-aliased frosted-glass pill with subtle top highlight."""
+    s = 2
+    im = Image.new("RGBA", (w * s, h * s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    bw = max(1, int(border_w)) * s
+    r = min(radius * s, (min(w, h) * s) // 2)
+    d.rounded_rectangle((bw // 2, bw // 2, w * s - 1 - bw // 2, h * s - 1 - bw // 2),
+                        radius=r, fill=fill_rgba, outline=border_rgba, width=bw)
+    # Subtle inner specular sheen along top edge
+    if h >= 32 and w >= 80:
+      ins = max(r // 2, 16)
+      d.line((ins, bw + 2, w * s - ins, bw + 2), fill=(255, 255, 255, 42), width=2)
+    return im.resize((w, h), Image.Resampling.LANCZOS)
+
+  def _make_ar_turn_chevrons_sprite(self, mode: int) -> Image.Image:
+    """2x supersampled neon-glow floating 3D AR directional turn chevron sprite (zero aliasing)."""
+    if mode == 3:
+      # Roundabout smooth glowing arc + arrowhead
+      w, h = 136, 76
+      s = 2
+      glow = Image.new("RGBA", (w * s, h * s), (0, 0, 0, 0))
+      gd = ImageDraw.Draw(glow)
+      gd.arc((24, 18, w * s - 24, h * s - 14), start=150, end=382, fill=(56, 189, 248, 220), width=18)
+      gd.polygon([(20, 62), (56, 36), (48, 82)], fill=(125, 211, 252, 230))
+      glow = glow.filter(ImageFilter.GaussianBlur(radius=6))
+      fg = Image.new("RGBA", (w * s, h * s), (0, 0, 0, 0))
+      fd = ImageDraw.Draw(fg)
+      fd.arc((24, 18, w * s - 24, h * s - 14), start=150, end=382, fill=(125, 211, 252, 240), width=11)
+      fd.arc((24, 18, w * s - 24, h * s - 14), start=158, end=374, fill=(224, 242, 254, 210), width=4)
+      fd.polygon([(20, 62), (56, 36), (48, 82)], fill=(224, 242, 254, 248))
+      return Image.alpha_composite(glow, fg).resize((w, h), Image.Resampling.LANCZOS)
+
+    w, h = 148, 72
+    s = 2
+    glow = Image.new("RGBA", (w * s, h * s), (0, 0, 0, 0))
+    fg = Image.new("RGBA", (w * s, h * s), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    fd = ImageDraw.Draw(fg)
+    is_left = mode in (-1, -2)
+    is_fork = mode in (-2, 2)
+    # 3 progressively scaled chevrons with smooth alpha falloff
+    for k in range(3):
+      al_main = 242 - k * 42
+      al_core = 230 - k * 45
+      al_glow = 155 - k * 35
+      sc = 1.0 - k * 0.08
+      if is_fork:
+        cx = (w * s - 56 - k * 54) if is_left else (56 + k * 54)
+        cy = int(h * s * 0.62 - k * 20)
+        ang = math.radians(-152 if is_left else -28)
+      else:
+        cx = (w * s - 56 - k * 56) if is_left else (56 + k * 56)
+        cy = int(h * s * 0.50 - k * 4)
+        ang = math.radians(180 if is_left else 0)
+      ca, sa = math.cos(ang), math.sin(ang)
+
+      def _rot(pts_local: list[tuple[float, float]]) -> list[tuple[float, float]]:
+        return [(cx + (px * ca - py * sa) * sc, cy + (px * sa + py * ca) * sc) for px, py in pts_local]
+
+      # Sleek aerodynamic chevron silhouette (thick outer bevel + bright inner spine)
+      outer = _rot([(28.0, 0.0), (-14.0, -32.0), (-26.0, -24.0), (4.0, 0.0), (-26.0, 24.0), (-14.0, 32.0)])
+      inner = _rot([(20.0, 0.0), (-13.0, -24.0), (-18.0, -20.0), (7.0, 0.0), (-18.0, 20.0), (-13.0, 24.0)])
+      gd.polygon(outer, fill=(236, 72, 153, al_glow))
+      fd.polygon(outer, fill=(244, 114, 182, al_main))
+      fd.polygon(inner, fill=(255, 241, 248, al_core))
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=6))
+    return Image.alpha_composite(glow, fg).resize((w, h), Image.Resampling.LANCZOS)
+
   def _render_page1_camera_ar_center(
     self,
     im: Image.Image,
@@ -4737,7 +4880,16 @@ class TurzxHudRenderer:
           out_pts.append((ux, vy))
       return out_pts
 
-    # 1) AR lane lines from live modelV2
+    # 2x supersampled anti-aliased road-AR strip (eliminates jagged staircase lines on curves/lanes/chevrons)
+    aa_y0 = 156
+    aa_h = ch - aa_y0
+    aa_layer = Image.new("RGBA", (cw * 2, aa_h * 2), (0, 0, 0, 0))
+    ad = ImageDraw.Draw(aa_layer)
+
+    def _to_aa(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
+      return [(px * 2.0, (py - aa_y0) * 2.0) for px, py in pts]
+
+    # 1) AR lane lines from live modelV2 (Catmull-Rom smoothed + 2x AA)
     lane_probs = (st.mv_l2_prob, st.mv_l1_prob, st.mv_r1_prob, st.mv_r2_prob)
     if st.ar_lanes_xyz:
       for li, lcol in ((1, (255, 255, 255)), (2, (255, 255, 255)), (0, (203, 213, 225)), (3, (203, 213, 225))):
@@ -4747,11 +4899,17 @@ class TurzxHudRenderer:
         if prob < 0.18:
           continue
         lx, ly, lz = st.ar_lanes_xyz[li]
-        z_b = h_cam if (lz and abs(lz[0]) < 0.5) else 0.0
-        pts = _proj(lx, ly, lz, z_bias=z_b)
+        slx, sly, slz = _ar_catmull_rom_resample(lx, ly, lz, spacing_m=2.0, max_pts=30)
+        z_b = h_cam if (slz and abs(slz[0]) < 0.5) else 0.0
+        pts = _proj(slx, sly, slz, z_bias=z_b)
         if len(pts) >= 2:
-          al = int(min(225, max(55, prob * 225)))
-          od.line(pts, fill=(lcol[0], lcol[1], lcol[2], al), width=4 if li in (1, 2) else 2, joint="curve")
+          al = int(min(220, max(55, prob * 220)))
+          aa_pts = _to_aa(pts)
+          if li in (1, 2):
+            ad.line(aa_pts, fill=(lcol[0], lcol[1], lcol[2], max(30, al // 3)), width=12, joint="curve")
+            ad.line(aa_pts, fill=(lcol[0], lcol[1], lcol[2], al), width=6, joint="curve")
+          else:
+            ad.line(aa_pts, fill=(lcol[0], lcol[1], lcol[2], al), width=4, joint="curve")
 
     # Determine TBT visual guidance mode (left=-1, right=+1, fork_right=2, fork_left=-2, roundabout=3)
     rb_clock = _parse_roundabout_clock(st.tbt_dir, st.tbt_label)
@@ -4768,80 +4926,144 @@ class TurzxHudRenderer:
       elif _is_roundabout_dir(st.tbt_dir):
         tbt_turn_mode = 3
 
-    # 2) AR Driving Path Carpet (clipped cleanly before lead car)
-    max_x = min(st.lead_d_rel - 1.2, 48.0) if (st.lead_present and 4.0 < st.lead_d_rel < 55.0) else 42.0
+    # 2) AR Driving Path Carpet (Catmull-Rom smooth + true path-normal width + tangent-aligned chevrons)
+    max_x = min(st.lead_d_rel - 1.2, 46.0) if (st.lead_present and 4.0 < st.lead_d_rel < 55.0) else 40.0
     if st.ar_pos_xyz is not None and len(st.ar_pos_xyz[0]) >= 4:
       px_a, py_a, pz_a = st.ar_pos_xyz
-      use_x = [x for x in px_a if x <= max_x]
-      use_y = [y for x, y in zip(px_a, py_a) if x <= max_x]
-      use_z = [z for x, z in zip(px_a, pz_a) if x <= max_x]
+      raw_x = [x for x in px_a if 1.6 <= x <= max_x]
+      raw_y = [y for x, y in zip(px_a, py_a) if 1.6 <= x <= max_x]
+      raw_z = [z for x, z in zip(px_a, pz_a) if 1.6 <= x <= max_x]
     else:
-      steps = 14
-      use_x = [3.5 + (max_x - 3.5) * (i / float(steps - 1)) for i in range(steps)]
+      steps = 12
+      raw_x = [2.6 + (max_x - 2.6) * (i / float(steps - 1)) for i in range(steps)]
       curv_c = _finite(st.curvature if abs(st.curvature) > 1e-5 else st.desired_curvature, 0.0)
-      use_y = [-0.5 * curv_c * x * x for x in use_x]
-      use_z = [0.0] * steps
+      raw_y = [-0.5 * curv_c * x * x for x in raw_x]
+      raw_z = [0.0] * steps
 
     if tbt_turn_mode == 2:
-      use_y = [y + (0.0 if x < 16.0 else ((x - 16.0) / 26.0) ** 1.6 * 2.6) for x, y in zip(use_x, use_y)]
+      raw_y = [y + (0.0 if x < 16.0 else ((x - 16.0) / 26.0) ** 1.6 * 2.6) for x, y in zip(raw_x, raw_y)]
     elif tbt_turn_mode == -2:
-      use_y = [y - (0.0 if x < 16.0 else ((x - 16.0) / 26.0) ** 1.6 * 2.6) for x, y in zip(use_x, use_y)]
+      raw_y = [y - (0.0 if x < 16.0 else ((x - 16.0) / 26.0) ** 1.6 * 2.6) for x, y in zip(raw_x, raw_y)]
+
+    use_x, use_y, use_z = _ar_catmull_rom_resample(raw_x, raw_y, raw_z, spacing_m=1.2, max_pts=38)
 
     if has_cutin:
-      r_fill, r_edge, chev_col = (244, 67, 102, 82), (252, 165, 165, 228), (254, 226, 226, 235)
+      r_rgb, e_rgb, ch_rgb = (244, 67, 102), (252, 165, 165), (254, 226, 226)
+      base_al, edge_al = 82, 225
     elif tbt_turn_mode in (-2, -1, 1, 2):
-      r_fill, r_edge, chev_col = (236, 72, 153, 84), (249, 168, 212, 232), (255, 241, 248, 235)
+      r_rgb, e_rgb, ch_rgb = (236, 72, 153), (249, 168, 212), (255, 241, 248)
+      base_al, edge_al = 84, 232
     elif tbt_turn_mode == 3:
-      r_fill, r_edge, chev_col = (56, 189, 248, 86), (125, 211, 252, 235), (224, 242, 254, 235)
+      r_rgb, e_rgb, ch_rgb = (56, 189, 248), (125, 211, 252), (224, 242, 254)
+      base_al, edge_al = 84, 230
     elif st.lat_active:
-      r_fill, r_edge, chev_col = (24, 220, 150, 86), (56, 240, 195, 220), (209, 250, 229, 220)
+      r_rgb, e_rgb, ch_rgb = (24, 220, 150), (56, 240, 195), (209, 250, 229)
+      base_al, edge_al = 84, 220
     else:
-      r_fill, r_edge, chev_col = (148, 163, 184, 52), (203, 213, 225, 130), (226, 232, 240, 150)
+      r_rgb, e_rgb, ch_rgb = (148, 163, 184), (203, 213, 225), (226, 232, 240)
+      base_al, edge_al = 52, 130
 
-    if len(use_x) >= 2:
-      l_pts = _proj(use_x, [y - 0.80 for y in use_y], use_z, z_bias=h_cam)
-      r_pts = _proj(use_x, [y + 0.80 for y in use_y], use_z, z_bias=h_cam)
-      if len(l_pts) >= 2 and len(r_pts) >= 2:
-        od.polygon(l_pts + list(reversed(r_pts)), fill=r_fill)
-        od.line(l_pts, fill=r_edge, width=3)
-        od.line(r_pts, fill=r_edge, width=3)
-        # Forward asphalt guidance chevrons when Navi TBT is active
-        if tbt_turn_mode != 0:
-          for x_ch in (8.0, 13.5, 19.5):
-            if x_ch + 2.0 > max_x:
+    m_p = len(use_x)
+    if m_p >= 2:
+      # Compute smooth arc length, unit tangent (tx, ty), and unit normal (nx, ny) at every point
+      s_arc: list[float] = [0.0]
+      for i in range(1, m_p):
+        s_arc.append(s_arc[-1] + math.hypot(use_x[i] - use_x[i - 1], use_y[i] - use_y[i - 1]))
+      total_s = max(1e-3, s_arc[-1])
+
+      tans: list[tuple[float, float]] = []
+      norms: list[tuple[float, float]] = []
+      lx_3: list[float] = []
+      ly_3: list[float] = []
+      rx_3: list[float] = []
+      ry_3: list[float] = []
+      for i in range(m_p):
+        i0 = max(0, i - 1)
+        i1 = min(m_p - 1, i + 1)
+        dx = use_x[i1] - use_x[i0]
+        dy = use_y[i1] - use_y[i0]
+        mag = math.hypot(dx, dy)
+        tx, ty = (dx / mag, dy / mag) if mag > 1e-4 else (1.0, 0.0)
+        # Rightward normal in (X=forward, Y=right) frame: (-ty, tx)
+        nx, ny = -ty, tx
+        tans.append((tx, ty))
+        norms.append((nx, ny))
+        frac = s_arc[i] / total_s
+        hw_m = 0.78 - 0.14 * (frac * frac)
+        lx_3.append(use_x[i] - nx * hw_m)
+        ly_3.append(use_y[i] - ny * hw_m)
+        rx_3.append(use_x[i] + nx * hw_m)
+        ry_3.append(use_y[i] + ny * hw_m)
+
+      # Project pairs simultaneously so l_pts[k] and r_pts[k] always match index-for-index
+      pair_l: list[tuple[float, float]] = []
+      pair_r: list[tuple[float, float]] = []
+      pair_s: list[float] = []
+      for i in range(m_p):
+        pl = _proj([lx_3[i]], [ly_3[i]], [use_z[i]], z_bias=h_cam)
+        pr = _proj([rx_3[i]], [ry_3[i]], [use_z[i]], z_bias=h_cam)
+        if pl and pr:
+          pair_l.append(pl[0])
+          pair_r.append(pr[0])
+          pair_s.append(s_arc[i])
+
+      if len(pair_l) >= 2:
+        aa_l = _to_aa(pair_l)
+        aa_r = _to_aa(pair_r)
+        # Draw smooth distance-faded ribbon quads (near solid -> far soft melt into asphalt)
+        n_q = len(aa_l) - 1
+        for qi in range(n_q):
+          f_q = qi / float(max(1, n_q))
+          fade = 1.0 if f_q < 0.60 else max(0.18, 1.0 - ((f_q - 0.60) / 0.40) * 0.82)
+          qa = int(round(base_al * fade))
+          ea = int(round(edge_al * fade))
+          ad.polygon([aa_l[qi], aa_l[qi + 1], aa_r[qi + 1], aa_r[qi]], fill=(r_rgb[0], r_rgb[1], r_rgb[2], qa))
+          # Soft glowing rail borders (outer halo + crisp core)
+          ad.line([aa_l[qi], aa_l[qi + 1]], fill=(e_rgb[0], e_rgb[1], e_rgb[2], max(16, ea // 3)), width=10)
+          ad.line([aa_r[qi], aa_r[qi + 1]], fill=(e_rgb[0], e_rgb[1], e_rgb[2], max(16, ea // 3)), width=10)
+          ad.line([aa_l[qi], aa_l[qi + 1]], fill=(e_rgb[0], e_rgb[1], e_rgb[2], ea), width=5)
+          ad.line([aa_r[qi], aa_r[qi + 1]], fill=(e_rgb[0], e_rgb[1], e_rgb[2], ea), width=5)
+
+        # Tangent-aligned filled asphalt chevrons (100% locked inside curving ribbon even at -176 deg turns!)
+        if tbt_turn_mode != 0 and total_s >= 7.0:
+          for ci, s_ch in enumerate((5.8, 10.6, 15.8)):
+            if s_ch + 2.0 > total_s:
               continue
-            best_i = min(range(len(use_x)), key=lambda ii: abs(use_x[ii] - x_ch))
-            yc = use_y[best_i]
-            p_tip = _proj([x_ch + 2.0], [yc], [0.0], z_bias=h_cam)
-            p_l = _proj([x_ch], [yc - 0.56], [0.0], z_bias=h_cam)
-            p_r = _proj([x_ch], [yc + 0.56], [0.0], z_bias=h_cam)
-            if p_tip and p_l and p_r:
-              od.line([p_l[0], p_tip[0], p_r[0]], fill=chev_col, width=4)
+            best_i = min(range(m_p), key=lambda ii: abs(s_arc[ii] - s_ch))
+            bx_c, by_c, bz_c = use_x[best_i], use_y[best_i], use_z[best_i]
+            tx, ty = tans[best_i]
+            nx, ny = norms[best_i]
+            # Filled sleek chevron in local (tangent, normal) coordinates
+            w_ch = 0.44
+            c_pts_3d = [
+              (bx_c + tx * 1.45, by_c + ty * 1.45, bz_c),
+              (bx_c - tx * 0.10 - nx * w_ch, by_c - ty * 0.10 - ny * w_ch, bz_c),
+              (bx_c - tx * 0.62 - nx * w_ch, by_c - ty * 0.62 - ny * w_ch, bz_c),
+              (bx_c + tx * 0.68, by_c + ty * 0.68, bz_c),
+              (bx_c - tx * 0.62 + nx * w_ch, by_c - ty * 0.62 + ny * w_ch, bz_c),
+              (bx_c - tx * 0.10 + nx * w_ch, by_c - ty * 0.10 + ny * w_ch, bz_c),
+            ]
+            c_proj = _proj([p[0] for p in c_pts_3d], [p[1] for p in c_pts_3d], [p[2] for p in c_pts_3d], z_bias=h_cam)
+            if len(c_proj) == 6:
+              al_ch = 215 - ci * 38
+              ad.polygon(_to_aa(c_proj), fill=(ch_rgb[0], ch_rgb[1], ch_rgb[2], al_ch))
 
-    # 2b) Floating 3D AR Directional Turn Chevrons (clean, never clips over adjacent trucks/sidewalks)
-    if tbt_turn_mode == -1:
-      for k in range(3):
-        cx_c, cy_c, al = 352 - k * 28, 326 - k * 4, 245 - k * 40
-        od.polygon([(cx_c - 16, cy_c), (cx_c + 8, cy_c - 18), (cx_c + 1, cy_c), (cx_c + 8, cy_c + 18)],
-                   fill=(244, 114, 182, al), outline=(255, 241, 248, al))
-    elif tbt_turn_mode == 1:
-      for k in range(3):
-        cx_c, cy_c, al = 488 + k * 28, 326 - k * 4, 245 - k * 40
-        od.polygon([(cx_c + 16, cy_c), (cx_c - 8, cy_c - 18), (cx_c - 1, cy_c), (cx_c - 8, cy_c + 18)],
-                   fill=(244, 114, 182, al), outline=(255, 241, 248, al))
-    elif tbt_turn_mode == 2:
-      for k in range(3):
-        cx_c, cy_c, al = 472 + k * 26, 310 - k * 14, 245 - k * 38
-        od.polygon([(cx_c + 15, cy_c - 9), (cx_c - 10, cy_c - 14), (cx_c - 2, cy_c - 1), (cx_c - 4, cy_c + 14)],
-                   fill=(244, 114, 182, al), outline=(255, 241, 248, al))
-    elif tbt_turn_mode == -2:
-      for k in range(3):
-        cx_c, cy_c, al = 368 - k * 26, 310 - k * 14, 245 - k * 38
-        od.polygon([(cx_c - 15, cy_c - 9), (cx_c + 10, cy_c - 14), (cx_c + 2, cy_c - 1), (cx_c + 4, cy_c + 14)],
-                   fill=(244, 114, 182, al), outline=(255, 241, 248, al))
-    elif tbt_turn_mode == 3:
-      od.arc((368, 286, 472, 342), start=150, end=380, fill=(125, 211, 252, 235), width=6)
-      od.polygon([(364, 304), (382, 290), (378, 314)], fill=(224, 242, 254, 245))
+    # Downsample 2x road-AR strip with bilinear filtering and composite smoothly onto overlay
+    overlay.alpha_composite(aa_layer.resize((cw, aa_h), Image.Resampling.BILINEAR), (0, aa_y0))
+
+    # 2b) Cached 2x Supersampled Neon-Glow Floating 3D AR Directional Turn Chevrons
+    if tbt_turn_mode in (-2, -1, 1, 2, 3):
+      chev_spr = self._sprite(
+        ("ar_turn_chev", tbt_turn_mode),
+        lambda tm=tbt_turn_mode: self._make_ar_turn_chevrons_sprite(tm),
+      )
+      if tbt_turn_mode in (-1, -2):
+        cx_sp, cy_sp = 218, 256 if tbt_turn_mode == -1 else 238
+      elif tbt_turn_mode in (1, 2):
+        cx_sp, cy_sp = cw - 218 - chev_spr.width, 256 if tbt_turn_mode == 1 else 238
+      else:
+        cx_sp, cy_sp = (cw - chev_spr.width) // 2, 248
+      overlay.alpha_composite(chev_spr, (cx_sp, cy_sp))
 
     # Non-overlap pill placer (reserves top header cleanly)
     top_guard_y = 118 if (tall_top or has_cutin) else 46
@@ -5029,87 +5251,138 @@ class TurzxHudRenderer:
       od.text((cw // 2, 36), ci_txt, fill=(255, 255, 255, 255), font=f_ci, anchor="mm")
     else:
       if tbt_show:
-        tbt_x0, tbt_y0, tbt_x1, tbt_y1 = (16, 12, 474, 78) if ts_visible else (106, 12, 734, 78)
-        tbt_ac = (244, 114, 182, 235) if tbt_turn_mode in (-2, -1, 1, 2) else (56, 189, 248, 235)
-        od.rounded_rectangle((tbt_x0, tbt_y0, tbt_x1, tbt_y1), radius=20, fill=(9, 15, 28, 232), outline=tbt_ac, width=2)
-        tbt_rb_clk = rb_clock if _is_roundabout_dir(st.tbt_dir) else 0
-        arr_spr = self._sprite(
-          ("tbt_arr", st.tbt_dir, tbt_rb_clk, "dark", 50),
-          lambda td=st.tbt_dir, rc=tbt_rb_clk: self._make_tbt_arrow_sprite(td, "dark", 50, rb_clock=rc),
-        )
-        overlay.alpha_composite(arr_spr.convert("RGBA"), (tbt_x0 + 12, tbt_y0 + (tbt_y1 - tbt_y0 - arr_spr.height) // 2))
         dist_s = f"{st.tbt_dist_m}m" if (0 < st.tbt_dist_m < 1000) else (f"{st.tbt_dist_m / 1000.0:.1f}km" if st.tbt_dist_m >= 1000 else "")
-        lbl_s = (st.tbt_label or "")[: (13 if ts_visible else 22)]
+        lbl_s = (st.tbt_label or "")[: (13 if ts_visible else 18)]
         next_s = ""
         if st.tbt_next_dist_m > 0 and st.tbt_next_dir and st.tbt_next_dir != "none":
           nd_map = {"left": "좌회전", "right": "우회전", "fork_left": "좌측 분기", "fork_right": "우측 분기", "uturn": "유턴", "toll": "요금소"}
           nd_lbl = nd_map.get(st.tbt_next_dir, st.tbt_next_dir)
           next_s = f"다음 안내: {st.tbt_next_dist_m}m 후 {nd_lbl}"
-        f_dist, _ = self._smart_font(dist_s or "0m", 29 if ts_visible else 32, bold=True)
-        f_lbl, _ = self._smart_font(lbl_s or "안내", 20 if ts_visible else 23, bold=True)
-        tx_cur = tbt_x0 + 72
-        tcy = (tbt_y0 + tbt_y1) // 2
+        f_dist, _ = self._smart_font(dist_s or "0m", 28 if ts_visible else 31, bold=True)
+        f_lbl, _ = self._smart_font(lbl_s or "안내", 20 if ts_visible else 22, bold=True)
+        f_nx, _ = self._smart_font(next_s or "다음", 14, bold=True)
+        row1_w = (od.textbbox((0, 0), dist_s, font=f_dist)[2] + 12 if dist_s else 0) + (od.textbbox((0, 0), lbl_s, font=f_lbl)[2] if lbl_s else 0)
+        row2_w = od.textbbox((0, 0), next_s, font=f_nx)[2] if next_s else 0
+        if ts_visible:
+          tbt_w = 456
+          tbt_x0 = 18
+        else:
+          raw_w = max(296, min(460, 78 + max(row1_w, row2_w) + 32))
+          tbt_w = ((raw_w + 15) // 16) * 16
+          tbt_x0 = (cw - tbt_w) // 2
+        tbt_y0, tbt_h = 12, 66
+        tbt_x1, tbt_y1 = tbt_x0 + tbt_w, tbt_y0 + tbt_h
+        tbt_ac = (244, 114, 182, 200) if tbt_turn_mode in (-2, -1, 1, 2) else (56, 189, 248, 200)
+        tbt_bg = self._sprite(
+          ("ar_pill", tbt_w, tbt_h, 20, (9, 15, 28, 224), tbt_ac, 2),
+          lambda _w=tbt_w, _h=tbt_h, _ac=tbt_ac: self._make_ar_glass_pill_sprite(_w, _h, 20, (9, 15, 28, 224), _ac, 2),
+        )
+        overlay.alpha_composite(tbt_bg, (tbt_x0, tbt_y0))
+        tbt_rb_clk = rb_clock if _is_roundabout_dir(st.tbt_dir) else 0
+        arr_spr = self._sprite(
+          ("tbt_arr", st.tbt_dir, tbt_rb_clk, "dark", 48),
+          lambda td=st.tbt_dir, rc=tbt_rb_clk: self._make_tbt_arrow_sprite(td, "dark", 48, rb_clock=rc),
+        )
+        overlay.alpha_composite(arr_spr.convert("RGBA"), (tbt_x0 + 14, tbt_y0 + (tbt_h - arr_spr.height) // 2))
+        tx_cur = tbt_x0 + 74
+        tcy = tbt_y0 + tbt_h // 2
         if dist_s:
           od.text((tx_cur, tcy - (9 if next_s else 0)), dist_s, fill=(56, 240, 195, 255), font=f_dist, anchor="lm")
           tx_cur += od.textbbox((0, 0), dist_s, font=f_dist)[2] + 12
         if lbl_s:
           od.text((tx_cur, tcy - (9 if next_s else 0)), lbl_s, fill=(248, 250, 252, 255), font=f_lbl, anchor="lm")
         if next_s:
-          f_nx, _ = self._smart_font(next_s, 14, bold=True)
-          od.text((tbt_x0 + 72, tbt_y1 - 15), next_s, fill=(148, 163, 184, 255), font=f_nx, anchor="lm")
+          od.text((tbt_x0 + 74, tbt_y1 - 15), next_s, fill=(148, 163, 184, 255), font=f_nx, anchor="lm")
 
       if ts_visible:
-        ts_x0, ts_y0, ts_x1, ts_y1 = (486, 12, 824, 78) if tbt_show else (250, 12, 590, 78)
-        ts_bd = (24, 220, 150, 235) if (st.ts_left or st.ts_green) else (244, 67, 102, 235)
-        od.rounded_rectangle((ts_x0, ts_y0, ts_x1, ts_y1), radius=20, fill=(9, 15, 28, 232), outline=ts_bd, width=2)
-        cy_l = (ts_y0 + ts_y1) // 2
-        f_sym, _ = self._smart_font("←", 20, bold=True)
-        for bx_b, on_b, c_on, c_off, sym in (
-          (ts_x0 + 28, st.ts_red, (244, 67, 102, 255), (45, 20, 28, 220), ""),
-          (ts_x0 + 68, st.ts_left, (24, 220, 150, 255), (20, 42, 36, 220), "←"),
-          (ts_x0 + 108, st.ts_green, (24, 220, 150, 255), (20, 42, 36, 220), ""),
-        ):
-          od.ellipse((bx_b - 15, cy_l - 15, bx_b + 15, cy_l + 15), fill=c_on if on_b else c_off, outline=(71, 85, 105, 180), width=1)
-          if sym:
-            od.text((bx_b, cy_l), sym, fill=(6, 14, 18, 255) if on_b else (100, 116, 139, 200), font=f_sym, anchor="mm")
+        ts_w, ts_h = 336, 66
+        ts_x0, ts_y0 = (486, 12) if tbt_show else ((cw - ts_w) // 2, 12)
+        ts_bd = (24, 220, 150, 200) if (st.ts_left or st.ts_green) else (244, 67, 102, 200)
+        ts_bg = self._sprite(
+          ("ar_pill", ts_w, ts_h, 20, (9, 15, 28, 224), ts_bd, 2),
+          lambda _w=ts_w, _h=ts_h, _bd=ts_bd: self._make_ar_glass_pill_sprite(_w, _h, 20, (9, 15, 28, 224), _bd, 2),
+        )
+        overlay.alpha_composite(ts_bg, (ts_x0, ts_y0))
+        # 2x anti-aliased glowing traffic signal lamps sprite
+        lamp_key = ("ar_cits_lamps", bool(st.ts_red), bool(st.ts_left), bool(st.ts_green))
+        def _mk_lamps(_r=bool(st.ts_red), _l=bool(st.ts_left), _g=bool(st.ts_green)) -> Image.Image:
+          lw, lh, sc = 122, 40, 2
+          gl = Image.new("RGBA", (lw * sc, lh * sc), (0, 0, 0, 0))
+          fg = Image.new("RGBA", (lw * sc, lh * sc), (0, 0, 0, 0))
+          gdr, fdr = ImageDraw.Draw(gl), ImageDraw.Draw(fg)
+          cy2 = lh
+          for cx1, on_b, c_on, c_off, is_arr in (
+            (20, _r, (244, 67, 102, 255), (45, 20, 28, 220), False),
+            (61, _l, (24, 220, 150, 255), (20, 42, 36, 220), True),
+            (102, _g, (24, 220, 150, 255), (20, 42, 36, 220), False),
+          ):
+            cx2 = cx1 * sc
+            if on_b:
+              gdr.ellipse((cx2 - 34, cy2 - 34, cx2 + 34, cy2 + 34), fill=(c_on[0], c_on[1], c_on[2], 140))
+            fdr.ellipse((cx2 - 28, cy2 - 28, cx2 + 28, cy2 + 28), fill=c_on if on_b else c_off, outline=(90, 108, 134, 180), width=2)
+            if is_arr:
+              ac = (6, 16, 20, 255) if on_b else (100, 116, 139, 195)
+              fdr.polygon([(cx2 - 16, cy2), (cx2 - 2, cy2 - 13), (cx2 - 2, cy2 - 5), (cx2 + 15, cy2 - 5),
+                           (cx2 + 15, cy2 + 5), (cx2 - 2, cy2 + 5), (cx2 - 2, cy2 + 13)], fill=ac)
+          gl = gl.filter(ImageFilter.GaussianBlur(radius=6))
+          return Image.alpha_composite(gl, fg).resize((lw, lh), Image.Resampling.LANCZOS)
+        lamps_spr = self._sprite(lamp_key, _mk_lamps)
+        overlay.alpha_composite(lamps_spr, (ts_x0 + 10, ts_y0 + (ts_h - lamps_spr.height) // 2))
+        cy_l = ts_y0 + ts_h // 2
         rem_s = max(st.ts_green_s if st.ts_green else 0, st.ts_left_s if st.ts_left else 0, st.ts_red_s if st.ts_red else 0)
         ts_title = (f"좌회전 {rem_s}초" if st.ts_left else (f"직진 {rem_s}초" if st.ts_green else f"정지 {rem_s}초")) if rem_s > 0 else ("좌회전" if st.ts_left else ("직진" if st.ts_green else "적색 신호"))
         ts_sub = f"{st.ts_distance}m 앞 교차로"
         f_ts1, _ = self._smart_font(ts_title, 19, bold=True)
         f_ts2, _ = self._smart_font(ts_sub, 14, bold=True)
-        od.text((ts_x0 + 136, cy_l - 10), ts_title, fill=(248, 250, 252, 255), font=f_ts1, anchor="lm")
-        od.text((ts_x0 + 136, cy_l + 13), ts_sub, fill=(134, 239, 172, 255) if (st.ts_left or st.ts_green) else (252, 165, 165, 255), font=f_ts2, anchor="lm")
+        od.text((ts_x0 + 140, cy_l - 10), ts_title, fill=(248, 250, 252, 255), font=f_ts1, anchor="lm")
+        od.text((ts_x0 + 140, cy_l + 13), ts_sub, fill=(134, 239, 172, 255) if (st.ts_left or st.ts_green) else (252, 165, 165, 255), font=f_ts2, anchor="lm")
 
       if st.atc_hud_badge:
         atc_txt = str(st.atc_hud_badge)[:34]
         atc_col = (245, 166, 35) if st.atc_phase == "waiting" else ((244, 114, 182) if tbt_turn_mode in (-2, -1, 1, 2) else (56, 189, 248))
         f_atc, _ = self._smart_font(atc_txt, 15, bold=True)
         tb_a = od.textbbox((0, 0), atc_txt, font=f_atc)
-        aw = (tb_a[2] - tb_a[0]) + 28
+        aw = ((tb_a[2] - tb_a[0]) + 32) // 4 * 4
+        ah = 28
         ax0 = (cw - aw) // 2
         ay0 = 84 if (tbt_show or ts_visible) else 14
-        od.rounded_rectangle((ax0, ay0, ax0 + aw, ay0 + 26), radius=12, fill=(10, 18, 34, 224), outline=(atc_col[0], atc_col[1], atc_col[2], 230), width=2)
-        od.text((cw // 2, ay0 + 13), atc_txt, fill=(241, 245, 249, 255), font=f_atc, anchor="mm")
+        atc_bd = (atc_col[0], atc_col[1], atc_col[2], 195)
+        atc_bg = self._sprite(
+          ("ar_pill", aw, ah, 14, (10, 18, 34, 218), atc_bd, 1),
+          lambda _w=aw, _h=ah, _bd=atc_bd: self._make_ar_glass_pill_sprite(_w, _h, 14, (10, 18, 34, 218), _bd, 1),
+        )
+        overlay.alpha_composite(atc_bg, (ax0, ay0))
+        od.text((cw // 2, ay0 + ah // 2), atc_txt, fill=(241, 245, 249, 255), font=f_atc, anchor="mm")
       elif not tbt_show and not ts_visible:
         live_tag = f"LIVE AR · 주변 {len(sv_list)}대" if sv_list else "LIVE 카메라 AR"
         f_lt, _ = self._smart_font(live_tag, 15, bold=True)
         tb_l = od.textbbox((0, 0), live_tag, font=f_lt)
-        tw_l = (tb_l[2] - tb_l[0]) + 34
+        tw_l = ((tb_l[2] - tb_l[0]) + 36) // 4 * 4
         tx0 = (cw - tw_l) // 2
-        od.rounded_rectangle((tx0, 10, tx0 + tw_l, 36), radius=13, fill=(8, 13, 24, 205), outline=(56, 189, 248, 155), width=1)
+        lt_bg = self._sprite(
+          ("ar_pill", tw_l, 26, 13, (8, 13, 24, 205), (56, 189, 248, 155), 1),
+          lambda _w=tw_l: self._make_ar_glass_pill_sprite(_w, 26, 13, (8, 13, 24, 205), (56, 189, 248, 155), 1),
+        )
+        overlay.alpha_composite(lt_bg, (tx0, 10))
         od.ellipse((tx0 + 11, 18, tx0 + 21, 28), fill=(244, 67, 102, 255))
         od.text((tx0 + 27, 23), live_tag, fill=(224, 242, 254, 255), font=f_lt, anchor="lm")
 
-    # 7) Bottom Floating Glass GAP / Lane / Steer Capsule
-    cap_x0, cap_y0, cap_x1, cap_y1 = 76, ch - 56, cw - 76, ch - 10
-    od.rounded_rectangle((cap_x0, cap_y0, cap_x1, cap_y1), radius=23, fill=(9, 14, 24, 220), outline=(44, 60, 86, 220), width=1)
-    cap_cy = (cap_y0 + cap_y1) // 2
+    # 7) Bottom Floating Glass GAP / Lane / Steer Capsule (2x AA glass pill)
+    cap_x0, cap_y0, cap_w, cap_h = 76, ch - 56, cw - 152, 46
+    cap_x1 = cap_x0 + cap_w
+    cap_bg = self._sprite(
+      ("ar_pill", cap_w, cap_h, 23, (9, 14, 24, 218), (58, 78, 110, 185), 1),
+      lambda _w=cap_w, _h=cap_h: self._make_ar_glass_pill_sprite(_w, _h, 23, (9, 14, 24, 218), (58, 78, 110, 185), 1),
+    )
+    overlay.alpha_composite(cap_bg, (cap_x0, cap_y0))
+    cap_cy = cap_y0 + cap_h // 2
     f_cap, _ = self._smart_font("GAP 2 · 차로", 18, bold=True)
     od.text((cap_x0 + 22, cap_cy), f"GAP {st.gap_bars}", fill=(203, 213, 225, 255), font=f_cap, anchor="lm")
     for gi in range(4):
       gx = cap_x0 + 92 + gi * 28
       od.rounded_rectangle((gx, cap_cy - 4, gx + 22, cap_cy + 4), radius=4, fill=(56, 189, 248, 255) if gi < st.gap_bars else (51, 65, 85, 190))
-    mid_s = (f"{lane_badge} · 순정내비 TBT" if (lane_badge and tbt_show) else (f"{lane_badge} · 카메라 AR" if lane_badge else "실차 카메라 AR"))
+    tbt_src_lbl = "외부네비 TBT" if st.tbt_source == "carrotlink" else "순정내비 TBT"
+    mid_s = (f"{lane_badge} · {tbt_src_lbl}" if (lane_badge and tbt_show) else (f"{lane_badge} · 카메라 AR" if lane_badge else "실차 카메라 AR"))
     mid_col = (249, 168, 212, 255) if tbt_turn_mode in (-2, -1, 1, 2) else (134, 239, 172, 255)
     od.text((cw // 2, cap_cy), mid_s, fill=mid_col, font=f_cap, anchor="mm")
     act_ang_s = _finite(st.act_angle_deg, 0.0)
