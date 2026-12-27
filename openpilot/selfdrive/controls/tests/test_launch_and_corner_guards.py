@@ -932,7 +932,7 @@ class TestAutospeedAndCcncClusterStability(unittest.TestCase):
            patch("opendbc.car.hyundai.hyundaicanfd._use_lanelines_cached", return_value=False):
         msgs = hyundaicanfd.create_ccnc_messages(CP, packer, CAN, 5, cc_obj, cs_obj, hud, False, False, False, long_engaged=enabled)
       m161 = [m for m in msgs if m[0] == 0x161][0]
-      cp_out = CANParser("hyundai_canfd_generated", [("CCNC_0x161", 0)], bus=0)
+      cp_out = CANParser("hyundai_canfd_generated", [("CCNC_0x161", 0)], bus=m161[2])
       cp_out.update([(0, [m161])])
       return int(cp_out.vl["CCNC_0x161"]["LFA_ICON"]), int(cp_out.vl["CCNC_0x161"]["LKA_ICON"])
 
