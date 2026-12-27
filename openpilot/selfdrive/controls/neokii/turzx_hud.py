@@ -701,6 +701,8 @@ class Ev4BatteryMonitor:
     st.batt_heater_temp_c = getattr(d, "batt_heater_temp_c", None)
     st.batt_obd_source = str(getattr(d, "obd_source", "") or "")
     st.batt_obd_tpms = list(getattr(d, "obd_tpms", ()) or ())
+    st.batt_obd_hvac_indoor_c = getattr(d, "obd_hvac_indoor_c", None)
+    st.batt_obd_hvac_outdoor_c = getattr(d, "obd_hvac_outdoor_c", None)
     if not st.trace_batt_kw and d.kw_history:
       for _, kw in d.kw_history:
         st.trace_batt_kw.append(kw)
@@ -933,6 +935,8 @@ class HudTelemetryState:
     self.batt_heater_temp_c: float | None = None
     self.batt_obd_source: str = ""
     self.batt_obd_tpms: list[dict[str, Any]] = []
+    self.batt_obd_hvac_indoor_c: float | None = None
+    self.batt_obd_hvac_outdoor_c: float | None = None
     self.trace_batt_kw: deque[float] = deque(maxlen=300)
     self.aux_12v: float | None = None
 
@@ -4762,8 +4766,46 @@ class TurzxHudRenderer:
 
     # --- RIGHT ZONE (x: 1394 ~ 1920): Dirty-cached tile (EV4 TPMS, Control Stack, Battery, Metadata) ---
     right_x0 = 1394
+    obd_tpms_map: dict[str, dict[str, Any]] = {}
+    for w_entry in (getattr(st, "batt_obd_tpms", None) or ()):
+      if isinstance(w_entry, dict):
+        pos_k = str(w_entry.get("pos") or "").upper()
+        if pos_k in ("FL", "FR", "RL", "RR"):
+          obd_tpms_map[pos_k] = w_entry
+
+    def _wheel_obd_temp(pos_k: str) -> int | None:
+      e = obd_tpms_map.get(pos_k)
+      if not e:
+        return None
+      tv = _finite_or_none(e.get("temp_c"))
+      return int(round(tv)) if (tv is not None and -40.0 <= tv <= 120.0) else None
+
+    def _wheel_obd_psi(pos_k: str) -> float:
+      e = obd_tpms_map.get(pos_k)
+      if not e:
+        return 0.0
+      pv = _finite_or_none(e.get("psi"))
+      return float(pv) if (pv is not None and 0.0 < pv <= 80.0) else 0.0
+
     tp_fl, tp_fr = _finite(st.tpms_fl, 0.0), _finite(st.tpms_fr, 0.0)
     tp_rl, tp_rr = _finite(st.tpms_rl, 0.0), _finite(st.tpms_rr, 0.0)
+    if tp_fl <= 0.0:
+      tp_fl = _wheel_obd_psi("FL")
+    if tp_fr <= 0.0:
+      tp_fr = _wheel_obd_psi("FR")
+    if tp_rl <= 0.0:
+      tp_rl = _wheel_obd_psi("RL")
+    if tp_rr <= 0.0:
+      tp_rr = _wheel_obd_psi("RR")
+    fl_t, fr_t, rl_t, rr_t = (
+      _wheel_obd_temp("FL"),
+      _wheel_obd_temp("FR"),
+      _wheel_obd_temp("RL"),
+      _wheel_obd_temp("RR"),
+    )
+    tpms_any_enabled = bool(st.tpms_enabled or tp_fl > 0.0 or tp_fr > 0.0 or tp_rl > 0.0 or tp_rr > 0.0)
+    hvac_in = _finite_or_none(getattr(st, "batt_obd_hvac_indoor_c", None))
+    hvac_out = _finite_or_none(getattr(st, "batt_obd_hvac_outdoor_c", None))
     soc_safe = _finite_or_none(st.batt_soc_pct)
     dte_safe = _finite_or_none(st.batt_dte_km)
     kw_safe = _finite_or_none(st.batt_power_kw)
@@ -4774,11 +4816,14 @@ class TurzxHudRenderer:
     show_fsd_tile = bool(not st.chassis_epb_active and not st.auto_hold and v_kph_safe >= 3.0 and st.enabled)
     aux_low_lvl = 2 if (aux_safe is not None and 5.0 < aux_safe <= 11.0) else (1 if (aux_safe is not None and 5.0 < aux_safe <= 11.5) else 0)
     right_key = (
-      theme, bool(st.tpms_enabled),
-      (int(round(tp_fl)), 0.0 < tp_fl < 31.0) if (st.tpms_enabled and tp_fl > 0) else (0, False),
-      (int(round(tp_fr)), 0.0 < tp_fr < 31.0) if (st.tpms_enabled and tp_fr > 0) else (0, False),
-      (int(round(tp_rl)), 0.0 < tp_rl < 31.0) if (st.tpms_enabled and tp_rl > 0) else (0, False),
-      (int(round(tp_rr)), 0.0 < tp_rr < 31.0) if (st.tpms_enabled and tp_rr > 0) else (0, False),
+      theme, tpms_any_enabled,
+      (int(round(tp_fl)), 0.0 < tp_fl < 31.0) if (tpms_any_enabled and tp_fl > 0) else (0, False),
+      (int(round(tp_fr)), 0.0 < tp_fr < 31.0) if (tpms_any_enabled and tp_fr > 0) else (0, False),
+      (int(round(tp_rl)), 0.0 < tp_rl < 31.0) if (tpms_any_enabled and tp_rl > 0) else (0, False),
+      (int(round(tp_rr)), 0.0 < tp_rr < 31.0) if (tpms_any_enabled and tp_rr > 0) else (0, False),
+      fl_t, fr_t, rl_t, rr_t,
+      round(hvac_in, 1) if hvac_in is not None else None,
+      round(hvac_out, 1) if hvac_out is not None else None,
       bool(st.left_blindspot), bool(st.left_blinker),
       bool(st.right_blindspot), bool(st.right_blinker),
       bool(st.lat_active), bool(st.long_active), bool(st.auto_hold), bool(st.chassis_epb_active),
@@ -4798,20 +4843,31 @@ class TurzxHudRenderer:
       dra = _SSAA2Draw(right_tile, self._ssaa_side_buf, 0, 0, HUD_W - right_x0, HUD_H)
       car_cx, car_cy = 1562 - right_x0, 158
       wheels = (
-        (car_cx - 47, car_cy - 64, car_cx - 76, tp_fl, "rm"),
-        (car_cx + 47, car_cy - 64, car_cx + 76, tp_fr, "lm"),
-        (car_cx - 47, car_cy + 48, car_cx - 76, tp_rl, "rm"),
-        (car_cx + 47, car_cy + 48, car_cx + 76, tp_rr, "lm"),
+        (car_cx - 47, car_cy - 64, car_cx - 76, tp_fl, fl_t, "rm"),
+        (car_cx + 47, car_cy - 64, car_cx + 76, tp_fr, fr_t, "lm"),
+        (car_cx - 47, car_cy + 48, car_cx - 76, tp_rl, rl_t, "rm"),
+        (car_cx + 47, car_cy + 48, car_cx + 76, tp_rr, rr_t, "lm"),
       )
-      for wx, wy, tx, psi, anc in wheels:
-        low = st.tpms_enabled and 0.0 < psi < 31.0
-        w_state = "low" if low else ("ok" if st.tpms_enabled else "off")
+      for wx, wy, tx, psi, w_temp_c, anc in wheels:
+        low = tpms_any_enabled and 0.0 < psi < 31.0
+        w_state = "low" if low else ("ok" if tpms_any_enabled else "off")
         wspr = self._sprite(("wheel", w_state, theme), lambda ws=w_state: self._make_wheel_sprite(ws, theme))
         right_tile.paste(wspr, (wx - wspr.width // 2, wy - wspr.height // 2), wspr)
-        psi_str = f"{psi:.0f}" if (st.tpms_enabled and psi > 0.0) else "--"
+        psi_str = f"{psi:.0f}" if (tpms_any_enabled and psi > 0.0) else "--"
         p_col = pal["red"] if low else pal["text"]
         self._text(dr, (tx, wy - 12), psi_str, fill=p_col, size=42, bold=True, anchor=anc)
-        self._text(dr, (tx, wy + 22), "PSI", fill=pal["red"] if low else pal["muted"], size=18, bold=True, anchor=anc)
+        if w_temp_c is not None:
+          if low or w_temp_c >= 55:
+            t_col = pal["red"]
+          elif w_temp_c >= 45:
+            t_col = pal["amber"]
+          elif w_temp_c <= 5:
+            t_col = "#38BDF8"
+          else:
+            t_col = pal["sub"]
+          self._text(dr, (tx, wy + 22), f"PSI {w_temp_c}°C", fill=t_col, size=16, bold=True, anchor=anc)
+        else:
+          self._text(dr, (tx, wy + 22), "PSI", fill=pal["red"] if low else pal["muted"], size=18, bold=True, anchor=anc)
 
       for side, b_on, b_blk in ((-1, st.left_blindspot, st.left_blinker), (1, st.right_blindspot, st.right_blinker)):
         if not b_on:
@@ -4908,6 +4964,13 @@ class TurzxHudRenderer:
         self._text(dr, ((tray_x0 + tray_x1) // 2, by_b), "EV4 BATTERY READY", fill=pal["muted"], size=18, bold=True, anchor="mm")
 
       # Understated Platinum-Slate Device & Vehicle Metadata Footer (with 12V low-voltage warning when <= 11.5V!)
+      if hvac_in is not None or hvac_out is not None:
+        hvac_parts: list[str] = []
+        if hvac_in is not None:
+          hvac_parts.append(f"실내 {int(round(hvac_in))}°")
+        if hvac_out is not None:
+          hvac_parts.append(f"외기 {int(round(hvac_out))}°")
+        self._text(dr, (1418 - right_x0, 382), " · ".join(hvac_parts), fill=pal["sub"], size=19, bold=True, anchor="lm")
       ip_txt = ip_s if (ip_s and ip_s != "127.0.0.1") else "Wi-Fi 미연결"
       self._text(dr, (1894 - right_x0, 382), f"IP  {ip_txt}", fill=pal["muted"], size=21, bold=True, anchor="rm", prefer_mono=True)
       temp_col = pal["red"] if temp_safe >= 85 else (pal["amber"] if temp_safe >= 75 else pal["sub"])

@@ -5725,22 +5725,32 @@ function renderObdTab(root){
   obdCard.className = "card span-2";
   obdCard.id = "obd-config-card";
   const osObj = obdStatus || {};
-  const ocfg = osObj.config || {enabled: true, post_drive_scan: true, charging_poll_enabled: false, poll_interval_s: 15.0, min_voltage_v: 12.0, logging_enabled: true};
+  const ocfg = osObj.config || {
+    enabled: true, post_drive_scan: true, charging_poll_enabled: false, poll_interval_s: 15.0, min_voltage_v: 12.0, logging_enabled: true,
+    usb_enabled: true, usb_onroad_poll: true, usb_port: "", usb_baudrate: 0, usb_live_interval_s: 5.0,
+  };
   const ost = osObj.state || "idle";
   const ostMap = {
     idle: ["오프로드 대기", "var(--ok)"],
     polling: ["OBD 조회중", "var(--accent)"],
     scanning: ["ECU 스캔중", "var(--accent)"],
+    usb_live: ["🔌 USB OBD 실시간 수집중", "var(--ok)"],
     onroad_locked: ["주행 중 보호 잠금", "var(--accent)"],
     error: ["오류", "var(--danger)"],
     off: ["꺼짐", "var(--muted)"],
   };
   const [ostLbl, ostCol] = (() => {
     if (Boolean(osObj.park_pause_active)) return ["🅿️ P단 일시 오프로드 진단중", "var(--accent)"];
-    if (Boolean(osObj.is_onroad) && Boolean(osObj.park_diag_ready)) return ["🅿️ P단 정차 · 진단 가능", "var(--ok)"];
+    if (Boolean(osObj.is_onroad) && Boolean(osObj.park_diag_ready) && !Boolean(osObj.usb_connected)) return ["🅿️ P단 정차 · 진단 가능", "var(--ok)"];
     return ostMap[ost] || [ost, "var(--muted)"];
   })();
   const cpOk = Boolean(osObj.comma_power_detected);
+  const usbOk = Boolean(osObj.usb_connected);
+  const usbPorts = Array.isArray(osObj.usb_ports) ? osObj.usb_ports : [];
+  const usbReady = usbOk || (usbPorts.length > 0 && ocfg.usb_enabled !== false);
+  const usbBadgeTxt = usbOk
+    ? `🔌 USB OBD 연결됨 (${osObj.usb_port_active || "자동"})`
+    : (usbPorts.length > 0 ? `🔌 USB OBD 감지됨 (${usbPorts[0].port})` : "🔌 USB OBD 미연결");
   const vNum = osObj.car_voltage_v != null ? Number(osObj.car_voltage_v) : null;
   const vCol = vNum == null ? "var(--muted)" : (vNum < 12.0 ? "var(--warn)" : "var(--ok)");
   const vTxt = vNum != null ? `${vNum.toFixed(1)} V` : "--.- V";
@@ -5751,27 +5761,54 @@ function renderObdTab(root){
   const ppRunning = Boolean(pp.running);
   const ppPct = pp.total > 0 ? Math.max(0, Math.min(100, Math.round((Number(pp.done || 0) / Number(pp.total)) * 100))) : 0;
   const smLbl = osObj.safety_model && osObj.safety_model !== "unknown" ? osObj.safety_model : "-";
-  const pollDisabled = onroad && !parkReady;
-  const pollBtnLbl = onroad
-    ? (parkReady ? "🅿️ P단 시동 ON 정밀 진단 (1회)" : "주행 중 잠금 (P단 정차·시동 OFF)")
-    : "⚡ 지금 정밀 진단 (1회)";
-  const scanBtnLbl = onroad
-    ? (parkReady ? "🔎 P단 시동 ON 전체 ECU 스캔" : "주행 중 잠금 (P단 정차·시동 OFF)")
-    : "🔎 전체 ECU 원본 스캔";
+  const pollDisabled = onroad && !parkReady && !usbReady;
+  const pollBtnLbl = onroad && usbReady
+    ? "🔌 USB OBD 즉시 정밀 진단 (주행중 가능)"
+    : (onroad
+      ? (parkReady ? "🅿️ P단 시동 ON 정밀 진단 (1회)" : "주행 중 잠금 (P단 정차·시동 OFF)")
+      : "⚡ 지금 정밀 진단 (1회)");
+  const scanBtnLbl = onroad && usbReady
+    ? "🔎 USB OBD 전체 ECU 스캔"
+    : (onroad
+      ? (parkReady ? "🔎 P단 시동 ON 전체 ECU 스캔" : "주행 중 잠금 (P단 정차·시동 OFF)")
+      : "🔎 전체 ECU 원본 스캔");
+  const liveTpms = Array.isArray(osObj.tpms) ? osObj.tpms : [];
+  const liveHvacIn = osObj.hvac_indoor_c != null ? Number(osObj.hvac_indoor_c) : null;
+  const liveHvacOut = osObj.hvac_outdoor_c != null ? Number(osObj.hvac_outdoor_c) : null;
+  const hasLiveTemps = liveTpms.length > 0 || liveHvacIn != null || liveHvacOut != null;
+  const liveTpmsTxt = liveTpms.length
+    ? liveTpms.map(w => `${w.pos} ${w.psi != null ? Number(w.psi).toFixed(1) + "PSI" : "-"}${w.temp_c != null ? " / " + w.temp_c + "°C" : ""}`).join(" · ")
+    : "수신 대기";
+  const liveHvacTxt = (liveHvacIn != null || liveHvacOut != null)
+    ? `실내 ${liveHvacIn != null ? liveHvacIn.toFixed(1) + "°C" : "-"} · 외기 ${liveHvacOut != null ? liveHvacOut.toFixed(1) + "°C" : "-"}`
+    : "수신 대기";
+  const curUsbPort = String(ocfg.usb_port || "");
+  const usbPortOpts = [`<option value="" ${!curUsbPort ? "selected" : ""}>자동 감지 (${usbPorts.length}개 발견)</option>`]
+    .concat(usbPorts.map(p => `<option value="${escHtml(p.port)}" ${curUsbPort === p.port ? "selected" : ""}>${escHtml(p.port)} · ${escHtml(p.chip || (p.vid + ":" + p.pid))}</option>`));
+  if(curUsbPort && !usbPorts.some(p => p.port === curUsbPort)){
+    usbPortOpts.push(`<option value="${escHtml(curUsbPort)}" selected>${escHtml(curUsbPort)} (현재 미연결)</option>`);
+  }
+  const curBaud = Number(ocfg.usb_baudrate || 0);
 
   obdCard.innerHTML = `<div class="card-head">
       <div>
-        <div class="card-title">⚡ comma power v3 하네스 OBD 직결 &amp; 주행 전체 CAN 수집</div>
-        <div class="card-desc">외부 동글 없이 정품 하네스 OBD 직결(CAN_MODE_OBD_CAN2) · 읽기전용 UDS 0x22 · safety: <code>${escHtml(smLbl)}</code> · 성공 ${osObj.poll_ok_count || 0}회</div>
+        <div class="card-title">⚡ comma power v3 하네스 OBD · 🔌 유선 USB OBD 실시간</div>
+        <div class="card-desc">순정 AGNOS 유지 · 읽기전용 UDS 0x22 · Bus 1 무간섭 · safety: <code>${escHtml(smLbl)}</code> · 성공 ${osObj.poll_ok_count || 0}회</div>
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span class="val-badge" style="color:${usbOk ? "var(--ok)" : (usbPorts.length > 0 ? "var(--accent)" : "var(--muted)")};">${escHtml(usbBadgeTxt)}</span>
         <span class="val-badge" style="color:${cpOk ? "var(--ok)" : "var(--muted)"};">${cpOk ? "⚡ comma power 감지됨" : (osObj.harness_connected ? "하네스 연결됨" : "하네스 미연결")}</span>
         <span class="val-badge" style="color:${vCol};">12V: ${escHtml(vTxt)}</span>
         <span class="val-badge" style="color:${ostCol};">${escHtml(ostLbl)}</span>
       </div>
     </div>
+    ${hasLiveTemps ? `<div style="margin-top:10px;padding:9px 12px;border-radius:10px;background:rgba(16,185,129,.08);border:1px solid rgba(16,185,129,.32);font-size:12.5px;line-height:1.55;">
+      <div><strong>🌡️ TPMS 타이어 공기압 · 온도:</strong> ${escHtml(liveTpmsTxt)}</div>
+      <div style="margin-top:3px;"><strong>❄️ 공조 실내 / 외기 온도:</strong> ${escHtml(liveHvacTxt)}${osObj.usb_elm_version ? ` <span style="color:var(--muted);">· ${escHtml(osObj.usb_elm_version)}</span>` : ""}</div>
+    </div>` : ""}
     <div style="padding:10px 12px;border-radius:10px;background:rgba(37,99,235,.08);border:1px solid rgba(37,99,235,.28);font-size:12.5px;margin-top:10px;line-height:1.55;">
-      <div><strong>🛣️ 주행 중 (Onroad):</strong> OBD 전환 없음 (Bus 1 레이더 52트랙 · 안전 100% 보호). 대신 <code>loggerd</code>가 <strong>Bus 0(265종) · Bus 1(73종) · Bus 2(251종) 전체 원시 CAN-FD 프레임</strong>을 <code>rlog</code>에 100% 자동 기록합니다.</div>
+      <div><strong>🔌 유선 USB OBD-II (<code>OBDLink EX/SX</code>, FTDI/CP210x/CH340 + OBD Y분배 케이블):</strong> 순정 AGNOS OS 그대로, Bus 1 ADAS 무간섭으로 <strong>주행 중 실시간 타이어 온도(°C)·실내/외기 온도·SOH·93셀</strong>을 수집합니다.</div>
+      <div style="margin-top:4px;"><strong>🛣️ 주행 중 (Onroad · 하네스만 연결 시):</strong> OBD 전환 없음 (Bus 1 레이더 52트랙 · 안전 100% 보호). <code>loggerd</code>가 <strong>Bus 0(265종) · Bus 1(73종) · Bus 2(251종) 전체 원시 CAN-FD 프레임</strong>을 <code>rlog</code>에 100% 자동 기록합니다.</div>
       <div style="margin-top:4px;"><strong>🅿️ P단 시동 ON 정차 (자동 일시 오프로드):</strong> 기어 P단 정차 + 오픈파일럿 해제 시 약 10~30초간 주행 데몬만 내려 릴레이를 순정 직결한 뒤 <strong>EV4 CGW 활성 상태</strong>에서 정밀 진단·14개 ECU 스캔을 실행하고 자동 복귀합니다.</div>
       <div style="margin-top:4px;"><strong>🌙 오프로드 (시동 OFF 직후 · 충전 중):</strong> <code>comma power v3</code> 직결 OBD로 <strong>SOH · 93셀 · 누적 충방전 · ICCU · TPMS · 공조 14개 ECU</strong>를 읽기전용 수집합니다.</div>
     </div>
@@ -5790,6 +5827,32 @@ function renderObdTab(root){
       <button type="button" class="btn" id="btn-obd-refresh">새로고침</button>
     </div>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin-top:14px;padding-top:12px;border-top:1px dashed var(--border);">
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>🔌 유선 USB OBD 자동 사용</span>
+        <select id="obd-usb-enabled">
+          <option value="1" ${ocfg.usb_enabled !== false ? "selected" : ""}>ON (연결 시 우선 사용)</option>
+          <option value="0" ${ocfg.usb_enabled === false ? "selected" : ""}>OFF (하네스만 사용)</option>
+        </select>
+      </label>
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>주행 중 실시간 TPMS·공조 폴링</span>
+        <select id="obd-usb-onroad">
+          <option value="1" ${ocfg.usb_onroad_poll !== false ? "selected" : ""}>ON (주행중 실시간)</option>
+          <option value="0" ${ocfg.usb_onroad_poll === false ? "selected" : ""}>OFF (오프로드만)</option>
+        </select>
+      </label>
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>USB 실시간 폴링 간격 (초, 2~60)</span>
+        <input id="obd-usb-interval" type="number" min="2" max="60" step="1" value="${Number(ocfg.usb_live_interval_s || 5)}" style="width:100%;background:var(--surface2);color:var(--text);border:1px solid var(--border-strong);border-radius:10px;padding:10px 12px;font-size:14px;"/>
+      </label>
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>USB 시리얼 포트</span>
+        <select id="obd-usb-port">${usbPortOpts.join("")}</select>
+      </label>
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>USB 통신 속도 (Baud)</span>
+        <select id="obd-usb-baud">
+          <option value="0" ${curBaud === 0 ? "selected" : ""}>자동 탐색 (115200/38400/500k)</option>
+          <option value="115200" ${curBaud === 115200 ? "selected" : ""}>115200 bps</option>
+          <option value="38400" ${curBaud === 38400 ? "selected" : ""}>38400 bps</option>
+          <option value="500000" ${curBaud === 500000 ? "selected" : ""}>500000 bps (STN/OBDLink)</option>
+        </select>
+      </label>
       <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;"><span>하네스 OBD 자동 수집</span>
         <select id="obd-enabled">
           <option value="1" ${ocfg.enabled !== false ? "selected" : ""}>ON (오프로드 자동 수집)</option>
@@ -5834,7 +5897,10 @@ function renderObdTab(root){
       if(r && r.status) obdStatus = r.status;
       _syncObdTimer();
       renderBody();
-      showToast(r && r.ok ? "comma power v3 하네스 OBD 정밀 진단을 시작합니다" : ((r && r.error) || "실행 불가"), r && r.ok ? "ok" : "err");
+      const pollMsg = r && r.usb_serial
+        ? "유선 USB OBD 정밀 진단을 시작합니다 (Bus 1 무간섭)"
+        : "comma power v3 하네스 OBD 정밀 진단을 시작합니다";
+      showToast(r && r.ok ? pollMsg : ((r && r.error) || "실행 불가"), r && r.ok ? "ok" : "err");
       if(r && r.ok) setTimeout(() => loadObdStatus(true, false), 400);
     } catch(e) { showToast("진단 요청 실패: " + e.message, "err"); }
   };
@@ -5847,9 +5913,14 @@ function renderObdTab(root){
         poll_interval_s: Number(obdCard.querySelector("#obd-poll-interval").value || 15),
         min_voltage_v: Number(obdCard.querySelector("#obd-min-voltage").value || 12.0),
         logging_enabled: obdCard.querySelector("#obd-logging").value === "1",
+        usb_enabled: obdCard.querySelector("#obd-usb-enabled").value === "1",
+        usb_onroad_poll: obdCard.querySelector("#obd-usb-onroad").value === "1",
+        usb_live_interval_s: Number(obdCard.querySelector("#obd-usb-interval").value || 5),
+        usb_port: obdCard.querySelector("#obd-usb-port").value || "",
+        usb_baudrate: Number(obdCard.querySelector("#obd-usb-baud").value || 0),
       };
       const r = await api("/api/obd/config", payload);
-      if(r && r.ok){ obdStatus = r; showToast("하네스 OBD 설정이 저장되었습니다", "ok"); renderTabs(); renderBody(); }
+      if(r && r.ok){ obdStatus = r; showToast("OBD 설정이 저장되었습니다", "ok"); renderTabs(); renderBody(); }
       else showToast((r && r.error) || "저장 실패", "err");
     } catch(e) { showToast("OBD 저장 실패: " + e.message, "err"); }
   };
