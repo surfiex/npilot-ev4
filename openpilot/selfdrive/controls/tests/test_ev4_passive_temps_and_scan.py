@@ -142,18 +142,22 @@ class TestPassiveTempScannerAndPureHarnessRegressions(unittest.TestCase):
   def test_pure_comma_power_web_and_hud_static_checks(self):
     repo_root = Path(__file__).resolve().parents[4]
     web_src = (repo_root / "openpilot/selfdrive/controls/neokii/ntune_web.py").read_text(encoding="utf-8")
+    app_js = (repo_root / "openpilot/selfdrive/controls/neokii/web_static/js/app.js").read_text(encoding="utf-8")
+    ui_js = (repo_root / "openpilot/selfdrive/controls/neokii/web_static/js/ui.js").read_text(encoding="utf-8")
     hud_src = (repo_root / "openpilot/selfdrive/controls/neokii/turzx_hud.py").read_text(encoding="utf-8")
     obd_src = (repo_root / "openpilot/selfdrive/controls/neokii/ev4_obd.py").read_text(encoding="utf-8")
     ast.parse(web_src)
     ast.parse(hud_src)
     ast.parse(obd_src)
 
-    # Pure comma power v3: NO USB OBD or BT code in ev4_obd.py or ntune_web.py
+    # Pure comma power v3: NO USB OBD or BT code in ev4_obd.py, ntune_web.py, or web_static/
     self.assertNotIn("UsbSerialObdClient", obd_src)
     self.assertNotIn("obd-usb-enabled", web_src)
-    self.assertIn("실내 / 외기 온도 (0x31A·0x2B0 / OBD)", web_src)
-    self.assertEqual(re.findall(r"(?<![A-Za-z0-9_])toast\s*\(", web_src), [])
-    self.assertEqual(re.findall(r"api\([^\n]*\{\s*method\s*:", web_src), [])
+    self.assertNotIn("obd-usb-enabled", app_js)
+    self.assertIn("실내 / 외기 온도 (0x31A·0x2B0 / OBD)", app_js)
+    for src in (web_src, app_js, ui_js):
+      self.assertEqual(re.findall(r"(?<![A-Za-z0-9_])toast\s*\(", src), [])
+      self.assertEqual(re.findall(r"api\([^\n]*\{\s*method\s*:", src), [])
 
     # HUD renders live Bus 0 indoor/outdoor temp and OBD TPMS tire temp
     self.assertIn("getattr(d, \"hvac_indoor_c\", None)", hud_src)

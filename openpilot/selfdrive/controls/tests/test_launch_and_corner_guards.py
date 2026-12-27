@@ -856,13 +856,16 @@ class TestAutospeedAndCcncClusterStability(unittest.TestCase):
   def test_autospeed_schema_default_web_ui_and_planner_gating(self):
     from pathlib import Path
     from openpilot.selfdrive.controls.lib import longitudinal_planner as lp_mod
-    from openpilot.selfdrive.controls.ntune import GroupType, ntune_defaults
+    from openpilot.selfdrive.controls.ntune import GroupType, NTUNE_SCHEMA, ntune_defaults
 
     self.assertEqual(ntune_defaults(GroupType.SCC)["autospeed"], 1.0)
+    scc_keys = {item["key"] for item in NTUNE_SCHEMA[GroupType.SCC]}
+    for k in ("autospeed", "citsTrafficLightStop", "ev4MultiRadarCutin", "openRoadCruiseBoost"):
+      self.assertIn(k, scc_keys)
     repo = Path(__file__).resolve().parents[4]
-    web_src = (repo / "openpilot" / "selfdrive" / "controls" / "neokii" / "ntune_web.py").read_text(encoding="utf-8")
-    self.assertIn('basic: ["autospeed", "citsTrafficLightStop", "ev4MultiRadarCutin", "openRoadCruiseBoost"]', web_src)
-    self.assertIn('if(key === "openRoadCruiseBoost")', web_src)
+    app_js = (repo / "openpilot" / "selfdrive" / "controls" / "neokii" / "web_static" / "js" / "app.js").read_text(encoding="utf-8")
+    self.assertIn("function collectAllSettings()", app_js)
+    self.assertIn("classifySettingCategory", app_js)
 
     # Verify Autospeed ON includes E2E (-1.2 m/s^2) while OFF excludes E2E and stays on MPC/cruise (+0.6 m/s^2)
     lp_src = (repo / "openpilot" / "selfdrive" / "controls" / "lib" / "longitudinal_planner.py").read_text(encoding="utf-8")

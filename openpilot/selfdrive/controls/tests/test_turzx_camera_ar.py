@@ -86,9 +86,13 @@ class TestTurzxCameraAr(unittest.TestCase):
     im1 = nv12_planes_to_hud_rgb(y, u, v, lut_cache=lut)
     self.assertEqual(im1.size, (AR_CAM_WIN_W, AR_CAM_WIN_H))
     self.assertEqual(len(lut), 1)
-    # Neutral gray (Y=180, U=128, V=128) -> R~G~B~191
+    # Neutral gray (Y=180, U=128, V=128) -> R~G~B~191 (also verifies no int16 overflow for Y > 125)
     px = im1.getpixel((420, 230))
-    self.assertTrue(180 <= px[0] <= 205 and abs(px[0] - px[1]) <= 2 and abs(px[1] - px[2]) <= 2)
+    self.assertTrue(180 <= px[0] <= 205 and abs(px[0] - px[1]) <= 2 and abs(px[1] - px[2]) <= 2, f"unexpected gray px={px}")
+    # Pure bright white (Y=235, U=128, V=128) -> R=G=B=255 (guards against high-luma wrap-around)
+    im_hi = nv12_planes_to_hud_rgb(np.full((h, w), 235, dtype=np.uint8), u, v, lut_cache=lut)
+    px_hi = im_hi.getpixel((420, 230))
+    self.assertEqual(px_hi, (255, 255, 255))
 
     # Test VisionIpcCameraReader with a mocked VisionBuf & client (verifies zero-leak & hold time)
     stride = 1344
@@ -248,7 +252,7 @@ class TestTurzxCameraAr(unittest.TestCase):
     from openpilot.selfdrive.controls.neokii.ntune_web import create_server
 
     with tempfile.TemporaryDirectory() as td:
-      srv = create_server(host="127.0.0.1", port=0, conf_path=td, params=_DummyParams(), start_background=False)
+      srv = create_server(host="127.0.0.1", port=0, conf_path=td, params=_DummyParams(), start_collector=False)
       th = threading.Thread(target=srv.serve_forever, daemon=True)
       th.start()
       try:

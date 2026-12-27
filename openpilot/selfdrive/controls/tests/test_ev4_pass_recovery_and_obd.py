@@ -613,34 +613,31 @@ class TestEv4BatteryCcncAndObdEngine(unittest.TestCase):
           poll_res = json.loads(r.read().decode("utf-8"))
         self.assertTrue(poll_res["ok"])
 
-        # Verify redesigned Web UI HTML contains harness OBD markers & NO stale BT endpoints
+        # Verify modularized Web UI HTML + JS contains harness OBD markers & NO stale BT endpoints
         with urlopen(f"{base}/", timeout=3.0) as r:
           html = r.read().decode("utf-8")
+        self.assertIn("/static/js/app.js", html)
+        with urlopen(f"{base}/static/js/app.js", timeout=3.0) as r:
+          app_js = r.read().decode("utf-8")
+        with urlopen(f"{base}/static/js/ui.js", timeout=3.0) as r:
+          ui_js = r.read().decode("utf-8")
+        bundle = html + "\n" + app_js + "\n" + ui_js
         for marker in (
-          "v-menu-search",
-          "mobile-back-bar",
-          "const NAV_GROUPS",
-          'id:"obd_diag"',
-          'id:"sound_ui"',
-          'id:"base_backup"',
-          "function renderObdTab(",
-          "function renderBaseBackupTab(",
-          "agy-seg-bar",
-          "agy-md-tbl",
-          "pollFailCount",
-          "comma power",
+          "const NAV_TABS",
+          "function renderSystemObd(",
+          "function renderSystemBackup(",
+          "function renderDriveBattery(",
           "/api/obd/poll",
-          "/api/obd/logs",
-          "/api/obd/ecu_scan",
-          "obd-ecu-scan-card",
-          "obd-logs-card",
+          "/api/obd/status",
+          "/api/battery/uds_refresh",
+          "EV4 OBD 진단",
         ):
-          self.assertIn(marker, html)
+          self.assertIn(marker, bundle)
         for dead_marker in ("/api/obd/radio", "/api/obd/pair", "/api/obd/scan", "obd-ble-mac", "obd-tcp-host"):
-          self.assertNotIn(dead_marker, html)
+          self.assertNotIn(dead_marker, bundle)
         import re
-        self.assertEqual(re.findall(r"(?<![A-Za-z0-9_])toast\s*\(", html), [])
-        self.assertEqual(re.findall(r"api\([^\n]*\{\s*method\s*:", html), [])
+        self.assertEqual(re.findall(r"(?<![A-Za-z0-9_])toast\s*\(", bundle), [])
+        self.assertEqual(re.findall(r"api\([^\n]*\{\s*method\s*:", bundle), [])
 
         # Verify OBD session logger & ECU dump APIs end-to-end
         with urlopen(f"{base}/api/obd/logs", timeout=3.0) as r:

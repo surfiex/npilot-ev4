@@ -723,6 +723,12 @@ function patchBatteryLive() {
   setT('bm-temp', b.temp_min_c != null ? `${b.temp_min_c}~${b.temp_max_c}°C` : '—');
   setT('bm-12v', b.aux_12v != null ? `${Number(b.aux_12v).toFixed(2)}V` : '—');
   setT('bm-soh', b.soh_pct != null ? `${Number(b.soh_pct).toFixed(1)}%` : (b.uds_status || '주차 조회'));
+  const hIn = b.hvac_indoor_c != null ? `${Number(b.hvac_indoor_c).toFixed(1)}°C` : '—';
+  const hOut = b.hvac_outdoor_c != null ? `${Number(b.hvac_outdoor_c).toFixed(1)}°C` : '—';
+  setT('bm-hvac', `${hIn} / ${hOut}`);
+  const qc = b.quick_charge_count != null ? `${b.quick_charge_count}회` : '—';
+  const nc = b.normal_charge_count != null ? `${b.normal_charge_count}회` : '—';
+  setT('bm-chg', `급속 ${qc} · 완속 ${nc}`);
 
   const chart = document.getElementById('bm-cells');
   const cells = Array.isArray(b.cells_mv) ? b.cells_mv.filter((v) => v > 0) : [];
@@ -762,6 +768,8 @@ function renderDriveBattery(root) {
         <div class="np-metric-box"><div class="np-metric-lbl">배터리 온도</div><div class="np-metric-val" id="bm-temp">—</div></div>
         <div class="np-metric-box"><div class="np-metric-lbl">12V 보조배터리</div><div class="np-metric-val" id="bm-12v">—</div></div>
         <div class="np-metric-box"><div class="np-metric-lbl">건강도 (SOH)</div><div class="np-metric-val" id="bm-soh">—</div></div>
+        <div class="np-metric-box"><div class="np-metric-lbl">실내 / 외기 온도 (0x31A·0x2B0 / OBD)</div><div class="np-metric-val" id="bm-hvac">—</div></div>
+        <div class="np-metric-box"><div class="np-metric-lbl">충전 횟수 (급속 · 완속)</div><div class="np-metric-val" id="bm-chg">—</div></div>
       </div>
     </section>
 

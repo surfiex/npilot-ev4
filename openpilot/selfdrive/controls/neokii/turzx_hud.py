@@ -377,7 +377,7 @@ def nv12_planes_to_hud_rgb(
   crop_y0: int | None = None,
   lut_cache: dict[Any, Any] | None = None,
 ) -> Image.Image:
-  """Zero-resize vectorized int16 BT.601 NV12 -> RGB HUD crop (840x462)."""
+  """Zero-resize vectorized int32 BT.601 NV12 -> RGB HUD crop (840x462)."""
   if np is None:
     raise RuntimeError("numpy is required for NV12 conversion")
   src_h, src_w = int(y_plane.shape[0]), int(y_plane.shape[1])
@@ -397,9 +397,9 @@ def nv12_planes_to_hud_rgb(
         lut_cache.clear()
       lut_cache[cache_key] = lut
   r_i, c_i, ur_i, uc_i = lut
-  y_s = y_plane[r_i, c_i].astype(np.int16) - 16
-  u_s = u_plane[ur_i, uc_i].astype(np.int16) - 128
-  v_s = v_plane[ur_i, uc_i].astype(np.int16) - 128
+  y_s = y_plane[r_i, c_i].astype(np.int32) - 16
+  u_s = u_plane[ur_i, uc_i].astype(np.int32) - 128
+  v_s = v_plane[ur_i, uc_i].astype(np.int32) - 128
   y298 = 298 * y_s + 128
   r = np.clip((y298 + 409 * v_s) >> 8, 0, 255).astype(np.uint8)
   g = np.clip((y298 - 100 * u_s - 208 * v_s) >> 8, 0, 255).astype(np.uint8)
