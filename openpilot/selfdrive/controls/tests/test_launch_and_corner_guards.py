@@ -852,5 +852,134 @@ class TestLaneChangeFinishingAndSteerFaultDebounce(unittest.TestCase):
     self.assertEqual(alerts[0].audible_alert, AudibleAlert.none)
 
 
+class TestAutospeedAndCcncClusterStability(unittest.TestCase):
+  def test_autospeed_schema_default_web_ui_and_planner_gating(self):
+    from pathlib import Path
+    from openpilot.selfdrive.controls.lib import longitudinal_planner as lp_mod
+    from openpilot.selfdrive.controls.ntune import GroupType, ntune_defaults
+
+    self.assertEqual(ntune_defaults(GroupType.SCC)["autospeed"], 1.0)
+    repo = Path(__file__).resolve().parents[4]
+    web_src = (repo / "openpilot" / "selfdrive" / "controls" / "neokii" / "ntune_web.py").read_text(encoding="utf-8")
+    self.assertIn('basic: ["autospeed", "citsTrafficLightStop", "ev4MultiRadarCutin", "openRoadCruiseBoost"]', web_src)
+    self.assertIn('if(key === "openRoadCruiseBoost")', web_src)
+
+    # Verify Autospeed ON includes E2E (-1.2 m/s^2) while OFF excludes E2E and stays on MPC/cruise (+0.6 m/s^2)
+    lp_src = (repo / "openpilot" / "selfdrive" / "controls" / "lib" / "longitudinal_planner.py").read_text(encoding="utf-8")
+    self.assertIn("autospeed_enabled = float(ntune_scc_get('autospeed')) >= 0.5", lp_src)
+    self.assertIn("enabled=(autospeed_enabled and open_road_enabled and cutin_obs is None and target_lane_obs is None)", lp_src)
+    self.assertIn("if not autospeed_enabled or lead_launch_override:", lp_src)
+    cand_start = lp_src.index("    if not autospeed_enabled or lead_launch_override:")
+    cand_end = lp_src.index("    output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])") + len("    output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])")
+    block = "\n".join(line[4:] for line in lp_src[cand_start:cand_end].splitlines())
+    block += "\noutput_should_stop = any(should_stop for _, _, should_stop in candidates)\n"
+
+    base_ns = {
+      "output_a_target_mpc": 0.6, "output_should_stop_mpc": False, "a_cruise": 0.8, "cruise_should_stop": False,
+      "output_a_target_e2e": -1.2, "output_should_stop_e2e": True, "open_road_alpha": 0.0,
+      "lead_launch_override": False, "LongitudinalPlanSource": log.LongitudinalPlan.LongitudinalPlanSource,
+    }
+    ns_on = dict(base_ns, autospeed_enabled=True, self=SimpleNamespace(mpc=SimpleNamespace(source=log.LongitudinalPlan.LongitudinalPlanSource.lead0), a_cruise=0.8))
+    ns_off = dict(base_ns, autospeed_enabled=False, self=SimpleNamespace(mpc=SimpleNamespace(source=log.LongitudinalPlan.LongitudinalPlanSource.lead0), a_cruise=0.8))
+    exec(block, ns_on)
+    exec(block, ns_off)
+    self.assertAlmostEqual(ns_on["output_a_target"], -1.2)
+    self.assertTrue(ns_on["output_should_stop"])
+    self.assertEqual(ns_on["self"].mpc.source, log.LongitudinalPlan.LongitudinalPlanSource.e2e)
+    self.assertAlmostEqual(ns_off["output_a_target"], 0.6)
+    self.assertFalse(ns_off["output_should_stop"])
+    self.assertEqual(ns_off["self"].mpc.source, log.LongitudinalPlan.LongitudinalPlanSource.lead0)
+    self.assertIsNotNone(lp_mod)
+
+  def test_ccnc_0x161_crawl_steady_and_fault_icon_preservation(self):
+    from opendbc.can import CANPacker, CANParser
+    from opendbc.car import structs
+    from opendbc.car.hyundai import hyundaicanfd
+    from opendbc.car.hyundai.hyundaicanfd import CanBus
+
+    CP = structs.CarParams(carFingerprint=CAR.KIA_EV4, flags=HyundaiFlags.CANFD | HyundaiFlags.CANFD_CAMERA_SCC)
+    packer = CANPacker("hyundai_canfd_generated")
+    CAN = CanBus(CP)
+    raw_161 = bytes.fromhex("edc8d340000000004c21f0c00300004080000000300040403331030003000000")
+    cp_ccnc = CANParser("hyundai_canfd_generated", [("CCNC_0x161", 0)], bus=2)
+    cp_ccnc.update([(0, [(0x161, raw_161, 2)])])
+
+    def _run(*, enabled: bool, lat_active: bool, steer_fault: bool, stock_lka_icon: int):
+      s161 = dict(cp_ccnc.vl["CCNC_0x161"])
+      s161["LKA_ICON"] = stock_lka_icon
+      cs_out = SimpleNamespace(
+        canValid=True, vEgo=1.0, gearShifter=structs.CarState.GearShifter.drive,
+        brakePressed=False, brakeHoldActive=False, parkingBrake=False, standstill=False,
+        steeringAngleDeg=0.0, steeringPressed=False,
+        steerFaultTemporary=steer_fault, steerFaultPermanent=False,
+        leftBlinker=False, rightBlinker=False, leftBlindspot=False, rightBlindspot=False,
+        cruiseState=SimpleNamespace(available=True, enabled=enabled),
+        exState=SimpleNamespace(navSpeedLimit=0),
+      )
+      cs_obj = SimpleNamespace(
+        out=cs_out, is_metric=True, radar_state=None, model_v2=None,
+        scc_control={"SysFailState": 0}, lfahda_cluster={"HDA_CntrlModSta": 0, "HDA_LFA_SymSta": 2},
+        cruise_buttons_alt2=None, canfd_buttons=None,
+        ccnc_0x161=s161, ccnc_0x161_raw=raw_161,
+        adrv_0x200=None, adrv_0x1ea=None, ccnc_0x162=None, ccnc_0x162_raw=None,
+      )
+      cc_obj = SimpleNamespace(enabled=enabled, latActive=lat_active, driverMonitoringEscalation=False)
+      hud = SimpleNamespace(
+        setSpeed=15.0, leadDistanceBars=2, leadVisible=False,
+        leftLaneVisible=True, rightLaneVisible=True, leftLaneDepart=False, rightLaneDepart=False,
+      )
+      with patch("opendbc.car.hyundai.hyundaicanfd._ev4_cluster_visual_enabled", return_value=True), \
+           patch("opendbc.car.hyundai.hyundaicanfd._use_lanelines_cached", return_value=False):
+        msgs = hyundaicanfd.create_ccnc_messages(CP, packer, CAN, 5, cc_obj, cs_obj, hud, False, False, False, long_engaged=enabled)
+      m161 = [m for m in msgs if m[0] == 0x161][0]
+      cp_out = CANParser("hyundai_canfd_generated", [("CCNC_0x161", 0)], bus=0)
+      cp_out.update([(0, [m161])])
+      return int(cp_out.vl["CCNC_0x161"]["LFA_ICON"]), int(cp_out.vl["CCNC_0x161"]["LKA_ICON"])
+
+    # Low-speed crawl pause (enabled=True, latActive=False, standstill=False, no steerFault) stays steady!
+    self.assertEqual(_run(enabled=True, lat_active=False, steer_fault=False, stock_lka_icon=0), (2, 4))
+    # Active steer fault drops icons cleanly to standby
+    self.assertEqual(_run(enabled=True, lat_active=False, steer_fault=True, stock_lka_icon=0), (1, 3))
+    # Stock orange LKA fault icon (1) is preserved instead of overwritten
+    self.assertEqual(_run(enabled=True, lat_active=True, steer_fault=False, stock_lka_icon=1), (2, 1))
+
+  def test_carstate_standstill_lane_dashed_latch(self):
+    # Reproduces standstill flicker protection from npilot e4a3c43:
+    # slice & execute the real production block from carstate.py.
+    from pathlib import Path
+    from opendbc.car.hyundai.carstate import CarState
+    repo = Path(__file__).resolve().parents[4]
+    cs_src = (repo / "opendbc_repo" / "opendbc" / "car" / "hyundai" / "carstate.py").read_text(encoding="utf-8")
+    start_tok = "    if lane_raw is not None and len(lane_raw) >= 7:\n      left_type = lane_raw[5] & 0x0F"
+    end_tok = "      self._lane_dashed_initialized = False"
+    s_idx = cs_src.index(start_tok)
+    e_idx = cs_src.index(end_tok, s_idx) + len(end_tok)
+    block = "\n".join(line[4:] for line in cs_src[s_idx:e_idx].splitlines())
+
+    cs = CarState.__new__(CarState)
+    cs.left_lane_dashed = False
+    cs.right_lane_dashed = False
+    cs._lane_dashed_initialized = False
+    cs.ccnc_0x161 = None
+
+    def _apply(lane_raw, standstill: bool, c161=None):
+      cs.ccnc_0x161 = c161
+      ns = {"self": cs, "lane_raw": lane_raw, "ret": SimpleNamespace(standstill=standstill)}
+      exec(block, ns)
+
+    dashed_raw = bytes((0, 0, 0, 0, 0, 0x00, 0x11))
+    solid_raw = bytes((0, 0, 0, 0, 0, 0x11, 0x11))
+    _apply(dashed_raw, standstill=False)
+    self.assertEqual((cs.left_lane_dashed, cs.right_lane_dashed), (True, True))
+    # Standstill flicker to solid or missing keeps previous dashed latch
+    _apply(solid_raw, standstill=True)
+    self.assertEqual((cs.left_lane_dashed, cs.right_lane_dashed), (True, True))
+    _apply(None, standstill=True)
+    self.assertEqual((cs.left_lane_dashed, cs.right_lane_dashed), (True, True))
+    # Moving again updates cleanly to solid
+    _apply(solid_raw, standstill=False)
+    self.assertEqual((cs.left_lane_dashed, cs.right_lane_dashed), (False, False))
+
+
 if __name__ == "__main__":
   unittest.main()

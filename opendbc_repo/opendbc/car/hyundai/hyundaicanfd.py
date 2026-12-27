@@ -702,7 +702,11 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
     lat_active = bool(CC.latActive)
     main_enabled = bool(CS.out.cruiseState.available)
     show_cruise_standby = main_enabled and not mad_mode
-    lat_icon = lat_active or (bool(CC.enabled) and CS.out.standstill)
+    lat_icon = lat_active or (
+      bool(CC.enabled)
+      and not bool(getattr(CS.out, "steerFaultTemporary", False))
+      and not bool(getattr(CS.out, "steerFaultPermanent", False))
+    )
     nav_active = bool((speed_limiter is not None and speed_limiter.get_active()) or CS.out.exState.navSpeedLimit > 0)
 
     if CS.ccnc_0x161 is not None:
@@ -724,7 +728,7 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
         "NAV_ICON": 2 if (nav_active and cruise_enabled) else (1 if (show_cruise_standby and nav_active) else 0),
         "HDA_ICON": 2 if cruise_enabled else (1 if show_cruise_standby else 0),
         "LFA_ICON": 2 if lat_icon else (1 if main_enabled else 0),
-        "LKA_ICON": 4 if lat_icon else (3 if main_enabled else 0),
+        "LKA_ICON": 1 if stock_161.get("LKA_ICON", 0) == 1 else (4 if lat_icon else (3 if main_enabled else 0)),
         "FCA_ALT_ICON": 0,
         "LANELINE_CURVATURE": _encode_ccnc_0x161_curvature(CS.out.steeringAngleDeg, lat_active, desire),
         "LCA_LEFT_ARROW": 2 if CS.out.leftBlinker else 0,

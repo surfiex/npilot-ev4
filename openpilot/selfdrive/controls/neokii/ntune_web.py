@@ -3640,7 +3640,7 @@ const TAB_SECTIONS = {
       group: "scc_v3",
       title: "신호등 · 끼어들기 · 안전 보조",
       subtitle: "실시간 신호등 정지와 끼어들기 조기 감속 등 주행 안전 기능입니다",
-      basic: ["citsTrafficLightStop", "ev4MultiRadarCutin", "openRoadCruiseBoost"],
+      basic: ["autospeed", "citsTrafficLightStop", "ev4MultiRadarCutin", "openRoadCruiseBoost"],
       advanced: ["citsStopLineOffset", "ev4StockAdasisLimit", "ev4AdasisCurveDecel", "ev4CameraTsrLimit", "ev4SlipCurveGuard"],
     },
     {
@@ -3683,6 +3683,9 @@ const TAB_SECTIONS = {
 };
 
 function isCardDimmed(sec, key){
+  if(key === "openRoadCruiseBoost"){
+    return Number((state.ntune.scc_v3 || {}).autospeed) <= 0.001;
+  }
   if(!sec.masterKey || key === sec.masterKey) return false;
   const grpVals = state.ntune[sec.group] || {};
   if(sec.masterKey === "atcMode" && key === "ev4AutoBlinkerKick"){

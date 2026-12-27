@@ -607,12 +607,16 @@ class LongitudinalPlanner:
     pos = sm['modelV2'].position
     plan_ahead = (float(pos.x[-1]) / float(pos.t[-1]) - max(v_ego, 1.0)) if (len(pos.x) and len(pos.t) and pos.t[-1] > 0.1) else 0.0
     try:
+      autospeed_enabled = float(ntune_scc_get('autospeed')) >= 0.5
+    except Exception:
+      autospeed_enabled = True
+    try:
       open_road_enabled = float(ntune_scc_get('openRoadCruiseBoost')) >= 0.5
     except Exception:
       open_road_enabled = True
 
     open_road_alpha = self.open_road_guard.update(
-      enabled=(open_road_enabled and cutin_obs is None and target_lane_obs is None),
+      enabled=(autospeed_enabled and open_road_enabled and cutin_obs is None and target_lane_obs is None),
       reset=reset_state,
       v_cruise_initialized=v_cruise_initialized,
       force_decel=bool(sm['controlsState'].forceDecel),
@@ -648,7 +652,7 @@ class LongitudinalPlanner:
     ):
       open_road_alpha = max(open_road_alpha, 0.92 if overtake_punch_active else 0.90)
 
-    if lead_launch_override:
+    if not autospeed_enabled or lead_launch_override:
       candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                     (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
     elif open_road_alpha > 0.0:

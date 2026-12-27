@@ -174,6 +174,7 @@ class CarState(CarStateBase):
     self.paddle_hold_frames = 0
     self.left_lane_dashed = False
     self.right_lane_dashed = False
+    self._lane_dashed_initialized = False
     # EV4 physical blinker stalk (0x3E3) & SPAS stock-stream monitor (0x165/0x16A)
     self.spas_monitor = spas.StockMonitor(bus=CanBus(CP).ECAN) if (
       (CP.flags & HyundaiFlags.CANFD) and (CP.flags & HyundaiFlags.CANFD_CAMERA_SCC)
@@ -832,15 +833,28 @@ class CarState(CarStateBase):
       left_color = lane_raw[6] & 0x0F
       right_color = (lane_raw[6] >> 4) & 0x0F
       # Color 3 = Korean bus-only blue lane: never flag as ordinary white dashed lane
-      self.left_lane_dashed = bool(left_color in (1, 2) and left_type in (0, 5))
-      self.right_lane_dashed = bool(right_color in (1, 2) and right_type in (0, 5))
+      new_left_dashed = bool(left_color in (1, 2) and left_type in (0, 5))
+      new_right_dashed = bool(right_color in (1, 2) and right_type in (0, 5))
+      has_lane_src = True
     elif self.ccnc_0x161 is not None:
       # Kia EV4 CAN-FD: verified against 0x362@b1, 8/10 = dashed and 2/4/6 = solid
-      self.left_lane_dashed = int(self.ccnc_0x161.get("LANELINE_LEFT", 0)) in (8, 10)
-      self.right_lane_dashed = int(self.ccnc_0x161.get("LANELINE_RIGHT", 0)) in (8, 10)
+      new_left_dashed = int(self.ccnc_0x161.get("LANELINE_LEFT", 0)) in (8, 10)
+      new_right_dashed = int(self.ccnc_0x161.get("LANELINE_RIGHT", 0)) in (8, 10)
+      has_lane_src = True
     else:
+      new_left_dashed = False
+      new_right_dashed = False
+      has_lane_src = False
+
+    if has_lane_src:
+      if not ret.standstill or not self._lane_dashed_initialized:
+        self.left_lane_dashed = new_left_dashed
+        self.right_lane_dashed = new_right_dashed
+        self._lane_dashed_initialized = True
+    elif not ret.standstill:
       self.left_lane_dashed = False
       self.right_lane_dashed = False
+      self._lane_dashed_initialized = False
 
     if self.CP.openpilotLongitudinalControl and CruiseStateManager.instance().cruise_state_control:
       CruiseStateManager.instance().update(ret, self.main_buttons, self.cruise_buttons, BUTTONS_DICT, -1,

@@ -85,6 +85,8 @@ NTUNE_SCHEMA: dict[str, list[dict]] = {
      "desc": "지도에 없는 임시 30 km/h 스쿨존·공사 표지판을 전방 카메라로 보완합니다."},
     {"key": "ev4SlipCurveGuard", "label": "미끄러운 노면 커브 안전 감속", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool", "rec": "권장",
      "desc": "바퀴 슬립이나 결빙 감지 시 커브 진입 속도를 15% 더 보수적으로 낮춥니다."},
+    {"key": "autospeed", "label": "오토스피드 (AI 모델 E2E 가감속)", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool", "rec": "권장",
+     "desc": "ON(권장): 주행 AI 모델이 신호등·앞 도로·커브에 맞춰 가감속합니다. OFF: AI E2E 가감속을 끄고 앞차 추종(MPC)·설정속도·커브 감속만 사용합니다(주행 중 실시간 전환 가능)."},
     {"key": "openRoadCruiseBoost", "label": "탁 트인 도로 설정속도 유지", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool", "rec": "권장",
      "desc": "앞차·커브 없는 직선 도로에서 속도가 이유 없이 묶일 때 설정속도까지 부드럽게 가속합니다."},
     {"key": "citsTrafficLightStop", "label": "실시간 신호등 자동 정지 (C-ITS)", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool", "rec": "권장",
