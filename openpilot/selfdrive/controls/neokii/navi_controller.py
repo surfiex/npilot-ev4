@@ -1681,7 +1681,7 @@ class NaviServer:
 
   def ingest_route_instruction(self, json_obj: dict, client_ip: str = "") -> dict | None:
     now_mono = time.monotonic()
-    raw_keys, raw_preview = summarize_raw_packet(json_obj)
+    raw_keys, raw_preview = _summarize_raw_packet(json_obj)
     tbt_in = extract_nmirror_route_tbt(json_obj)
     with self.lock:
       self.route_rx_packets += 1
