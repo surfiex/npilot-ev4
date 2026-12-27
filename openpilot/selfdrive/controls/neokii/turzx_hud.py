@@ -12649,6 +12649,7 @@ class TurzxHudController:
       self._batt_monitor.apply_to_telemetry(self.telemetry)
       adas_data = self.get_adas_navi_payload()
       self.telemetry.apply_ev4_adas_navi(adas_data)
+      self.telemetry.apply_navi_tbt(read_navi_nda_status_shm())
       usb_err = str(getattr(self.usb, "last_error", "") or "")
       return {
         "connected": self.usb.is_connected,
