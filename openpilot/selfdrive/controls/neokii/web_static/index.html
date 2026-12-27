@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#080707">
+  <title>nPilot EV4 제어 센터</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <script>
+    (function () {
+      try {
+        var mode = localStorage.getItem('npilot_theme') || 'dark';
+        var resolved = mode === 'auto'
+          ? (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark')
+          : (mode === 'light' ? 'light' : 'dark');
+        document.documentElement.setAttribute('data-theme', resolved);
+        document.documentElement.setAttribute('data-theme-mode', mode);
+        var contrast = localStorage.getItem('npilot_contrast') || 'normal';
+        document.documentElement.setAttribute('data-contrast', contrast);
+        var devKeys = localStorage.getItem('npilot_dev_keys') === '1';
+        if (!devKeys) document.documentElement.classList.add('hide-dev-keys');
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', resolved === 'light' ? '#f5f3ef' : '#080707');
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/ui.css">
+  <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">본문으로 건너뛰기</a>
+
+  <header class="np-topbar" role="banner">
+    <div class="np-brand">
+      <span id="brand-logo"></span>
+      <span id="brand-status" class="np-brand-status" data-state="offroad">연결 중...</span>
+    </div>
+    <div class="np-topbar-actions">
+      <button type="button" id="btn-bell" class="np-icon-btn" aria-label="알림" aria-expanded="false">
+        <span id="icon-bell"></span>
+        <span id="bell-badge" class="np-bell-badge" hidden>0</span>
+      </button>
+      <button type="button" id="btn-search" class="np-icon-btn" aria-label="빠른 검색 (Ctrl+K)" title="빠른 검색 (Ctrl+K)">
+        <span id="icon-search"></span>
+      </button>
+      <button type="button" id="btn-more" class="np-icon-btn" aria-label="더보기 메뉴" aria-expanded="false">
+        <span id="icon-more"></span>
+      </button>
+    </div>
+  </header>
+
+  <div id="popover-bell" class="np-popover" role="region" aria-label="시스템 알림" hidden></div>
+  <div id="popover-more" class="np-popover" role="menu" aria-label="환경 메뉴" hidden></div>
+
+  <div class="np-shell">
+    <nav id="bottom-nav" class="np-nav" aria-label="주 탐색"></nav>
+
+    <main id="main" class="np-main" tabindex="-1">
+      <div id="offline-banner" class="np-banner np-banner-danger" role="alert" hidden>
+        <span id="offline-msg">장치와 연결이 끊어졌습니다. 자동 재연결 시도 중...</span>
+        <button type="button" id="btn-retry-conn" class="np-btn np-btn-sm">다시 연결</button>
+      </div>
+      <div id="low-disk-banner" class="np-banner" role="status" hidden>
+        <span id="low-disk-msg">저장 공간이 부족합니다.</span>
+        <button type="button" id="btn-low-disk-open" class="np-btn np-btn-sm">저장 공간 관리</button>
+      </div>
+      <div id="drive-sub-bar" class="np-subbar" hidden></div>
+      <div id="view-root"></div>
+    </main>
+  </div>
+
+  <div id="toast" class="np-toast" role="status" aria-live="polite" aria-atomic="true"></div>
+  <dialog id="np-dialog" class="np-dialog" aria-modal="true"></dialog>
+
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>

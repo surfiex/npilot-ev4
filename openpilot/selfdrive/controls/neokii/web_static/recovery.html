@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>nPilot 복구 콘솔 (/recovery)</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 20px 14px 40px;
+      background: #080707; color: #f7f5f2;
+      font-family: system-ui, -apple-system, "Noto Sans KR", sans-serif;
+      line-height: 1.5;
+    }
+    .wrap { max-width: 560px; margin: 0 auto; }
+    h1 { margin: 0 0 6px; font-size: 22px; }
+    .sub { margin: 0 0 18px; color: #b0a9a0; font-size: 14px; }
+    .card {
+      background: #100f0e; border: 1px solid #262422; border-radius: 14px;
+      padding: 16px; margin-bottom: 14px;
+    }
+    .card h2 { margin: 0 0 10px; font-size: 15px; color: #f0823e; }
+    .kv { display: flex; justify-content: space-between; padding: 6px 0; border-top: 1px solid #22201e; font-size: 14px; }
+    .kv:first-of-type { border-top: none; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .btns { display: grid; gap: 10px; }
+    button, a.btn {
+      display: inline-flex; align-items: center; justify-content: center;
+      min-height: 46px; padding: 0 16px; border-radius: 12px;
+      border: 1px solid #3d3935; background: #1b1a19; color: #f7f5f2;
+      font-size: 14px; font-weight: 700; cursor: pointer; text-decoration: none;
+    }
+    button:hover, a.btn:hover { background: #262422; }
+    button.primary { background: #f0823e; border-color: #f0823e; color: #140e0a; }
+    button.danger { background: rgba(201, 37, 59, 0.22); border-color: #c9253b; color: #ff8292; }
+    pre {
+      margin: 10px 0 0; padding: 12px; border-radius: 10px;
+      background: #080707; border: 1px solid #262422;
+      font-size: 12px; white-space: pre-wrap; word-break: break-word;
+      max-height: 240px; overflow: auto; color: #d4cec6;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>nPilot 비상 복구 콘솔</h1>
+    <p class="sub">메인 웹 UI와 독립적으로 동작하는 최소 복구 페이지입니다.</p>
+
+    <section class="card">
+      <h2>장치 상태 확인</h2>
+      <div class="kv"><span>서버 헬스</span><strong id="r-health" class="mono">확인 중...</strong></div>
+      <div class="kv"><span>주행 상태</span><strong id="r-onroad" class="mono">—</strong></div>
+      <div class="kv"><span>브랜치 / 커밋</span><strong id="r-git" class="mono">—</strong></div>
+      <div class="kv"><span>저장 공간 여유</span><strong id="r-disk" class="mono">—</strong></div>
+      <div class="btns" style="margin-top:12px;">
+        <button type="button" id="btn-refresh">상태 새로고침</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>안전 복구 작업</h2>
+      <div class="btns">
+        <button type="button" id="btn-git-check">업데이트 확인 (Git Check)</button>
+        <button type="button" id="btn-git-pull" class="primary">최신 코드 받기 (Git Pull)</button>
+        <button type="button" id="btn-clean">캐시 · 오래된 로그 정리</button>
+        <button type="button" id="btn-diag">진단 상태 JSON 다운로드</button>
+        <button type="button" id="btn-reboot" class="danger">콤마4 재부팅</button>
+        <a class="btn" href="/">메인 제어 센터로 돌아가기</a>
+      </div>
+      <pre id="r-out">대기 중...</pre>
+    </section>
+  </div>
+
+  <script>
+    (function () {
+      const out = document.getElementById('r-out');
+      let lastState = null;
+
+      function log(txt) {
+        out.textContent = typeof txt === 'string' ? txt : JSON.stringify(txt, null, 2);
+      }
+
+      async function load() {
+        try {
+          const h = await fetch('/api/health', { cache: 'no-store' }).then((r) => r.json());
+          document.getElementById('r-health').textContent = h.ok ? 'OK' : 'ERROR';
+          const st = await fetch('/api/state', { cache: 'no-store' }).then((r) => r.json());
+          lastState = st;
+          document.getElementById('r-onroad').textContent = st.device?.onroad ? 'ONROAD (주행 중)' : 'OFFROAD';
+          document.getElementById('r-git').textContent = `${st.system?.git?.branch || '?'} @ ${st.system?.git?.commit || '?'}`;
+          const sto = st.system?.storage || {};
+          document.getElementById('r-disk').textContent = sto.free_gb != null ? `${sto.free_gb} GB / ${sto.total_gb} GB` : '—';
+        } catch (e) {
+          document.getElementById('r-health').textContent = '연결 실패';
+          log('상태 조회 오류: ' + e.message);
+        }
+      }
+
+      async function runAction(action, confirmMsg) {
+        if (confirmMsg && !window.confirm(confirmMsg)) return;
+        log(`${action} 실행 중...`);
+        try {
+          const r = await fetch('/api/action', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action }),
+          });
+          const data = await r.json();
+          log(data.message || data);
+          load();
+        } catch (e) {
+          log('실행 오류: ' + e.message);
+        }
+      }
+
+      document.getElementById('btn-refresh').onclick = load;
+      document.getElementById('btn-git-check').onclick = () => runAction('git_check');
+      document.getElementById('btn-git-pull').onclick = () => runAction('git_pull', '원격 최신 커밋으로 업데이트하시겠습니까?');
+      document.getElementById('btn-clean').onclick = () => runAction('cleanup_caches', '캐시와 오래된 에러 로그를 정리하시겠습니까?');
+      document.getElementById('btn-reboot').onclick = () => runAction('reboot', '콤마4를 지금 재부팅하시겠습니까?');
+      document.getElementById('btn-diag').onclick = () => {
+        const blob = new Blob([JSON.stringify(lastState || { ts: Date.now() }, null, 2)], { type: 'application/json' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `npilot-diagnostics-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.json`;
+        a.click();
+        URL.revokeObjectURL(a.href);
+      };
+
+      load();
+    })();
+  </script>
+</body>
+</html>

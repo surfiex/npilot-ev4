@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#080707">
+  <title>nPilot 무선 HUD 키오스크</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <style>
+    html, body { height: 100%; margin: 0; background: #080707; color: #f7f5f2; overflow: hidden; }
+    .kiosk-wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: #080707; }
+    #hud-img { width: 100%; height: 100%; object-fit: contain; display: block; }
+    .kiosk-bar {
+      position: fixed; left: 50%; bottom: max(12px, env(safe-area-inset-bottom, 12px));
+      transform: translateX(-50%);
+      display: flex; align-items: center; gap: 6px; padding: 6px 10px;
+      border-radius: 16px; background: rgba(16, 15, 14, 0.90); border: 1px solid #302d2a;
+      backdrop-filter: blur(10px); max-width: calc(100vw - 16px); overflow-x: auto;
+      transition: opacity 220ms ease, transform 220ms ease;
+    }
+    .kiosk-bar.idle { opacity: 0.16; }
+    .kiosk-bar:hover, .kiosk-bar:focus-within { opacity: 1; }
+    .b {
+      min-height: 40px; min-width: 40px; padding: 0 12px;
+      border-radius: 10px; border: 1px solid #302d2a; background: #1b1a19; color: #b0a9a0;
+      font-size: 13px; font-weight: 700; cursor: pointer; white-space: nowrap;
+      text-decoration: none; display: inline-flex; align-items: center; justify-content: center;
+    }
+    .b:hover { background: #262422; color: #f7f5f2; text-decoration: none; }
+    .b.on { background: #f0823e; border-color: #f0823e; color: #140e0a; }
+    .sep { width: 1px; height: 22px; background: #302d2a; flex-shrink: 0; }
+    .status-dot { width: 8px; height: 8px; border-radius: 50%; background: #42c285; flex-shrink: 0; }
+    .status-dot.off { background: #ff6b7a; }
+  </style>
+</head>
+<body>
+  <div class="kiosk-wrap">
+    <img id="hud-img" src="/api/hud/stream.mjpg?fps=10&q=82" alt="실시간 TURZX 외장 HUD 스트림">
+  </div>
+  <nav class="kiosk-bar" id="kiosk-bar" aria-label="무선 HUD 페이지 제어">
+    <span id="dot" class="status-dot" title="스트림 상태"></span>
+    <button type="button" class="b" data-page="1">1 주행</button>
+    <button type="button" class="b" data-page="2">2 조향</button>
+    <button type="button" class="b" data-page="3">3 가감속</button>
+    <button type="button" class="b" data-page="4">4 리포트</button>
+    <button type="button" class="b" data-page="5">5 배터리</button>
+    <button type="button" class="b" data-page="6">6 93S셀</button>
+    <span class="sep"></span>
+    <button type="button" class="b" id="btn-ar" title="BEV 3D / 실차 카메라 AR 전환">BEV</button>
+    <button type="button" class="b" id="btn-fps">10 FPS</button>
+    <button type="button" class="b" id="btn-fs">전체화면</button>
+    <a class="b" href="/">제어 센터</a>
+  </nav>
+  <script>
+    (function () {
+      const img = document.getElementById('hud-img');
+      const bar = document.getElementById('kiosk-bar');
+      const dot = document.getElementById('dot');
+      const btnAr = document.getElementById('btn-ar');
+      const btnFps = document.getElementById('btn-fps');
+      const btnFs = document.getElementById('btn-fs');
+      let fps = 10;
+      let curPage = 1;
+      let curCenterMode = 'bev';
+      let idleTimer = null;
+
+      function markCenterMode(mode) {
+        curCenterMode = mode === 'camera_ar' ? 'camera_ar' : 'bev';
+        if (btnAr) {
+          btnAr.textContent = curCenterMode === 'camera_ar' ? 'AR ON' : 'BEV';
+          btnAr.classList.toggle('on', curCenterMode === 'camera_ar');
+        }
+      }
+
+      function markActivePage(p) {
+        curPage = Number(p) || 1;
+        document.querySelectorAll('.b[data-page]').forEach((el) => {
+          el.classList.toggle('on', Number(el.dataset.page) === curPage);
+        });
+      }
+
+      function reconnect() {
+        dot.classList.remove('off');
+        img.src = `/api/hud/stream.mjpg?fps=${fps}&q=82&t=${Date.now()}`;
+      }
+
+      img.addEventListener('error', () => {
+        dot.classList.add('off');
+        setTimeout(reconnect, 1500);
+      });
+
+      document.querySelectorAll('.b[data-page]').forEach((el) => {
+        el.addEventListener('click', async () => {
+          const p = Number(el.dataset.page);
+          markActivePage(p);
+          try {
+            await fetch('/api/hud', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ page: p }),
+            });
+          } catch {}
+        });
+      });
+
+      btnAr?.addEventListener('click', async () => {
+        const nextMode = curCenterMode === 'camera_ar' ? 'bev' : 'camera_ar';
+        markCenterMode(nextMode);
+        try {
+          await fetch('/api/hud', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ center_mode: nextMode }),
+          });
+        } catch {}
+      });
+
+      btnFps.addEventListener('click', () => {
+        fps = fps === 10 ? 15 : (fps === 15 ? 5 : 10);
+        btnFps.textContent = `${fps} FPS`;
+        reconnect();
+      });
+
+      btnFs.addEventListener('click', () => {
+        if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
+        else document.exitFullscreen?.().catch(() => {});
+      });
+
+      function bumpIdle() {
+        bar.classList.remove('idle');
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => bar.classList.add('idle'), 4500);
+      }
+      ['pointerdown', 'pointermove', 'keydown'].forEach((ev) => window.addEventListener(ev, bumpIdle, { passive: true }));
+      bumpIdle();
+
+      if ('wakeLock' in navigator) {
+        navigator.wakeLock.request('screen').catch(() => {});
+      }
+
+      fetch('/api/hud', { cache: 'no-store' })
+        .then((r) => r.json())
+        .then((d) => {
+          if (d && d.config) {
+            markActivePage(d.config.page);
+            markCenterMode(d.config.center_mode);
+          }
+        })
+        .catch(() => markActivePage(1));
+    })();
+  </script>
+</body>
+</html>

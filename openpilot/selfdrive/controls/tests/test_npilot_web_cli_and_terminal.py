@@ -244,13 +244,40 @@ class TestWebServerNewEndpointsAndMobileUi(unittest.TestCase):
           'data-theme="dark"',
           'id="low-disk-banner"',
           'id="drive-sub-bar"',
+          '/static/js/app.js',
+        ):
+          self.assertIn(marker, html)
+
+        with urlopen(f"{base}/static/js/app.js", timeout=3.0) as r:
+          app_js = r.read().decode("utf-8")
+          etag = r.headers.get("ETag")
+        self.assertTrue(etag)
+        for marker in (
           "function renderTerminalTab(",
           "function cycleTheme(",
           "/api/storage/breakdown",
           "/api/terminal/exec",
           "/api/ssh_keys",
         ):
-          self.assertIn(marker, html)
+          self.assertIn(marker, app_js)
+
+        # Verify ETag 304 Not Modified & gzip support on static assets
+        req_304 = Request(f"{base}/static/js/app.js", headers={"If-None-Match": etag})
+        with self.assertRaises(HTTPError) as ctx304:
+          urlopen(req_304, timeout=3.0)
+        self.assertEqual(ctx304.exception.code, 304)
+
+        req_gz = Request(f"{base}/static/css/tokens.css", headers={"Accept-Encoding": "gzip"})
+        with urlopen(req_gz, timeout=3.0) as rgz:
+          self.assertEqual(rgz.headers.get("Content-Encoding"), "gzip")
+
+        # Verify /hud and /recovery standalone routes
+        with urlopen(f"{base}/hud", timeout=3.0) as rhud:
+          self.assertEqual(rhud.status, 200)
+          self.assertIn("data-page=\"6\"", rhud.read().decode("utf-8"))
+        with urlopen(f"{base}/recovery", timeout=3.0) as rrec:
+          self.assertEqual(rrec.status, 200)
+          self.assertIn("/api/action", rrec.read().decode("utf-8"))
       finally:
         srv.shutdown()
         srv.server_close()

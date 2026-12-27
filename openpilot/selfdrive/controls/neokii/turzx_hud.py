@@ -18,6 +18,11 @@ from typing import Any
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 try:
+  import numpy as np
+except Exception:
+  np = None  # type: ignore[assignment]
+
+try:
   from openpilot.common.basedir import BASEDIR
 except Exception:
   BASEDIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
@@ -137,6 +142,9 @@ HUD_CONFIG_DEFAULTS: dict[str, Any] = {
   "rotate_180": False,
   "auto_park_summary": True,
   "offroad_output": False,
+  "tpms_always": True,
+  "auto_dim": True,
+  "center_mode": "bev",
 }
 
 HUD_SERVICES = [
@@ -153,6 +161,7 @@ HUD_SERVICES = [
   "naviData",
   "drivingModelData",
   "modelV2",
+  "extrinsicsCalibration",
 ]
 
 _GEAR_MAP = {
@@ -300,7 +309,218 @@ def normalize_hud_config(raw: dict[str, Any], base: dict[str, Any] | None = None
     except ValueError:
       if strict:
         raise
+  if "tpms_always" in raw:
+    try:
+      out["tpms_always"] = _parse_bool(raw["tpms_always"])
+    except ValueError:
+      if strict:
+        raise
+  if "auto_dim" in raw:
+    try:
+      out["auto_dim"] = _parse_bool(raw["auto_dim"])
+    except ValueError:
+      if strict:
+        raise
+  if "center_mode" in raw:
+    cm = str(raw["center_mode"]).strip().lower()
+    if cm in ("bev", "camera_ar"):
+      out["center_mode"] = cm
+    elif not strict and cm in ("ar", "camera", "live_ar", "live"):
+      out["center_mode"] = "camera_ar"
+    elif not strict:
+      out["center_mode"] = "bev"
+    else:
+      raise ValueError("center_mode must be 'bev' or 'camera_ar'")
   return out
+
+
+AR_CAM_WIN_X0 = 540
+AR_CAM_WIN_Y0 = 0
+AR_CAM_WIN_W = 840
+AR_CAM_WIN_H = 462
+AR_CAM_CROP_Y0_FRAC = 20.0 / 760.0
+AR_RADAR_TO_CAM_X_M = 1.9
+AR_THERMAL_FALLBACK_ON_C = 75.0
+AR_THERMAL_FALLBACK_OFF_C = 70.0
+
+
+def _ar_view_from_calib_matrix(roll: float, pitch: float, yaw: float) -> tuple[tuple[float, float, float], ...]:
+  """Pure-math 3x3 view_frame_from_device_frame @ rot_from_euler([roll, pitch, yaw])."""
+  cr, sr = math.cos(roll), math.sin(roll)
+  cp, sp = math.cos(pitch), math.sin(pitch)
+  cy, sy = math.cos(yaw), math.sin(yaw)
+  # Rz(yaw) @ Ry(pitch) @ Rx(roll) = device_from_calib
+  r00 = cy * cp
+  r01 = cy * sp * sr - sy * cr
+  r02 = cy * sp * cr + sy * sr
+  r10 = sy * cp
+  r11 = sy * sp * sr + cy * cr
+  r12 = sy * sp * cr - cy * sr
+  r20 = -sp
+  r21 = cp * sr
+  r22 = cp * cr
+  # view_frame_from_device_frame = [[0, 1, 0], [0, 0, 1], [1, 0, 0]]
+  return (
+    (r10, r11, r12),
+    (r20, r21, r22),
+    (r00, r01, r02),
+  )
+
+
+def nv12_planes_to_hud_rgb(
+  y_plane: Any,
+  u_plane: Any,
+  v_plane: Any,
+  *,
+  out_w: int = AR_CAM_WIN_W,
+  out_h: int = AR_CAM_WIN_H,
+  crop_y0: int | None = None,
+  lut_cache: dict[Any, Any] | None = None,
+) -> Image.Image:
+  """Zero-resize vectorized int16 BT.601 NV12 -> RGB HUD crop (840x462)."""
+  if np is None:
+    raise RuntimeError("numpy is required for NV12 conversion")
+  src_h, src_w = int(y_plane.shape[0]), int(y_plane.shape[1])
+  cy0 = int(round(src_h * AR_CAM_CROP_Y0_FRAC)) if crop_y0 is None else max(0, min(src_h - 2, int(crop_y0)))
+  cache_key = (src_w, src_h, cy0, out_w, out_h)
+  lut = lut_cache.get(cache_key) if lut_cache is not None else None
+  if lut is None:
+    row_idx = np.linspace(cy0, src_h - 1, out_h).astype(np.int32)
+    col_idx = np.linspace(0, src_w - 1, out_w).astype(np.int32)
+    uv_h = max(1, int(u_plane.shape[0]))
+    uv_w = max(1, int(u_plane.shape[1]))
+    uv_row = np.clip(row_idx >> 1, 0, uv_h - 1)
+    uv_col = np.clip(col_idx >> 1, 0, uv_w - 1)
+    lut = (row_idx[:, None], col_idx, uv_row[:, None], uv_col)
+    if lut_cache is not None:
+      if len(lut_cache) > 8:
+        lut_cache.clear()
+      lut_cache[cache_key] = lut
+  r_i, c_i, ur_i, uc_i = lut
+  y_s = y_plane[r_i, c_i].astype(np.int16) - 16
+  u_s = u_plane[ur_i, uc_i].astype(np.int16) - 128
+  v_s = v_plane[ur_i, uc_i].astype(np.int16) - 128
+  y298 = 298 * y_s + 128
+  r = np.clip((y298 + 409 * v_s) >> 8, 0, 255).astype(np.uint8)
+  g = np.clip((y298 - 100 * u_s - 208 * v_s) >> 8, 0, 255).astype(np.uint8)
+  b = np.clip((y298 + 516 * u_s) >> 8, 0, 255).astype(np.uint8)
+  return Image.fromarray(np.dstack((r, g, b)), mode="RGB")
+
+
+class VisionIpcCameraReader:
+  """Persistent, non-blocking VisionIPC narrow-road camera reader for TURZX Camera AR.
+
+  Reuses a single VisionIpcClient instance across offroad/onroad transitions so msgq
+  reader slots are never leaked (matching selfdrive/ui/onroad/cameraview.py).
+  """
+
+  def __init__(self, *, hold_s: float = 0.45, retry_interval_s: float = 0.5) -> None:
+    self._client: Any = None
+    self._import_failed: bool = False
+    self._last_connect_mono: float = 0.0
+    self._retry_interval_s: float = float(retry_interval_s)
+    self._hold_s: float = float(hold_s)
+    self._lut_cache: dict[Any, Any] = {}
+    self._last_frame: Image.Image | None = None
+    self._last_frame_mono: float = 0.0
+    self._last_src_size: tuple[int, int] = (1344, 760)
+    self._last_error: str = ""
+
+  @property
+  def last_src_size(self) -> tuple[int, int]:
+    return self._last_src_size
+
+  @property
+  def last_error(self) -> str:
+    return self._last_error
+
+  def reset_frame(self) -> None:
+    """Clear held frame and drain stale queue on offroad/mode transitions without recreating client."""
+    self._last_frame = None
+    self._last_frame_mono = 0.0
+    if self._client is not None:
+      try:
+        self._client.recv(timeout_ms=0)
+      except Exception:
+        pass
+
+  def _ensure_client(self, now_mono: float) -> Any | None:
+    if self._import_failed or np is None:
+      return None
+    if self._client is None:
+      try:
+        from openpilot.cereal.visionipc import VisionStreamType
+        from msgq.visionipc import VisionIpcClient
+        stream_type = getattr(
+          VisionStreamType,
+          "VISION_STREAM_NARROW_ROAD",
+          getattr(VisionStreamType, "VISION_STREAM_ROAD", None),
+        )
+        if stream_type is None:
+          self._import_failed = True
+          self._last_error = "VisionStreamType unavailable"
+          return None
+        self._client = VisionIpcClient("camerad", stream_type, True)
+      except Exception as exc:
+        self._import_failed = True
+        self._last_error = f"visionipc init failed: {exc}"
+        return None
+    try:
+      if not self._client.is_connected():
+        if (now_mono - self._last_connect_mono) < self._retry_interval_s:
+          return None
+        self._last_connect_mono = now_mono
+        if not self._client.connect(False):
+          return None
+    except Exception as exc:
+      self._last_error = f"visionipc connect failed: {exc}"
+      return None
+    return self._client
+
+  def read_frame(self, now_mono: float | None = None) -> Image.Image | None:
+    now = now_mono if now_mono is not None else time.monotonic()
+    client = self._ensure_client(now)
+    if client is None:
+      if self._last_frame is not None and (now - self._last_frame_mono) <= self._hold_s:
+        return self._last_frame
+      self._last_frame = None
+      return None
+    try:
+      buf = client.recv(timeout_ms=0)
+      if buf is not None and getattr(buf, "width", 0) > 0 and getattr(buf, "height", 0) > 0:
+        w = int(buf.width)
+        h = int(buf.height)
+        stride = int(buf.stride)
+        uv_off = int(buf.uv_offset)
+        uv_h = ((h // 2) + 15) // 16 * 16
+        raw_u8 = np.frombuffer(memoryview(buf.data), dtype=np.uint8)
+        y_plane = raw_u8[:uv_off].reshape((-1, stride))[:h, :w]
+        uv_raw = raw_u8[uv_off : uv_off + stride * uv_h]
+        uv_2d = uv_raw.reshape((-1, stride))[: h // 2, :w]
+        u_plane = uv_2d[:, 0::2]
+        v_plane = uv_2d[:, 1::2]
+        im = nv12_planes_to_hud_rgb(
+          y_plane,
+          u_plane,
+          v_plane,
+          out_w=AR_CAM_WIN_W,
+          out_h=AR_CAM_WIN_H,
+          lut_cache=self._lut_cache,
+        )
+        self._last_src_size = (w, h)
+        self._last_frame = im
+        self._last_frame_mono = now
+        self._last_error = ""
+        return im
+      if not client.is_connected():
+        self._last_frame = None
+        return None
+    except Exception as exc:
+      self._last_error = str(exc)[:140]
+    if self._last_frame is not None and (now - self._last_frame_mono) <= self._hold_s:
+      return self._last_frame
+    self._last_frame = None
+    return None
 
 
 def _atomic_write_json(path: str, payload: dict[str, Any]) -> None:
@@ -1056,6 +1276,36 @@ class HudTelemetryState:
 
     self.screen_brightness_pct: int | None = None
     self._auto_dark_latched: bool = False
+    self._tunnel_since: float = 0.0
+    self._tunnel_off_since: float = 0.0
+    self._tunnel_latched: bool = False
+    self._amb_dark_since: float = 0.0
+    self._amb_dark_latched: bool | None = None
+
+    # Openpilot official alert fields (selfdriveState) + Second Lead (leadTwo) + temporal stability
+    self.alert_text1: str = ""
+    self.alert_text2: str = ""
+    self.alert_status: int = 0   # 0=normal/info, 1=userPrompt/caution, 2=critical/danger
+    self.alert_size: int = 0     # 0=none, 1=small, 2=mid, 3=full
+    self.lead_two_present: bool = False
+    self.lead_two_d_rel: float = 0.0
+    self.lead_two_v_kph: float = 0.0
+    self.lead_y_rel: float = 0.0
+    self._lead_hold_until: float = 0.0
+    self._lead_last_d_rel: float = 0.0
+    self._lead_last_y_rel: float = 0.0
+    self._lead_last_v_rel: float = 0.0
+    self._lead_last_v_kph: float = 0.0
+    self._lead_last_radar: bool = False
+    self._lane_left_steady_on: bool = True
+    self._lane_right_steady_on: bool = True
+
+    # Camera AR calibrated 3D->2D projection telemetry (populated from extrinsicsCalibration + modelV2)
+    self.ar_rpy_calib: tuple[float, float, float] = (0.0, -0.039, 0.009)
+    self.ar_cam_height_m: float = 1.22
+    self.ar_cam_src_size: tuple[int, int] = (1344, 760)
+    self.ar_pos_xyz: tuple[list[float], list[float], list[float]] | None = None
+    self.ar_lanes_xyz: list[tuple[list[float], list[float], list[float]]] = []
 
     self.tbt_active: bool = False
     self.tbt_label: str = ""
@@ -1536,6 +1786,7 @@ class HudTelemetryState:
     navi_data: Any = None,
     driving_model: Any = None,
     model_v2: Any = None,
+    extrinsics_calib: Any = None,
     now_mono: float | None = None,
   ) -> None:
     now = now_mono if now_mono is not None else time.monotonic()
@@ -1561,6 +1812,26 @@ class HudTelemetryState:
       self.enabled = bool(getattr(selfdrive_state, "enabled", False))
       self.lat_active = self.enabled
       self.long_active = self.enabled
+
+    if selfdrive_state is not None:
+      self.alert_text1 = _decode_str(getattr(selfdrive_state, "alertText1", ""))
+      self.alert_text2 = _decode_str(getattr(selfdrive_state, "alertText2", ""))
+      raw_st = str(getattr(selfdrive_state, "alertStatus", "") or "").lower()
+      self.alert_status = 2 if "critical" in raw_st else (1 if ("prompt" in raw_st or "user" in raw_st) else 0)
+      raw_sz = str(getattr(selfdrive_state, "alertSize", "") or "").lower()
+      if "full" in raw_sz:
+        self.alert_size = 3
+      elif "mid" in raw_sz:
+        self.alert_size = 2
+      elif "small" in raw_sz:
+        self.alert_size = 1
+      else:
+        self.alert_size = 0
+    else:
+      self.alert_text1 = ""
+      self.alert_text2 = ""
+      self.alert_status = 0
+      self.alert_size = 0
 
     if car_state is not None:
       v_ego = max(0.0, _finite(getattr(car_state, "vEgo", 0.0), 0.0))
@@ -1798,6 +2069,25 @@ class HudTelemetryState:
           self.mv_l1_y = _ll_y0(1)
           self.mv_r1_y = _ll_y0(2)
           self.mv_r2_y = _ll_y0(3)
+          # Capture downsampled 3D lane poly curves for Camera AR projection
+          ar_lanes: list[tuple[list[float], list[float], list[float]]] = []
+          for idx_ll in range(4):
+            xs_ll = list(getattr(lls[idx_ll], "x", ()) or ())[::2]
+            ys_ll = list(getattr(lls[idx_ll], "y", ()) or ())[::2]
+            zs_ll = list(getattr(lls[idx_ll], "z", ()) or ())[::2]
+            ar_lanes.append(([_finite(v, 0.0) for v in xs_ll], [_finite(v, 0.0) for v in ys_ll], [_finite(v, 0.0) for v in zs_ll]))
+          self.ar_lanes_xyz = ar_lanes
+        pos_m = getattr(model_v2, "position", None)
+        if pos_m is not None:
+          px_l = list(getattr(pos_m, "x", ()) or ())[::2]
+          py_l = list(getattr(pos_m, "y", ()) or ())[::2]
+          pz_l = list(getattr(pos_m, "z", ()) or ())[::2]
+          if len(px_l) >= 4 and len(py_l) == len(px_l) and len(pz_l) == len(px_l):
+            self.ar_pos_xyz = (
+              [_finite(v, 0.0) for v in px_l],
+              [_finite(v, 0.0) for v in py_l],
+              [_finite(v, 0.0) for v in pz_l],
+            )
         re = getattr(model_v2, "roadEdges", None)
         re_stds = getattr(model_v2, "roadEdgeStds", None)
         if re is not None and len(re) >= 2 and re_stds is not None and len(re_stds) >= 2:
@@ -1825,9 +2115,17 @@ class HudTelemetryState:
       except Exception:
         pass
 
-    # Smooth real-time ego lateral offset inside current lane (prefers inner drivingModelData meta, falls back to modelV2)
+    # Smooth real-time ego lateral offset + steadyLane probability hysteresis (0.32 on / 0.15 off)
     l1_p = self.lane_left_prob if self.lane_left_prob > 0.0 else self.mv_l1_prob
     r1_p = self.lane_right_prob if self.lane_right_prob > 0.0 else self.mv_r1_prob
+    if l1_p >= 0.32:
+      self._lane_left_steady_on = True
+    elif l1_p < 0.15:
+      self._lane_left_steady_on = False
+    if r1_p >= 0.32:
+      self._lane_right_steady_on = True
+    elif r1_p < 0.15:
+      self._lane_right_steady_on = False
     if self.mv_l1_prob >= 0.45 and self.mv_r1_prob >= 0.45 and 2.5 <= abs(self.mv_r1_y - self.mv_l1_y) <= 4.6:
       raw_center_m = max(-1.6, min(1.6, 0.5 * (self.mv_l1_y + self.mv_r1_y)))
     elif l1_p >= 0.45 and r1_p >= 0.45 and 2.5 <= abs(self.lane_right_y - self.lane_left_y) <= 4.6:
@@ -1837,21 +2135,64 @@ class HudTelemetryState:
     alpha_lc = min(1.0, dt / (0.22 + dt)) if 0.0 < dt < 0.5 else 0.25
     self._smooth_lane_center_m += (raw_center_m - self._smooth_lane_center_m) * alpha_lc
 
+    if extrinsics_calib is not None:
+      try:
+        rpy = list(getattr(extrinsics_calib, "rpyCalib", ()) or ())
+        if len(rpy) == 3:
+          r0, r1, r2 = _finite(rpy[0], 0.0), _finite(rpy[1], -0.039), _finite(rpy[2], 0.009)
+          if abs(r0) < 0.5 and abs(r1) < 0.5 and abs(r2) < 0.5:
+            self.ar_rpy_calib = (r0, r1, r2)
+        hs = list(getattr(extrinsics_calib, "height", ()) or ())
+        if hs:
+          hv = _finite(hs[0], 1.22)
+          if 0.6 <= hv <= 2.8:
+            self.ar_cam_height_m = hv
+      except Exception:
+        pass
+
     if radar_state is not None:
       l1 = getattr(radar_state, "leadOne", None)
       if l1 is not None and bool(getattr(l1, "present", False)):
         self.lead_present = True
         self.lead_radar = bool(getattr(l1, "radar", False))
         self.lead_d_rel = max(0.0, _finite(getattr(l1, "dRel", 0.0), 0.0))
+        self.lead_y_rel = _finite(getattr(l1, "yRel", 0.0), 0.0)
         self.lead_v_kph = max(0.0, _finite(getattr(l1, "vLead", 0.0), 0.0) * 3.6)
+        self._lead_hold_until = now + 0.40
+        self._lead_last_d_rel = self.lead_d_rel
+        self._lead_last_y_rel = self.lead_y_rel
+        self._lead_last_v_rel = _finite(getattr(l1, "vRel", 0.0), 0.0)
+        self._lead_last_v_kph = self.lead_v_kph
+        self._lead_last_radar = self.lead_radar
+        v_ms = self.v_kph / 3.6
+        self.time_gap_s = (self.lead_d_rel / v_ms) if v_ms > 5.0 else None
+      elif now < self._lead_hold_until and self._lead_last_d_rel > 0.5:
+        # steadyLead: smooth 0.40s extrapolated hold during brief radar dropout
+        dt_hold = max(0.0, 0.40 - (self._lead_hold_until - now))
+        self.lead_present = True
+        self.lead_radar = self._lead_last_radar
+        self.lead_d_rel = max(1.0, self._lead_last_d_rel + self._lead_last_v_rel * dt_hold)
+        self.lead_y_rel = self._lead_last_y_rel
+        self.lead_v_kph = self._lead_last_v_kph
         v_ms = self.v_kph / 3.6
         self.time_gap_s = (self.lead_d_rel / v_ms) if v_ms > 5.0 else None
       else:
         self.lead_present = False
         self.lead_radar = False
         self.lead_d_rel = 0.0
+        self.lead_y_rel = 0.0
         self.lead_v_kph = 0.0
         self.time_gap_s = None
+
+      l2 = getattr(radar_state, "leadTwo", None)
+      if l2 is not None and bool(getattr(l2, "present", False)):
+        self.lead_two_present = True
+        self.lead_two_d_rel = max(0.0, _finite(getattr(l2, "dRel", 0.0), 0.0))
+        self.lead_two_v_kph = max(0.0, _finite(getattr(l2, "vLead", 0.0), 0.0) * 3.6)
+      else:
+        self.lead_two_present = False
+        self.lead_two_d_rel = 0.0
+        self.lead_two_v_kph = 0.0
 
     if self.standstill and not self._prev_standstill and self.lead_present:
       self.last_stop_dist_m = self.lead_d_rel
@@ -2328,11 +2669,18 @@ class TurzxHudRenderer:
     self._p6_frame_cache: tuple[Any, Image.Image] | None = None
     self._preview_buf = BytesIO()
     self._ssaa_stage_buf = Image.new("RGBA", (864 * 2, HUD_H * 2), (0, 0, 0, 0))
-    self._ssaa_side_buf = Image.new("RGBA", (526 * 2, HUD_H * 2), (0, 0, 0, 0))
+    self._ssaa_side_buf = Image.new("RGBA", (528 * 2, HUD_H * 2), (0, 0, 0, 0))
     self._lc_prev_lane: tuple[int, int] = (0, 0)
     self._lc_snap_slide: float = 0.0
     self._lc_prev_total_slide: float = 0.0
     self._lc_slide_mono: float = 0.0
+    self._auto_dim_ema: float | None = None
+    self._auto_dim_ts: float = 0.0
+    self._auto_dim_last_out: int = -1
+    self._lead_digit_val: float = 0.0
+    self._lead_digit_ts: float = 0.0
+    self._ar_vignette_cache: dict[tuple[bool, bool], Image.Image] = {}
+    self._ar_proj_cache: tuple[Any, tuple[tuple[float, float, float], ...]] | None = None
 
   def _discover_fonts(self) -> dict[str, str | None]:
     fonts_dir = os.path.join(BASEDIR, "openpilot", "selfdrive", "assets", "fonts")
@@ -2424,17 +2772,81 @@ class TurzxHudRenderer:
       kwargs["stroke_fill"] = fill
     d.text(xy, text, **kwargs)
 
+  def compute_auto_brightness(self, st: HudTelemetryState, cfg: dict[str, Any]) -> int:
+    """Compute smooth auto-dimmed USB panel brightness (2s EMA + 4% deadband) from tunnel/ambient/screen."""
+    base_br = max(10, min(100, int(cfg.get("brightness", 80))))
+    if not bool(cfg.get("auto_dim", True)):
+      return base_br
+    dark_f = 0.0
+    if bool(getattr(st, "adasis_tunnel_active", False)):
+      dark_f = 0.85
+    elif getattr(st, "screen_brightness_pct", None) is not None:
+      sb = max(0.0, min(100.0, float(st.screen_brightness_pct)))
+      dark_f = max(0.0, min(1.0, (80.0 - sb) / 70.0))
+    elif bool(getattr(st, "ambient_dark_available", False)):
+      dark_f = 0.85 if bool(getattr(st, "ambient_dark_active", False)) else 0.0
+    else:
+      hour = datetime.now().hour
+      dark_f = 0.0 if 7 <= hour < 19 else 0.80
+    target = max(18.0, base_br * (1.0 - 0.62 * dark_f))
+    now = time.monotonic()
+    if self._auto_dim_ema is None or (now - self._auto_dim_ts) > 5.0:
+      self._auto_dim_ema = target
+    else:
+      dt = max(0.01, min(1.0, now - self._auto_dim_ts))
+      step = 1.0 - math.exp(-dt / 2.0)
+      self._auto_dim_ema += (target - self._auto_dim_ema) * step
+    self._auto_dim_ts = now
+    out = max(10, min(100, int(round(self._auto_dim_ema))))
+    if self._auto_dim_last_out < 0 or abs(out - self._auto_dim_last_out) >= 4:
+      self._auto_dim_last_out = out
+    return self._auto_dim_last_out
+
+  def _hold_lead_dist(self, raw_d: float) -> float:
+    """Throttle lead distance digits every 250ms unless jump >= 1.5m to prevent rapid digit flicker."""
+    now = time.monotonic()
+    if (now - self._lead_digit_ts) >= 0.25 or abs(raw_d - self._lead_digit_val) >= 1.5 or self._lead_digit_ts <= 0.0:
+      self._lead_digit_val = raw_d
+      self._lead_digit_ts = now
+    return self._lead_digit_val
+
   @staticmethod
   def resolve_theme(theme_cfg: str, st: HudTelemetryState | None = None) -> str:
     if theme_cfg in ("dark", "light"):
       return theme_cfg
     if st is not None:
-      # Priority 1: EV4 0x364 TunnelExist == 1 -> instant dark mode in tunnels!
-      if bool(getattr(st, "adasis_tunnel_active", False)):
+      now = time.monotonic()
+      # Priority 1: EV4 0x364 TunnelExist with hysteresis (0.35s on / 1.2s off)
+      tun_raw = bool(getattr(st, "adasis_tunnel_active", False))
+      if tun_raw:
+        st._tunnel_off_since = 0.0
+        if st._tunnel_since <= 0.0:
+          st._tunnel_since = now
+        if st._tunnel_latched or (now - st._tunnel_since) >= 0.35 or st.road_phase_m < 0.5:
+          st._tunnel_latched = True
+      else:
+        st._tunnel_since = 0.0
+        if st._tunnel_latched:
+          if st._tunnel_off_since <= 0.0:
+            st._tunnel_off_since = now
+          if (now - st._tunnel_off_since) >= 1.20:
+            st._tunnel_latched = False
+      if st._tunnel_latched:
         return "dark"
-      # Priority 2: EV4 0x2BA FR_CMR_04_40ms IFSref_ILLAmbtSta -> OEM day/night ambient illumination sensor!
+      # Priority 2: EV4 OEM ambient illumination sensor with 1.2s debounce
       if bool(getattr(st, "ambient_dark_available", False)):
-        return "dark" if bool(getattr(st, "ambient_dark_active", False)) else "light"
+        amb_raw = bool(getattr(st, "ambient_dark_active", False))
+        if st._amb_dark_latched is None:
+          st._amb_dark_latched = amb_raw
+        elif amb_raw != st._amb_dark_latched:
+          if st._amb_dark_since <= 0.0:
+            st._amb_dark_since = now
+          elif (now - st._amb_dark_since) >= 1.20:
+            st._amb_dark_latched = amb_raw
+            st._amb_dark_since = 0.0
+        else:
+          st._amb_dark_since = 0.0
+        return "dark" if st._amb_dark_latched else "light"
       # Priority 3: comma 4 ambient light sensor hysteresis fallback
       if getattr(st, "screen_brightness_pct", None) is not None and bool(getattr(st, "_auto_dark_latched", False)):
         return "dark"
@@ -2445,11 +2857,6 @@ class TurzxHudRenderer:
   def _palette(theme: str) -> dict[str, str]:
     if theme == "light":
       return {
-        "bg": "#F4F7FB",
-        "bg_edge": "#FFFFFF",
-        "card": "#FFFFFF",
-        "card2": "#F0F4FA",
-        "card_hi": "#FFFFFF",
         "bg": "#F8FAFC",
         "bg_edge": "#F4F7FB",
         "card": "#FFFFFF",
@@ -2459,7 +2866,7 @@ class TurzxHudRenderer:
         "divider": "#E2E8F0",
         "text": "#0B1220",
         "sub": "#475569",
-        "muted": "#7C8BA1",
+        "muted": "#64748B",
         "accent": "#1D63ED",
         "accent_bright": "#2563EB",
         "accent_soft": "#EBF3FF",
@@ -2472,8 +2879,8 @@ class TurzxHudRenderer:
         "red_soft": "#FEECEC",
         "road_top": "#DCE3EC",
         "road_bot": "#EEF2F7",
-        "lane": "#2C3B52",
-        "lane_dim": "#94A3B8",
+        "lane": "#2B3442",
+        "lane_dim": "#64748B",
         "track": "#DDE4EE",
         "dock": "#FFFFFF",
         "dock_border": "#CFD9E6",
@@ -4202,6 +4609,7 @@ class TurzxHudRenderer:
     summary_data: dict[str, Any] | None = None,
     *,
     show_park_summary: bool = False,
+    camera_frame: Image.Image | None = None,
   ) -> Image.Image:
     self.last_p1_zone_keys = None
     theme_cfg = str(config.get("theme", "auto"))
@@ -4229,13 +4637,486 @@ class TurzxHudRenderer:
     camera_tsr_enabled = float(scc_nt.get("ev4CameraTsrLimit", 1.0)) >= 0.5
     solid_block_enabled = float(com_nt.get("ev4SolidLineBlock", 1.0)) >= 0.5
     auto_theme_mode = theme_cfg not in ("dark", "light")
+    tpms_always = bool(config.get("tpms_always", True))
+    center_mode = str(config.get("center_mode", "bev")).strip().lower()
+    use_cam_frame = camera_frame if (center_mode == "camera_ar" and camera_frame is not None) else None
     return self._render_page1(
       st, pal, theme,
       stock_backup_enabled=stock_backup_enabled,
       camera_tsr_enabled=camera_tsr_enabled,
       solid_block_enabled=solid_block_enabled,
       auto_theme_mode=auto_theme_mode,
+      tpms_always=tpms_always,
+      camera_frame=use_cam_frame,
     )
+
+  def _get_ar_vignette(self, *, tall_top: bool, has_cutin: bool) -> Image.Image:
+    key = (bool(tall_top), bool(has_cutin))
+    cached = self._ar_vignette_cache.get(key)
+    if cached is not None:
+      return cached
+    ov = Image.new("RGBA", (AR_CAM_WIN_W, AR_CAM_WIN_H), (0, 0, 0, 0))
+    od = ImageDraw.Draw(ov)
+    for dx in range(26):
+      a = int(215 * ((1.0 - dx / 26.0) ** 1.7))
+      od.line((dx, 0, dx, AR_CAM_WIN_H), fill=(8, 12, 20, a))
+      od.line((AR_CAM_WIN_W - 1 - dx, 0, AR_CAM_WIN_W - 1 - dx, AR_CAM_WIN_H), fill=(8, 12, 20, a))
+    top_h = 98 if (tall_top or has_cutin) else 56
+    top_a = 185 if (tall_top or has_cutin) else 150
+    for dy in range(top_h):
+      a = int(top_a * ((1.0 - dy / float(top_h)) ** 1.5))
+      od.line((0, dy, AR_CAM_WIN_W, dy), fill=(6, 10, 18, a))
+    for dy in range(74):
+      a = int(185 * ((1.0 - dy / 74.0) ** 1.5))
+      od.line((0, AR_CAM_WIN_H - 1 - dy, AR_CAM_WIN_W, AR_CAM_WIN_H - 1 - dy), fill=(6, 10, 18, a))
+    self._ar_vignette_cache[key] = ov
+    return ov
+
+  def _render_page1_camera_ar_center(
+    self,
+    im: Image.Image,
+    st: HudTelemetryState,
+    pal: dict[str, str],
+    theme: str,
+    camera_frame: Image.Image,
+    *,
+    lane_badge: str,
+    eff_left_blinker: bool,
+    eff_right_blinker: bool,
+  ) -> None:
+    """Render real-time narrow road camera + calibrated 3D->2D AR overlays into Page 1 center stage (x: 540..1380)."""
+    cw, ch = AR_CAM_WIN_W, AR_CAM_WIN_H
+    if camera_frame.size != (cw, ch):
+      base_cam = camera_frame.resize((cw, ch), Image.Resampling.BILINEAR)
+    else:
+      base_cam = camera_frame
+    cam_rgba = base_cam.convert("RGBA") if base_cam.mode != "RGBA" else base_cam.copy()
+
+    ts_visible = st.ts_distance > 0 and (st.ts_red or st.ts_left or st.ts_green)
+    tbt_show = bool(st.tbt_active and (st.tbt_label or (st.tbt_dir and st.tbt_dir != "none")))
+    has_cutin = bool(st.cutin_active and st.cutin_dist_m > 0.0)
+    tall_top = bool(tbt_show or ts_visible or bool(st.atc_hud_badge))
+
+    # Start overlay from cached feathered vignette
+    overlay = self._get_ar_vignette(tall_top=tall_top, has_cutin=has_cutin).copy()
+    od = ImageDraw.Draw(overlay)
+
+    # Calibrated 3D->2D projection matrix (cached per rpy)
+    rpy = st.ar_rpy_calib if (isinstance(st.ar_rpy_calib, tuple) and len(st.ar_rpy_calib) == 3) else (0.0, -0.039, 0.009)
+    rpy_key = (round(rpy[0], 4), round(rpy[1], 4), round(rpy[2], 4))
+    if self._ar_proj_cache is not None and self._ar_proj_cache[0] == rpy_key:
+      vfc = self._ar_proj_cache[1]
+    else:
+      vfc = _ar_view_from_calib_matrix(rpy[0], rpy[1], rpy[2])
+      self._ar_proj_cache = (rpy_key, vfc)
+
+    src_w, src_h = st.ar_cam_src_size if (isinstance(st.ar_cam_src_size, tuple) and len(st.ar_cam_src_size) == 2 and st.ar_cam_src_size[0] > 0) else (1344, 760)
+    focal = 1141.5 if src_w <= 1400 else (2648.0 * (src_w / 1928.0))
+    crop_y0 = src_h * AR_CAM_CROP_Y0_FRAC
+    crop_h = max(1.0, src_h - crop_y0)
+    cx_src, cy_src = src_w * 0.5, src_h * 0.5
+    h_cam = _finite(st.ar_cam_height_m, 1.22)
+    r00, r01, r02 = vfc[0]
+    r10, r11, r12 = vfc[1]
+    r20, r21, r22 = vfc[2]
+
+    def _proj(xs: list[float], ys: list[float], zs: list[float], z_bias: float = 0.0) -> list[tuple[float, float]]:
+      out_pts: list[tuple[float, float]] = []
+      for x, y, z in zip(xs, ys, zs):
+        if x < 1.5 or x > 92.0:
+          continue
+        zz = z + z_bias
+        pz = r20 * x + r21 * y + r22 * zz
+        if pz <= 0.8:
+          continue
+        px = r00 * x + r01 * y + r02 * zz
+        py = r10 * x + r11 * y + r12 * zz
+        ux = ((cx_src + focal * (px / pz)) / src_w) * cw
+        vy = (((cy_src + focal * (py / pz)) - crop_y0) / crop_h) * ch
+        if -180.0 <= ux <= cw + 180.0 and -100.0 <= vy <= ch + 100.0:
+          out_pts.append((ux, vy))
+      return out_pts
+
+    # 1) AR lane lines from live modelV2
+    lane_probs = (st.mv_l2_prob, st.mv_l1_prob, st.mv_r1_prob, st.mv_r2_prob)
+    if st.ar_lanes_xyz:
+      for li, lcol in ((1, (255, 255, 255)), (2, (255, 255, 255)), (0, (203, 213, 225)), (3, (203, 213, 225))):
+        if li >= len(st.ar_lanes_xyz):
+          continue
+        prob = _finite(lane_probs[li], 0.0)
+        if prob < 0.18:
+          continue
+        lx, ly, lz = st.ar_lanes_xyz[li]
+        z_b = h_cam if (lz and abs(lz[0]) < 0.5) else 0.0
+        pts = _proj(lx, ly, lz, z_bias=z_b)
+        if len(pts) >= 2:
+          al = int(min(225, max(55, prob * 225)))
+          od.line(pts, fill=(lcol[0], lcol[1], lcol[2], al), width=4 if li in (1, 2) else 2, joint="curve")
+
+    # Determine TBT visual guidance mode (left=-1, right=+1, fork_right=2, fork_left=-2, roundabout=3)
+    rb_clock = _parse_roundabout_clock(st.tbt_dir, st.tbt_label)
+    tbt_turn_mode = 0
+    if tbt_show and (st.tbt_dist_m == 0 or st.tbt_dist_m <= 800):
+      if st.tbt_dir == "left":
+        tbt_turn_mode = -1
+      elif st.tbt_dir == "right":
+        tbt_turn_mode = 1
+      elif st.tbt_dir == "fork_right":
+        tbt_turn_mode = 2
+      elif st.tbt_dir == "fork_left":
+        tbt_turn_mode = -2
+      elif _is_roundabout_dir(st.tbt_dir):
+        tbt_turn_mode = 3
+
+    # 2) AR Driving Path Carpet (clipped cleanly before lead car)
+    max_x = min(st.lead_d_rel - 1.2, 48.0) if (st.lead_present and 4.0 < st.lead_d_rel < 55.0) else 42.0
+    if st.ar_pos_xyz is not None and len(st.ar_pos_xyz[0]) >= 4:
+      px_a, py_a, pz_a = st.ar_pos_xyz
+      use_x = [x for x in px_a if x <= max_x]
+      use_y = [y for x, y in zip(px_a, py_a) if x <= max_x]
+      use_z = [z for x, z in zip(px_a, pz_a) if x <= max_x]
+    else:
+      steps = 14
+      use_x = [3.5 + (max_x - 3.5) * (i / float(steps - 1)) for i in range(steps)]
+      curv_c = _finite(st.curvature if abs(st.curvature) > 1e-5 else st.desired_curvature, 0.0)
+      use_y = [-0.5 * curv_c * x * x for x in use_x]
+      use_z = [0.0] * steps
+
+    if tbt_turn_mode == 2:
+      use_y = [y + (0.0 if x < 16.0 else ((x - 16.0) / 26.0) ** 1.6 * 2.6) for x, y in zip(use_x, use_y)]
+    elif tbt_turn_mode == -2:
+      use_y = [y - (0.0 if x < 16.0 else ((x - 16.0) / 26.0) ** 1.6 * 2.6) for x, y in zip(use_x, use_y)]
+
+    if has_cutin:
+      r_fill, r_edge, chev_col = (244, 67, 102, 82), (252, 165, 165, 228), (254, 226, 226, 235)
+    elif tbt_turn_mode in (-2, -1, 1, 2):
+      r_fill, r_edge, chev_col = (236, 72, 153, 84), (249, 168, 212, 232), (255, 241, 248, 235)
+    elif tbt_turn_mode == 3:
+      r_fill, r_edge, chev_col = (56, 189, 248, 86), (125, 211, 252, 235), (224, 242, 254, 235)
+    elif st.lat_active:
+      r_fill, r_edge, chev_col = (24, 220, 150, 86), (56, 240, 195, 220), (209, 250, 229, 220)
+    else:
+      r_fill, r_edge, chev_col = (148, 163, 184, 52), (203, 213, 225, 130), (226, 232, 240, 150)
+
+    if len(use_x) >= 2:
+      l_pts = _proj(use_x, [y - 0.80 for y in use_y], use_z, z_bias=h_cam)
+      r_pts = _proj(use_x, [y + 0.80 for y in use_y], use_z, z_bias=h_cam)
+      if len(l_pts) >= 2 and len(r_pts) >= 2:
+        od.polygon(l_pts + list(reversed(r_pts)), fill=r_fill)
+        od.line(l_pts, fill=r_edge, width=3)
+        od.line(r_pts, fill=r_edge, width=3)
+        # Forward asphalt guidance chevrons when Navi TBT is active
+        if tbt_turn_mode != 0:
+          for x_ch in (8.0, 13.5, 19.5):
+            if x_ch + 2.0 > max_x:
+              continue
+            best_i = min(range(len(use_x)), key=lambda ii: abs(use_x[ii] - x_ch))
+            yc = use_y[best_i]
+            p_tip = _proj([x_ch + 2.0], [yc], [0.0], z_bias=h_cam)
+            p_l = _proj([x_ch], [yc - 0.56], [0.0], z_bias=h_cam)
+            p_r = _proj([x_ch], [yc + 0.56], [0.0], z_bias=h_cam)
+            if p_tip and p_l and p_r:
+              od.line([p_l[0], p_tip[0], p_r[0]], fill=chev_col, width=4)
+
+    # 2b) Floating 3D AR Directional Turn Chevrons (clean, never clips over adjacent trucks/sidewalks)
+    if tbt_turn_mode == -1:
+      for k in range(3):
+        cx_c, cy_c, al = 352 - k * 28, 326 - k * 4, 245 - k * 40
+        od.polygon([(cx_c - 16, cy_c), (cx_c + 8, cy_c - 18), (cx_c + 1, cy_c), (cx_c + 8, cy_c + 18)],
+                   fill=(244, 114, 182, al), outline=(255, 241, 248, al))
+    elif tbt_turn_mode == 1:
+      for k in range(3):
+        cx_c, cy_c, al = 488 + k * 28, 326 - k * 4, 245 - k * 40
+        od.polygon([(cx_c + 16, cy_c), (cx_c - 8, cy_c - 18), (cx_c - 1, cy_c), (cx_c - 8, cy_c + 18)],
+                   fill=(244, 114, 182, al), outline=(255, 241, 248, al))
+    elif tbt_turn_mode == 2:
+      for k in range(3):
+        cx_c, cy_c, al = 472 + k * 26, 310 - k * 14, 245 - k * 38
+        od.polygon([(cx_c + 15, cy_c - 9), (cx_c - 10, cy_c - 14), (cx_c - 2, cy_c - 1), (cx_c - 4, cy_c + 14)],
+                   fill=(244, 114, 182, al), outline=(255, 241, 248, al))
+    elif tbt_turn_mode == -2:
+      for k in range(3):
+        cx_c, cy_c, al = 368 - k * 26, 310 - k * 14, 245 - k * 38
+        od.polygon([(cx_c - 15, cy_c - 9), (cx_c + 10, cy_c - 14), (cx_c + 2, cy_c - 1), (cx_c + 4, cy_c + 14)],
+                   fill=(244, 114, 182, al), outline=(255, 241, 248, al))
+    elif tbt_turn_mode == 3:
+      od.arc((368, 286, 472, 342), start=150, end=380, fill=(125, 211, 252, 235), width=6)
+      od.polygon([(364, 304), (382, 290), (378, 314)], fill=(224, 242, 254, 245))
+
+    # Non-overlap pill placer (reserves top header cleanly)
+    top_guard_y = 118 if (tall_top or has_cutin) else 46
+    placed_pills: list[tuple[int, int, int, int]] = [(0, 0, cw, top_guard_y)]
+
+    def _place_pill(cx_p: float, y_top: float, pw: int, ph: int) -> tuple[int, int]:
+      px0 = int(max(24, min(cw - pw - 24, cx_p - pw / 2.0)))
+      py0 = int(max(top_guard_y + 4, min(ch - 92, y_top)))
+      for _ in range(6):
+        coll = False
+        for ox0, oy0, ox1, oy1 in placed_pills:
+          if not (px0 + pw + 6 < ox0 or px0 - 6 > ox1 or py0 + ph + 5 < oy0 or py0 - 5 > oy1):
+            py0 = max(top_guard_y + 4, oy1 + 6) if oy0 <= top_guard_y else max(top_guard_y + 4, oy0 - ph - 6)
+            coll = True
+            break
+        if not coll:
+          break
+      placed_pills.append((px0, py0, px0 + pw, py0 + ph))
+      return px0, py0
+
+    # 3) Real Adjacent / Passing Side Vehicles (Bus 1 Corner + Front Multi-Radar)
+    sv_list = list(st.side_vehicles or ())
+    closest_by_side: dict[int, dict[str, Any] | None] = {-1: None, 1: None}
+    for sv in sv_list:
+      sd = int(sv.get("side", 0))
+      if sd in (-1, 1):
+        d_sv = _finite(sv.get("d_rel", 0.0), 0.0)
+        if closest_by_side[sd] is None or d_sv < _finite(closest_by_side[sd].get("d_rel", 999.0), 999.0):  # type: ignore[union-attr]
+          closest_by_side[sd] = sv
+
+    cutin_side_num = -1 if (has_cutin and st.cutin_side == "left") else (1 if (has_cutin and st.cutin_side == "right") else 0)
+    for sv in sorted(sv_list, key=lambda item: -_finite(item.get("d_rel", 0.0), 0.0)):
+      d_m = _finite(sv.get("d_rel", 0.0), 0.0)
+      y_lane = _finite(sv.get("y_lane", 0.0), 0.0)
+      v_sv = _finite(sv.get("v_kph", 0.0), 0.0)
+      side = int(sv.get("side", 0))
+      if side not in (-1, 1) or d_m < 2.2 or d_m > 58.0:
+        continue
+      x_cam = d_m + AR_RADAR_TO_CAM_X_M
+      y_cal = -y_lane
+      lp_b = _proj([x_cam], [y_cal], [0.0], z_bias=h_cam)
+      lp_t = _proj([x_cam], [y_cal], [-1.62], z_bias=h_cam)
+      if not (lp_b and lp_t):
+        continue
+      bx, by = lp_b[0]
+      _tx, ty = lp_t[0]
+      if bx < -45.0 or bx > cw + 45.0:
+        continue
+      lp_l = _proj([x_cam], [y_cal - 0.95], [-0.5], z_bias=h_cam)
+      lp_r = _proj([x_cam], [y_cal + 0.95], [-0.5], z_bias=h_cam)
+      hw = max(20.0, min(145.0, abs(lp_r[0][0] - lp_l[0][0]) * 0.5)) if (lp_l and lp_r) else 44.0
+
+      is_ci_car = bool(cutin_side_num == side and abs(d_m - st.cutin_dist_m) <= 8.0)
+      is_close_fast = (d_m <= 11.0) or (d_m <= 16.0 and v_sv > st.v_kph + 12.0)
+      if is_ci_car:
+        col_sv, bg_sv, tag_p = (244, 67, 102, 245), (76, 12, 26, 232), "⚠ R"
+      elif is_close_fast:
+        col_sv, bg_sv, tag_p = (245, 166, 35, 242), (44, 28, 8, 222), "R"
+      else:
+        col_sv, bg_sv, tag_p = (147, 197, 253, 215), (12, 20, 36, 205), "R"
+
+      x0, x1 = max(12, int(bx - hw)), min(cw - 12, int(bx + hw))
+      y0, y1 = max(top_guard_y + 4, int(ty)), min(ch - 64, int(by))
+      if x1 - x0 < 16 or y1 - y0 < 14:
+        continue
+      cl = max(8, min(26, int((x1 - x0) * 0.28)))
+      bw = 3 if (is_ci_car or is_close_fast) else 2
+      if is_ci_car:
+        od.rounded_rectangle((x0, y0, x1, y1), radius=8, fill=(244, 67, 102, 42), outline=col_sv, width=3)
+      else:
+        for ax, ay, ex1, ey1, ex2, ey2 in (
+          (x0, y0, x0 + cl, y0, x0, y0 + cl), (x1, y0, x1 - cl, y0, x1, y0 + cl),
+          (x0, y1, x0 + cl, y1, x0, y1 - cl), (x1, y1, x1 - cl, y1, x1, y1 - cl),
+        ):
+          od.line((ex1, ey1, ax, ay, ex2, ey2), fill=col_sv, width=bw)
+
+      sv_txt = f"{'◀ ' if side < 0 else ''}{tag_p} {d_m:.0f}m · {v_sv:.0f}{' ▶' if side > 0 else ''}"
+      f_sv, _ = self._smart_font(sv_txt, 16 if d_m < 28.0 else 14, bold=True)
+      tb = od.textbbox((0, 0), sv_txt, font=f_sv)
+      pw, ph = (tb[2] - tb[0]) + 28, (27 if d_m < 28.0 else 24)
+      px0, py0 = _place_pill((x0 + x1) * 0.5, y0 - ph - 8, pw, ph)
+      od.rounded_rectangle((px0, py0, px0 + pw, py0 + ph), radius=10, fill=bg_sv, outline=col_sv, width=2 if (is_ci_car or is_close_fast) else 1)
+      od.text((px0 + pw // 2, py0 + ph // 2), sv_txt, fill=(248, 250, 252, 255), font=f_sv, anchor="mm")
+
+      if is_ci_car:
+        ax_s = (x1 + 4) if side < 0 else (x0 - 4)
+        ay_m = (y0 + y1) // 2 + 12
+        ax_e = (cw // 2 - 26) if side < 0 else (cw // 2 + 26)
+        od.line((ax_s, ay_m, ax_e, ay_m + 24), fill=(244, 67, 102, 235), width=6)
+        dir_x = 1 if side < 0 else -1
+        for k in range(3):
+          t_a = 0.25 + k * 0.28
+          cx_a = int(ax_s + (ax_e - ax_s) * t_a)
+          cy_a = int(ay_m + 24 * t_a)
+          od.polygon([
+            (cx_a + dir_x * 14, cy_a),
+            (cx_a - dir_x * 6, cy_a - 12),
+            (cx_a - dir_x * 2, cy_a),
+            (cx_a - dir_x * 6, cy_a + 12),
+          ], fill=(254, 202, 202, 245), outline=(220, 38, 38, 255))
+
+    # 4) Primary Lead Vehicle (Radar R / Vision V)
+    if st.lead_present and 3.0 < st.lead_d_rel < 85.0:
+      d_m = st.lead_d_rel
+      x_cam = d_m + AR_RADAR_TO_CAM_X_M
+      y_m = -_finite(st.lead_y_rel, 0.0)
+      lp_b = _proj([x_cam], [y_m], [0.0], z_bias=h_cam)
+      lp_t = _proj([x_cam], [y_m], [-1.55], z_bias=h_cam)
+      if lp_b and lp_t:
+        bx, by = lp_b[0]
+        _tx, ty = lp_t[0]
+        lp_l = _proj([x_cam], [y_m - 0.92], [-0.4], z_bias=h_cam)
+        lp_r = _proj([x_cam], [y_m + 0.92], [-0.4], z_bias=h_cam)
+        hw = max(22.0, min(115.0, abs(lp_r[0][0] - lp_l[0][0]) * 0.5)) if (lp_l and lp_r) else 44.0
+        t_gap = st.time_gap_s if (st.time_gap_s is not None and st.time_gap_s > 0.0) else (d_m / max(st.v_kph / 3.6, 1.0))
+        col_l = (244, 67, 102, 240) if t_gap < 0.9 else ((245, 166, 35, 240) if t_gap < 1.4 else (56, 189, 248, 240))
+        x0, y0, x1, y1 = int(bx - hw), int(ty), int(bx + hw), int(by)
+        cl = max(10, int(hw * 0.32))
+        for ax, ay, ex1, ey1, ex2, ey2 in (
+          (x0, y0, x0 + cl, y0, x0, y0 + cl), (x1, y0, x1 - cl, y0, x1, y0 + cl),
+          (x0, y1, x0 + cl, y1, x0, y1 - cl), (x1, y1, x1 - cl, y1, x1, y1 - cl),
+        ):
+          od.line((ex1, ey1, ax, ay, ex2, ey2), fill=col_l, width=3)
+        src_ch = "R" if st.lead_radar else "V"
+        p_txt = f"{src_ch}  {d_m:.0f}m · {st.lead_v_kph:.0f} ({t_gap:.1f}s)" if st.v_kph >= 15.0 else f"{src_ch}  {d_m:.0f}m · {st.lead_v_kph:.0f}"
+        f_p, _ = self._smart_font(p_txt, 19, bold=True)
+        tb = od.textbbox((0, 0), p_txt, font=f_p)
+        pw, ph = (tb[2] - tb[0]) + 28, 32
+        px0, py0 = _place_pill(bx, y0 - ph - 10, pw, ph)
+        od.rounded_rectangle((px0, py0, px0 + pw, py0 + ph), radius=12, fill=(10, 16, 28, 225), outline=col_l, width=2)
+        od.text((px0 + pw // 2, py0 + ph // 2), p_txt, fill=(248, 250, 252, 255), font=f_p, anchor="mm")
+
+    # 5) Left / Right Edge BSD Warning Curtains + Pills
+    bsd_top_y = 96 if (tall_top or has_cutin) else 52
+    for side, b_on, blk_on in ((-1, st.left_blindspot, eff_left_blinker), (1, st.right_blindspot, eff_right_blinker)):
+      if not b_on:
+        continue
+      urgent = bool(blk_on or (cutin_side_num == side))
+      rgb_b = (244, 67, 102) if urgent else (245, 166, 35)
+      bw_g = 40 if urgent else 30
+      for dx in range(bw_g):
+        a = int((175 if urgent else 125) * ((1.0 - dx / float(bw_g)) ** 1.8))
+        x_ln = dx if side < 0 else (cw - 1 - dx)
+        od.line((x_ln, bsd_top_y, x_ln, ch - 62), fill=(rgb_b[0], rgb_b[1], rgb_b[2], a))
+      bx_bar = 0 if side < 0 else (cw - 5)
+      od.rectangle((bx_bar, bsd_top_y + 10, bx_bar + 5, ch - 84), fill=(rgb_b[0], rgb_b[1], rgb_b[2], 245))
+      near_sv = closest_by_side[side]
+      near_d = _finite(near_sv.get("d_rel", 0.0), 0.0) if near_sv is not None else 0.0
+      if near_sv is not None and 2.0 <= near_d <= 9.5:
+        b_txt = f"◀ BSD {near_d:.0f}m" if side < 0 else f"BSD {near_d:.0f}m ▶"
+      else:
+        b_txt = "◀ BSD 사각지대" if side < 0 else "BSD 사각지대 ▶"
+      f_b, _ = self._smart_font(b_txt, 15, bold=True)
+      tb_b = od.textbbox((0, 0), b_txt, font=f_b)
+      bwp, bhp = (tb_b[2] - tb_b[0]) + 22, 28
+      bxp = 12 if side < 0 else (cw - bwp - 12)
+      byp = bsd_top_y + 16
+      od.rounded_rectangle(
+        (bxp, byp, bxp + bwp, byp + bhp), radius=10,
+        fill=(82, 14, 28, 228) if urgent else (56, 32, 8, 222),
+        outline=(rgb_b[0], rgb_b[1], rgb_b[2], 245), width=2,
+      )
+      od.text((bxp + bwp // 2, byp + bhp // 2), b_txt, fill=(255, 245, 235, 255), font=f_b, anchor="mm")
+
+    # 6) Top Priority Header: Cut-in Alert > Overhead Navi TBT + C-ITS Traffic Light + ATC Sub-Pill
+    if has_cutin:
+      ci_urgent = (st.cutin_dist_m <= 12.0) or (st.cutin_stage == "entering") or (0.0 < st.cutin_ttc_s <= 2.5)
+      ci_act = "감속" if st.long_active else "주의"
+      ci_d = int(round(st.cutin_dist_m))
+      if st.cutin_side == "left":
+        ci_txt = f"◀◀ 좌측 끼어들기 {ci_d}m · {ci_act}"
+      elif st.cutin_side == "right":
+        ci_txt = f"우측 끼어들기 {ci_d}m · {ci_act} ▶▶"
+      else:
+        ci_txt = f"끼어들기 {ci_d}m · {ci_act}"
+      f_ci, _ = self._smart_font(ci_txt, 21, bold=True)
+      tb_ci = od.textbbox((0, 0), ci_txt, font=f_ci)
+      cw_ci = (tb_ci[2] - tb_ci[0]) + 36
+      cx_ci = (cw - cw_ci) // 2
+      od.rounded_rectangle(
+        (cx_ci, 16, cx_ci + cw_ci, 56), radius=15,
+        fill=(220, 38, 38, 238) if ci_urgent else (180, 83, 9, 235),
+        outline=(254, 202, 202, 255) if ci_urgent else (253, 230, 138, 255), width=2,
+      )
+      od.text((cw // 2, 36), ci_txt, fill=(255, 255, 255, 255), font=f_ci, anchor="mm")
+    else:
+      if tbt_show:
+        tbt_x0, tbt_y0, tbt_x1, tbt_y1 = (16, 12, 474, 78) if ts_visible else (106, 12, 734, 78)
+        tbt_ac = (244, 114, 182, 235) if tbt_turn_mode in (-2, -1, 1, 2) else (56, 189, 248, 235)
+        od.rounded_rectangle((tbt_x0, tbt_y0, tbt_x1, tbt_y1), radius=20, fill=(9, 15, 28, 232), outline=tbt_ac, width=2)
+        tbt_rb_clk = rb_clock if _is_roundabout_dir(st.tbt_dir) else 0
+        arr_spr = self._sprite(
+          ("tbt_arr", st.tbt_dir, tbt_rb_clk, "dark", 50),
+          lambda td=st.tbt_dir, rc=tbt_rb_clk: self._make_tbt_arrow_sprite(td, "dark", 50, rb_clock=rc),
+        )
+        overlay.alpha_composite(arr_spr.convert("RGBA"), (tbt_x0 + 12, tbt_y0 + (tbt_y1 - tbt_y0 - arr_spr.height) // 2))
+        dist_s = f"{st.tbt_dist_m}m" if (0 < st.tbt_dist_m < 1000) else (f"{st.tbt_dist_m / 1000.0:.1f}km" if st.tbt_dist_m >= 1000 else "")
+        lbl_s = (st.tbt_label or "")[: (13 if ts_visible else 22)]
+        next_s = ""
+        if st.tbt_next_dist_m > 0 and st.tbt_next_dir and st.tbt_next_dir != "none":
+          nd_map = {"left": "좌회전", "right": "우회전", "fork_left": "좌측 분기", "fork_right": "우측 분기", "uturn": "유턴", "toll": "요금소"}
+          nd_lbl = nd_map.get(st.tbt_next_dir, st.tbt_next_dir)
+          next_s = f"다음 안내: {st.tbt_next_dist_m}m 후 {nd_lbl}"
+        f_dist, _ = self._smart_font(dist_s or "0m", 29 if ts_visible else 32, bold=True)
+        f_lbl, _ = self._smart_font(lbl_s or "안내", 20 if ts_visible else 23, bold=True)
+        tx_cur = tbt_x0 + 72
+        tcy = (tbt_y0 + tbt_y1) // 2
+        if dist_s:
+          od.text((tx_cur, tcy - (9 if next_s else 0)), dist_s, fill=(56, 240, 195, 255), font=f_dist, anchor="lm")
+          tx_cur += od.textbbox((0, 0), dist_s, font=f_dist)[2] + 12
+        if lbl_s:
+          od.text((tx_cur, tcy - (9 if next_s else 0)), lbl_s, fill=(248, 250, 252, 255), font=f_lbl, anchor="lm")
+        if next_s:
+          f_nx, _ = self._smart_font(next_s, 14, bold=True)
+          od.text((tbt_x0 + 72, tbt_y1 - 15), next_s, fill=(148, 163, 184, 255), font=f_nx, anchor="lm")
+
+      if ts_visible:
+        ts_x0, ts_y0, ts_x1, ts_y1 = (486, 12, 824, 78) if tbt_show else (250, 12, 590, 78)
+        ts_bd = (24, 220, 150, 235) if (st.ts_left or st.ts_green) else (244, 67, 102, 235)
+        od.rounded_rectangle((ts_x0, ts_y0, ts_x1, ts_y1), radius=20, fill=(9, 15, 28, 232), outline=ts_bd, width=2)
+        cy_l = (ts_y0 + ts_y1) // 2
+        f_sym, _ = self._smart_font("←", 20, bold=True)
+        for bx_b, on_b, c_on, c_off, sym in (
+          (ts_x0 + 28, st.ts_red, (244, 67, 102, 255), (45, 20, 28, 220), ""),
+          (ts_x0 + 68, st.ts_left, (24, 220, 150, 255), (20, 42, 36, 220), "←"),
+          (ts_x0 + 108, st.ts_green, (24, 220, 150, 255), (20, 42, 36, 220), ""),
+        ):
+          od.ellipse((bx_b - 15, cy_l - 15, bx_b + 15, cy_l + 15), fill=c_on if on_b else c_off, outline=(71, 85, 105, 180), width=1)
+          if sym:
+            od.text((bx_b, cy_l), sym, fill=(6, 14, 18, 255) if on_b else (100, 116, 139, 200), font=f_sym, anchor="mm")
+        rem_s = max(st.ts_green_s if st.ts_green else 0, st.ts_left_s if st.ts_left else 0, st.ts_red_s if st.ts_red else 0)
+        ts_title = (f"좌회전 {rem_s}초" if st.ts_left else (f"직진 {rem_s}초" if st.ts_green else f"정지 {rem_s}초")) if rem_s > 0 else ("좌회전" if st.ts_left else ("직진" if st.ts_green else "적색 신호"))
+        ts_sub = f"{st.ts_distance}m 앞 교차로"
+        f_ts1, _ = self._smart_font(ts_title, 19, bold=True)
+        f_ts2, _ = self._smart_font(ts_sub, 14, bold=True)
+        od.text((ts_x0 + 136, cy_l - 10), ts_title, fill=(248, 250, 252, 255), font=f_ts1, anchor="lm")
+        od.text((ts_x0 + 136, cy_l + 13), ts_sub, fill=(134, 239, 172, 255) if (st.ts_left or st.ts_green) else (252, 165, 165, 255), font=f_ts2, anchor="lm")
+
+      if st.atc_hud_badge:
+        atc_txt = str(st.atc_hud_badge)[:34]
+        atc_col = (245, 166, 35) if st.atc_phase == "waiting" else ((244, 114, 182) if tbt_turn_mode in (-2, -1, 1, 2) else (56, 189, 248))
+        f_atc, _ = self._smart_font(atc_txt, 15, bold=True)
+        tb_a = od.textbbox((0, 0), atc_txt, font=f_atc)
+        aw = (tb_a[2] - tb_a[0]) + 28
+        ax0 = (cw - aw) // 2
+        ay0 = 84 if (tbt_show or ts_visible) else 14
+        od.rounded_rectangle((ax0, ay0, ax0 + aw, ay0 + 26), radius=12, fill=(10, 18, 34, 224), outline=(atc_col[0], atc_col[1], atc_col[2], 230), width=2)
+        od.text((cw // 2, ay0 + 13), atc_txt, fill=(241, 245, 249, 255), font=f_atc, anchor="mm")
+      elif not tbt_show and not ts_visible:
+        live_tag = f"LIVE AR · 주변 {len(sv_list)}대" if sv_list else "LIVE 카메라 AR"
+        f_lt, _ = self._smart_font(live_tag, 15, bold=True)
+        tb_l = od.textbbox((0, 0), live_tag, font=f_lt)
+        tw_l = (tb_l[2] - tb_l[0]) + 34
+        tx0 = (cw - tw_l) // 2
+        od.rounded_rectangle((tx0, 10, tx0 + tw_l, 36), radius=13, fill=(8, 13, 24, 205), outline=(56, 189, 248, 155), width=1)
+        od.ellipse((tx0 + 11, 18, tx0 + 21, 28), fill=(244, 67, 102, 255))
+        od.text((tx0 + 27, 23), live_tag, fill=(224, 242, 254, 255), font=f_lt, anchor="lm")
+
+    # 7) Bottom Floating Glass GAP / Lane / Steer Capsule
+    cap_x0, cap_y0, cap_x1, cap_y1 = 76, ch - 56, cw - 76, ch - 10
+    od.rounded_rectangle((cap_x0, cap_y0, cap_x1, cap_y1), radius=23, fill=(9, 14, 24, 220), outline=(44, 60, 86, 220), width=1)
+    cap_cy = (cap_y0 + cap_y1) // 2
+    f_cap, _ = self._smart_font("GAP 2 · 차로", 18, bold=True)
+    od.text((cap_x0 + 22, cap_cy), f"GAP {st.gap_bars}", fill=(203, 213, 225, 255), font=f_cap, anchor="lm")
+    for gi in range(4):
+      gx = cap_x0 + 92 + gi * 28
+      od.rounded_rectangle((gx, cap_cy - 4, gx + 22, cap_cy + 4), radius=4, fill=(56, 189, 248, 255) if gi < st.gap_bars else (51, 65, 85, 190))
+    mid_s = (f"{lane_badge} · 순정내비 TBT" if (lane_badge and tbt_show) else (f"{lane_badge} · 카메라 AR" if lane_badge else "실차 카메라 AR"))
+    mid_col = (249, 168, 212, 255) if tbt_turn_mode in (-2, -1, 1, 2) else (134, 239, 172, 255)
+    od.text((cw // 2, cap_cy), mid_s, fill=mid_col, font=f_cap, anchor="mm")
+    act_ang_s = _finite(st.act_angle_deg, 0.0)
+    od.text((cap_x1 - 24, cap_cy), f"{act_ang_s:+.1f}°", fill=(245, 166, 35, 255) if st.steer_pressed else (241, 245, 249, 255), font=f_cap, anchor="rm")
+
+    comp = Image.alpha_composite(cam_rgba, overlay).convert("RGB")
+    im.paste(comp, (AR_CAM_WIN_X0, AR_CAM_WIN_Y0))
 
   # ------------------------------------------------------------------
   # PAGE 1: Real-time Driving HUD (Borderless 3-Zone Kia EV4 Cluster)
@@ -4250,6 +5131,8 @@ class TurzxHudRenderer:
     camera_tsr_enabled: bool = True,
     solid_block_enabled: bool = True,
     auto_theme_mode: bool = False,
+    tpms_always: bool = True,
+    camera_frame: Image.Image | None = None,
   ) -> Image.Image:
     # Reuse per-theme frame buffer (left_tile + center stage + right_tile overwrite 99.7% -> saves 3.5ms full-frame copy!)
     im = self._p1_frame_buf.get(theme)
@@ -4409,9 +5292,9 @@ class TurzxHudRenderer:
     if self._p1_left_cache is not None and self._p1_left_cache[0] == left_key:
       left_tile = self._p1_left_cache[1]
     else:
-      left_tile = base_ro.crop((0, 0, 526, HUD_H))
+      left_tile = base_ro.crop((0, 0, 528, HUD_H))
       dl = ImageDraw.Draw(left_tile)
-      dla = _SSAA2Draw(left_tile, self._ssaa_side_buf, 0, 0, 526, HUD_H)
+      dla = _SSAA2Draw(left_tile, self._ssaa_side_buf, 0, 0, 528, HUD_H)
       # Genesis / Kia EV9 Luxury Smoked-Glass Mode Micro-Badges (2x SSAA jewel LED dot + hairline rim)
       def _lux_chip(cx: int, cy: int, text: str, dot_col: str | None, active_fg: str, rim_col: str) -> int:
         fo_c, _ = self._smart_font(text, 21, bold=True)
@@ -4766,8 +5649,8 @@ class TurzxHudRenderer:
       self._p1_pwr_bar_cache = (pwr_bar_key, pbar_spr)
     im.paste(pbar_spr, (pbar_ox, pbar_oy), pbar_spr)
 
-    # --- RIGHT ZONE (x: 1394 ~ 1920): Dirty-cached tile (EV4 TPMS, Control Stack, Battery, Metadata) ---
-    right_x0 = 1394
+    # --- RIGHT ZONE (x: 1392 ~ 1920): Dirty-cached tile (EV4 TPMS, Control Stack, Battery, Metadata) ---
+    right_x0 = 1392
     obd_tpms_map: dict[str, dict[str, Any]] = {}
     for w_entry in (getattr(st, "batt_obd_tpms", None) or ()):
       if isinstance(w_entry, dict):
@@ -4806,6 +5689,13 @@ class TurzxHudRenderer:
       _wheel_obd_temp("RR"),
     )
     tpms_any_enabled = bool(st.tpms_enabled or tp_fl > 0.0 or tp_fr > 0.0 or tp_rl > 0.0 or tp_rr > 0.0)
+    tpms_abnormal = bool(
+      tpms_any_enabled and (
+        any(0.0 < p < 31.0 for p in (tp_fl, tp_fr, tp_rl, tp_rr))
+        or any((t is not None and t >= 45) for t in (fl_t, fr_t, rl_t, rr_t))
+      )
+    )
+    show_tpms_readouts = bool(tpms_always or tpms_abnormal)
     hvac_in = _finite_or_none(getattr(st, "batt_obd_hvac_indoor_c", None))
     hvac_out = _finite_or_none(getattr(st, "batt_obd_hvac_outdoor_c", None))
     soc_safe = _finite_or_none(st.batt_soc_pct)
@@ -4818,7 +5708,7 @@ class TurzxHudRenderer:
     show_fsd_tile = bool(not st.chassis_epb_active and not st.auto_hold and v_kph_safe >= 3.0 and st.enabled)
     aux_low_lvl = 2 if (aux_safe is not None and 5.0 < aux_safe <= 11.0) else (1 if (aux_safe is not None and 5.0 < aux_safe <= 11.5) else 0)
     right_key = (
-      theme, tpms_any_enabled,
+      theme, tpms_any_enabled, show_tpms_readouts,
       (int(round(tp_fl)), 0.0 < tp_fl < 31.0) if (tpms_any_enabled and tp_fl > 0) else (0, False),
       (int(round(tp_fr)), 0.0 < tp_fr < 31.0) if (tpms_any_enabled and tp_fr > 0) else (0, False),
       (int(round(tp_rl)), 0.0 < tp_rl < 31.0) if (tpms_any_enabled and tp_rl > 0) else (0, False),
@@ -4855,6 +5745,8 @@ class TurzxHudRenderer:
         w_state = "low" if low else ("ok" if tpms_any_enabled else "off")
         wspr = self._sprite(("wheel", w_state, theme), lambda ws=w_state: self._make_wheel_sprite(ws, theme))
         right_tile.paste(wspr, (wx - wspr.width // 2, wy - wspr.height // 2), wspr)
+        if not show_tpms_readouts:
+          continue
         psi_str = f"{psi:.0f}" if (tpms_any_enabled and psi > 0.0) else "--"
         p_col = pal["red"] if low else pal["text"]
         self._text(dr, (tx, wy - 12), psi_str, fill=p_col, size=42, bold=True, anchor=anc)
@@ -4993,6 +5885,106 @@ class TurzxHudRenderer:
 
     im.paste(right_tile, (right_x0, 0))
 
+    # --- OPTIONAL LIVE CAMERA AR CENTER STAGE (x: 540 ~ 1380) ---
+    if camera_frame is not None:
+      # Clear the two 14px gutters between side panels and 840px camera stage so BEV->AR toggles leave zero ghost pixels
+      im.paste(base_ro.crop((526, 0, AR_CAM_WIN_X0, HUD_H)), (526, 0))
+      im.paste(base_ro.crop((AR_CAM_WIN_X0 + AR_CAM_WIN_W, 0, right_x0, HUD_H)), (AR_CAM_WIN_X0 + AR_CAM_WIN_W, 0))
+      eff_left_blinker = bool(st.left_blinker or (st.atc_blinker_req == "left"))
+      eff_right_blinker = bool(st.right_blinker or (st.atc_blinker_req == "right"))
+      self._render_page1_camera_ar_center(
+        im, st, pal, theme, camera_frame,
+        lane_badge=lane_badge,
+        eff_left_blinker=eff_left_blinker,
+        eff_right_blinker=eff_right_blinker,
+      )
+
+      def _make_h_edge_glow_ar(rgb: tuple[int, int, int], max_a: int, top_side: bool, h_px: int = 24) -> Image.Image:
+        strip = Image.new("RGBA", (1, h_px), (0, 0, 0, 0))
+        px_s = [(*rgb, int(round(max_a * (((1.0 - yi / max(1, h_px - 1)) if top_side else (yi / max(1, h_px - 1))) ** 1.8)))) for yi in range(h_px)]
+        strip.putdata(px_s)
+        return strip.resize((HUD_W, h_px), Image.Resampling.NEAREST)
+
+      def _make_v_edge_glow_ar(rgb: tuple[int, int, int], max_a: int, left_side: bool, w_px: int = 38) -> Image.Image:
+        strip = Image.new("RGBA", (w_px, 1), (0, 0, 0, 0))
+        px_s = [(*rgb, int(round(max_a * (((1.0 - xi / max(1, w_px - 1)) if left_side else (xi / max(1, w_px - 1))) ** 1.75)))) for xi in range(w_px)]
+        strip.putdata(px_s)
+        return strip.resize((w_px, HUD_H), Image.Resampling.NEAREST)
+
+      is_full_alert = bool(st.alert_size >= 3 or st.fcw or st.steer_fault)
+      is_mid_alert = bool((not is_full_alert) and st.alert_size == 2 and bool(st.alert_text1))
+      is_small_alert = bool((not is_full_alert) and (not is_mid_alert) and st.alert_size == 1 and bool(st.alert_text1))
+      has_op_alert = bool(is_full_alert or is_mid_alert or is_small_alert)
+
+      blk_breath_q = int(round((0.45 + 0.55 * (0.5 + 0.5 * math.sin(time.monotonic() * 2.0 * math.pi * 1.5))) * 5.0))
+      l_edge_kind = "none"
+      r_edge_kind = "none"
+      if not is_full_alert:
+        for is_l, bsd_s, blk_s, r_cl in (
+          (True, st.left_blindspot, eff_left_blinker, st.left_rear_closing_ms),
+          (False, st.right_blindspot, eff_right_blinker, st.right_rear_closing_ms),
+        ):
+          if bsd_s and (blk_s or r_cl >= 1.5):
+            ek, ergb, ea = "bsd_crit", (244, 63, 94), 175
+          elif bsd_s:
+            ek, ergb, ea = "bsd_warn", (245, 166, 35), 130
+          elif blk_s:
+            ek, ergb, ea = f"blk_{blk_breath_q}", (24, 220, 150), int(round(120 * (blk_breath_q / 5.0)))
+          else:
+            continue
+          if is_l:
+            l_edge_kind = ek
+          else:
+            r_edge_kind = ek
+          eg_im = self._sprite(("edge_side", is_l, ek), lambda c=ergb, a=ea, lf=is_l: _make_v_edge_glow_ar(c, a, lf, 38))
+          im.paste(eg_im, (0 if is_l else (HUD_W - 38), 0), eg_im)
+
+      if has_op_alert:
+        a_t1 = (st.alert_text1 or "").strip()
+        a_t2 = (st.alert_text2 or "").strip()
+        if is_full_alert:
+          if not a_t1:
+            a_t1 = "전방 충돌 경고 · 브레이크 주의" if st.fcw else "조향 장치 이상 · 즉시 핸들을 잡으세요"
+          for is_t in (True, False):
+            fg_h = self._sprite(("crit_h", is_t), lambda t=is_t: _make_h_edge_glow_ar((220, 38, 60), 185, t, 28))
+            im.paste(fg_h, (0, 0 if is_t else HUD_H - 28), fg_h)
+          for is_l in (True, False):
+            fg_v = self._sprite(("crit_v", is_l), lambda lf=is_l: _make_v_edge_glow_ar((220, 38, 60), 185, lf, 32))
+            im.paste(fg_v, (0 if is_l else HUD_W - 32, 0), fg_v)
+          d.rectangle((0, 0, HUD_W - 1, HUD_H - 1), outline="#DC2626", width=10)
+          ax0, ay0, ax1, ay1 = 536, 18, 1384, 130 if a_t2 else 104
+          d.rounded_rectangle((ax0, ay0, ax1, ay1), radius=20, fill="#C9253B", outline="#FFFFFF", width=3)
+          if a_t2:
+            self._text(d, (960, ay0 + 42), a_t1[:28], fill="#FFFFFF", size=34, bold=True, anchor="mm")
+            self._text(d, (960, ay0 + 84), a_t2[:38], fill="#FFE4E8", size=22, bold=True, anchor="mm")
+          else:
+            self._text(d, (960, (ay0 + ay1) // 2), a_t1[:28], fill="#FFFFFF", size=34, bold=True, anchor="mm")
+        elif is_mid_alert:
+          a_bg = "#C9253B" if st.alert_status >= 2 else ("#9A5300" if st.alert_status == 1 else "#0F172A")
+          a_bd = "#FECACA" if st.alert_status >= 2 else ("#FDE68A" if st.alert_status == 1 else "#38D9F5")
+          ax0, ay0, ax1, ay1 = 584, 16, 1336, 110 if a_t2 else 84
+          d.rounded_rectangle((ax0, ay0, ax1, ay1), radius=18, fill=a_bg, outline=a_bd, width=2)
+          if a_t2:
+            self._text(d, (960, ay0 + 34), a_t1[:28], fill="#FFFFFF", size=28, bold=True, anchor="mm")
+            self._text(d, (960, ay0 + 72), a_t2[:38], fill="#E2E8F0", size=20, bold=True, anchor="mm")
+          else:
+            self._text(d, (960, (ay0 + ay1) // 2), a_t1[:28], fill="#FFFFFF", size=28, bold=True, anchor="mm")
+        elif is_small_alert:
+          a_bg = "#C9253B" if st.alert_status >= 2 else ("#9A5300" if st.alert_status == 1 else "#0F172A")
+          a_bd = "#FECACA" if st.alert_status >= 2 else ("#FDE68A" if st.alert_status == 1 else "#38D9F5")
+          fo_sa, _ = self._smart_font(a_t1[:32], 23, bold=True)
+          w_sa = max(320, min(760, d.textbbox((0, 0), a_t1[:32], font=fo_sa)[2] + 48))
+          ax0 = 960 - w_sa // 2
+          d.rounded_rectangle((ax0, 16, ax0 + w_sa, 72), radius=28, fill=a_bg, outline=a_bd, width=2)
+          self._text(d, (960, 44), a_t1[:32], fill="#FFFFFF", size=23, bold=True, anchor="mm")
+
+      has_cam_glow = bool(has_point_cam or has_section_cam)
+      self.last_p1_zone_keys = (
+        (theme, left_key, spd_int, pwr_bar_key, has_cam_glow, l_edge_kind, is_full_alert),
+        (theme, right_key, has_cam_glow, r_edge_kind, is_full_alert),
+      )
+      return im
+
     # --- CENTER ZONE (x: 540 ~ 1380): Overhead TBT / Traffic Signal, 2.5D Road, Curves, Bifurcation, Bump, Vehicles ---
     cx_mid = 960.0
     horizon_y = 114.0
@@ -5000,79 +5992,7 @@ class TurzxHudRenderer:
 
     ts_visible = st.ts_distance > 0 and (st.ts_red or st.ts_left or st.ts_green)
     tbt_show = bool(st.tbt_active and (st.tbt_label or (st.tbt_dir and st.tbt_dir != "none")))
-    if ts_visible:
-      # Overhead C-ITS Traffic Light Capsule floating cleanly in sky above road
-      ts_x0, ts_y0, ts_x1, ts_y1 = (986, 18, 1346, 78) if tbt_show else (780, 18, 1140, 78)
-      ts_off = ts_x0 - 780
-      ts_bg = "#0A101C" if theme == "dark" else "#FFFFFF"
-      if st.cits_stop_state == "stop":
-        ts_bd = "#F44366"
-      elif st.cits_stop_state == "pre_red":
-        ts_bd = "#F5A623"
-      elif st.cits_stop_state == "override":
-        ts_bd = "#18DC96"
-      else:
-        ts_bd = "#26354C" if theme == "dark" else "#CBD5E1"
-      d.rounded_rectangle((ts_x0, ts_y0, ts_x1, ts_y1), radius=30, fill=ts_bg, outline=ts_bd, width=2 if st.cits_stop_active else 1)
-      if theme == "dark":
-        d.line((ts_x0 + 28, ts_y0 + 1, ts_x1 - 28, ts_y0 + 1), fill="#475569", width=1)
-      ts_cy = (ts_y0 + ts_y1) // 2
-      for l_kind, l_on, l_cx in (("red", st.ts_red, 816 + ts_off), ("left", st.ts_left, 860 + ts_off), ("green", st.ts_green, 904 + ts_off)):
-        lspr = self._sprite(("ts_lamp", l_kind, l_on), lambda k=l_kind, o=l_on: self._make_ts_lamp_sprite(k, o))
-        im.paste(lspr, (l_cx - lspr.width // 2, ts_cy - lspr.height // 2), lspr)
-      d.line((938 + ts_off, ts_y0 + 14, 938 + ts_off, ts_y1 - 14), fill="#263348" if theme == "dark" else "#CBD5E1", width=1)
-
-      rem_s = max(
-        st.ts_green_s if st.ts_green else 0,
-        st.ts_left_s if st.ts_left else 0,
-        st.ts_red_s if st.ts_red else 0,
-      )
-      red_only = st.ts_red and not st.ts_green and not st.ts_left
-      if rem_s > 0:
-        t_col = "#FF5A6E" if red_only else ("#22E89B" if theme == "dark" else "#059669")
-        self._text(d, (956 + ts_off, ts_cy), f"{rem_s}s", fill=t_col, size=32, bold=True, anchor="lm")
-        self._text(d, (1120 + ts_off, ts_cy), f"{st.ts_distance}m", fill="#CBD5E1" if theme == "dark" else "#475569", size=24, bold=True, anchor="rm")
-      else:
-        t_col = "#FF5A6E" if red_only else ("#22E89B" if theme == "dark" else "#059669")
-        self._text(d, (1038 + ts_off, ts_cy), f"{st.ts_distance}m", fill=t_col, size=30, bold=True, anchor="mm")
-
-      cits_tag = ""
-      cits_bg, cits_fg = "#DC2626", "#FFFFFF"
-      if st.cits_stop_state == "stop":
-        cits_tag = "신호 정지" if (st.v_kph < 3.0 or st.cits_stop_dist_m <= 3.0) else f"정지선 감속 {int(round(st.cits_stop_dist_m))}m"
-        cits_bg, cits_fg = "#DC2626", "#FFFFFF"
-      elif st.cits_stop_state == "pre_red":
-        cits_tag = f"곧 빨간불 감속 {int(round(st.cits_stop_dist_m))}m"
-        cits_bg, cits_fg = "#D97706", "#FFFFFF"
-      elif st.cits_stop_state == "override":
-        cits_tag = "엑셀 통과"
-        cits_bg, cits_fg = "#059669", "#FFFFFF"
-      elif st.cits_stop_state == "dilemma":
-        cits_tag = "교차로 통과"
-        cits_bg, cits_fg = "#475569", "#FFFFFF"
-      if cits_tag:
-        fo_ct, _ = self._smart_font(cits_tag, 17, bold=True)
-        cw_ct = d.textbbox((0, 0), cits_tag, font=fo_ct)[2] + 20
-        cx_ct = (ts_x0 + ts_x1 - cw_ct) // 2
-        self._pill(d, cx_ct, 82, cits_tag, cits_bg, cits_fg, None, size=17, pad_x=10, pad_y=2, radius=10, min_h=24)
-
-    if st.cutin_active and st.cutin_dist_m > 0.0:
-      ci_urgent = (st.cutin_dist_m <= 12.0) or (st.cutin_stage == "entering") or (0.0 < st.cutin_ttc_s <= 2.5)
-      ci_act_lbl = "감속" if st.long_active else "주의"
-      ci_d_int = int(round(st.cutin_dist_m))
-      if st.cutin_side == "left":
-        ci_tag = f"◀◀ 좌측 끼어들기 {ci_d_int}m · {ci_act_lbl}"
-      elif st.cutin_side == "right":
-        ci_tag = f"우측 끼어들기 {ci_d_int}m · {ci_act_lbl} ▶▶"
-      else:
-        ci_tag = f"끼어들기 {ci_d_int}m · {ci_act_lbl}"
-      pulse_on = (int(time.monotonic() * 4.0) % 2) == 0
-      ci_bg = ("#DC2626" if pulse_on else "#B91C1C") if ci_urgent else ("#D97706" if pulse_on else "#B45309")
-      ci_bd = "#FECACA" if ci_urgent else "#FDE68A"
-      fo_ci, _ = self._smart_font(ci_tag, 21, bold=True)
-      cw_ci = d.textbbox((0, 0), ci_tag, font=fo_ci)[2] + 34
-      cx_ci = (960 - cw_ci // 2)
-      self._pill(d, cx_ci, 108, ci_tag, ci_bg, "#FFFFFF", ci_bd, size=21, pad_x=17, pad_y=5, radius=13, border_w=2, min_h=36)
+    # Note: Overhead C-ITS capsule, Cut-In banner & 3-level Priority Alerts render post-commit so sky_top_1x never erases them.
 
     # Progressive + Sharp + S-Curve 2.5D Road Geometry:
     # Uses live drivingModelData.path.yCoefficients (0~4.2s lookahead trajectory) blended with
@@ -5998,8 +6918,8 @@ class TurzxHudRenderer:
           if al > 14:
             da.polygon([pts_l[k], pts_r[k], pts_r[k + 1], pts_l[k + 1]], fill=(*rgb_l, al))
 
-    # Dynamic Multi-Lane Dividers + True Outer Road Borders (Median & Shoulder!)
-    outer_col = "#647DA6" if theme == "dark" else "#FFFFFF"
+    # Dynamic Multi-Lane Dividers + True Outer Road Borders (high contrast in light mode too!)
+    outer_col = "#647DA6" if theme == "dark" else "#475569"
     mid_dash_col = "#CBD5E1" if theme == "dark" else "#FFFFFF"
     hwy_median_col = "#EAB308" if theme == "dark" else "#F59E0B"
     if not in_tunnel_3d:
@@ -7244,10 +8164,11 @@ class TurzxHudRenderer:
         )
         da.line((xl_s, y_stop, xr_s, y_stop), fill=(*w_rgb, 252), width=max(3, int(bar_h * 0.90)))
         da.line((xl_s + 4 * p_s, y_stop - wall_h, xr_s - 4 * p_s, y_stop - wall_h), fill=(255, 165, 180, 175) if is_red_wall else (254, 240, 138, 175), width=max(1, int(2.2 * p_s)))
-        # Subtle painted STOP marking on asphalt just before stop bar (drawn directly at 2x under vehicles!)
+        # Subtle painted STOP marking on asphalt just before stop bar (respects current da._scale 1x/2x!)
         y_sm = y_stop + max(12.0, 22.0 * p_s)
-        if y_sm < 312.0 and p_s >= 0.34:
-          self._text(da._draw, ((_road_center_x(y_sm) - stage_x0) * 2.0, y_sm * 2.0), "STOP", fill="#FCA5A5" if theme == "dark" else "#DC2626", size=max(24, int(40 * p_s)), bold=True, anchor="mm")
+        if y_sm < 340.0 and p_s >= 0.30:
+          sc_sm = float(getattr(da, "_scale", 1))
+          self._text(da._draw, ((_road_center_x(y_sm) - stage_x0) * sc_sm, y_sm * sc_sm), "STOP", fill="#FCA5A5" if theme == "dark" else "#B91C1C", size=max(16, int(round(24 * p_s * sc_sm))), bold=True, anchor="mm")
       elif st.ts_green or st.ts_left:
         da.ellipse((xl_s - 4, y_stop - 4 * p_s, xr_s + 4, y_stop + 7 * p_s), fill=(16, 224, 150, 42))
         da.line((xl_s, y_stop, xr_s, y_stop), fill=(16, 224, 150, 235), width=max(3, int(bar_h * 0.80)))
@@ -7271,16 +8192,16 @@ class TurzxHudRenderer:
         sl_x = int(max(548, xl_s - sl_w - 12))
         stage_post_ui.append(lambda _x=sl_x, _y=int(y_stop - 16), _t=sl_txt, _bg=sl_bg, _fg=sl_fg, _bd=sl_bd: self._pill(d, _x, _y, _t, _bg, _fg, _bd, size=17, pad_x=9, pad_y=2, radius=8, border_w=1, min_h=26))
 
-      # 3) Large Crystal-Clear Korean 4-Bulb Overhead Cantilever Signal ([빨강][노랑][좌회전←][파랑] + Countdown + Phase Pill!)
-      x_mast = 1358.0
+      # 3) Large Crystal-Clear Korean 4-Bulb Overhead Cantilever Signal (shifted cleanly right of overhead capsules!)
+      x_mast = 1368.0
       y_arm = 74.0
-      bw_h = 166.0
-      bh_h = 42.0
-      x_box_c = 1196.0
+      bw_h = 152.0
+      bh_h = 40.0
+      x_box_c = 1236.0
       bx0_h, by0_h = x_box_c - bw_h * 0.5, y_arm - bh_h * 0.5
       bx1_h, by1_h = x_box_c + bw_h * 0.5, y_arm + bh_h * 0.5
       da._touch_y(44.0, max(y_stop + 12.0, 260.0))
-      reserved_ui_rects.append((bx0_h - 10.0, by0_h - 8.0, 262.0, 82.0))
+      reserved_ui_rects.append((bx0_h - 10.0, by0_h - 8.0, 232.0, 82.0))
       steel_c = (100, 116, 139, 240) if theme == "dark" else (71, 85, 105, 235)
       steel_hi = (176, 194, 218, 220)
       da.line((x_mast, min(260.0, max(y_stop, 220.0)), x_mast, y_arm), fill=steel_c, width=6)
@@ -7296,9 +8217,9 @@ class TurzxHudRenderer:
         (bool(st.ts_left), (16, 240, 168), (15, 47, 40), True),
         (bool(st.ts_green), (0, 229, 160), (14, 48, 38), False),
       )
-      br = 14.5
+      br = 13.5
       for bi, (lit, on_c, off_c, is_left_arr) in enumerate(bulbs):
-        bcx = bx0_h + 22.0 + bi * 40.6
+        bcx = bx0_h + 20.0 + bi * 37.2
         bcy = y_arm
         da.ellipse((bcx - br - 1.5, bcy - br - 1.5, bcx + br + 1.5, bcy + br + 1.5), fill=(5, 9, 17, 255))
         if is_left_arr:
@@ -7316,22 +8237,22 @@ class TurzxHudRenderer:
           da.ellipse((bcx - br * 0.45, bcy - br * 0.50, bcx + br * 0.25, bcy + br * 0.15), fill=(255, 255, 255, 185))
         else:
           da.ellipse((bcx - br + 1, bcy - br + 1, bcx + br - 1, bcy + br - 1), fill=(*off_c, 235))
-      # Attached LED Countdown Timer Box
-      rem_live = int(st.ts_red_s if st.ts_red else (st.ts_green_s if st.ts_green else (st.ts_left_s if st.ts_left else st.cits_stop_remain_s)))
+      # Attached LED Countdown Timer Box (safe getattr fallback, crisp legible font)
+      _cits_rem_fb = int(getattr(st, "cits_stop_remain_s", 0) or 0)
+      rem_live = int(st.ts_red_s if st.ts_red else (st.ts_green_s if st.ts_green else (st.ts_left_s if st.ts_left else _cits_rem_fb)))
       cd_col = "#FB7185" if st.ts_red else ("#FDE047" if is_pre_wall else "#34FFB8")
       cd_bd = "#F43F5E" if st.ts_red else ("#F59E0B" if is_pre_wall else "#10B981")
       if rem_live > 0:
         cd_x0 = bx1_h + 5.0
-        cd_w = 42.0
+        cd_w = 48.0
         da.rounded_rectangle((cd_x0, by0_h, cd_x0 + cd_w, by1_h), radius=9, fill=(11, 18, 32, 252), outline=cd_bd, width=2)
-        stage_post_ui.append(lambda _x=cd_x0 + cd_w * 0.5, _y=y_arm - 4, _t=f"{rem_live}", _c=cd_col: (
+        stage_post_ui.append(lambda _x=cd_x0 + cd_w * 0.5, _y=y_arm, _t=f"{rem_live}s", _c=cd_col: (
           self._text(d, (_x, _y), _t, fill=_c, size=20, bold=True, anchor="mm", prefer_mono=True),
-          self._text(d, (_x, _y + 16), "초", fill="#94A3B8", size=9, bold=True, anchor="mm"),
         ))
       # Compact Korean Phase Caption Pill right under 4-bulb box
       phase_txt = "적색 정지" if st.ts_red else ("황색 주의" if is_pre_wall else ("직좌 동시" if (st.ts_green and st.ts_left) else ("좌회전 ←" if st.ts_left else "직진 파란불")))
       cap_fg = "#FDA4AF" if (st.ts_red and theme == "dark") else ("#BE123C" if st.ts_red else ("#FDE047" if (is_pre_wall and theme == "dark") else ("#B45309" if is_pre_wall else ("#6EE7B7" if theme == "dark" else "#047857"))))
-      stage_post_ui.append(lambda _x=int(x_box_c - 52), _y=int(by1_h + 4), _t=phase_txt, _fg=cap_fg, _bd=cd_bd: self._pill(d, _x, _y, _t, "#09101D" if theme == "dark" else "#FFFFFF", _fg, _bd, size=12, pad_x=10, pad_y=2, radius=10, border_w=1, min_h=21))
+      stage_post_ui.append(lambda _x=int(x_box_c - 56), _y=int(by1_h + 4), _t=phase_txt, _fg=cap_fg, _bd=cd_bd: self._pill(d, _x, _y, _t, "#09101D" if theme == "dark" else "#FFFFFF", _fg, _bd, size=15, pad_x=10, pad_y=2, radius=10, border_w=1, min_h=24))
 
     # --- LAYER 5.7 HELPER: 3D Korean Expressway Cantilevered Exit Sign (편지식 초록/파랑 이정표) ---
     def _draw_road_3d_overhead_sign() -> None:
@@ -7565,7 +8486,7 @@ class TurzxHudRenderer:
         if solid_block_enabled and st.left_blinker:
           _draw_tapered_lane(-ego_lane_hw + 14.0, "#F59E0B", 5.5, 1.4, dashed=False)
       else:
-        left_c = ego_lane_white if st.lane_left_prob > 0.38 else pal["lane_dim"]
+        left_c = ego_lane_white if (st._lane_left_steady_on or st.lane_left_prob > 0.32) else pal["lane_dim"]
         _draw_tapered_lane(-ego_lane_hw, left_c, 6.8, 1.8, dashed=True, scrolling=True)
 
     if st.right_blindspot:
@@ -7589,7 +8510,7 @@ class TurzxHudRenderer:
         if solid_block_enabled and st.right_blinker:
           _draw_tapered_lane(ego_lane_hw - 14.0, "#F59E0B", 5.5, 1.4, dashed=False)
       else:
-        right_c = ego_lane_white if st.lane_right_prob > 0.38 else pal["lane_dim"]
+        right_c = ego_lane_white if (st._lane_right_steady_on or st.lane_right_prob > 0.32) else pal["lane_dim"]
         _draw_tapered_lane(ego_lane_hw, right_c, 6.8, 1.8, dashed=True, scrolling=True)
 
     # Option 2 (Bus 1 Multi-Radar) + Option 1 (BSD) helper to draw adjacent-lane vehicles cleanly
@@ -7836,14 +8757,24 @@ class TurzxHudRenderer:
       cutin_side_num = -1 if (st.cutin_active and st.cutin_side == "left") else (1 if (st.cutin_active and st.cutin_side == "right") else 0)
       cutin_car_drawn = False
       has_close_radar: dict[int, bool] = {-1: False, 1: False}
+      def _sv_speed_and_vrel(sv_item: dict[str, Any]) -> tuple[int, float]:
+        """Resolve adjacent vehicle absolute speed (km/h) & relative speed (m/s) from either v_kph or v_rel."""
+        if sv_item.get("v_kph") is not None:
+          vk = _finite(sv_item.get("v_kph", -1.0), -1.0)
+          if vk >= 0.0:
+            return int(round(vk)), (vk - st.v_kph) / 3.6
+        if sv_item.get("v_rel") is not None:
+          vr = _finite(sv_item.get("v_rel", 0.0), 0.0)
+          vk = max(0, int(round(st.v_kph + vr * 3.6))) if st.v_kph >= 5.0 else -1
+          return vk, vr
+        return -1, 0.0
+
       # Render multi-radar adjacent vehicles back-to-front (farther first) with live distance + speed!
       sv_list = sorted(st.side_vehicles or [], key=lambda item: -_finite(item.get("d_rel", 0.0), 0.0))
       for sv in sv_list:
         side = -1 if int(_finite(sv.get("side", -1), -1)) < 0 else 1
         d_sv = max(0.0, min(80.0, _finite(sv.get("d_rel", 0.0), 0.0)))
-        has_vrel = ("v_rel" in sv) and (sv.get("v_rel") is not None)
-        v_rel_sv = _finite(sv.get("v_rel", 0.0), 0.0) if has_vrel else 0.0
-        v_sv_kph = max(0, int(round(st.v_kph + v_rel_sv * 3.6))) if (has_vrel and st.v_kph >= 5.0) else -1
+        v_sv_kph, v_rel_sv = _sv_speed_and_vrel(sv)
         if d_sv < 10.5:
           has_close_radar[side] = True
         bsd_on = st.left_blindspot if side < 0 else st.right_blindspot
@@ -7959,10 +8890,9 @@ class TurzxHudRenderer:
         if front_svs:
           nf = min(front_svs, key=lambda x: _finite(x.get("d_rel", 99.0), 99.0))
           fd = _finite(nf.get("d_rel", 0.0), 0.0)
-          fv_rel = _finite(nf.get("v_rel", 0.0), 0.0)
-          fv_k = max(0, int(round(st.v_kph + fv_rel * 3.6))) if st.v_kph >= 5.0 else 0
+          fv_k, fv_rel = _sv_speed_and_vrel(nf)
           r1_val = f"{fd:.0f}m·{fv_k}" if fv_k > 0 else f"{fd:.0f}m"
-          r1_col = pal["red"] if (fd < 12.0 and fv_rel < -1.0) else (pal["amber"] if fd < 20.0 else ("#38E8FF" if theme == "dark" else "#0284C7"))
+          r1_col = pal["red"] if (fd < 14.0 and fv_rel < -1.0) else (pal["amber"] if (fd < 22.0 or fv_rel < -3.0) else ("#38E8FF" if theme == "dark" else "#0284C7"))
         else:
           r1_val, r1_col = "여유", pal["green_bright"] if theme == "dark" else pal["green"]
 
@@ -7972,11 +8902,12 @@ class TurzxHudRenderer:
         fc_d = st.front_left_dist_m if rs < 0 else st.front_right_dist_m
         s_bsd = st.left_blindspot if rs < 0 else st.right_blindspot
         if close_svs:
-          nc = min(close_svs, key=lambda x: _finite(x.get("d_rel", 99.0), 99.0))
+          nc = min(close_svs, key=lambda x: abs(_finite(x.get("d_rel", 99.0), 99.0)))
           cd = _finite(nc.get("d_rel", 0.0), 0.0)
-          cv_k = max(0, int(round(st.v_kph + _finite(nc.get("v_rel", 0.0), 0.0) * 3.6))) if st.v_kph >= 5.0 else 0
-          r2_val = f"{cd:.0f}m·{cv_k}" if cv_k > 0 else f"{cd:.0f}m"
-          r2_col = pal["red"] if (s_bsd or cd < 6.0) else pal["amber"]
+          cv_k, cv_rel = _sv_speed_and_vrel(nc)
+          rear_fast = (cd < 0.0 and cv_rel >= 1.5)
+          r2_val = f"{cd:.0f}m·{cv_k}" + ("▲" if rear_fast else "") if cv_k > 0 else f"{cd:.0f}m"
+          r2_col = pal["red"] if (s_bsd or abs(cd) < 6.0 or rear_fast) else pal["amber"]
         elif fc_blk and fc_d > 0.5:
           r2_val, r2_col = f"{fc_d:.1f}m 주의", pal["red"]
         elif s_bsd:
@@ -8929,9 +9860,27 @@ class TurzxHudRenderer:
       # Adjacent-lane multi-radar vehicles + BSD blindspot waves & cars
       _draw_side_vehicles_and_bsd()
 
+      # Secondary Lead Vehicle (leadTwo): subtle translucent far-ahead silhouette when present
+      if st.lead_two_present and st.lead_two_d_rel > (st.lead_d_rel + 4.0 if st.lead_present else 6.0):
+        d2 = max(6.0, min(125.0, float(st.lead_two_d_rel)))
+        t_d2 = min(1.0, max(0.0, (d2 / 105.0) ** 0.65))
+        y2_tire = 270.0 - (270.0 - (horizon_y + 32.0)) * t_d2
+        lw2 = max(32, min(70, int(round((2.0 * ego_lane_hw * _road_persp(y2_tire) * 0.50) / 2.0) * 2)))
+        lh2 = max(22, int(round(lw2 * 0.66)))
+        x2_c = _lane_x(0.0, y2_tire - lh2 * 0.25)
+        y2_top = y2_tire - lh2 * 0.88
+        da.rounded_rectangle(
+          (x2_c - lw2 * 0.5, y2_top, x2_c + lw2 * 0.5, y2_tire),
+          radius=max(4, int(lw2 * 0.14)),
+          fill=(110, 128, 152, 54) if theme == "dark" else (100, 112, 128, 48),
+          outline=(176, 192, 212, 138) if theme == "dark" else (71, 85, 105, 128),
+          width=1,
+        )
+
       # Lead Vehicle Sprite + 3D Radar/Vision Ground Lock Ring + Floating Callout Bubble
       if st.lead_present:
         dist = max(2.0, min(110.0, st.lead_d_rel))
+        disp_lead_d = self._hold_lead_dist(dist)
         t_dist = min(1.0, max(0.0, (dist / 95.0) ** 0.65))
         # Ground-contact Y of lead car's rear tires (cleanly above foreground Ego EV4)
         lead_tire_y = 270.0 - (270.0 - (horizon_y + 44.0)) * t_dist
@@ -8991,15 +9940,23 @@ class TurzxHudRenderer:
         da.paste_rgba_2x(lead_spr2, lx - scale_w / 2.0, car_top)
 
         # Luxury Smoked-Glass Floating Callout Pill above Lead Vehicle (2x SSAA Genesis / Tesla Highland finish!)
+        _has_stacked_top = bool(
+          (ts_visible and (st.cutin_active or st.cits_stop_active))
+          or st.alert_size >= 2 or st.fcw or st.steer_fault
+        )
+        min_by = 144 if (st.alert_size >= 3 or st.fcw or st.steer_fault) else (
+          132 if toll_arch_active else (
+            124 if (_has_stacked_top or (tbt_show and st.atc_hud_badge)) else (88 if (ts_visible or tbt_show) else 24)
+          )
+        )
         if st.standstill:
-          b_txt = f"정차  {st.lead_d_rel:.1f}m"
+          b_txt = f"정차  {disp_lead_d:.1f}m"
           b_bg = "#0C211C" if theme == "dark" else "#FFFFFF"
           b_bd = pal["green"]
           b_fg = pal["green_bright"] if theme == "dark" else pal["green"]
           fo_b, _ = self._smart_font(b_txt, 24, bold=True)
           bw = (d.textbbox((0, 0), b_txt, font=fo_b)[2]) + 36
           bx = int(max(570, min(1350 - bw, lx - bw // 2)))
-          min_by = 132 if toll_arch_active else (124 if (tbt_show and st.atc_hud_badge) else (88 if (ts_visible or tbt_show) else 24))
           by_box = max(min_by, car_top - 52)
           da._touch_y(by_box - 4.0, by_box + 54.0)
           px_tip = int(max(bx + 18, min(bx + bw - 18, lx)))
@@ -9007,7 +9964,7 @@ class TurzxHudRenderer:
           da.polygon([(px_tip - 7, by_box + 43), (px_tip + 7, by_box + 43), (px_tip, by_box + 51)], fill=b_bd)
           stage_post_ui.append(lambda _x=bx + bw // 2, _y=by_box + 22, _t=b_txt, _c=b_fg: self._text(d, (_x, _y), _t, fill=_c, size=24, bold=True, anchor="mm"))
         else:
-          b_txt = f"{st.lead_d_rel:.0f}m · {st.lead_v_kph:.0f}"
+          b_txt = f"{disp_lead_d:.0f}m · {st.lead_v_kph:.0f}"
           is_close_warn = dist < 10.0 and st.v_kph > 25.0
           if is_close_warn:
             b_bg = "#2B1B08" if theme == "dark" else "#FFFBEB"
@@ -9026,7 +9983,6 @@ class TurzxHudRenderer:
           tag_w = 30
           bw = 10 + tag_w + 10 + tw_main + 18
           bx = int(max(570, min(1350 - bw, lx - bw // 2)))
-          min_by = 132 if toll_arch_active else (124 if (tbt_show and st.atc_hud_badge) else (88 if (ts_visible or tbt_show) else 24))
           by_box = max(min_by, car_top - 52)
           da._touch_y(by_box - 4.0, by_box + 54.0)
           lead_pill_rect = (float(bx), float(by_box), float(bw), 52.0)
@@ -9188,8 +10144,21 @@ class TurzxHudRenderer:
     # Switch to lightweight RGBA SSAA overlay only for any top warning/tunnel/tollgate banners drawn after TBT/Dock
     da = _SSAA2Draw(im, self._ssaa_stage_buf, stage_x0, 0, stage_w, HUD_H)
 
-    # Overhead ccNC AR Style TBT Banner (Dirty-cached RGBA sprite — 0.05ms paste across frames!)
-    if tbt_show:
+    # Pre-evaluate safety banner & official openpilot alert priority so routine TBT yields cleanly!
+    is_full_alert = bool(st.alert_size >= 3 or st.fcw or st.steer_fault)
+    is_mid_alert = bool((not is_full_alert) and st.alert_size == 2 and st.alert_text1)
+    is_small_alert = bool((not is_full_alert) and (not is_mid_alert) and st.alert_size == 1 and st.alert_text1)
+    has_op_alert = bool(is_full_alert or is_mid_alert or is_small_alert)
+    _pre_blk_fc = bool(solid_block_enabled and ((st.left_blinker and not st.right_blinker and st.front_left_blocking) or (st.right_blinker and not st.left_blinker and st.front_right_blocking)))
+    _pre_blk_solid = bool(solid_block_enabled and ((st.left_blinker and not st.right_blinker and st.lane_left_solid) or (st.right_blinker and not st.left_blinker and st.lane_right_solid)))
+    _pre_has_safety = bool(
+      (st.cutin_active and st.cutin_dist_m > 0.0)
+      or _pre_blk_fc or _pre_blk_solid
+      or st.chassis_slip_active or st.tsr_icy_warn or st.tsr_overspeed_flash or st.tsr_sensor_blocked
+    )
+
+    # Overhead ccNC AR Style TBT Banner (Dirty-cached RGBA sprite — yields cleanly when safety/critical alert is active!)
+    if tbt_show and not _pre_has_safety and not has_op_alert:
       dist_part = _fmt_cam_dist(int(st.tbt_dist_m)) if st.tbt_dist_m > 0 else ""
       lbl_part = (st.tbt_label or "")[:24]
       tbt_rb_clk = rb_clock if _is_roundabout_dir(st.tbt_dir) else 0
@@ -9537,12 +10506,40 @@ class TurzxHudRenderer:
       self._text(d, ((bx0 + bx1) // 2, 258), f"{'좌측' if fc_is_l else '우측'} 전측방 {fc_d}m", fill="#FEE2E2", size=21, bold=True, anchor="mm")
       self._text(d, ((bx0 + bx1) // 2, 290), "자동 변경 보류 (0x1EA)", fill="#FCA5A5", size=16, bold=True, anchor="mm")
 
-    if not ts_visible and not tbt_show:
-      if blk_left_fc or blk_right_fc:
+    # --- PRIORITY OVERHEAD LAYER (Post-commit: Safety ALWAYS overrides TBT/C-ITS!) ---
+    has_cutin_banner = bool(st.cutin_active and st.cutin_dist_m > 0.0)
+    has_safety_banner = bool(
+      has_cutin_banner
+      or blk_left_fc or blk_right_fc
+      or blk_left_solid or blk_right_solid
+      or st.chassis_slip_active or st.tsr_icy_warn or st.tsr_overspeed_flash or st.tsr_sensor_blocked
+    )
+
+    if has_safety_banner and not has_op_alert:
+      if has_cutin_banner:
+        ci_urgent = (st.cutin_dist_m <= 12.0) or (st.cutin_stage == "entering") or (0.0 < st.cutin_ttc_s <= 2.5)
+        ci_act_lbl = "감속" if st.long_active else "주의"
+        ci_d_int = int(round(st.cutin_dist_m))
+        if st.cutin_side == "left":
+          ci_tag = f"◀ 좌측 끼어들기 {ci_d_int}m · {ci_act_lbl}"
+        elif st.cutin_side == "right":
+          ci_tag = f"우측 끼어들기 {ci_d_int}m · {ci_act_lbl} ▶"
+        else:
+          ci_tag = f"끼어들기 {ci_d_int}m · {ci_act_lbl}"
+        ci_bg = "#C9253B" if ci_urgent else "#B45309"
+        ci_bd = "#FECACA" if ci_urgent else "#FDE68A"
+        fo_ci, _ = self._smart_font(ci_tag, 24, bold=True)
+        cw_ci = max(350, d.textbbox((0, 0), ci_tag, font=fo_ci)[2] + 44)
+        ci_ctr = 890 if ts_visible else 960
+        cx_ci = max(552, min((1144 - cw_ci) if ts_visible else (1368 - cw_ci), ci_ctr - cw_ci // 2))
+        da.rounded_rectangle((cx_ci, 16, cx_ci + cw_ci, 74), radius=29, fill=ci_bg, outline=ci_bd, width=2)
+        da.flush()
+        self._text(d, (cx_ci + cw_ci // 2, 45), ci_tag, fill="#FFFFFF", size=24, bold=True, anchor="mm")
+      elif blk_left_fc or blk_right_fc:
         fc_side_txt = "좌측" if blk_left_fc else "우측"
         fc_d = int(round(st.front_left_dist_m if blk_left_fc else st.front_right_dist_m))
         cx0, cy0, cx1, cy1 = 626, 18, 1294, 76
-        da.rounded_rectangle((cx0, cy0, cx1, cy1), radius=29, fill=(28, 16, 26, 240), outline=(248, 113, 113, 255), width=3)
+        da.rounded_rectangle((cx0, cy0, cx1, cy1), radius=29, fill=(28, 16, 26, 244), outline=(248, 113, 113, 255), width=3)
         da.flush()
         self._pill(d, cx0 + 14, cy0 + 12, "전측방 감지", "#E11D48", "#FFFFFF", None, size=19, pad_x=12, pad_y=3, radius=14, min_h=34)
         self._text(d, (cx0 + 150, (cy0 + cy1) // 2), f"{fc_side_txt} {fc_d}m 차량 · 자동 차선변경 보류", fill="#FFE4E6", size=24, bold=True, anchor="lm")
@@ -9551,7 +10548,7 @@ class TurzxHudRenderer:
         sl_yellow = st.lane_left_yellow if sl_is_l else st.lane_right_yellow
         sl_txt = f"{'좌측' if sl_is_l else '우측'} {'황색' if sl_yellow else '흰'} 실선 · 자동 차선변경 차단"
         cx0, cy0, cx1, cy1 = 636, 18, 1284, 76
-        da.rounded_rectangle((cx0, cy0, cx1, cy1), radius=29, fill=(15, 23, 42, 240), outline=(245, 158, 11, 255), width=3)
+        da.rounded_rectangle((cx0, cy0, cx1, cy1), radius=29, fill=(15, 23, 42, 244), outline=(245, 158, 11, 255), width=3)
         da.ellipse((cx0 + 14, cy0 + 11, cx0 + 50, cy0 + 47), fill=(245, 158, 11, 255))
         da.rounded_rectangle((cx1 - 102, cy0 + 13, cx1 - 14, cy0 + 45), radius=15, fill=(120, 53, 15, 255), outline=(251, 191, 36, 255), width=1)
         da.flush()
@@ -9562,7 +10559,7 @@ class TurzxHudRenderer:
         cx0, cy0, cx1, cy1 = 588, 18, 1332, 76
         is_slip = st.chassis_slip_active or st.tsr_icy_warn
         bd_col = (244, 63, 94, 255) if is_slip else (245, 158, 11, 255)
-        da.rounded_rectangle((cx0, cy0, cx1, cy1), radius=29, fill=(24, 16, 28, 242), outline=bd_col, width=2)
+        da.rounded_rectangle((cx0, cy0, cx1, cy1), radius=29, fill=(24, 16, 28, 244), outline=bd_col, width=2)
         if is_slip and st.tsr_overspeed_flash:
           da.rounded_rectangle((cx1 - 178, cy0 + 12, cx1 - 14, cy0 + 46), radius=15, fill=(69, 26, 3, 255), outline=(245, 158, 11, 255), width=2)
         da.flush()
@@ -9584,7 +10581,62 @@ class TurzxHudRenderer:
           self._text(d, (tx_cur, (cy0 + cy1) // 2), lim_s, fill="#FEF3C7", size=22, bold=True, anchor="lm")
         if is_slip and st.tsr_overspeed_flash:
           self._text(d, (cx1 - 96, (cy0 + cy1) // 2), "과속 점멸", fill="#FDE68A", size=18, bold=True, anchor="mm")
-      elif st.adasis_tunnel_active:
+      if ts_visible:
+        rem_s = max(st.ts_green_s if st.ts_green else 0, st.ts_left_s if st.ts_left else 0, st.ts_red_s if st.ts_red else 0)
+        ts_sub = ("적신호 " if st.ts_red else ("좌회전 " if st.ts_left else "초록 ")) + (f"{rem_s}s · " if rem_s > 0 else "") + f"{st.ts_distance}m"
+        ts_bg2 = "#7F1D1D" if st.ts_red else "#064E3B"
+        fo_ts2, _ = self._smart_font(ts_sub, 18, bold=True)
+        tw_ts2 = d.textbbox((0, 0), ts_sub, font=fo_ts2)[2] + 24
+        self._pill(d, 960 - tw_ts2 // 2, 82, ts_sub, ts_bg2, "#FFFFFF", "#FCA5A5" if st.ts_red else "#6EE7B7", size=18, pad_x=12, pad_y=2, radius=12, border_w=1, min_h=28)
+    elif ts_visible and not has_op_alert:
+      # Overhead C-ITS Traffic Light Capsule cleanly on top (post-commit & clear of right-side 3D mast!)
+      ts_x0, ts_y0, ts_x1, ts_y1 = (786, 16, 1140, 76) if tbt_show else (732, 16, 1092, 76)
+      ts_off = ts_x0 - 780
+      ts_bg = "#0A101C" if theme == "dark" else "#FFFFFF"
+      if st.cits_stop_state in ("stop", "red_stop"):
+        ts_bd = "#F44366"
+      elif st.cits_stop_state == "pre_red":
+        ts_bd = "#F5A623"
+      elif st.cits_stop_state == "override":
+        ts_bd = "#18DC96"
+      else:
+        ts_bd = "#26354C" if theme == "dark" else "#CBD5E1"
+      da.rounded_rectangle((ts_x0, ts_y0, ts_x1, ts_y1), radius=30, fill=ts_bg, outline=ts_bd, width=2 if st.cits_stop_active else 1)
+      da.flush()
+      ts_cy = (ts_y0 + ts_y1) // 2
+      for l_kind, l_on, l_cx in (("red", st.ts_red, 816 + ts_off), ("left", st.ts_left, 860 + ts_off), ("green", st.ts_green, 904 + ts_off)):
+        lspr = self._sprite(("ts_lamp", l_kind, l_on), lambda k=l_kind, o=l_on: self._make_ts_lamp_sprite(k, o))
+        im.paste(lspr, (l_cx - lspr.width // 2, ts_cy - lspr.height // 2), lspr)
+      d.line((938 + ts_off, ts_y0 + 14, 938 + ts_off, ts_y1 - 14), fill="#263348" if theme == "dark" else "#CBD5E1", width=1)
+      rem_s = max(st.ts_green_s if st.ts_green else 0, st.ts_left_s if st.ts_left else 0, st.ts_red_s if st.ts_red else 0)
+      red_only = st.ts_red and not st.ts_green and not st.ts_left
+      t_col = "#FF5A6E" if red_only else ("#22E89B" if theme == "dark" else "#059669")
+      if rem_s > 0:
+        self._text(d, (956 + ts_off, ts_cy), f"{rem_s}s", fill=t_col, size=30, bold=True, anchor="lm", prefer_mono=True)
+        self._text(d, (1120 + ts_off, ts_cy), f"{st.ts_distance}m", fill="#CBD5E1" if theme == "dark" else "#475569", size=24, bold=True, anchor="rm", prefer_mono=True)
+      else:
+        self._text(d, (1038 + ts_off, ts_cy), f"{st.ts_distance}m", fill=t_col, size=28, bold=True, anchor="mm", prefer_mono=True)
+      cits_tag = ""
+      cits_bg, cits_fg = "#DC2626", "#FFFFFF"
+      if st.cits_stop_state in ("stop", "red_stop"):
+        cits_tag = "신호 정지" if (st.v_kph < 3.0 or st.cits_stop_dist_m <= 3.0) else f"정지선 감속 {int(round(st.cits_stop_dist_m))}m"
+      elif st.cits_stop_state == "pre_red":
+        cits_tag = f"곧 빨간불 감속 {int(round(st.cits_stop_dist_m))}m"
+        cits_bg = "#D97706"
+      elif st.cits_stop_state == "override":
+        cits_tag = "엑셀 통과"
+        cits_bg = "#059669"
+      elif st.cits_stop_state == "dilemma":
+        cits_tag = "교차로 통과"
+        cits_bg = "#475569"
+      if cits_tag:
+        fo_ct, _ = self._smart_font(cits_tag, 18, bold=True)
+        cw_ct = d.textbbox((0, 0), cits_tag, font=fo_ct)[2] + 22
+        cx_ct = (ts_x0 + ts_x1 - cw_ct) // 2
+        self._pill(d, cx_ct, 80, cits_tag, cits_bg, cits_fg, None, size=18, pad_x=11, pad_y=2, radius=10, min_h=26)
+
+    if not ts_visible and not tbt_show and not has_safety_banner and not has_op_alert:
+      if st.adasis_tunnel_active:
         tx0, ty0, tx1, ty1 = 648, 18, 1272, 76
         def _build_tun_banner() -> Image.Image:
           bw_tb, bh_tb = tx1 - tx0 + 2, ty1 - ty0 + 2
@@ -9667,10 +10719,87 @@ class TurzxHudRenderer:
         self._text(d, (sx1 - 56, (sy0 + sy1) // 2), "0x380", fill="#7DD3FC", size=17, bold=True, anchor="mm", prefer_mono=True)
 
     da.flush()
+
+    # --- SUBTLE LEFT/RIGHT PERIPHERAL BSD/BLINKER EDGE GLOWS (BSD overrides blinker on same side) ---
+    def _make_h_edge_glow(rgb: tuple[int, int, int], max_a: int, top_side: bool, h_px: int = 24) -> Image.Image:
+      strip = Image.new("RGBA", (1, h_px), (0, 0, 0, 0))
+      px_s = [(*rgb, int(round(max_a * (((1.0 - yi / max(1, h_px - 1)) if top_side else (yi / max(1, h_px - 1))) ** 1.8)))) for yi in range(h_px)]
+      strip.putdata(px_s)
+      return strip.resize((HUD_W, h_px), Image.Resampling.NEAREST)
+
+    def _make_v_edge_glow(rgb: tuple[int, int, int], max_a: int, left_side: bool, w_px: int = 38) -> Image.Image:
+      strip = Image.new("RGBA", (w_px, 1), (0, 0, 0, 0))
+      px_s = [(*rgb, int(round(max_a * (((1.0 - xi / max(1, w_px - 1)) if left_side else (xi / max(1, w_px - 1))) ** 1.75)))) for xi in range(w_px)]
+      strip.putdata(px_s)
+      return strip.resize((w_px, HUD_H), Image.Resampling.NEAREST)
+
+    blk_breath_q = int(round((0.45 + 0.55 * (0.5 + 0.5 * math.sin(time.monotonic() * 2.0 * math.pi * 1.5))) * 5.0))
+    l_edge_kind = "none"
+    r_edge_kind = "none"
+    if not is_full_alert:
+      for is_l, bsd_s, blk_s, r_cl in (
+        (True, st.left_blindspot, eff_left_blinker, st.left_rear_closing_ms),
+        (False, st.right_blindspot, eff_right_blinker, st.right_rear_closing_ms),
+      ):
+        if bsd_s and (blk_s or r_cl >= 1.5):
+          ek, ergb, ea = "bsd_crit", (244, 63, 94), 175
+        elif bsd_s:
+          ek, ergb, ea = "bsd_warn", (245, 166, 35), 130
+        elif blk_s:
+          ek, ergb, ea = f"blk_{blk_breath_q}", (24, 220, 150), int(round(120 * (blk_breath_q / 5.0)))
+        else:
+          continue
+        if is_l:
+          l_edge_kind = ek
+        else:
+          r_edge_kind = ek
+        eg_im = self._sprite(("edge_side", is_l, ek), lambda c=ergb, a=ea, lf=is_l: _make_v_edge_glow(c, a, lf, 38))
+        im.paste(eg_im, (0 if is_l else (HUD_W - 38), 0), eg_im)
+
+    # --- OPENPILOT 3-LEVEL OFFICIAL PRIORITY ALERTS (size 1 / 2 / 3) ---
+    if has_op_alert:
+      a_t1 = (st.alert_text1 or "").strip()
+      a_t2 = (st.alert_text2 or "").strip()
+      if is_full_alert:
+        if not a_t1:
+          a_t1 = "전방 충돌 경고 · 브레이크 주의" if st.fcw else "조향 장치 이상 · 즉시 핸들을 잡으세요"
+        for is_t in (True, False):
+          fg_h = self._sprite(("crit_h", is_t), lambda t=is_t: _make_h_edge_glow((220, 38, 60), 185, t, 28))
+          im.paste(fg_h, (0, 0 if is_t else HUD_H - 28), fg_h)
+        for is_l in (True, False):
+          fg_v = self._sprite(("crit_v", is_l), lambda lf=is_l: _make_v_edge_glow((220, 38, 60), 185, lf, 32))
+          im.paste(fg_v, (0 if is_l else HUD_W - 32, 0), fg_v)
+        d.rectangle((0, 0, HUD_W - 1, HUD_H - 1), outline="#DC2626", width=10)
+        ax0, ay0, ax1, ay1 = 536, 18, 1384, 130 if a_t2 else 104
+        d.rounded_rectangle((ax0, ay0, ax1, ay1), radius=20, fill="#C9253B", outline="#FFFFFF", width=3)
+        if a_t2:
+          self._text(d, (960, ay0 + 42), a_t1[:28], fill="#FFFFFF", size=34, bold=True, anchor="mm")
+          self._text(d, (960, ay0 + 84), a_t2[:38], fill="#FFE4E8", size=22, bold=True, anchor="mm")
+        else:
+          self._text(d, (960, (ay0 + ay1) // 2), a_t1[:28], fill="#FFFFFF", size=34, bold=True, anchor="mm")
+      elif is_mid_alert:
+        a_bg = "#C9253B" if st.alert_status >= 2 else ("#9A5300" if st.alert_status == 1 else "#0F172A")
+        a_bd = "#FECACA" if st.alert_status >= 2 else ("#FDE68A" if st.alert_status == 1 else "#38D9F5")
+        ax0, ay0, ax1, ay1 = 584, 16, 1336, 110 if a_t2 else 84
+        d.rounded_rectangle((ax0, ay0, ax1, ay1), radius=18, fill=a_bg, outline=a_bd, width=2)
+        if a_t2:
+          self._text(d, (960, ay0 + 34), a_t1[:28], fill="#FFFFFF", size=28, bold=True, anchor="mm")
+          self._text(d, (960, ay0 + 72), a_t2[:38], fill="#E2E8F0", size=20, bold=True, anchor="mm")
+        else:
+          self._text(d, (960, (ay0 + ay1) // 2), a_t1[:28], fill="#FFFFFF", size=28, bold=True, anchor="mm")
+      elif is_small_alert:
+        a_bg = "#C9253B" if st.alert_status >= 2 else ("#9A5300" if st.alert_status == 1 else "#0F172A")
+        a_bd = "#FECACA" if st.alert_status >= 2 else ("#FDE68A" if st.alert_status == 1 else "#38D9F5")
+        fo_sa, _ = self._smart_font(a_t1[:32], 23, bold=True)
+        w_sa = max(320, min(760, d.textbbox((0, 0), a_t1[:32], font=fo_sa)[2] + 48))
+        ax0 = 960 - w_sa // 2
+        d.rounded_rectangle((ax0, 16, ax0 + w_sa, 72), radius=28, fill=a_bg, outline=a_bd, width=2)
+        self._text(d, (960, 44), a_t1[:32], fill="#FFFFFF", size=23, bold=True, anchor="mm")
+
     has_cam_glow = bool(has_point_cam or has_section_cam)
     self.last_p1_zone_keys = (
-      (theme, left_key, spd_int, pwr_bar_key, has_cam_glow),
-      (theme, right_key, has_cam_glow),
+      (theme, left_key, spd_int, pwr_bar_key, has_cam_glow, l_edge_kind, is_full_alert),
+      (theme, right_key, has_cam_glow, r_edge_kind, is_full_alert),
     )
     return im
 
@@ -10932,6 +12061,10 @@ class TurzxHudController:
     self.telemetry.scc_bus = self._read_scc_bus()
     self._side_tracker = Ev4SideRadarTracker()
     self._batt_monitor = Ev4BatteryMonitor()
+    self._cam_reader = VisionIpcCameraReader()
+    self._ar_thermal_fallback: bool = False
+    self._camera_ar_active: bool = False
+    self._camera_ar_fallback_reason: str = ""
 
     self._lock = threading.RLock()
     self._stop_event = threading.Event()
@@ -11216,6 +12349,8 @@ class TurzxHudController:
         "ev4_adas": adas_data,
         "navi_source": self._build_navi_source_status(adas_data),
         "stream_clients": self._stream_clients,
+        "camera_ar_active": bool(self._camera_ar_active),
+        "camera_ar_fallback_reason": str(self._camera_ar_fallback_reason or ""),
       }
 
   def notify_obd_update(self) -> None:
@@ -11243,12 +12378,15 @@ class TurzxHudController:
       self._batt_monitor.apply_to_telemetry(self.telemetry)
       self.telemetry.apply_ev4_adas_navi(read_ev4_adas_navi_shm())
       self.telemetry.apply_navi_tbt(read_navi_nda_status_shm())
+      self.telemetry.apply_cits_stop_status(read_cits_stop_status_shm())
+      self.telemetry.apply_ev4_atc_status(read_ev4_atc_status_shm())
       telemetry = self.telemetry
       show_park = bool(cfg.get("auto_park_summary", True)) and telemetry.gear == "P" and telemetry.onroad
       renderer = self._get_renderer()
       ntune_all = self._read_ntune_all()
       summary_data = self._current_summary_data() if (int(cfg.get("page", 1)) == 4 or show_park) else None
-      img = renderer.render(telemetry, cfg, ntune_all, summary_data, show_park_summary=show_park)
+      preview_cam = self._cam_reader._last_frame if (self._camera_ar_active and not show_park) else None
+      img = renderer.render(telemetry, cfg, ntune_all, summary_data, show_park_summary=show_park, camera_frame=preview_cam)
       jpg = renderer.encode_preview_jpeg(img, quality=90)
       self._preview_jpeg = jpg
       self._preview_ts = now
@@ -11351,8 +12489,15 @@ class TurzxHudController:
         cloudlog.warning(f"turzx_hud usb send warning: {exc}")
         self._wake_event.set()
 
-  def _compute_pacing(self, cfg: dict[str, Any], *, in_park_grace: bool, show_park: bool) -> tuple[float, str]:
-    """Compute smart adaptive frame interval: smooth 15 FPS cap in auto mode + early stepped thermal protection."""
+  def _compute_pacing(
+    self,
+    cfg: dict[str, Any],
+    *,
+    in_park_grace: bool,
+    show_park: bool,
+    camera_ar_active: bool = False,
+  ) -> tuple[float, str]:
+    """Compute smart adaptive frame interval: smooth cap in auto mode + early stepped thermal protection."""
     if in_park_grace:
       return 0.50, "주차 요약"
     if not self.telemetry.onroad:
@@ -11362,8 +12507,9 @@ class TurzxHudController:
     if self.telemetry.standstill and self.telemetry.v_kph < 0.5:
       return 0.20, "정차 절전"
     req_fps = int(cfg.get("fps", 12))
-    # Cap auto/MAX mode (fps == 0) at crisp 12 FPS so HUD leaves ample CPU sleep headroom instead of pinning Core 4 at 100%
-    base_fps = 12 if req_fps == 0 else max(1, req_fps)
+    # Cap Camera AR auto mode at 12 FPS (leaving ample Core 4 thermal headroom); BEV allows up to 24 FPS
+    auto_cap = 12 if camera_ar_active else 24
+    base_fps = auto_cap if req_fps == 0 else (min(12, max(1, req_fps)) if camera_ar_active else max(1, req_fps))
     temp_c = float(self.telemetry.max_temp_c)
     if temp_c >= 80.0:
       eff_fps = min(base_fps, 5)
@@ -11374,6 +12520,8 @@ class TurzxHudController:
     if temp_c >= 68.0:
       eff_fps = min(base_fps, 10)
       return 1.0 / max(1, eff_fps), f"온도 조절 {eff_fps}FPS"
+    if camera_ar_active:
+      return 1.0 / float(base_fps), f"카메라 AR {base_fps}FPS"
     if req_fps == 0:
       return 1.0 / float(base_fps), f"실시간 {base_fps}FPS"
     return 1.0 / float(base_fps), f"{base_fps} FPS"
@@ -11405,6 +12553,8 @@ class TurzxHudController:
     cached_scc_bus = self._read_scc_bus()
     cached_ntune_all: dict[str, Any] = {}
     asleep = False
+    last_usb_br = -1
+    last_usb_br_mono = 0.0
 
     while not self._stop_event.is_set():
       try:
@@ -11432,6 +12582,14 @@ class TurzxHudController:
           cached_car_name = self._read_car_name()
           cached_scc_bus = self._read_scc_bus()
           cached_ntune_all = self._read_ntune_all()
+          # In-car page switch trigger via Params("HudPageNext")
+          try:
+            if self.params is not None and self.params.get("HudPageNext"):
+              next_pg = (int(cfg.get("page", 1)) % 6) + 1
+              self.params.put("HudPageNext", "")
+              cfg = self.set_config({"page": next_pg})
+          except Exception:
+            pass
           last_meta_mono = frame_start
         if (frame_start - last_ip_mono) >= 5.0:
           cached_device_ip = self._read_device_ip()
@@ -11546,7 +12704,7 @@ class TurzxHudController:
           try:
             drained = messaging_mod.drain_sock_raw(can_sock)
             if drained:
-              raw_can_batch = drained[-12:]
+              raw_can_batch = drained[-120:]
           except Exception:
             raw_can_batch = []
 
@@ -11571,6 +12729,7 @@ class TurzxHudController:
             navi_data=sm["naviData"] if sm.alive["naviData"] else None,
             driving_model=sm["drivingModelData"] if sm.alive["drivingModelData"] else None,
             model_v2=sm["modelV2"] if sm.alive["modelV2"] else None,
+            extrinsics_calib=sm["extrinsicsCalibration"] if ("extrinsicsCalibration" in sm.alive and sm.alive["extrinsicsCalibration"]) else None,
             now_mono=now,
           )
           show_park = in_park_grace or (bool(cfg["auto_park_summary"]) and self.telemetry.gear == "P" and not offroad)
@@ -11608,9 +12767,56 @@ class TurzxHudController:
               lead_v_ms=self.telemetry.lead_v_kph / 3.6,
               now_mono=now,
             )
+
+          # Camera AR acquisition with thermal auto-fallback hysteresis (75°C↑ -> BEV, <=70°C -> AR)
+          want_cam_ar = (str(cfg.get("center_mode", "bev")) == "camera_ar") and int(cfg["page"]) == 1 and not show_park
+          dev_temp_c = _finite(self.telemetry.max_temp_c, 0.0)
+          if dev_temp_c >= AR_THERMAL_FALLBACK_ON_C:
+            self._ar_thermal_fallback = True
+          elif dev_temp_c <= AR_THERMAL_FALLBACK_OFF_C:
+            self._ar_thermal_fallback = False
+
+          cam_frame_ar: Image.Image | None = None
+          if want_cam_ar:
+            if offroad:
+              self._cam_reader.reset_frame()
+              self._camera_ar_active = False
+              self._camera_ar_fallback_reason = "오프로드 대기 (BEV)"
+            elif self._ar_thermal_fallback:
+              self._cam_reader.reset_frame()
+              self._camera_ar_active = False
+              self._camera_ar_fallback_reason = f"고온 {dev_temp_c:.0f}°C↑ BEV 자동 복귀"
+            else:
+              cam_frame_ar = self._cam_reader.read_frame(now)
+              if cam_frame_ar is not None:
+                self.telemetry.ar_cam_src_size = self._cam_reader.last_src_size
+                self._camera_ar_active = True
+                self._camera_ar_fallback_reason = ""
+              else:
+                self._camera_ar_active = False
+                self._camera_ar_fallback_reason = "카메라 프레임 대기 (BEV)"
+          else:
+            if self._camera_ar_active:
+              self._cam_reader.reset_frame()
+            self._camera_ar_active = False
+            self._camera_ar_fallback_reason = ""
+
           summary_data = self._current_summary_data() if (int(cfg["page"]) == 4 or show_park) else None
           renderer = self._get_renderer()
-          img = renderer.render(self.telemetry, cfg, cached_ntune_all, summary_data, show_park_summary=show_park)
+          img = renderer.render(
+            self.telemetry, cfg, cached_ntune_all, summary_data,
+            show_park_summary=show_park,
+            camera_frame=cam_frame_ar,
+          )
+          if usb_active and (now - last_usb_br_mono) >= 0.5:
+            eff_br = renderer.compute_auto_brightness(self.telemetry, cfg)
+            if eff_br != last_usb_br:
+              try:
+                self.usb.set_brightness(eff_br)
+                last_usb_br = eff_br
+                last_usb_br_mono = now
+              except Exception:
+                pass
           portrait_jpg: bytes | None = None
           if usb_active:
             p_size = self.usb.portrait_size
@@ -11619,7 +12825,7 @@ class TurzxHudController:
             portrait_jpg = encode_portrait_jpeg(
               img,
               portrait_size=p_size,
-              quality=78,
+              quality=72 if self._camera_ar_active else 78,
               subsampling=2,
               rotate_180=bool(cfg["rotate_180"]),
               buf=self._portrait_buf,
@@ -11628,7 +12834,14 @@ class TurzxHudController:
               zone_cache=self._portrait_zone_cache,
             )
           render_ms = (time.perf_counter() - t0) * 1000.0
-          interval, pacing_mode = self._compute_pacing(cfg, in_park_grace=in_park_grace, show_park=show_park)
+          interval, pacing_mode = self._compute_pacing(
+            cfg,
+            in_park_grace=in_park_grace,
+            show_park=show_park,
+            camera_ar_active=self._camera_ar_active,
+          )
+          if self._camera_ar_fallback_reason and want_cam_ar and not offroad:
+            pacing_mode = self._camera_ar_fallback_reason
           if not usb_active and has_stream:
             eff_fps = 3 if (offroad and not in_park_grace) else (5 if self.telemetry.max_temp_c >= 75.0 else stream_fps_cap)
             interval = max(interval, 1.0 / max(1, eff_fps))

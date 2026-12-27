@@ -1,0 +1,433 @@
+/* ==========================================================================
+   nPilot EV4 Control Center — App Layout & 4 Window Size Classes
+   Compact (<640): 5-tab bottom bar
+   Medium (640-899): 84px left rail
+   Expanded (900-1279): 84px left rail + 2-column cards
+   Large (1280+): centered 1180px max-width
+   ========================================================================== */
+
+/* --- Top App Bar (Matches Screenshots #1, #2, #3) --- */
+.np-topbar {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-header);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: var(--topbar-h);
+  padding: 0 var(--sp-3);
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+}
+
+.np-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.np-brand-logo {
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+}
+.np-brand-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-sm);
+  font-weight: 700;
+  color: var(--ok);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.np-brand-status[data-state="offline"] { color: var(--danger); }
+.np-brand-status[data-state="offroad"] { color: var(--fg-muted); }
+
+.np-topbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.np-bell-badge {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 6px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 18px;
+  text-align: center;
+}
+.np-bell-badge[hidden] {
+  display: none;
+}
+
+/* --- Main Shell & Navigation --- */
+.np-shell {
+  display: flex;
+  min-height: calc(100dvh - var(--topbar-h));
+}
+
+.np-nav {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: var(--z-nav);
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  height: calc(var(--bottomnav-h) + env(safe-area-inset-bottom, 0px));
+  padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px));
+  background: var(--bg);
+  border-top: 1px solid var(--border);
+}
+
+.np-nav-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-height: 48px;
+  padding: 4px 2px;
+  border: none;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--dur-fast), color var(--dur-fast);
+}
+.np-nav-btn:hover {
+  color: var(--fg);
+}
+.np-nav-btn[aria-current="page"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.np-main {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: var(--sp-4) var(--sp-3) calc(var(--bottomnav-h) + 28px);
+  container-type: inline-size;
+}
+
+/* --- 4 Responsive Window Size Classes --- */
+@media (min-width: 640px) {
+  .np-nav {
+    top: var(--topbar-h);
+    right: auto;
+    bottom: 0;
+    width: var(--rail-w);
+    height: auto;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    padding: 12px 8px;
+    border-top: none;
+    border-right: 1px solid var(--border);
+  }
+  .np-nav-btn {
+    min-height: 60px;
+    padding: 8px 4px;
+  }
+  .np-main {
+    margin-left: var(--rail-w);
+    padding: var(--sp-5) var(--sp-5) var(--sp-8);
+  }
+  .np-toast {
+    bottom: 24px;
+  }
+}
+
+@media (min-width: 900px) {
+  .np-grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--sp-4);
+    align-items: start;
+  }
+  .np-grid-2 > .np-card {
+    margin-bottom: 0;
+  }
+}
+
+@media (min-width: 1280px) {
+  .np-main {
+    margin-left: auto;
+    margin-right: auto;
+    padding-left: calc(var(--rail-w) + var(--sp-6));
+    padding-right: var(--sp-6);
+    max-width: 1264px;
+  }
+}
+
+/* --- Container-Query Adaptive Metrics Grid --- */
+.np-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+@container (min-width: 560px) {
+  .np-metrics-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+.np-metric-box {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  min-width: 0;
+}
+.np-metric-lbl {
+  font-size: var(--text-xs);
+  color: var(--fg-muted);
+  font-weight: 600;
+}
+.np-metric-val {
+  margin-top: 4px;
+  font-size: var(--text-xl);
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* --- HUD Live Preview Stage (1920x462 aspect) --- */
+.np-hud-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1920 / 462;
+  background: #080707;
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+.np-hud-stage img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.np-hud-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+  margin-top: 12px;
+}
+.hud-meta-line {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  font-size: var(--text-xs);
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+.hud-meta-line strong {
+  display: block;
+  margin-top: 2px;
+  font-size: var(--text-sm);
+  color: var(--fg);
+}
+
+/* --- EV4 93S Cell Bar Chart --- */
+.np-cells-chart {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 88px;
+  padding: 10px 8px 4px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+.np-cell-bar {
+  flex: 1 1 0;
+  min-width: 1px;
+  border-radius: 2px 2px 0 0;
+  background: var(--ok);
+}
+.np-cell-bar.min { background: var(--warn); }
+.np-cell-bar.max { background: var(--accent); }
+
+/* --- 3D Calibration Visualizer (< 설치 각도, Screenshot #1) --- */
+.np-calib-triple {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  margin-bottom: var(--sp-3);
+  overflow: hidden;
+}
+.np-calib-col {
+  padding: 16px 8px;
+  text-align: center;
+  border-left: 1px solid var(--border);
+}
+.np-calib-col:first-child {
+  border-left: none;
+}
+.np-calib-k {
+  font-size: var(--text-sm);
+  color: var(--fg-muted);
+  font-weight: 600;
+}
+.np-calib-v {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  margin-top: 6px;
+  font-size: var(--text-2xl);
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+.np-calib-v.ok { color: var(--ok); }
+.np-calib-v.warn { color: var(--warn); }
+.np-calib-v.danger { color: var(--danger); }
+
+.np-calib-stage {
+  position: relative;
+  width: 100%;
+  border-radius: var(--radius-lg);
+  background: radial-gradient(ellipse at 50% 42%, rgba(66, 194, 133, 0.08) 0%, #090808 72%);
+  border: 1px solid var(--border);
+  padding: var(--sp-3);
+  margin-top: var(--sp-3);
+  overflow: hidden;
+}
+[data-theme="light"] .np-calib-stage {
+  background: radial-gradient(ellipse at 50% 42%, rgba(19, 115, 69, 0.08) 0%, #171513 78%);
+}
+.np-calib-svg {
+  display: block;
+  width: 100%;
+  max-width: 460px;
+  margin: 0 auto;
+  height: auto;
+}
+
+/* --- Terminal Console (In-place Append, Never Loses Focus) --- */
+.np-term-shell {
+  display: flex;
+  flex-direction: column;
+  background: #0c0b0a;
+  color: #f7f5f2;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+}
+.np-term-out {
+  height: clamp(260px, 48dvh, 520px);
+  padding: 14px;
+  overflow-y: auto;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.np-term-line {
+  margin: 0 0 4px;
+}
+.np-term-line[data-kind="cmd"] { color: #f0823e; font-weight: 700; }
+.np-term-line[data-kind="err"] { color: #ff6b7a; }
+.np-term-line[data-kind="sys"] { color: #968f86; }
+.np-term-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  background: #141211;
+  border-top: 1px solid #262422;
+}
+.np-term-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid #35322e;
+  background: #090808;
+  color: #f7f5f2;
+  font-family: var(--font-mono);
+  font-size: 14px;
+}
+
+/* --- Setting Row Responsive Stack on Very Narrow Screens (<420px) --- */
+.np-setting-row {
+  flex-wrap: wrap;
+}
+@media (max-width: 419px) {
+  .np-setting-row .np-row-end {
+    width: 100%;
+    justify-content: flex-end;
+    padding-top: 6px;
+  }
+}
+
+/* --- Sub-tab Bar inside Drive / Logs --- */
+.np-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-4);
+}
+
+/* --- Range Slider --- */
+.np-range {
+  width: 100%;
+  accent-color: var(--accent);
+  height: 28px;
+  cursor: pointer;
+}
+
+/* --- Command Palette Search Results --- */
+.np-cmd-list {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+  max-height: 320px;
+  overflow-y: auto;
+}
+.np-cmd-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 46px;
+  padding: 8px 12px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+}
+.np-cmd-item:hover,
+.np-cmd-item[aria-selected="true"] {
+  background: var(--bg-subtle);
+}
