@@ -806,6 +806,17 @@ function renderDriveLive(root) {
     : (ns.route_last_error || '대기');
   const ndaState = `${ns.nda_rx_packets || 0}pkt${ns.nda_remote_ip ? ` (${ns.nda_remote_ip})` : ''}`;
   const carrotState = `${ns.carrot_rx_packets || 0}pkt${ns.carrot_remote_ip ? ` (${ns.carrot_remote_ip})` : ''}`;
+  const lg = ns.lane_guidance || {};
+  const rc = ns.route_curve || {};
+  const recTxt = (lg.active && Array.isArray(lg.recommended_lanes) && lg.recommended_lanes.length)
+    ? ` · 추천 ${lg.recommended_lanes.join(',')} / ${lg.count || 0}차로`
+    : '';
+  const crvTxt = (rc.active && rc.target_speed_kph > 0)
+    ? ` · 커브 ${Math.round(rc.target_speed_kph)}kph`
+    : (rc.points_count > 0 ? ` · 경로 ${rc.points_count}점` : '');
+  const carrotV2State = ns.carrot_v2_connected
+    ? `연결됨${ns.carrot_v2_app_version ? ` v${ns.carrot_v2_app_version}` : ''} · ${ns.carrot_v2_rx_packets || 0}pkt${ns.carrot_v2_remote_ip ? ` (${ns.carrot_v2_remote_ip})` : ''}${recTxt}${crvTxt}`
+    : (ns.carrot_v2_listening ? `리슨중 · 대기${ns.carrot_v2_rx_packets ? ` (${ns.carrot_v2_rx_packets}pkt)` : ''}` : (ns.carrot_v2_last_error || '대기'));
   const rawKeys = [...(ns.route_last_raw_keys || []), ...(ns.last_raw_keys || [])].slice(0, 10).join(', ') || '미수신';
 
   root.innerHTML = `
@@ -829,6 +840,7 @@ function renderDriveLive(root) {
         <li class="np-row np-kv-row"><div class="np-row-main"><div class="np-row-label">nMirrorOS TBT (TCP 2845)</div></div><span class="np-row-value mono" id="lv-navi-2845">${escapeHtml(routeState)}</span></li>
         <li class="np-row np-kv-row"><div class="np-row-main"><div class="np-row-label">NDA · C-ITS (UDP 3843)</div></div><span class="np-row-value mono" id="lv-navi-3843">${escapeHtml(ndaState)}</span></li>
         <li class="np-row np-kv-row"><div class="np-row-main"><div class="np-row-label">CarrotLink (UDP 7706)</div></div><span class="np-row-value mono" id="lv-navi-7706">${escapeHtml(carrotState)}</span></li>
+        <li class="np-row np-kv-row"><div class="np-row-main"><div class="np-row-label">CarrotNavi v2 (TCP 7714)</div></div><span class="np-row-value mono" id="lv-navi-7714">${escapeHtml(carrotV2State)}</span></li>
         <li class="np-row np-kv-row"><div class="np-row-main"><div class="np-row-label">최근 수신 패킷 키</div></div><span class="np-row-value mono" style="font-size:11px;max-width:60%;overflow:hidden;text-overflow:ellipsis;" id="lv-navi-keys">${escapeHtml(rawKeys)}</span></li>
       </ul>
     </section>

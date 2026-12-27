@@ -21,7 +21,7 @@ from openpilot.selfdrive.controls.neokii.cruise_state_manager import (
   get_cruise_button_config,
 )
 from openpilot.selfdrive.controls.neokii.curve_speed import NO_LIMIT_KPH, VisionCurveSpeed, curve_speed
-from openpilot.selfdrive.controls.neokii.navi_controller import SpeedLimiter
+from openpilot.selfdrive.controls.neokii.navi_controller import SpeedLimiter, read_navi_nda_status_shm
 from openpilot.selfdrive.controls.ntune import ntune_scc_get
 
 try:
@@ -180,6 +180,15 @@ class SpeedController:
           adasis_crv_ms = max(min_curve_ms, adasis_crv_kph * CV.KPH_TO_MS)
           if adasis_crv_ms < eff_curve_ms:
             eff_curve_ms = adasis_crv_ms
+    if self.slow_on_curves and self.use_navi_speed_control:
+      nda_shm = read_navi_nda_status_shm(max_age_s=3.5)
+      route_crv = nda_shm.get("route_curve") if isinstance(nda_shm, dict) else None
+      if isinstance(route_crv, dict) and bool(route_crv.get("active", False)):
+        route_crv_kph = float(route_crv.get("target_speed_kph") or 0.0)
+        if 15.0 <= route_crv_kph < 200.0:
+          route_crv_ms = max(min_curve_ms, route_crv_kph * CV.KPH_TO_MS)
+          if route_crv_ms < eff_curve_ms:
+            eff_curve_ms = route_crv_ms
     if self.slow_on_curves and eff_curve_ms < 250.0 and float(ntune_scc_get('ev4SlipCurveGuard')) >= 0.5:
       chassis = shm.get("chassis") if isinstance(shm, dict) else None
       if isinstance(chassis, dict) and bool(chassis.get("slip_active", False)):

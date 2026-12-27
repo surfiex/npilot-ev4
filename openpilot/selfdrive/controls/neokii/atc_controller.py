@@ -405,6 +405,8 @@ class AtcDecision:
   lane_est_conf: float = 0.0
   lane_est_source: str = "none"    # "navi" | "edge_map" | "sensor" | "map_only" | "none"
   lane_est_label: str = ""
+  tmap_target_lane: int = 0        # 1-based target lane from TMAP CarrotNavi v2 lane_current
+  tmap_recommended_lanes: tuple[int, ...] = ()
   target_speed_kph: float = 0.0
   blocked_reason: str = ""
   hud_badge: str = ""
@@ -425,6 +427,53 @@ class AtcDecision:
   pass_through_active: bool = False    # True when adjacent vehicle just passed & gap opened
   shyness_offset_m: float = 0.0        # -0.25..0.0 m left lateral shyness bias during passing
   profile: int = OVERTAKE_PROFILE_STANDARD
+
+
+def resolve_tmap_lane_target(
+  lane_guidance: dict[str, Any] | None,
+  cur_lane: int,
+  lane_cnt: int,
+  side: str,
+) -> tuple[bool, int, bool, int]:
+  """Fuse TMAP CarrotNavi v2 recommended lanes with EV4 real lane position (0x1EA).
+
+  Returns `(used, lanes_to_target, already_in_target, target_lane_1b)`.
+  Only engages when TMAP lane count matches EV4 `lane_cnt` exactly, preventing lane-index drift
+  at temporary merge/deceleration pockets.
+  """
+  if not isinstance(lane_guidance, dict) or not bool(lane_guidance.get("active", False)):
+    return False, 0, False, 0
+  if not (1 <= cur_lane <= lane_cnt <= 16):
+    return False, 0, False, 0
+  tmap_cnt = int(lane_guidance.get("count", 0) or 0)
+  if tmap_cnt != lane_cnt:
+    return False, 0, False, 0
+
+  rec = [int(x) for x in (lane_guidance.get("recommended_lanes") or ()) if 1 <= int(x) <= lane_cnt]
+  target_lanes = rec
+  if not target_lanes:
+    dir_lanes = lane_guidance.get("direction_lanes") if isinstance(lane_guidance.get("direction_lanes"), dict) else {}
+    if side == "right":
+      cand = list(dir_lanes.get("fork_right") or ()) + list(dir_lanes.get("right") or ())
+    elif side == "left":
+      cand = list(dir_lanes.get("fork_left") or ()) + list(dir_lanes.get("left") or ())
+    else:
+      cand = []
+    target_lanes = sorted({int(x) for x in cand if 1 <= int(x) <= lane_cnt})
+  if not target_lanes:
+    target_lanes = [int(x) for x in (lane_guidance.get("available_lanes") or ()) if 1 <= int(x) <= lane_cnt]
+  if not target_lanes:
+    return False, 0, False, 0
+
+  if cur_lane in target_lanes:
+    return True, 0, True, cur_lane
+
+  best_tgt = min(target_lanes, key=lambda l: abs(l - cur_lane))
+  if side == "right" and best_tgt <= cur_lane:
+    return False, 0, False, 0
+  if side == "left" and best_tgt >= cur_lane:
+    return False, 0, False, 0
+  return True, abs(best_tgt - cur_lane), False, best_tgt
 
 
 def classify_blinker_inputs(
@@ -3046,6 +3095,21 @@ class Ev4AtcController:
         lanes_to_edge = max(0, cur_lane - fork_prep_lane)
     already_edge = lane_pos_valid and ((lanes_to_edge == 0) or (is_fork and fork_lane_hold))
 
+    # Priority-1 TMAP CarrotNavi v2 recommended-lane fusion with EV4 0x1EA real ego lane
+    tmap_lane_used = False
+    tmap_in_rec_lane = False
+    tmap_lg = nda_data.get("lane_guidance") if isinstance(nda_data, dict) else None
+    if lane_pos_valid and isinstance(tmap_lg, dict):
+      tmap_lane_used, tmap_steps, tmap_in_rec_lane, tmap_tgt = resolve_tmap_lane_target(
+        tmap_lg, cur_lane, lane_cnt, side,
+      )
+      if tmap_lane_used:
+        lanes_to_edge = tmap_steps
+        already_edge = tmap_in_rec_lane
+        dec.tmap_target_lane = tmap_tgt
+        raw_rec = tmap_lg.get("recommended_lanes") or tmap_lg.get("available_lanes") or ()
+        dec.tmap_recommended_lanes = tuple(int(x) for x in raw_rec if 1 <= int(x) <= lane_cnt)
+
     side_style = l_style if side == "left" else r_style
     side_bsd = bool(getattr(carstate, "leftBlindspot" if side == "left" else "rightBlindspot", False))
     side_bsd_hold = left_bsd_hold if side == "left" else right_bsd_hold
@@ -3176,7 +3240,11 @@ class Ev4AtcController:
         dec.hud_badge = f"ATC {side_kr} 차로이동" if dec.gates_clear else f"ATC {dec.blocked_reason or '이동 대기'}"
 
       elif already_edge and dist_m <= pre_max_m:
-        dec.hud_badge = f"ATC {side_kr} 끝차로 대기"
+        dec.hud_badge = (
+          f"ATC 추천차로({cur_lane}차로) 유지"
+          if (tmap_lane_used and tmap_in_rec_lane)
+          else f"ATC {side_kr} 끝차로 대기"
+        )
 
     # ── Branch 2: Urban / Arterial Intersection (only when atcMode == FULL or GUIDE_ONLY) ──
     elif mode in (ATC_MODE_GUIDE_ONLY, ATC_MODE_FULL):
@@ -3299,6 +3367,9 @@ class Ev4AtcController:
           )
         dec.hud_badge = f"ATC {side_kr} 차로이동" if dec.gates_clear else f"ATC {dec.blocked_reason or '이동 대기'}"
 
+      elif already_edge and tmap_lane_used and tmap_in_rec_lane and dist_m <= ATC_CITY_PRE_LANE_MAX_M:
+        dec.hud_badge = f"ATC 추천차로({cur_lane}차로) 유지"
+
     tbt_ot_suppress_m = self._overtake_tbt_suppress_dist(v_ego, lane_pos_valid, cur_lane, lane_cnt, tbt_dir)
     if dec.active:
       # Navigation ATC maneuver takes strict priority over Auto Overtake
@@ -3381,6 +3452,8 @@ class Ev4AtcController:
       dec.lane_est_right,
       int(round(dec.lane_est_conf * 20.0)),
       dec.lane_est_source,
+      dec.tmap_target_lane,
+      dec.tmap_recommended_lanes,
       int(round(dec.target_speed_kph)),
       dec.blocked_reason,
       dec.hud_badge,
@@ -3424,6 +3497,8 @@ class Ev4AtcController:
       "lane_est_conf": round(dec.lane_est_conf, 2),
       "lane_est_source": dec.lane_est_source,
       "lane_est_label": dec.lane_est_label,
+      "target_lane": int(dec.tmap_target_lane),
+      "tmap_recommended_lanes": list(dec.tmap_recommended_lanes),
       "target_speed_kph": round(dec.target_speed_kph, 1),
       "blocked_reason": dec.blocked_reason,
       "hud_badge": dec.hud_badge,

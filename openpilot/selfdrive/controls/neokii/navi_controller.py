@@ -44,6 +44,12 @@ except Exception:
   def append_cits_diag_record(_record, max_bytes=0):
     return None
 
+from openpilot.selfdrive.controls.neokii.carrot_navi_v2 import (
+  CARROT_NAVI_V2_PORT,
+  CarrotNaviV2State,
+  start_carrot_navi_v2_server,
+)
+
 CAMERA_SPEED_FACTOR = 1.05
 ROAD_LIMIT_SERVICE = b'EON:ROAD_LIMIT_SERVICE:v2'
 REAR_CAMERA_TYPES = {75, 76, 86, 87, 88, 89}
@@ -627,9 +633,20 @@ def resolve_external_protocol(
   carrot_last_valid_mono: float,
   now: float,
   empty_grace_s: float = NDA_EMPTY_GRACE_S,
+  *,
+  v2_connected: bool = False,
+  v2_road_limit=None,
+  v2_traffic_signal=None,
+  v2_last_updated: float = 0.0,
+  v2_last_valid_mono: float = 0.0,
 ):
-  """Select active external protocol: live NDA > live CarrotLink > standby NDA > standby CarrotLink."""
+  """Select active external protocol: live CarrotNavi v2 > live NDA > live CarrotLink > standby v2 > standby NDA > standby CarrotLink."""
   grace = max(float(empty_grace_s), NDA_TIMEOUT_S)
+  v2_on = bool(v2_connected)
+  v2_live = v2_on and (
+    has_external_navi_data(v2_road_limit, v2_traffic_signal) or
+    (v2_last_valid_mono > 0.0 and (now - v2_last_valid_mono) <= grace)
+  )
   nda_code = _safe_int(nda_active, 0)
   nda_on = nda_code in (NAVI_ACTIVE_EXTERNAL_NDA, NAVI_ACTIVE_EXTERNAL_HDA)
   nda_live = nda_on and (
@@ -643,10 +660,14 @@ def resolve_external_protocol(
     (carrot_last_valid_mono > 0.0 and (now - carrot_last_valid_mono) <= grace)
   )
 
+  if v2_live:
+    return "carrotnavi_v2", NAVI_ACTIVE_EXTERNAL_NDA, v2_road_limit, v2_traffic_signal, v2_last_updated, v2_last_valid_mono
   if nda_live:
     return "nda", nda_code, nda_road_limit, nda_traffic_signal, nda_last_updated, nda_last_valid_mono
   if carrot_live:
     return "carrotlink", carrot_code, carrot_road_limit, carrot_traffic_signal, carrot_last_updated, carrot_last_valid_mono
+  if v2_on:
+    return "carrotnavi_v2", NAVI_ACTIVE_EXTERNAL_NDA, v2_road_limit, v2_traffic_signal, v2_last_updated, v2_last_valid_mono
   if nda_on:
     return "nda", nda_code, nda_road_limit, nda_traffic_signal, nda_last_updated, nda_last_valid_mono
   if carrot_on:
@@ -1028,6 +1049,7 @@ class Port:
   CARROT_BROADCAST_PORT = 7705
   CARROT_RECEIVE_PORT = 7706
   CARROT_NAVI_HTTP_PORT = 7713
+  CARROT_NAVI_V2_PORT = CARROT_NAVI_V2_PORT
 
 
 class NaviServer:
@@ -1077,6 +1099,10 @@ class NaviServer:
     self.route_last_error_msg = ""
     self.route_coords_count = 0
     self._route_pm = None
+
+    # CarrotNavi WebSocket v2 (TCP 7714) state
+    self.carrot_v2_state = CarrotNaviV2State(on_update=self._on_carrot_v2_update)
+    self._last_v2_route_sig: tuple | None = None
 
     self.remote_gps_addr = None
     self.last_time_location = 0
@@ -1679,6 +1705,36 @@ class NaviServer:
       except Exception:
         pass
 
+  def _on_carrot_v2_update(self, v2_state: CarrotNaviV2State) -> None:
+    """Bridge CarrotNavi v2 (TCP 7714) updates into C-ITS diagnostics and cereal navRoute."""
+    snap = v2_state.snapshot()
+    now_mono = time.monotonic()
+    rl = snap.get("road_limit")
+    ts = snap.get("traffic_signal")
+    is_hwy = bool(rl.get("is_highway", False)) if isinstance(rl, dict) else False
+    if ts is not None or not snap.get("connected", False):
+      self._maybe_log_cits_rx("rx_v2", str(snap.get("remote_ip") or ""), ts, is_hwy, now_mono)
+
+    coords = snap.get("route_coords") or []
+    sig = (
+      len(coords),
+      round(coords[0]["latitude"], 5) if coords else 0.0,
+      round(coords[0]["longitude"], 5) if coords else 0.0,
+      round(coords[-1]["latitude"], 5) if coords else 0.0,
+      round(coords[-1]["longitude"], 5) if coords else 0.0,
+    )
+    if sig != self._last_v2_route_sig:
+      self._last_v2_route_sig = sig
+      pm = self._ensure_route_pm()
+      if pm is not None:
+        try:
+          msg = messaging.new_message('navRoute', valid=True)
+          if coords:
+            msg.navRoute.coordinates = coords
+          pm.send('navRoute', msg)
+        except Exception:
+          pass
+
   def ingest_route_instruction(self, json_obj: dict, client_ip: str = "") -> dict | None:
     now_mono = time.monotonic()
     raw_keys, raw_preview = _summarize_raw_packet(json_obj)
@@ -1892,6 +1948,22 @@ def publish_thread(server):
       broadcast_gateways = list(server.broadcast_gateways)
       broadcast_addrs = list(server.broadcast_addrs)
 
+    v2_snap = server.carrot_v2_state.snapshot()
+    v2_connected = bool(v2_snap.get("connected", False))
+    v2_road_limit = v2_snap.get("road_limit")
+    v2_traffic_signal = v2_snap.get("traffic_signal")
+    v2_tbt = v2_snap.get("tbt")
+    v2_lane_guidance = v2_snap.get("lane_guidance") or {}
+    v2_route_curve = v2_snap.get("route_curve") or {}
+    v2_route_coords = v2_snap.get("route_coords") or []
+    v2_last_speed_upd = float(v2_snap.get("last_speed_updated_mono", 0.0) or 0.0)
+    v2_last_ts_upd = float(v2_snap.get("last_ts_updated_mono", 0.0) or 0.0)
+    v2_last_tbt_upd = float(v2_snap.get("last_tbt_updated_mono", 0.0) or 0.0)
+    v2_last_valid_raw = float(v2_snap.get("last_valid_mono", 0.0) or 0.0)
+    # While the v2 control WebSocket is open and has produced valid data, `on_change` streams
+    # remain fresh indefinitely until a tombstone or control disconnect arrives.
+    v2_last_valid_eff = now if (v2_connected and v2_last_valid_raw > 0.0) else v2_last_valid_raw
+
     ext_protocol, ext_active, road_limit, traffic_signal, last_updated, last_valid_data_mono = resolve_external_protocol(
       nda_active=nda_ext_active,
       nda_road_limit=nda_road_limit,
@@ -1904,6 +1976,11 @@ def publish_thread(server):
       carrot_last_updated=carrot_last_updated,
       carrot_last_valid_mono=carrot_last_valid_mono,
       now=now,
+      v2_connected=v2_connected,
+      v2_road_limit=v2_road_limit,
+      v2_traffic_signal=v2_traffic_signal,
+      v2_last_updated=v2_last_speed_upd,
+      v2_last_valid_mono=v2_last_valid_eff,
     )
 
     v_ego_q.append(v_ego_now)
@@ -2036,7 +2113,12 @@ def publish_thread(server):
       navi.currentRoadName = str(rl_d.get("current_road_name", "") or "")
       navi.isNda2 = bool(rl_d.get("is_nda2", False))
 
-      ts_last_upd = carrot_last_ts_updated if ext_protocol == "carrotlink" else nda_last_ts_updated
+      if ext_protocol == "carrotnavi_v2":
+        ts_last_upd = v2_last_ts_upd
+      elif ext_protocol == "carrotlink":
+        ts_last_upd = carrot_last_ts_updated
+      else:
+        ts_last_upd = nda_last_ts_updated
       ts_age = min(3.5, max(0.0, now - ts_last_upd)) if ts_last_upd > 0.0 else 0.0
       raw_ts_dist = _safe_int(ts_d.get("distance", 0))
       adj_ts_dist = max(0, int(round(raw_ts_dist - ts_age * max(v_ego, 0.0)))) if raw_ts_dist > 0 else 0
@@ -2054,7 +2136,7 @@ def publish_thread(server):
         'distance': adj_ts_dist,
       }
 
-      t = max(now - last_updated, 0.0)
+      t = max(now - last_updated, 0.0) if last_updated > 0.0 else 0.0
       s = t * max(v_ego, 0.0)
       navi.camLimitSpeedLeftDist, navi.camRearPassed = rear_motion.update(
         navi.camType, rl_d.get("cam_limit_speed_left_dist", 0),
@@ -2080,8 +2162,20 @@ def publish_thread(server):
 
     nda_connected_live = nda_ext_active in (NAVI_ACTIVE_EXTERNAL_NDA, NAVI_ACTIVE_EXTERNAL_HDA)
     carrot_connected_live = carrot_ext_active in (NAVI_ACTIVE_EXTERNAL_NDA, NAVI_ACTIVE_EXTERNAL_HDA)
+    v2_rx_packets = int(v2_snap.get("rx_packets", 0) or 0)
+    v2_rx_errors = int(v2_snap.get("rx_errors", 0) or 0)
+    v2_remote_ip = str(v2_snap.get("remote_ip") or "")
+    v2_last_rx_mono = float(v2_snap.get("last_rx_mono", 0.0) or 0.0)
+    v2_last_error = str(v2_snap.get("last_error") or "")
     any_ext_linked = ext_active in (NAVI_ACTIVE_EXTERNAL_NDA, NAVI_ACTIVE_EXTERNAL_HDA)
-    if ext_protocol == "carrotlink":
+    if ext_protocol == "carrotnavi_v2":
+      last_remote_ip = v2_remote_ip or carrot_last_remote_ip or nda_last_remote_ip
+      last_rx_mono = v2_last_rx_mono
+      last_error_msg = v2_last_error or carrot_last_error_msg or nda_last_error_msg
+      if v2_snap.get("last_raw_keys"):
+        last_raw_keys = list(v2_snap.get("last_raw_keys") or [])
+        last_raw_preview = str(v2_snap.get("last_raw_preview") or "")
+    elif ext_protocol == "carrotlink":
       last_remote_ip = carrot_last_remote_ip or nda_last_remote_ip
       last_rx_mono = carrot_last_rx_mono
       last_error_msg = carrot_last_error_msg or nda_last_error_msg
@@ -2091,10 +2185,10 @@ def publish_thread(server):
       last_error_msg = nda_last_error_msg or carrot_last_error_msg
     else:
       last_remote_ip = nda_last_remote_ip if nda_last_rx_mono >= carrot_last_rx_mono else carrot_last_remote_ip
-      last_rx_mono = max(nda_last_rx_mono, carrot_last_rx_mono)
-      last_error_msg = nda_last_error_msg or carrot_last_error_msg
-    rx_packets = nda_rx_packets + carrot_rx_packets
-    rx_errors = nda_rx_errors + carrot_rx_errors
+      last_rx_mono = max(nda_last_rx_mono, carrot_last_rx_mono, v2_last_rx_mono)
+      last_error_msg = v2_last_error or nda_last_error_msg or carrot_last_error_msg
+    rx_packets = nda_rx_packets + carrot_rx_packets + v2_rx_packets
+    rx_errors = nda_rx_errors + carrot_rx_errors + v2_rx_errors
 
     if source == "external":
       fb_reason = "ok"
@@ -2104,12 +2198,16 @@ def publish_thread(server):
       fb_reason = "ext_empty_fallback_stock" if any_ext_linked else "ext_no_udp_fallback_stock"
     else:
       fb_reason = "waiting_udp_and_stock"
-    # Resolve active Priority-1 external TBT (freshest between nMirrorOS TCP 2845 and CarrotLink UDP 7706)
+    # Resolve active Priority-1 external TBT (CarrotNavi v2 TCP 7714 > freshest between nMirrorOS TCP 2845 and CarrotLink UDP 7706)
     active_tbt: dict | None = None
     active_tbt_ts = 0.0
+    v2_tbt_ok = v2_connected and isinstance(v2_tbt, dict) and bool(v2_tbt.get("active"))
     c_ok = isinstance(carrot_tbt, dict) and bool(carrot_tbt.get("active"))
     n_ok = isinstance(nmirror_tbt, dict) and bool(nmirror_tbt.get("active"))
-    if n_ok and (not c_ok or nmirror_tbt_updated >= carrot_tbt_updated):
+    if v2_tbt_ok:
+      active_tbt = dict(v2_tbt)
+      active_tbt_ts = v2_last_tbt_upd
+    elif n_ok and (not c_ok or nmirror_tbt_updated >= carrot_tbt_updated):
       active_tbt = dict(nmirror_tbt)
       active_tbt_ts = nmirror_tbt_updated
     elif c_ok:
@@ -2121,13 +2219,18 @@ def publish_thread(server):
       if raw_d > 0:
         active_tbt["dist_m"] = max(0, int(round(raw_d - tbt_age * v_ego)))
 
+    eff_route_coords_count = len(v2_route_coords) if (v2_connected and v2_route_coords) else route_coords_count
+    v2_rec_lanes = tuple(v2_lane_guidance.get("recommended_lanes") or ()) if v2_connected else ()
+    v2_crv_kph = int(round(float(v2_route_curve.get("target_speed_kph", 0.0) or 0.0))) if (v2_connected and v2_route_curve.get("active")) else 0
+
     status_sig = (
       source, ext_protocol, eff_active, fb_reason, last_remote_ip,
       int(navi.roadLimitSpeed), int(navi.camLimitSpeed),
       route_listening, route_rx_packets,
+      bool(v2_snap.get("listening", False)), v2_connected, v2_rx_packets, v2_rec_lanes, v2_crv_kph,
       (active_tbt.get("source"), active_tbt.get("dir"), int(active_tbt.get("dist_m", 0) // 5)) if isinstance(active_tbt, dict) else None,
     )
-    shm_interval = 0.35 if (isinstance(active_tbt, dict) and active_tbt.get("active")) else 1.0
+    shm_interval = 0.35 if ((isinstance(active_tbt, dict) and active_tbt.get("active")) or v2_connected) else 1.0
     if (now - last_status_shm_mono) >= shm_interval or status_sig != last_status_sig:
       last_status_shm_mono = now
       last_status_sig = status_sig
@@ -2141,6 +2244,17 @@ def publish_thread(server):
         "nda_connected": bool(any_ext_linked),
         "nda_connected_live": bool(nda_connected_live),
         "carrot_connected": bool(carrot_connected_live),
+        "carrot_v2_listening": bool(v2_snap.get("listening", False)),
+        "carrot_v2_connected": bool(v2_connected),
+        "carrot_v2_session_id": str(v2_snap.get("session_id") or ""),
+        "carrot_v2_app_version": str(v2_snap.get("app_version") or ""),
+        "carrot_v2_remote_ip": v2_remote_ip,
+        "carrot_v2_rx_packets": v2_rx_packets,
+        "carrot_v2_rx_errors": v2_rx_errors,
+        "carrot_v2_last_rx_age_s": round(max(0.0, now - v2_last_rx_mono), 1) if v2_last_rx_mono > 0.0 else None,
+        "carrot_v2_last_error": v2_last_error,
+        "carrot_v2_off_route": bool(v2_snap.get("off_route", False)),
+        "carrot_v2_streams": list(v2_snap.get("streams") or []),
         "fallback_reason": fb_reason,
         "remote_ip": last_remote_ip,
         "rx_packets": rx_packets,
@@ -2166,7 +2280,7 @@ def publish_thread(server):
         "route_last_raw_keys": route_last_raw_keys,
         "route_last_raw_preview": route_last_raw_preview,
         "route_last_error": route_last_error_msg,
-        "route_coords_count": route_coords_count,
+        "route_coords_count": eff_route_coords_count,
         "last_rx_age_s": round(max(0.0, now - last_rx_mono), 1) if last_rx_mono > 0.0 else None,
         "last_valid_age_s": round(max(0.0, now - last_valid_data_mono), 1) if last_valid_data_mono > 0.0 else None,
         "last_error": last_error_msg,
@@ -2186,6 +2300,8 @@ def publish_thread(server):
         "pub_cam_type": int(navi.camType),
         "is_highway": bool(navi.isHighway),
         "law_zones": extract_korea_law_zones(rl_diag),
+        "lane_guidance": v2_lane_guidance if v2_connected else {"active": False, "count": 0, "recommended_lanes": [], "available_lanes": []},
+        "route_curve": v2_route_curve if v2_connected else {"active": False, "target_speed_kph": 0.0, "points_count": 0},
         "tbt": active_tbt if isinstance(active_tbt, dict) else {"active": False, "dir": "none", "dist_m": 0, "label": ""},
       })
 
@@ -2288,6 +2404,12 @@ def main():
 
   server = NaviServer()
   route_tcp = start_route_tcp_server(server, "0.0.0.0", Port.ROUTE_RECEIVE_PORT)
+  carrot_v2_tcp = start_carrot_navi_v2_server(
+    server.carrot_v2_state,
+    host="0.0.0.0",
+    port=Port.CARROT_NAVI_V2_PORT,
+    stop_event=terminate_flag,
+  )
 
   navi_gps = Thread(target=navi_gps_thread, daemon=True)
   navi_gps.start()
@@ -2339,6 +2461,12 @@ def main():
   except Exception as e:
     server.last_exception = e
   finally:
+    if carrot_v2_tcp is not None:
+      try:
+        carrot_v2_tcp.shutdown()
+        carrot_v2_tcp.server_close()
+      except Exception:
+        pass
     if route_tcp is not None:
       try:
         route_tcp.shutdown()

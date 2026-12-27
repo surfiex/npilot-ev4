@@ -1521,6 +1521,9 @@ class HudTelemetryState:
       self.tbt_next_dist_m = 0
       self.tbt_turn_source = 0
       self.tbt_source = ""
+      self.tmap_rec_lanes: list[int] = []
+      self.tmap_lane_count = 0
+      self.route_curve_kph = 0.0
       self.gps_valid = False
       self.gps_lat = 0.0
       self.gps_lon = 0.0
@@ -1709,15 +1712,28 @@ class HudTelemetryState:
     self.gps_heading_deg = _finite(gps.get("heading_deg", 0.0), 0.0)
 
   def apply_navi_tbt(self, nda_status: dict[str, Any] | None) -> None:
-    """Apply 1st-priority external TBT (nMirrorOS TCP 2845 or CarrotLink UDP 7706) over stock 0x2A3 TBT when live."""
+    """Apply 1st-priority external TBT (CarrotNavi v2 TCP 7714, nMirrorOS TCP 2845, or CarrotLink UDP 7706) over stock 0x2A3 TBT."""
     if not isinstance(nda_status, dict):
       return
+    lg = nda_status.get("lane_guidance")
+    if isinstance(lg, dict) and bool(lg.get("active", False)):
+      self.tmap_lane_count = max(0, int(_finite(lg.get("count", 0), 0)))
+      self.tmap_rec_lanes = [int(x) for x in (lg.get("recommended_lanes") or ()) if int(x) > 0]
+    else:
+      self.tmap_lane_count = 0
+      self.tmap_rec_lanes = []
+    rc = nda_status.get("route_curve")
+    if isinstance(rc, dict) and bool(rc.get("active", False)):
+      self.route_curve_kph = max(0.0, _finite(rc.get("target_speed_kph", 0.0), 0.0))
+    else:
+      self.route_curve_kph = 0.0
+
     tbt = nda_status.get("tbt")
     if isinstance(tbt, dict) and bool(tbt.get("active", False)):
       tdir = str(tbt.get("dir") or "none")
       if tdir and tdir != "none":
         tbt_src = str(tbt.get("source") or "carrotlink").strip().lower()
-        if tbt_src not in ("nmirror", "carrotlink", "nda"):
+        if tbt_src not in ("carrotnavi_v2", "nmirror", "carrotlink", "nda"):
           tbt_src = "carrotlink"
         self.tbt_active = True
         self.tbt_dir = tdir
@@ -5403,8 +5419,9 @@ class TurzxHudRenderer:
       gx = cap_x0 + 92 + gi * 28
       od.rounded_rectangle((gx, cap_cy - 4, gx + 22, cap_cy + 4), radius=4, fill=(56, 189, 248, 255) if gi < st.gap_bars else (51, 65, 85, 190))
     tbt_src_lbl = (
-      "nMirror TBT" if st.tbt_source == "nmirror"
-      else ("외부네비 TBT" if st.tbt_source == "carrotlink" else "순정내비 TBT")
+      "Carrot v2 TBT" if st.tbt_source == "carrotnavi_v2"
+      else ("nMirror TBT" if st.tbt_source == "nmirror"
+      else ("외부네비 TBT" if st.tbt_source == "carrotlink" else "순정내비 TBT"))
     )
     mid_s = (f"{lane_badge} · {tbt_src_lbl}" if (lane_badge and tbt_show) else (f"{lane_badge} · 카메라 AR" if lane_badge else "실차 카메라 AR"))
     mid_col = (249, 168, 212, 255) if tbt_turn_mode in (-2, -1, 1, 2) else (134, 239, 172, 255)
@@ -12574,7 +12591,10 @@ class TurzxHudController:
     diag_road_lim = int(_finite(nda_diag.get("pub_road_limit_kph", 0), 0))
 
     if eff_active == 1:
-      if diag_proto == "carrotlink":
+      if diag_proto == "carrotnavi_v2":
+        src = "carrotnavi_v2"
+        lbl = "1순위 CarrotNavi v2 (TCP 7714)"
+      elif diag_proto == "carrotlink":
         src = "carrotlink"
         lbl = "1순위 CarrotLink (외부 내비)"
       else:
@@ -12617,6 +12637,18 @@ class TurzxHudController:
       "carrot_rx_packets": int(_finite(nda_diag.get("carrot_rx_packets", 0), 0)),
       "carrot_remote_ip": str(nda_diag.get("carrot_remote_ip") or ""),
       "carrot_broadcast_count": int(_finite(nda_diag.get("carrot_broadcast_count", 0), 0)),
+      "carrot_v2_listening": bool(nda_diag.get("carrot_v2_listening", False)),
+      "carrot_v2_connected": bool(nda_diag.get("carrot_v2_connected", False)),
+      "carrot_v2_app_version": str(nda_diag.get("carrot_v2_app_version") or ""),
+      "carrot_v2_remote_ip": str(nda_diag.get("carrot_v2_remote_ip") or ""),
+      "carrot_v2_rx_packets": int(_finite(nda_diag.get("carrot_v2_rx_packets", 0), 0)),
+      "carrot_v2_rx_errors": int(_finite(nda_diag.get("carrot_v2_rx_errors", 0), 0)),
+      "carrot_v2_last_rx_age_s": nda_diag.get("carrot_v2_last_rx_age_s"),
+      "carrot_v2_last_error": str(nda_diag.get("carrot_v2_last_error") or ""),
+      "carrot_v2_off_route": bool(nda_diag.get("carrot_v2_off_route", False)),
+      "carrot_v2_streams": list(nda_diag.get("carrot_v2_streams") or []),
+      "lane_guidance": nda_diag.get("lane_guidance") if isinstance(nda_diag.get("lane_guidance"), dict) else {"active": False, "count": 0, "recommended_lanes": []},
+      "route_curve": nda_diag.get("route_curve") if isinstance(nda_diag.get("route_curve"), dict) else {"active": False, "target_speed_kph": 0.0, "points_count": 0},
       "route_listening": bool(nda_diag.get("route_listening", False)),
       "route_rx_packets": int(_finite(nda_diag.get("route_rx_packets", 0), 0)),
       "route_rx_errors": int(_finite(nda_diag.get("route_rx_errors", 0), 0)),
