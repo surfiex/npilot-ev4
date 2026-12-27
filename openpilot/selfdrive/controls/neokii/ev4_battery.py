@@ -8,7 +8,7 @@ import threading
 import time
 from typing import Any, Callable
 
-EV4_BATT_CAN_ADDRS = (0x055, 0x120, 0x150, 0x215, 0x21A, 0x225, 0x235, 0x255, 0x2B5, 0x2FA, 0x320)
+EV4_BATT_CAN_ADDRS = (0x055, 0x120, 0x150, 0x215, 0x21A, 0x225, 0x235, 0x255, 0x2B0, 0x2B5, 0x2FA, 0x31A, 0x320)
 EV4_BMS_UDS_TX_ADDR = 0x7E4
 EV4_BMS_UDS_RX_ADDR = 0x7EC
 EV4_BMS_UDS_FC_FRAME = b"\x30\x00\x19\x00\x00\x00\x00\x00"  # ISO-TP Flow Control: CTS, BS=0, STmin=25ms
@@ -548,6 +548,9 @@ class Ev4BatteryDecoder:
     self.obd_tpms: list[dict[str, Any]] = []
     self.obd_hvac_indoor_c: float | None = None
     self.obd_hvac_outdoor_c: float | None = None
+    self.hvac_indoor_c: float | None = None
+    self.hvac_outdoor_c: float | None = None
+    self.hvac_source: str = ""
     self.obd_source: str = ""
     self.obd_cells_mv: list[int] = [0] * EV4_CELL_COUNT
     self.op_time_sec: int | None = None
@@ -620,6 +623,9 @@ class Ev4BatteryDecoder:
       "obd_tpms": list(self.obd_tpms),
       "obd_hvac_indoor_c": self.obd_hvac_indoor_c,
       "obd_hvac_outdoor_c": self.obd_hvac_outdoor_c,
+      "hvac_indoor_c": self.hvac_indoor_c if self.hvac_indoor_c is not None else self.obd_hvac_indoor_c,
+      "hvac_outdoor_c": self.hvac_outdoor_c if self.hvac_outdoor_c is not None else self.obd_hvac_outdoor_c,
+      "hvac_source": self.hvac_source or ("obd" if (self.obd_hvac_indoor_c is not None or self.obd_hvac_outdoor_c is not None) else ""),
       "obd_source": self.obd_source,
       "obd_cells_mv": list(self.obd_cells_mv) if any(self.obd_cells_mv) else [],
       "op_time_sec": self.op_time_sec,
@@ -1168,6 +1174,33 @@ class Ev4BatteryDecoder:
               self.cells_mv[idx] = mv
               updated = True
 
+    elif addr == 0x2B0 and len(dat) >= 12:
+      # Verified Kia EV4 Bus 0 0x2B0 (32B, 5Hz): dat[10] = outdoor ambient temp (0.5 C offset -40, cross-checked vs 0x7B3)
+      raw_out = dat[10]
+      if 0 < raw_out < 0xFE:
+        t_out = round(raw_out * 0.5 - 40.0, 1)
+        if -40.0 <= t_out <= 80.0:
+          self.hvac_outdoor_c = t_out
+          self.hvac_source = "bus0"
+          updated = True
+
+    elif addr == 0x31A and len(dat) >= 10:
+      # Verified Kia EV4 Bus 0 0x31A (32B, 1Hz, DATC/HVAC): dat[8] = outdoor temp, dat[9] = cabin indoor temp (0.5 C offset -40)
+      raw_out = dat[8]
+      raw_in = dat[9]
+      if 0 < raw_out < 0xFE:
+        t_out = round(raw_out * 0.5 - 40.0, 1)
+        if -40.0 <= t_out <= 80.0:
+          self.hvac_outdoor_c = t_out
+          self.hvac_source = "bus0"
+          updated = True
+      if 0 < raw_in < 0xFE:
+        t_in = round(raw_in * 0.5 - 40.0, 1)
+        if -40.0 <= t_in <= 80.0:
+          self.hvac_indoor_c = t_in
+          self.hvac_source = "bus0"
+          updated = True
+
     elif addr == 0x320 and len(dat) >= 8:
       if self._update_soc(dat[7], "0x320"):
         updated = True
@@ -1240,6 +1273,9 @@ class Ev4BatteryDecoder:
       "obd_tpms": list(self.obd_tpms),
       "obd_hvac_indoor_c": self.obd_hvac_indoor_c,
       "obd_hvac_outdoor_c": self.obd_hvac_outdoor_c,
+      "hvac_indoor_c": self.hvac_indoor_c if self.hvac_indoor_c is not None else self.obd_hvac_indoor_c,
+      "hvac_outdoor_c": self.hvac_outdoor_c if self.hvac_outdoor_c is not None else self.obd_hvac_outdoor_c,
+      "hvac_source": self.hvac_source or ("obd" if (self.obd_hvac_indoor_c is not None or self.obd_hvac_outdoor_c is not None) else ""),
       "obd_source": self.obd_source,
       "op_time_sec": self.op_time_sec,
       "op_time_hr": self.op_time_hr,
@@ -1317,6 +1353,13 @@ class Ev4BatteryDecoder:
       self.kwh_discharged = max(self.kwh_discharged, float(data["kwh_discharged"]))
     if data.get("kwh_regen") is not None:
       self.kwh_regen = max(self.kwh_regen, float(data["kwh_regen"]))
+    if data.get("hvac_source") == "bus0":
+      if data.get("hvac_indoor_c") is not None:
+        self.hvac_indoor_c = round(float(data["hvac_indoor_c"]), 1)
+        self.hvac_source = "bus0"
+      if data.get("hvac_outdoor_c") is not None:
+        self.hvac_outdoor_c = round(float(data["hvac_outdoor_c"]), 1)
+        self.hvac_source = "bus0"
     self.last_rx_wall = float(data.get("updated_wall") or self.last_rx_wall)
     if self.last_rx_mono <= 0.0:
       self.last_rx_mono = time.monotonic()
@@ -1370,6 +1413,9 @@ class Ev4BatteryDecoder:
       "obd_tpms": list(self.obd_tpms),
       "obd_hvac_indoor_c": self.obd_hvac_indoor_c,
       "obd_hvac_outdoor_c": self.obd_hvac_outdoor_c,
+      "hvac_indoor_c": self.hvac_indoor_c if self.hvac_indoor_c is not None else self.obd_hvac_indoor_c,
+      "hvac_outdoor_c": self.hvac_outdoor_c if self.hvac_outdoor_c is not None else self.obd_hvac_outdoor_c,
+      "hvac_source": self.hvac_source or ("obd" if (self.obd_hvac_indoor_c is not None or self.obd_hvac_outdoor_c is not None) else ""),
       "obd_source": self.obd_source,
       "op_time_sec": self.op_time_sec,
       "op_time_hr": self.op_time_hr,

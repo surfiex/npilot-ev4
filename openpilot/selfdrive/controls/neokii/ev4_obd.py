@@ -1,26 +1,24 @@
-"""EV4 Dual-Transport Read-Only OBD-II Engine:
-1) Offroad / P-gear Harness-Direct OBD-II (`comma power v3` / `CAN_MODE_OBD_CAN2`)
-2) Independent Wired USB-Serial ELM327/STN OBD-II (e.g. `OBDLink EX/SX`, FTDI/CP210x/PL2303/CH340)
+"""EV4 Offroad Harness-Direct Read-Only OBD-II Engine (comma power v3 / CAN_MODE_OBD_CAN2).
 
 Architecture & Safety Invariants:
-- Stock AGNOS OS 100% untouched: all Bluetooth (BLE/SPP/rfcomm) and Wi-Fi/TCP bridges remain removed.
-- Driving-time Bus 1 ACAN (52-track radar, Korean lane markings, section speed cameras) is 100% untouched:
-  * Harness OBD acquires a short-lived TTL lease (`/dev/shm/ev4_harness_obd_lease`, max 15s) ONLY while offroad
-    (or P-gear temporary offroad pause) and reverts immediately on release/expiry/onroad.
-  * Wired USB-Serial OBD runs on an independent USB serial port (`/dev/ttyUSB*` or `/dev/ttyACM*`) via an OBD
-    Y-splitter and NEVER acquires `/dev/shm/ev4_harness_obd_lease` or `/dev/shm/ev4_obd_park_pause_lease`.
-- USB port safety filter strictly allows known ELM327/STN USB-UART bridge VID/PIDs and explicitly blocks
-  Quectel/Qualcomm LTE modems, TURZX HUD, comma panda, and u-blox GNSS even if specified manually.
-- READ-ONLY WHITELIST (enforced before any frame is sent on BOTH transports):
-  Only UDS Service 0x22 ReadDataByIdentifier requests targeting 0x700..0x7F7 are allowed, and USB-Serial
-  AT commands are restricted to a strict whitelist (`_SAFE_AT_RE`). Any write (0x2E), clear-DTC (0x14),
-  ECU reset (0x11), security access (0x27), or routine control (0x31) raises `ValueError` unconditionally.
+- Exclusively uses the existing comma power v3 harness wired directly to the comma 4 panda.
+  All Bluetooth (BLE/SPP), Wi-Fi/TCP bridge, and USB-Serial ELM327 dongle transports have been removed.
+- STRICTLY OFFROAD ONLY:
+  Acquires a short-lived TTL lease (`/dev/shm/ev4_harness_obd_lease`, max 15s) while offroad
+  (`deviceState.started == False`). `pandad` switches Bus 1 to `SAFETY_ELM327 (param=0 -> CAN_MODE_OBD_CAN2)`
+  only while `!is_onroad` and the lease is valid, and immediately reverts to `NO_OUTPUT` / `CAN_MODE_NORMAL`
+  when the lease is released, expires, or onroad begins.
+- Driving-time Bus 1 ACAN (52-track radar, Korean lane markings, section speed cameras) is 100% untouched.
+  During driving, `loggerd` already records all Bus 0 / Bus 1 / Bus 2 raw CAN-FD frames to `rlog`.
+- READ-ONLY WHITELIST (enforced before any frame is sent):
+  Only 8-byte ISO-TP UDS Service 0x22 ReadDataByIdentifier requests targeting 0x700..0x7F7 are allowed.
+  Any write (0x2E), clear-DTC (0x14), ECU reset (0x11), security access (0x27), or routine control (0x31)
+  raises `ValueError` unconditionally.
 """
 from __future__ import annotations
 
 from contextlib import suppress
 from datetime import datetime
-import glob
 import gzip
 import json
 import os
@@ -59,54 +57,7 @@ EV4_OBD_CONFIG_DEFAULTS: dict[str, Any] = {
   "poll_interval_s": 15.0,         # Periodic offroad interval (5.0 .. 120.0s)
   "min_voltage_v": 12.0,           # 12V battery protection cutoff for periodic offroad logging (11.8 .. 13.5V)
   "logging_enabled": True,         # Record raw HEX + decoded JSONL.GZ in /data/community/obd_logs
-  "usb_enabled": True,             # Enable independent wired USB-Serial ELM327/STN adapter (stock AGNOS)
-  "usb_onroad_poll": True,         # Real-time onroad TPMS/HVAC temp + BMS polling over wired USB OBD
-  "usb_port": "",                  # Explicit /dev/ttyUSB* or /dev/ttyACM* ("" = auto-detect)
-  "usb_baudrate": 0,               # 0 = auto-probe (115200 -> 38400 -> 500000)
-  "usb_live_interval_s": 5.0,      # Onroad USB live TPMS/HVAC polling interval (2.0 .. 60.0s)
 }
-
-USB_OBD_DEFAULT_BAUDRATES: tuple[int, ...] = (115200, 38400, 500000)
-USB_OBD_ALLOWED_BAUDRATES: frozenset[int] = frozenset({
-  0, 9600, 38400, 57600, 115200, 230400, 500000, 1000000, 2000000,
-})
-ELM_INIT_CMDS: tuple[str, ...] = ("ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATAL", "ATSP6", "ATCAF1")
-_SAFE_AT_RE = re.compile(
-  r"^(ATZ|ATE0|ATL0|ATS0|ATH0|ATAL|ATSP6|ATCAF1|ATI|ATRV|STI|ATSH7[0-9A-F]{2}|ATCRA7[0-9A-F]{2}|ATST[0-9A-F]{2})$"
-)
-_READ_REQ_RE = re.compile(r"^22[0-9A-F]{4}$")
-_OBD_SERIAL_ALLOWED_VIDS: frozenset[str] = frozenset({"0403", "10c4", "067b"})
-_OBD_SERIAL_ALLOWED_VID_PIDS: frozenset[tuple[str, str]] = frozenset({
-  ("1a86", "7523"),  # WCH CH340
-  ("1a86", "5523"),  # WCH CH341
-  ("1a86", "55d4"),  # WCH CH9102
-})
-_BLOCKED_USB_VIDS: frozenset[str] = frozenset({
-  "2c7c",  # Quectel LTE modem
-  "05c6",  # Qualcomm cellular modem / EDL
-  "1cbe",  # TURZX USB HUD
-  "bbaa",  # comma panda
-  "3801",  # comma panda (modern VID)
-  "1546",  # u-blox GNSS
-})
-_BLOCKED_USB_VID_PIDS: frozenset[tuple[str, str]] = frozenset({
-  ("1a86", "5722"),  # Legacy TURZX serial display
-})
-_USB_CHIP_LABELS: dict[str, str] = {
-  "0403": "FTDI (OBDLink EX/SX)",
-  "10c4": "Silicon Labs CP210x",
-  "067b": "Prolific PL2303",
-}
-_USB_VID_PID_LABELS: dict[tuple[str, str], str] = {
-  ("1a86", "7523"): "WCH CH340",
-  ("1a86", "5523"): "WCH CH341",
-  ("1a86", "55d4"): "WCH CH9102",
-}
-EV4_OBD_LIVE_ONROAD_QUERIES: tuple[tuple[int, int], ...] = (
-  (EV4_TPMS_UDS_ECU, EV4_TPMS_UDS_DID),  # 4-wheel TPMS PSI + temp (°C)
-  (EV4_HVAC_UDS_ECU, EV4_HVAC_UDS_DID),  # Cabin indoor / outdoor temp (°C)
-)
-_USB_PORT_PATH_RE = re.compile(r"^/dev/tty(?:USB|ACM)[0-9]+$")
 
 EV4_OBD_LOG_DIR = "/data/community/obd_logs"
 OBD_LOG_MAX_SESSIONS = 60
@@ -242,7 +193,7 @@ def normalize_obd_config(updates: dict[str, Any] | None, base: dict[str, Any] | 
   if isinstance(base, dict):
     out.update({k: base[k] for k in EV4_OBD_CONFIG_DEFAULTS if k in base})
   if isinstance(updates, dict):
-    for bk in ("enabled", "post_drive_scan", "charging_poll_enabled", "logging_enabled", "usb_enabled", "usb_onroad_poll"):
+    for bk in ("enabled", "post_drive_scan", "charging_poll_enabled", "logging_enabled"):
       if bk in updates:
         out[bk] = bool(updates[bk])
     if "poll_interval_s" in updates:
@@ -253,17 +204,6 @@ def normalize_obd_config(updates: dict[str, Any] | None, base: dict[str, Any] | 
       with suppress(Exception):
         mv = float(updates["min_voltage_v"])
         out["min_voltage_v"] = round(max(11.8, min(13.5, mv)), 1)
-    if "usb_port" in updates:
-      raw_p = str(updates["usb_port"] or "").strip()
-      out["usb_port"] = raw_p if _USB_PORT_PATH_RE.fullmatch(raw_p) else ""
-    if "usb_baudrate" in updates:
-      with suppress(Exception):
-        br = int(updates["usb_baudrate"])
-        out["usb_baudrate"] = br if br in USB_OBD_ALLOWED_BAUDRATES else 0
-    if "usb_live_interval_s" in updates:
-      with suppress(Exception):
-        li = float(updates["usb_live_interval_s"])
-        out["usb_live_interval_s"] = round(max(2.0, min(60.0, li)), 1)
   return out
 
 
@@ -763,401 +703,6 @@ class HarnessObdClient:
       "can1_fd": bool(st_now.get("can1_fd", False)),
       "nrc_seen": dict(self.nrc_seen),
       "bus1_other_addrs": other_addrs,
-    }
-
-
-def _usb_vid_pid_for_tty(dev_path: str, sys_tty_root: str = "/sys/class/tty") -> tuple[str, str]:
-  """Walk sysfs parent chain from `/sys/class/tty/<name>/device` to read lowercase USB (vid, pid)."""
-  name = os.path.basename(str(dev_path or ""))
-  if not name:
-    return "", ""
-  sys_dev = os.path.join(sys_tty_root, name, "device")
-  if not os.path.exists(sys_dev):
-    return "", ""
-  cur = os.path.realpath(sys_dev)
-  for _ in range(6):
-    vp = os.path.join(cur, "idVendor")
-    pp = os.path.join(cur, "idProduct")
-    if os.path.isfile(vp) and os.path.isfile(pp):
-      try:
-        with open(vp, "r", encoding="utf-8") as fv, open(pp, "r", encoding="utf-8") as fp:
-          return fv.read().strip().lower(), fp.read().strip().lower()
-      except OSError:
-        return "", ""
-    parent = os.path.dirname(cur)
-    if parent == cur:
-      break
-    cur = parent
-  return "", ""
-
-
-def _usb_chip_label(vid: str, pid: str) -> str:
-  v = str(vid or "").lower()
-  p = str(pid or "").lower()
-  if (v, p) in _USB_VID_PID_LABELS:
-    return _USB_VID_PID_LABELS[(v, p)]
-  return _USB_CHIP_LABELS.get(v, f"USB {v}:{p}" if v else "unknown")
-
-
-def is_obd_usb_serial_port(dev_path: str, *, sys_tty_root: str = "/sys/class/tty") -> bool:
-  """Return True only for whitelisted wired USB-Serial ELM327/STN bridges (never BT, modem, HUD, panda, GNSS)."""
-  name = os.path.basename(str(dev_path or ""))
-  if not (name.startswith("ttyUSB") or name.startswith("ttyACM")):
-    return False
-  vid, pid = _usb_vid_pid_for_tty(dev_path, sys_tty_root=sys_tty_root)
-  if not vid or vid in _BLOCKED_USB_VIDS or (vid, pid) in _BLOCKED_USB_VID_PIDS:
-    return False
-  return (vid in _OBD_SERIAL_ALLOWED_VIDS) or ((vid, pid) in _OBD_SERIAL_ALLOWED_VID_PIDS)
-
-
-def list_usb_obd_ports(
-  *,
-  dev_patterns: tuple[str, ...] = ("/dev/ttyUSB*", "/dev/ttyACM*"),
-  sys_tty_root: str = "/sys/class/tty",
-) -> list[dict[str, str]]:
-  """Return sorted list of safe wired USB-Serial ELM327/STN adapter ports."""
-  found: list[dict[str, str]] = []
-  seen: set[str] = set()
-  for pat in dev_patterns:
-    for p in sorted(glob.glob(pat)):
-      if p in seen:
-        continue
-      seen.add(p)
-      if not is_obd_usb_serial_port(p, sys_tty_root=sys_tty_root):
-        continue
-      vid, pid = _usb_vid_pid_for_tty(p, sys_tty_root=sys_tty_root)
-      found.append({
-        "port": p,
-        "vid": vid,
-        "pid": pid,
-        "chip": _usb_chip_label(vid, pid),
-      })
-  found.sort(key=lambda d: d["port"])
-  return found
-
-
-def _has_pyserial() -> bool:
-  try:
-    import serial  # noqa: F401
-    return True
-  except Exception:
-    return False
-
-
-def parse_elm327_uds_reply(resp: str, did: int) -> tuple[bytes, int | None]:
-  """Parse ELM327/STN ASCII response -> `(full_62_payload_bytes, nrc_or_none)`.
-
-  Handles single-frame replies, ISO-TP multi-frame (`01A\\n0:62C00B...\\n1:...`), leading
-  `SEARCHING...` / `BUS INIT...` noise lines, and UDS negative responses (`7F 22 <nrc>`).
-  """
-  if not resp:
-    return b"", None
-  raw_s = str(resp).replace("\r", "\n").replace(">", "\n")
-  clean_lines: list[str] = []
-  for ln in raw_s.splitlines():
-    st = ln.strip()
-    if not st:
-      continue
-    up = st.upper()
-    if up.startswith(("SEARCHING", "BUS INIT")):
-      continue
-    clean_lines.append(st)
-  if not clean_lines:
-    return b"", None
-
-  joined = "\n".join(clean_lines)
-  upper = joined.upper()
-  echo = f"62{int(did) & 0xFFFF:04X}"
-  if echo not in upper.replace(" ", "").replace("\n", ""):
-    if any(tok in upper for tok in ("NO DATA", "UNABLE TO CONNECT", "STOPPED", "CAN ERROR")):
-      return b"", None
-    # Detect UDS Negative Response 7F 22 <nrc>
-    compact_lines = [re.sub(r"^[0-9A-F]+:", "", ln.strip(), flags=re.I) for ln in clean_lines]
-    hx_err = "".join(re.findall(r"[0-9A-Fa-f]{2}", "".join(compact_lines).replace(" ", ""))).upper()
-    m_nrc = re.search(r"7F22([0-9A-F]{2})", hx_err)
-    if m_nrc:
-      return b"", int(m_nrc.group(1), 16)
-    if "ERROR" in upper:
-      return b"", None
-    return b"", None
-
-  total: int | None = None
-  first_idx = 0
-  if re.fullmatch(r"[0-9A-Fa-f]{3}", clean_lines[0]):
-    total = int(clean_lines[0], 16)
-    first_idx = 1
-  else:
-    m_hdr = re.match(r"^([0-9A-Fa-f]{3})\s+", clean_lines[0])
-    if m_hdr:
-      total = int(m_hdr.group(1), 16)
-      clean_lines[0] = clean_lines[0][m_hdr.end():]
-
-  body_parts: list[str] = []
-  for ln in clean_lines[first_idx:]:
-    stripped_ln = re.sub(r"^[0-9A-F]+:\s*", "", ln.strip(), flags=re.I)
-    body_parts.append(stripped_ln)
-  hx = "".join(re.findall(r"[0-9A-Fa-f]{2}", "".join(body_parts).replace(" ", ""))).upper()
-  idx = hx.find(echo)
-  if idx < 0:
-    return b"", None
-  hx_data = hx[idx + len(echo):]
-  raw_body = bytes.fromhex(hx_data[:len(hx_data) - (len(hx_data) % 2)])
-  if total is not None and total >= 3:
-    raw_body = raw_body[:total - 3]
-  if not raw_body:
-    return b"", None
-  return bytes((0x62, (int(did) >> 8) & 0xFF, int(did) & 0xFF)) + raw_body, None
-
-
-class SerialElmLink:
-  """Wired USB-Serial ELM327/STN link via pyserial with strict VID/PID safety guard & baud auto-probe."""
-
-  def __init__(
-    self,
-    port: str = "",
-    baudrate: int = 0,
-    *,
-    sys_tty_root: str = "/sys/class/tty",
-    dev_patterns: tuple[str, ...] = ("/dev/ttyUSB*", "/dev/ttyACM*"),
-  ) -> None:
-    self.port = str(port or "").strip()
-    self.baudrate = int(baudrate or 0)
-    self.sys_tty_root = sys_tty_root
-    self.dev_patterns = dev_patterns
-    self.ser: Any = None
-    self.active_baudrate: int = self.baudrate
-    self.name = f"usb://{self.port or 'auto'}"
-
-  def _validate_port_safety(self, port_path: str) -> None:
-    base = os.path.basename(str(port_path or ""))
-    if not (base.startswith("ttyUSB") or base.startswith("ttyACM")):
-      raise ValueError(f"Disallowed USB OBD serial port: {port_path!r} (only /dev/ttyUSB* or /dev/ttyACM*)")
-    vid, pid = _usb_vid_pid_for_tty(port_path, sys_tty_root=self.sys_tty_root)
-    if vid in _BLOCKED_USB_VIDS or (vid, pid) in _BLOCKED_USB_VID_PIDS:
-      raise ValueError(f"Blocked non-OBD USB device on {port_path} (VID:PID {vid}:{pid})")
-
-  def open(self) -> None:
-    import serial
-
-    target = self.port
-    if not target:
-      ports = list_usb_obd_ports(dev_patterns=self.dev_patterns, sys_tty_root=self.sys_tty_root)
-      if not ports:
-        raise FileNotFoundError("유선 USB OBD-II 어댑터(/dev/ttyUSB*, /dev/ttyACM*)를 찾을 수 없습니다")
-      target = ports[0]["port"]
-    self._validate_port_safety(target)
-
-    bauds = (self.baudrate,) if self.baudrate > 0 else USB_OBD_DEFAULT_BAUDRATES
-    last_exc: Exception | None = None
-    fallback_baud = bauds[0]
-    for br in bauds:
-      ser = None
-      try:
-        ser = serial.Serial(target, baudrate=int(br), timeout=0.1, write_timeout=1.5)
-        if len(bauds) == 1:
-          ser.reset_input_buffer()
-          self.ser = ser
-          self.port = target
-          self.active_baudrate = int(br)
-          self.name = f"usb://{target}@{int(br)}"
-          return
-        # Auto-probe baudrate with read-only ATI
-        ser.reset_input_buffer()
-        ser.write(b"ATI\r")
-        ser.flush()
-        buf = b""
-        end = time.monotonic() + 0.8
-        while b">" not in buf and time.monotonic() < end:
-          chunk = ser.read(256)
-          if chunk:
-            buf += chunk
-        txt = buf.decode("ascii", errors="ignore").upper()
-        if any(tok in txt for tok in ("ELM", "STN", "OBD", "OK")):
-          self.ser = ser
-          self.port = target
-          self.active_baudrate = int(br)
-          self.name = f"usb://{target}@{int(br)}"
-          return
-        ser.close()
-      except Exception as exc:
-        last_exc = exc
-        if ser is not None:
-          with suppress(Exception):
-            ser.close()
-
-    # Fallback: open first configured baudrate cleanly if device didn't echo ATI in time
-    if self.ser is None:
-      try:
-        ser = serial.Serial(target, baudrate=int(fallback_baud), timeout=0.1, write_timeout=1.5)
-        ser.reset_input_buffer()
-        self.ser = ser
-        self.port = target
-        self.active_baudrate = int(fallback_baud)
-        self.name = f"usb://{target}@{int(fallback_baud)}"
-      except Exception as exc:
-        raise ConnectionError(f"USB OBD 포트 열기 실패 ({target}): {last_exc or exc}") from exc
-
-  def cmd(self, text: str, wait_s: float = 2.0) -> str:
-    if self.ser is None:
-      raise ConnectionError("USB-Serial ELM327 link not open")
-    self.ser.reset_input_buffer()
-    self.ser.write((str(text) + "\r").encode("ascii"))
-    self.ser.flush()
-    buf = b""
-    end = time.monotonic() + max(0.1, float(wait_s))
-    while b">" not in buf and time.monotonic() < end:
-      chunk = self.ser.read(256)
-      if chunk:
-        buf += chunk
-    return buf.decode("ascii", errors="ignore")
-
-  def close(self) -> None:
-    ser = self.ser
-    self.ser = None
-    if ser is not None:
-      with suppress(Exception):
-        ser.close()
-
-
-class UsbSerialObdClient:
-  """Strict read-only ELM327/STN UDS 0x22 client over an independent wired USB-Serial adapter."""
-
-  def __init__(
-    self,
-    link: Any | None = None,
-    *,
-    port: str = "",
-    baudrate: int = 0,
-    sys_tty_root: str = "/sys/class/tty",
-  ) -> None:
-    self.link = link if link is not None else SerialElmLink(port=port, baudrate=baudrate, sys_tty_root=sys_tty_root)
-    self.port = str(port or getattr(self.link, "port", "") or "")
-    self.baudrate = int(baudrate or getattr(self.link, "baudrate", 0) or 0)
-    self.elm_version = ""
-    self.name = getattr(self.link, "name", "USB-Serial OBD")
-    self.transport_used = "usb_serial"
-    self.header: int | None = None
-    self.is_open = False
-    self.tx_attempts = 0
-    self.rx_ok_cnt = 0
-    self.err_cnt = 0
-    self.last_nrc: int | None = None
-    self.nrc_seen: dict[str, int] = {}
-
-  def _send_at(self, cmd: str, wait_s: float = 1.5) -> str:
-    c = str(cmd or "").strip().upper()
-    if not _SAFE_AT_RE.fullmatch(c):
-      raise ValueError(f"Disallowed AT command for read-only USB OBD: {c!r}")
-    return str(self.link.cmd(c, wait_s) or "")
-
-  def open(
-    self,
-    *,
-    on_trace: Callable[[str, str], None] | None = None,
-  ) -> None:
-    if on_trace is not None:
-      on_trace(f"USB OBD 연결 시도 ({self.port or '자동 감지'})...", "info")
-    self.link.open()
-    self.port = str(getattr(self.link, "port", self.port) or self.port)
-    self.baudrate = int(getattr(self.link, "active_baudrate", getattr(self.link, "baudrate", self.baudrate)) or self.baudrate)
-    self.name = str(getattr(self.link, "name", f"usb://{self.port}") or f"usb://{self.port}")
-    try:
-      sp6_ok = False
-      caf1_ok = False
-      for c in ELM_INIT_CMDS:
-        reply = self._send_at(c, 3.0 if c == "ATZ" else 1.2)
-        up = reply.upper()
-        if c == "ATZ":
-          ver = re.sub(r"[\r\n>]+", " ", reply).strip()
-          if ver and ("ELM" in up or "STN" in up or "OBD" in up):
-            self.elm_version = ver[:48]
-        elif c == "ATAL":
-          # Older ELM327 clones may answer '?' for ATAL; tolerate gracefully.
-          continue
-        elif c == "ATSP6":
-          sp6_ok = "OK" in up
-        elif c == "ATCAF1":
-          caf1_ok = "OK" in up
-      if not self.elm_version:
-        with suppress(Exception):
-          ati = self._send_at("ATI", 1.0)
-          ver = re.sub(r"[\r\n>]+", " ", ati).strip()
-          if ver:
-            self.elm_version = ver[:48]
-      if not (sp6_ok and caf1_ok):
-        raise ConnectionError(f"ELM327 초기화 실패 (ATSP6={sp6_ok}, ATCAF1={caf1_ok})")
-      self.header = None
-      self.is_open = True
-      if on_trace is not None:
-        v_tag = self.elm_version or "ELM327/STN"
-        on_trace(f"USB OBD 연결 완료: {self.port}@{self.baudrate} ({v_tag})", "ok")
-    except Exception:
-      self.close()
-      raise
-
-  def close(self) -> None:
-    self.is_open = False
-    self.header = None
-    with suppress(Exception):
-      self.link.close()
-
-  def read_did(
-    self,
-    ecu: int,
-    did: int,
-    wait_s: float = 1.2,
-    *,
-    service: int = 0x22,
-    retries: int = 0,
-  ) -> bytes:
-    """Send a strictly read-only UDS 0x22 request over USB-Serial ELM327/STN."""
-    validate_uds_read_request(ecu, service, did)
-    ecu_i = int(ecu)
-    did_i = int(did)
-    req = f"22{did_i & 0xFFFF:04X}"
-    if not _READ_REQ_RE.fullmatch(req):
-      raise ValueError(f"Disallowed non-0x22 UDS command: {req!r}")
-    self.last_nrc = None
-
-    attempts = max(1, int(retries) + 1)
-    pending_retried = False
-    attempt = 0
-    while attempt < attempts:
-      if ecu_i != self.header:
-        self._send_at(f"ATSH{ecu_i:03X}", 0.8)
-        self._send_at(f"ATCRA{ecu_i + 8:03X}", 0.8)
-        self.header = ecu_i
-      self.tx_attempts += 1
-      reply = str(self.link.cmd(req, wait_s) or "")
-      if "CANERROR" in reply.replace(" ", "").upper():
-        self.err_cnt += 1
-        reply = str(self.link.cmd(req, wait_s) or "")
-      payload, nrc = parse_elm327_uds_reply(reply, did_i)
-      if payload:
-        self.rx_ok_cnt += 1
-        return payload
-      if nrc is not None:
-        if nrc == UDS_NRC_RESPONSE_PENDING and not pending_retried:
-          pending_retried = True
-          time.sleep(0.15)
-          continue
-        self.last_nrc = nrc
-        key = f"0x{ecu_i:03X}:0x{did_i:04X}->0x{nrc:02X}"
-        self.nrc_seen[key] = self.nrc_seen.get(key, 0) + 1
-        return b""
-      attempt += 1
-    return b""
-
-  def get_hw_diag_summary(self) -> dict[str, Any]:
-    return {
-      "transport": "usb_serial",
-      "port": self.port,
-      "baudrate": int(self.baudrate),
-      "elm_version": self.elm_version,
-      "tx_attempts": int(self.tx_attempts),
-      "rx_ok_cnt": int(self.rx_ok_cnt),
-      "err_cnt": int(self.err_cnt),
-      "nrc_seen": dict(self.nrc_seen),
     }
 
 
@@ -1747,7 +1292,7 @@ def run_ecu_discovery_scan(
 
 
 class Ev4ObdController:
-  """Dual-transport read-only EV4 OBD-II controller: offroad harness (`comma power v3`) + wired USB-Serial ELM327/STN."""
+  """Offroad-only comma power v3 harness-direct OBD-II controller, logger & 14-ECU discovery scanner."""
 
   def __init__(
     self,
@@ -1759,8 +1304,6 @@ class Ev4ObdController:
     can_io_factory: Callable[[], Any] | None = None,
     lease_path: str = HARNESS_OBD_LEASE_PATH,
     park_pause_lease_path: str = HARNESS_OBD_PARK_PAUSE_PATH,
-    usb_port_lister: Callable[[], list[dict[str, str]]] | None = None,
-    usb_client_factory: Callable[[str, int], Any] | None = None,
   ) -> None:
     self.conf_path = conf_path
     self.uds_cache_path = uds_cache_path
@@ -1770,8 +1313,6 @@ class Ev4ObdController:
     self.lease_path = lease_path
     self.park_pause_lease_path = park_pause_lease_path
     self._park_pause_lease = HarnessObdLease(path=self.park_pause_lease_path, ttl_s=HARNESS_OBD_PARK_PAUSE_TTL_S)
-    self._usb_port_lister = usb_port_lister
-    self._usb_client_factory = usb_client_factory
     self._lock = threading.Lock()
     self._config: dict[str, Any] = load_obd_config(conf_path)
     self._stop_ev = threading.Event()
@@ -1803,19 +1344,6 @@ class Ev4ObdController:
     self._park_pause_active: bool = False
     self._last_hw_diag: dict[str, Any] = {}
     self._state_seen: bool = False
-    self._usb_client: Any = None
-    self._usb_ports: list[dict[str, str]] = []
-    self._usb_last_port_scan_mono: float = 0.0
-    self._usb_connected: bool = False
-    self._usb_port_active: str = ""
-    self._usb_baudrate: int = 0
-    self._usb_elm_version: str = ""
-    self._usb_live_active: bool = False
-    self._usb_backoff_until: float = 0.0
-    self._usb_fail_streak: int = 0
-    self._usb_last_live_mono: float = 0.0
-    self._usb_last_fast_mono: float = 0.0
-    self._usb_last_slow_mono: float = 0.0
     self._trace: list[dict[str, Any]] = []
     self._poll_progress: dict[str, Any] = {
       "running": False,
@@ -1854,97 +1382,6 @@ class Ev4ObdController:
     if self._can_io_factory is not None:
       return self._can_io_factory()
     return CerealHarnessCanIo()
-
-  def _refresh_usb_ports(self, *, force: bool = False) -> list[dict[str, str]]:
-    now = time.monotonic()
-    with self._lock:
-      if not force and self._usb_last_port_scan_mono > 0.0 and (now - self._usb_last_port_scan_mono) < 2.0:
-        return list(self._usb_ports)
-    try:
-      ports = self._usb_port_lister() if self._usb_port_lister is not None else list_usb_obd_ports()
-    except Exception:
-      ports = []
-    with self._lock:
-      self._usb_ports = list(ports)
-      self._usb_last_port_scan_mono = now
-    return list(ports)
-
-  def _make_usb_client(self, port: str, baudrate: int) -> Any:
-    if self._usb_client_factory is not None:
-      return self._usb_client_factory(port, baudrate)
-    return UsbSerialObdClient(port=port, baudrate=baudrate)
-
-  def _usb_available_locked(self, cfg: dict[str, Any] | None = None) -> bool:
-    c = self._config if cfg is None else cfg
-    if not c.get("usb_enabled", True):
-      return False
-    return bool(self._usb_connected or self._usb_ports)
-
-  def _close_usb_client(self) -> None:
-    cli = self._usb_client
-    self._usb_client = None
-    if cli is not None:
-      with suppress(Exception):
-        cli.close()
-    with self._lock:
-      self._usb_connected = False
-      self._usb_live_active = False
-      self._usb_port_active = ""
-      self._usb_baudrate = 0
-      self._usb_elm_version = ""
-      if self._active_transport == "usb_serial":
-        self._active_transport = "harness"
-        self._device_name = HARNESS_OBD_DEVICE_NAME
-
-  def _ensure_usb_client(self, cfg: dict[str, Any]) -> Any | None:
-    if not cfg.get("usb_enabled", True):
-      if self._usb_client is not None:
-        self._close_usb_client()
-      return None
-    if self._usb_client is not None and getattr(self._usb_client, "is_open", True):
-      return self._usb_client
-    now = time.monotonic()
-    if now < self._usb_backoff_until:
-      return None
-    req_port = str(cfg.get("usb_port") or "").strip()
-    ports = self._refresh_usb_ports(force=False)
-    target_port = req_port if req_port else (ports[0]["port"] if ports else "")
-    if not target_port:
-      return None
-    req_baud = int(cfg.get("usb_baudrate") or 0)
-    cli = self._make_usb_client(target_port, req_baud)
-    try:
-      cli.open(on_trace=self._push_trace)
-    except Exception as exc:
-      with suppress(Exception):
-        cli.close()
-      self._usb_fail_streak += 1
-      backoff_s = (3.0, 10.0, 30.0)[min(2, self._usb_fail_streak - 1)]
-      self._usb_backoff_until = time.monotonic() + backoff_s
-      self._push_trace(f"USB OBD 연결 실패 ({backoff_s:.0f}초 후 재시도): {str(exc)[:140]}", "warn")
-      with self._lock:
-        self._usb_connected = False
-        self._usb_live_active = False
-        self._last_error = f"USB OBD 연결 실패: {str(exc)[:140]}"
-      return None
-    self._usb_client = cli
-    self._usb_fail_streak = 0
-    self._usb_backoff_until = 0.0
-    self._usb_last_live_mono = 0.0
-    self._usb_last_fast_mono = 0.0
-    self._usb_last_slow_mono = 0.0
-    active_p = str(getattr(cli, "port", target_port) or target_port)
-    active_br = int(getattr(cli, "baudrate", req_baud) or req_baud)
-    elm_v = str(getattr(cli, "elm_version", "") or "")
-    with self._lock:
-      self._usb_connected = True
-      self._usb_port_active = active_p
-      self._usb_baudrate = active_br
-      self._usb_elm_version = elm_v
-      self._active_transport = "usb_serial"
-      self._device_name = f"USB OBD ({active_p})"
-      self._last_error = ""
-    return cli
 
   def _update_vehicle_state(self, st: dict[str, Any]) -> None:
     with self._lock:
@@ -1987,7 +1424,6 @@ class Ev4ObdController:
     if t is not None and t.is_alive():
       t.join(timeout=3.0)
     self._thread = None
-    self._close_usb_client()
     HarnessObdLease(path=self.lease_path).release()
     self._park_pause_lease.release()
     self._logger.close()
@@ -1999,29 +1435,17 @@ class Ev4ObdController:
   def update_config(self, updates: dict[str, Any]) -> dict[str, Any]:
     nxt = save_obd_config(updates, self.conf_path)
     with self._lock:
-      prev_usb = (self._config.get("usb_port"), self._config.get("usb_baudrate"), self._config.get("usb_enabled"))
       self._config = dict(nxt)
       self._last_error = ""
     if not nxt.get("logging_enabled", True):
       self._logger.close()
-    new_usb = (nxt.get("usb_port"), nxt.get("usb_baudrate"), nxt.get("usb_enabled"))
-    if new_usb != prev_usb:
-      self._usb_backoff_until = 0.0
-      self._usb_fail_streak = 0
-      self._close_usb_client()
     self._wake_ev.set()
     return nxt
 
   def request_manual_poll(self) -> dict[str, Any]:
     park_pause = False
-    usb_mode = False
-    self._refresh_usb_ports(force=False)
     with self._lock:
-      if self._usb_available_locked():
-        usb_mode = True
-        self._last_error = ""
-        err_out = False
-      elif self._is_onroad:
+      if self._is_onroad:
         if self._park_diag_ready:
           park_pause = True
           self._last_error = ""
@@ -2041,29 +1465,19 @@ class Ev4ObdController:
     if err_out:
       self._push_trace(msg, "err")
       return {"ok": False, "error": msg}
-    if usb_mode:
-      self._push_trace("USB OBD 정밀 진단(1회) 요청 접수 — Bus 1 무간섭 실행", "info")
-    elif park_pause:
+    if park_pause:
       self._push_trace("0단계: P단 정차(시동 ON) 확인 — 일시 오프로드 전환 후 OBD 진단 대기열 진입", "info")
     else:
       self._push_trace("정밀 진단(1회) 요청 접수 — 하네스 OBD 대기열 진입", "info")
     self._manual_poll_req_ev.set()
     self._wake_ev.set()
     self.start()
-    out: dict[str, Any] = {"ok": True, "queued": True, "park_pause": park_pause}
-    if usb_mode:
-      out["usb_serial"] = True
-    return out
+    return {"ok": True, "queued": True, "park_pause": park_pause}
 
   def request_ecu_dump(self) -> dict[str, Any]:
     park_pause = False
-    usb_mode = False
-    self._refresh_usb_ports(force=False)
     with self._lock:
-      if self._usb_available_locked():
-        usb_mode = True
-        err_out = False
-      elif self._is_onroad:
+      if self._is_onroad:
         if self._park_diag_ready:
           park_pause = True
           err_out = False
@@ -2087,10 +1501,7 @@ class Ev4ObdController:
       self._ecu_scan_status.update({
         "running": True,
         "progress_pct": 0,
-        "current_ecu": (
-          "USB OBD 연결 준비중..." if usb_mode
-          else ("P단 일시 오프로드 전환 준비중..." if park_pause else "하네스 OBD 연결 준비중...")
-        ),
+        "current_ecu": "P단 일시 오프로드 전환 준비중..." if park_pause else "하네스 OBD 연결 준비중...",
         "current_did": "",
         "ecu_index": 0,
         "ecu_total": len(EV4_ECU_DISCOVERY_PROFILES),
@@ -2098,9 +1509,7 @@ class Ev4ObdController:
         "found": 0,
         "error": "",
       })
-    if usb_mode:
-      self._push_trace("USB OBD 14개 ECU 전체 읽기전용 스캔 요청 접수", "info")
-    elif park_pause:
+    if park_pause:
       self._push_trace("0단계: P단 정차(시동 ON) 확인 — 일시 오프로드 전환 후 OBD 진단 대기열 진입", "info")
     else:
       self._push_trace("14개 ECU 전체 읽기전용 스캔 요청 접수", "info")
@@ -2137,27 +1546,16 @@ class Ev4ObdController:
     return delete_obd_log(self.log_dir, name, active_name=self._logger.get_active_filename())
 
   def get_status(self) -> dict[str, Any]:
-    self._refresh_usb_ports(force=False)
     with self._lock:
       cfg = dict(self._config)
       self._decoder.load_uds_cache(only_if_newer=True)
       cp_det = self._comma_power_detected_locked()
-      usb_conn = bool(self._usb_connected)
-      active_tr = "usb_serial" if usb_conn else "harness"
-      eff_state = self._state if (cfg.get("enabled") or cfg.get("usb_enabled") or self._state in ("polling", "scanning", "usb_live", "error")) else "off"
       return {
         "config": cfg,
-        "state": eff_state,
-        "connected": bool(cp_det or usb_conn),
-        "active_transport": active_tr,
+        "state": self._state if (cfg.get("enabled") or self._state in ("polling", "scanning", "error")) else "off",
+        "connected": cp_det,
+        "active_transport": self._active_transport,
         "device_name": self._device_name,
-        "usb_connected": usb_conn,
-        "usb_live_active": bool(self._usb_live_active),
-        "usb_port_active": self._usb_port_active,
-        "usb_baudrate": int(self._usb_baudrate),
-        "usb_elm_version": self._usb_elm_version,
-        "usb_ports": list(self._usb_ports),
-        "pyserial_ok": _has_pyserial(),
         "is_onroad": self._is_onroad,
         "harness_connected": self._harness_connected,
         "car_voltage_v": self._car_voltage_v,
@@ -2187,55 +1585,6 @@ class Ev4ObdController:
         "last_hw_diag": dict(self._last_hw_diag),
         "trace": list(self._trace),
       }
-
-  def poll_usb_live_cycle(
-    self,
-    client: Any,
-    *,
-    include_fast: bool = False,
-    include_slow: bool = False,
-    source: str = "usb_serial",
-  ) -> int:
-    """Poll real-time TPMS/HVAC temperatures (+ optional BMS fast/slow) over wired USB-Serial OBD."""
-    queries: list[tuple[int, int]] = list(EV4_OBD_LIVE_ONROAD_QUERIES)
-    if include_fast:
-      queries.extend(EV4_OBD_FAST_QUERIES)
-    if include_slow:
-      queries.extend(EV4_OBD_SLOW_QUERIES)
-    got = 0
-    raw_frames: dict[str, str] = {}
-    with self._lock:
-      log_on = bool(self._config.get("logging_enabled", True))
-      dev_name = str(getattr(client, "name", "") or self._device_name or "USB-Serial OBD")
-      self._decoder.load_uds_cache(only_if_newer=True)
-    for ecu, did in queries:
-      if self._stop_ev.is_set():
-        break
-      raw = client.read_did(ecu, did, wait_s=1.0, retries=0)
-      if raw:
-        raw_frames[f"{ecu:03x}:{did:04x}"] = raw.hex()
-        with self._lock:
-          if self._decoder.ingest_uds_reply(ecu, did, raw, source=source, save=False):
-            got += 1
-    self._capture_hw_diag(client)
-    if got > 0:
-      with self._lock:
-        self._decoder.save_uds_cache()
-        self._last_poll_wall = time.time()
-        self._poll_ok_count += 1
-        snap = self._decoder.to_dict()
-      if log_on:
-        self._logger.record(
-          raw_frames,
-          snap,
-          source=source,
-          device=dev_name,
-          elm_version=getattr(client, "elm_version", "usb-elm327"),
-        )
-      if self.on_update is not None:
-        with suppress(Exception):
-          self.on_update(snap)
-    return got
 
   def poll_once(
     self,
@@ -2440,13 +1789,7 @@ class Ev4ObdController:
       msg += f" · Bus1기타={hw['bus1_other_addrs']}"
     self._push_trace(msg, "info")
 
-  def _execute_ecu_dump_on_client(
-    self,
-    client: Any,
-    *,
-    source: str = "harness",
-    device: str = HARNESS_OBD_DEVICE_NAME,
-  ) -> None:
+  def _execute_ecu_dump_on_client(self, client: HarnessObdClient) -> None:
     def _cb(prog: dict[str, Any]) -> None:
       with self._lock:
         self._ecu_scan_status.update(prog)
@@ -2455,8 +1798,8 @@ class Ev4ObdController:
       res = run_ecu_discovery_scan(
         client,
         log_dir=self.log_dir,
-        source=source,
-        device=device,
+        source="harness",
+        device=HARNESS_OBD_DEVICE_NAME,
         cancel_ev=self._ecu_scan_cancel_ev,
         on_progress=_cb,
         on_trace=self._push_trace,
@@ -2590,78 +1933,6 @@ class Ev4ObdController:
         if is_onroad:
           post_drive_due_mono = None
           offroad_since_mono = None
-          usb_ports = self._refresh_usb_ports(force=False)
-          usb_want = bool(cfg.get("usb_enabled", True)) and (
-            self._usb_client is not None or bool(usb_ports) or bool(cfg.get("usb_port"))
-          )
-          usb_cli = self._ensure_usb_client(cfg) if usb_want else None
-          if usb_cli is not None:
-            now_m = time.monotonic()
-            if self._ecu_scan_req_ev.is_set():
-              self._ecu_scan_req_ev.clear()
-              with self._lock:
-                self._state = "scanning"
-                self._usb_live_active = False
-              try:
-                self._execute_ecu_dump_on_client(usb_cli, source="usb_serial", device=getattr(usb_cli, "name", "USB OBD"))
-              except (ConnectionError, OSError) as exc:
-                self._usb_fail_streak += 1
-                self._usb_backoff_until = time.monotonic() + (3.0, 10.0, 30.0)[min(2, self._usb_fail_streak - 1)]
-                self._close_usb_client()
-                self._push_trace(f"USB OBD 스캔 연결 끊김: {str(exc)[:140]}", "warn")
-              prev_onroad = True
-              continue
-            if self._manual_poll_req_ev.is_set():
-              self._manual_poll_req_ev.clear()
-              with self._lock:
-                self._state = "polling"
-                self._usb_live_active = False
-              try:
-                self.poll_once(usb_cli, "usb_serial", include_med=True, include_slow=True)
-                self._usb_last_live_mono = time.monotonic()
-                self._usb_last_fast_mono = self._usb_last_live_mono
-                self._usb_last_slow_mono = self._usb_last_live_mono
-              except (ConnectionError, OSError) as exc:
-                self._usb_fail_streak += 1
-                self._usb_backoff_until = time.monotonic() + (3.0, 10.0, 30.0)[min(2, self._usb_fail_streak - 1)]
-                self._close_usb_client()
-                self._push_trace(f"USB OBD 연결 끊김: {str(exc)[:140]}", "warn")
-              prev_onroad = True
-              continue
-            if cfg.get("usb_onroad_poll", True):
-              live_iv = max(2.0, float(cfg.get("usb_live_interval_s", 5.0)))
-              fast_iv = max(15.0, live_iv * 3.0)
-              slow_iv = 60.0
-              if self._usb_last_live_mono <= 0.0 or (now_m - self._usb_last_live_mono) >= live_iv:
-                do_fast = (self._usb_last_fast_mono <= 0.0) or ((now_m - self._usb_last_fast_mono) >= fast_iv)
-                do_slow = (self._usb_last_slow_mono <= 0.0) or ((now_m - self._usb_last_slow_mono) >= slow_iv)
-                with self._lock:
-                  self._state = "usb_live"
-                  self._usb_live_active = True
-                try:
-                  self.poll_usb_live_cycle(usb_cli, include_fast=do_fast, include_slow=do_slow)
-                  t_done = time.monotonic()
-                  self._usb_last_live_mono = t_done
-                  if do_fast:
-                    self._usb_last_fast_mono = t_done
-                  if do_slow:
-                    self._usb_last_slow_mono = t_done
-                except (ConnectionError, OSError) as exc:
-                  self._usb_fail_streak += 1
-                  self._usb_backoff_until = time.monotonic() + (3.0, 10.0, 30.0)[min(2, self._usb_fail_streak - 1)]
-                  self._close_usb_client()
-                  self._push_trace(f"USB OBD 실시간 폴링 끊김: {str(exc)[:140]}", "warn")
-            else:
-              with self._lock:
-                self._usb_live_active = False
-                self._state = "idle"
-            prev_onroad = True
-            self._wake_ev.wait(timeout=1.0)
-            self._wake_ev.clear()
-            continue
-
-          with self._lock:
-            self._usb_live_active = False
           self._logger.close()
           if self._ecu_scan_req_ev.is_set():
             self._ecu_scan_req_ev.clear()
@@ -2718,33 +1989,13 @@ class Ev4ObdController:
           continue
 
         prev_onroad = False
-        with self._lock:
-          self._usb_live_active = False
         now = time.monotonic()
         if offroad_since_mono is None:
           offroad_since_mono = now
 
-        # Check optional wired USB-Serial adapter first when offroad (no Bus 1 mux needed!)
-        usb_ports_off = self._refresh_usb_ports(force=False)
-        usb_cli_off = None
-        if cfg.get("usb_enabled", True) and (self._usb_client is not None or bool(usb_ports_off) or bool(cfg.get("usb_port"))):
-          usb_cli_off = self._ensure_usb_client(cfg)
-
         # 1) Manual 14-ECU discovery dump
         if self._ecu_scan_req_ev.is_set():
           self._ecu_scan_req_ev.clear()
-          if usb_cli_off is not None:
-            with self._lock:
-              self._state = "scanning"
-            try:
-              self._execute_ecu_dump_on_client(usb_cli_off, source="usb_serial", device=getattr(usb_cli_off, "name", "USB OBD"))
-              with self._lock:
-                self._state = "idle"
-            except Exception as exc:
-              with self._lock:
-                self._ecu_scan_status.update({"running": False, "current_ecu": "연결 실패", "error": str(exc)[:180]})
-              self._close_usb_client()
-            continue
           try:
             self._run_with_lease(can_io, self._execute_ecu_dump_on_client, mode_state="scanning")
           except Exception as exc:
@@ -2759,18 +2010,6 @@ class Ev4ObdController:
         # 2) Manual 1-shot precision poll
         if self._manual_poll_req_ev.is_set():
           self._manual_poll_req_ev.clear()
-          if usb_cli_off is not None:
-            with self._lock:
-              self._state = "polling"
-            try:
-              self.poll_once(usb_cli_off, "usb_serial", include_med=True, include_slow=True)
-              with self._lock:
-                self._state = "idle"
-            except Exception as exc:
-              self._push_trace(f"USB OBD 오류: {str(exc)[:160]}", "err")
-              self._close_usb_client()
-            last_periodic_mono = time.monotonic()
-            continue
           with suppress(Exception):
             self._run_with_lease(
               can_io,
@@ -2784,11 +2023,7 @@ class Ev4ObdController:
         if post_drive_due_mono is not None and now >= post_drive_due_mono:
           post_drive_due_mono = None
           if cfg.get("enabled") and cfg.get("post_drive_scan", True):
-            if usb_cli_off is not None:
-              with suppress(Exception):
-                self.poll_once(usb_cli_off, "usb_serial", include_med=True, include_slow=True)
-            else:
-              self._run_post_drive_snapshot(can_io)
+            self._run_post_drive_snapshot(can_io)
             last_periodic_mono = time.monotonic()
             continue
 
@@ -2806,11 +2041,7 @@ class Ev4ObdController:
             and (now_wall - last_ok_wall) >= 1800.0
           ):
             last_ldc_wake_wall = now_wall
-            if usb_cli_off is not None:
-              with suppress(Exception):
-                self.poll_once(usb_cli_off, "usb_serial", include_med=True, include_slow=True)
-            else:
-              self._run_post_drive_snapshot(can_io)
+            self._run_post_drive_snapshot(can_io)
             last_periodic_mono = time.monotonic()
             continue
 
@@ -2820,26 +2051,21 @@ class Ev4ObdController:
           interval_s = max(5.0, float(cfg.get("poll_interval_s", 15.0)))
           voltage_ok = (car_v is None) or (float(car_v) >= min_v)
           if voltage_ok and ((last_periodic_mono <= 0.0) or ((now - last_periodic_mono) >= interval_s)):
-            if usb_cli_off is not None:
-              with suppress(Exception):
-                self.poll_once(usb_cli_off, "usb_serial", include_med=True, include_slow=True)
-            else:
-              with suppress(Exception):
-                self._run_with_lease(
-                  can_io,
-                  lambda c: self.poll_once(c, "harness", include_med=True, include_slow=True),
-                  mode_state="polling",
-                )
+            with suppress(Exception):
+              self._run_with_lease(
+                can_io,
+                lambda c: self.poll_once(c, "harness", include_med=True, include_slow=True),
+                mode_state="polling",
+              )
             last_periodic_mono = time.monotonic()
             continue
 
         with self._lock:
-          if self._state in ("onroad_locked", "usb_live"):
+          if self._state == "onroad_locked":
             self._state = "idle"
         self._wake_ev.wait(timeout=1.0)
         self._wake_ev.clear()
     finally:
-      self._close_usb_client()
       HarnessObdLease(path=self.lease_path).release()
       self._park_pause_lease.release()
       self._logger.close()

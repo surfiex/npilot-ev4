@@ -420,6 +420,8 @@ def scan_route_rlogs(
   from openpilot.tools.lib.logreader import LogReader
 
   frames_by_addr: dict[int, list[tuple[float, bytes]]] = defaultdict(list)
+  last_kept_ts: dict[int, float] = {}
+  addr_counts: dict[int, int] = defaultdict(int)
   t0_ns: int | None = None
   total_bus0_frames = 0
   scan_errors: list[str] = []
@@ -436,13 +438,23 @@ def scan_route_rlogs(
         for fr in msg.can:
           if int(fr.src) != 0:
             continue
+          addr = int(fr.address)
           total_bus0_frames += 1
-          frames_by_addr[int(fr.address)].append((t_s, bytes(fr.dat)))
+          addr_counts[addr] += 1
+          min_gap = 1.0 if addr == TPMS_ADDR else 2.0
+          if (t_s - last_kept_ts.get(addr, -99.0)) >= min_gap:
+            last_kept_ts[addr] = t_s
+            frames_by_addr[addr].append((t_s, bytes(fr.dat)))
     except Exception as exc:
       scan_errors.append(f"{os.path.basename(os.path.dirname(seg_path))}: {exc}")
 
   tpms_report = analyze_tpms_3a0_samples(frames_by_addr.get(TPMS_ADDR, []))
-  temp_cands = scan_bus0_temp_candidates(frames_by_addr)
+  dur_est = max(1.0, len(selected) * 60.0)
+  low_rate_frames = {
+    a: seq for a, seq in frames_by_addr.items()
+    if 0.2 <= (addr_counts[a] / dur_est) <= 12.0
+  }
+  temp_cands = scan_bus0_temp_candidates(low_rate_frames, min_hz=0.05, max_hz=10.0)
   disc_summary: dict[str, Any] | None = None
   if isinstance(discoveries, dict):
     disc_summary = {

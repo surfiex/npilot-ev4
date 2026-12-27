@@ -701,8 +701,10 @@ class Ev4BatteryMonitor:
     st.batt_heater_temp_c = getattr(d, "batt_heater_temp_c", None)
     st.batt_obd_source = str(getattr(d, "obd_source", "") or "")
     st.batt_obd_tpms = list(getattr(d, "obd_tpms", ()) or ())
-    st.batt_obd_hvac_indoor_c = getattr(d, "obd_hvac_indoor_c", None)
-    st.batt_obd_hvac_outdoor_c = getattr(d, "obd_hvac_outdoor_c", None)
+    h_in = getattr(d, "hvac_indoor_c", None)
+    h_out = getattr(d, "hvac_outdoor_c", None)
+    st.batt_obd_hvac_indoor_c = h_in if h_in is not None else getattr(d, "obd_hvac_indoor_c", None)
+    st.batt_obd_hvac_outdoor_c = h_out if h_out is not None else getattr(d, "obd_hvac_outdoor_c", None)
     if not st.trace_batt_kw and d.kw_history:
       for _, kw in d.kw_history:
         st.trace_batt_kw.append(kw)

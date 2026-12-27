@@ -897,7 +897,7 @@ class TestAutospeedAndCcncClusterStability(unittest.TestCase):
     from opendbc.car.hyundai import hyundaicanfd
     from opendbc.car.hyundai.hyundaicanfd import CanBus
 
-    CP = structs.CarParams(carFingerprint=CAR.KIA_EV4, flags=HyundaiFlags.CANFD | HyundaiFlags.CANFD_CAMERA_SCC)
+    CP = structs.CarParams(carFingerprint=CAR.KIA_EV4, flags=int(HyundaiFlags.CANFD | HyundaiFlags.CANFD_CAMERA_SCC))
     packer = CANPacker("hyundai_canfd_generated")
     CAN = CanBus(CP)
     raw_161 = bytes.fromhex("edc8d340000000004c21f0c00300004080000000300040403331030003000000")
