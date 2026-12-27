@@ -1709,21 +1709,24 @@ class HudTelemetryState:
     self.gps_heading_deg = _finite(gps.get("heading_deg", 0.0), 0.0)
 
   def apply_navi_tbt(self, nda_status: dict[str, Any] | None) -> None:
-    """Apply 1st-priority CarrotLink TBT (distance + direction + exit name) over stock 0x2A3 TBT when live."""
+    """Apply 1st-priority external TBT (nMirrorOS TCP 2845 or CarrotLink UDP 7706) over stock 0x2A3 TBT when live."""
     if not isinstance(nda_status, dict):
       return
     tbt = nda_status.get("tbt")
     if isinstance(tbt, dict) and bool(tbt.get("active", False)):
       tdir = str(tbt.get("dir") or "none")
       if tdir and tdir != "none":
+        tbt_src = str(tbt.get("source") or "carrotlink").strip().lower()
+        if tbt_src not in ("nmirror", "carrotlink", "nda"):
+          tbt_src = "carrotlink"
         self.tbt_active = True
         self.tbt_dir = tdir
         self.tbt_dist_m = max(0, int(_finite(tbt.get("dist_m", 0), 0)))
         self.tbt_label = str(tbt.get("label") or "")
         self.tbt_next_dir = str(tbt.get("next_dir") or "none")
         self.tbt_next_dist_m = max(0, int(_finite(tbt.get("next_dist_m", 0), 0)))
-        self.tbt_mode = "carrotlink"
-        self.tbt_source = "carrotlink"
+        self.tbt_mode = tbt_src
+        self.tbt_source = tbt_src
 
   def apply_cits_stop_status(self, cits: dict[str, Any] | None) -> None:
     if not isinstance(cits, dict):
@@ -5399,7 +5402,10 @@ class TurzxHudRenderer:
     for gi in range(4):
       gx = cap_x0 + 92 + gi * 28
       od.rounded_rectangle((gx, cap_cy - 4, gx + 22, cap_cy + 4), radius=4, fill=(56, 189, 248, 255) if gi < st.gap_bars else (51, 65, 85, 190))
-    tbt_src_lbl = "외부네비 TBT" if st.tbt_source == "carrotlink" else "순정내비 TBT"
+    tbt_src_lbl = (
+      "nMirror TBT" if st.tbt_source == "nmirror"
+      else ("외부네비 TBT" if st.tbt_source == "carrotlink" else "순정내비 TBT")
+    )
     mid_s = (f"{lane_badge} · {tbt_src_lbl}" if (lane_badge and tbt_show) else (f"{lane_badge} · 카메라 AR" if lane_badge else "실차 카메라 AR"))
     mid_col = (249, 168, 212, 255) if tbt_turn_mode in (-2, -1, 1, 2) else (134, 239, 172, 255)
     od.text((cw // 2, cap_cy), mid_s, fill=mid_col, font=f_cap, anchor="mm")
@@ -12611,6 +12617,24 @@ class TurzxHudController:
       "carrot_rx_packets": int(_finite(nda_diag.get("carrot_rx_packets", 0), 0)),
       "carrot_remote_ip": str(nda_diag.get("carrot_remote_ip") or ""),
       "carrot_broadcast_count": int(_finite(nda_diag.get("carrot_broadcast_count", 0), 0)),
+      "route_listening": bool(nda_diag.get("route_listening", False)),
+      "route_rx_packets": int(_finite(nda_diag.get("route_rx_packets", 0), 0)),
+      "route_rx_errors": int(_finite(nda_diag.get("route_rx_errors", 0), 0)),
+      "route_remote_ip": str(nda_diag.get("route_remote_ip") or ""),
+      "route_last_rx_age_s": nda_diag.get("route_last_rx_age_s"),
+      "route_last_raw_keys": list(nda_diag.get("route_last_raw_keys") or []),
+      "route_last_raw_preview": str(nda_diag.get("route_last_raw_preview") or ""),
+      "route_last_error": str(nda_diag.get("route_last_error") or ""),
+      "route_coords_count": int(_finite(nda_diag.get("route_coords_count", 0), 0)),
+      "tbt": {
+        "active": bool(st.tbt_active),
+        "source": str(st.tbt_source or ""),
+        "dir": str(st.tbt_dir or "none"),
+        "dist_m": int(st.tbt_dist_m or 0),
+        "label": str(st.tbt_label or ""),
+        "next_dir": str(st.tbt_next_dir or "none"),
+        "next_dist_m": int(st.tbt_next_dist_m or 0),
+      },
       "last_rx_age_s": nda_diag.get("last_rx_age_s"),
       "fallback_reason": str(nda_diag.get("fallback_reason") or ""),
       "broadcast_count": int(_finite(nda_diag.get("broadcast_count", 0), 0)),

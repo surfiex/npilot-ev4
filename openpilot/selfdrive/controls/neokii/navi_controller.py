@@ -5,6 +5,7 @@ import os
 import select
 import signal
 import socket
+import socketserver
 import struct
 import subprocess
 import sys
@@ -52,6 +53,7 @@ NAVI_ACTIVE_EXTERNAL_HDA = 2
 NAVI_ACTIVE_STOCK_ADASIS = 3
 NDA_TIMEOUT_S = 6.0
 NDA_EMPTY_GRACE_S = 10.0
+NMIRROR_TBT_TIMEOUT_S = 18.0
 NAVI_NDA_STATUS_SHM_PATH = "/dev/shm/navi_nda_status.json"
 FLAT_NDA_ROAD_KEYS = (
   "road_limit_speed",
@@ -291,6 +293,155 @@ def extract_carrotlink_tbt(json_obj) -> dict | None:
     "next_dir": next_dir,
     "next_dist_m": next_dist if next_dir != "none" else 0,
     "source": "carrotlink",
+  }
+
+
+def _map_nmirror_maneuver_dir(raw_type, raw_modifier=None, text_hint: str = "") -> tuple[str, str]:
+  """Map nMirrorOS / Android Auto / Mapbox maneuver (type, modifier, Korean text) -> (canonical_dir, default_label)."""
+  # 1) Numeric Tmap / Kakao turn code (same table as CarrotLink)
+  if isinstance(raw_type, (int, float)) and not isinstance(raw_type, bool):
+    ti = _safe_int(raw_type, -1)
+    if ti in CARROT_TBT_TURN_MAP:
+      return CARROT_TBT_TURN_MAP[ti]
+  elif isinstance(raw_type, str) and raw_type.strip().isdigit():
+    ti = int(raw_type.strip())
+    if ti in CARROT_TBT_TURN_MAP:
+      return CARROT_TBT_TURN_MAP[ti]
+
+  t_s = str(raw_type or "").strip().lower().replace("_", " ").replace("-", " ")
+  m_s = str(raw_modifier or "").strip().lower().replace("_", " ").replace("-", " ")
+  hint = str(text_hint or "").strip()
+
+  # 2) Roundabout / rotary (with optional Korean clock exit "9시" -> rotary_9)
+  if any(k in t_s for k in ("roundabout", "rotary")) or ("회전교차로" in hint or "로터리" in hint):
+    for clk in range(12, 0, -1):
+      if f"{clk}시" in hint:
+        return (f"rotary_{clk}", f"{clk}시 방향 회전교차로")
+    return ("roundabout", "회전교차로")
+
+  if "uturn" in t_s or "u turn" in t_s or "uturn" in m_s or "u turn" in m_s or "유턴" in hint:
+    return ("uturn", "유턴")
+  if "toll" in t_s or "요금소" in hint or "톨게이트" in hint:
+    return ("toll", "톨게이트")
+  if t_s in ("arrive", "destination", "dest") or "목적지" in hint or "도착" in hint:
+    return ("dest", "목적지 도착")
+
+  is_fork_type = any(k in t_s for k in ("fork", "off ramp", "on ramp", "ramp", "exit", "merge"))
+  if m_s in ("slight left", "sharp left", "left"):
+    if is_fork_type or m_s == "slight left":
+      return ("fork_left", "좌측 분기" if is_fork_type else "좌측 방향")
+    return ("left", "급좌회전" if m_s == "sharp left" else "좌회전")
+  if m_s in ("slight right", "sharp right", "right"):
+    if is_fork_type or m_s == "slight right":
+      return ("fork_right", "우측 분기" if is_fork_type else "우측 방향")
+    return ("right", "급우회전" if m_s == "sharp right" else "우회전")
+  if t_s == "left":
+    return ("left", "좌회전")
+  if t_s == "right":
+    return ("right", "우회전")
+  if is_fork_type:
+    if "좌" in hint or "left" in t_s:
+      return ("fork_left", "좌측 출구")
+    if "우" in hint or "right" in t_s:
+      return ("fork_right", "우측 출구")
+  if m_s == "straight" or t_s in ("continue", "straight", "depart", "new name"):
+    return ("straight", "직진")
+
+  # 3) Korean primary/secondary text fallback
+  if "좌회전" in hint:
+    return ("left", "좌회전")
+  if "우회전" in hint:
+    return ("right", "우회전")
+  if any(k in hint for k in ("좌측 출구", "좌측 분기", "좌측 진출", "좌측 방향", "왼쪽")):
+    return ("fork_left", "좌측 분기")
+  if any(k in hint for k in ("우측 출구", "우측 분기", "우측 진출", "우측 방향", "오른쪽", "IC", "JC", "분기점")):
+    return ("fork_right", "우측 분기")
+  if "직진" in hint:
+    return ("straight", "직진")
+  return ("none", "")
+
+
+def extract_nmirror_route_tbt(json_obj) -> dict | None:
+  """Extract structured TBT from nMirrorOS / NDA TCP 2845 navInstruction JSON (or inline NDA TBT dict)."""
+  if not isinstance(json_obj, dict):
+    return None
+  src = json_obj
+  for wrap_k in ("instruction", "navInstruction", "tbt"):
+    if isinstance(json_obj.get(wrap_k), dict):
+      src = json_obj[wrap_k]
+      break
+
+  if not any(k in src for k in (
+    "maneuverDistance", "maneuverPrimaryText", "maneuverSecondaryText",
+    "maneuvers", "allManeuvers", "maneuverType", "maneuverModifier", "type", "modifier",
+  )):
+    return None
+
+  primary_txt = _clean_tbt_str(src.get("maneuverPrimaryText") or src.get("primaryText") or src.get("label"))
+  secondary_txt = _clean_tbt_str(src.get("maneuverSecondaryText") or src.get("secondaryText"))
+  combined_hint = f"{primary_txt} {secondary_txt}".strip()
+
+  dist_m = max(0, _safe_int(src.get("maneuverDistance", src.get("dist_m", src.get("distance", 0))), 0))
+  raw_maneuvers = src.get("maneuvers") if isinstance(src.get("maneuvers"), list) else (
+    src.get("allManeuvers") if isinstance(src.get("allManeuvers"), list) else []
+  )
+  m0 = raw_maneuvers[0] if (raw_maneuvers and isinstance(raw_maneuvers[0], dict)) else {}
+
+  raw_type = src.get("type")
+  if raw_type is None:
+    raw_type = src.get("maneuverType")
+  if raw_type is None:
+    raw_type = m0.get("type")
+  raw_mod = src.get("modifier")
+  if raw_mod is None:
+    raw_mod = src.get("maneuverModifier")
+  if raw_mod is None:
+    raw_mod = m0.get("modifier")
+
+  tbt_dir, default_lbl = _map_nmirror_maneuver_dir(raw_type, raw_mod, combined_hint)
+  if tbt_dir == "none" and m0:
+    tbt_dir, default_lbl = _map_nmirror_maneuver_dir(m0.get("type"), m0.get("modifier"), combined_hint)
+  if dist_m <= 0 and m0:
+    dist_m = max(0, _safe_int(m0.get("distance", 0), 0))
+
+  if tbt_dir == "none" or dist_m <= 0:
+    return {
+      "active": False,
+      "dir": "none",
+      "dist_m": 0,
+      "label": "",
+      "next_dir": "none",
+      "next_dist_m": 0,
+      "source": "nmirror",
+    }
+
+  if primary_txt and default_lbl and default_lbl not in primary_txt and len(primary_txt) <= 16:
+    label = f"{primary_txt} · {default_lbl}" if tbt_dir in ("left", "right", "fork_left", "fork_right", "uturn") else primary_txt
+  else:
+    label = primary_txt or secondary_txt or default_lbl
+
+  next_dir = "none"
+  next_dist = 0
+  if len(raw_maneuvers) >= 2 and isinstance(raw_maneuvers[1], dict):
+    m_nx = raw_maneuvers[1]
+    nx_d, _ = _map_nmirror_maneuver_dir(m_nx.get("type"), m_nx.get("modifier"), "")
+    nx_dist = max(0, _safe_int(m_nx.get("distance", 0), 0))
+    if nx_d != "none" and nx_dist > 0:
+      next_dir = nx_d
+      next_dist = nx_dist
+
+  return {
+    "active": True,
+    "dir": tbt_dir,
+    "dist_m": int(dist_m),
+    "label": label[:32],
+    "next_dir": next_dir,
+    "next_dist_m": int(next_dist),
+    "source": "nmirror",
+    "primary_text": primary_txt[:40],
+    "secondary_text": secondary_txt[:40],
+    "distance_remaining_m": max(0, _safe_int(src.get("distanceRemaining", 0), 0)),
+    "time_remaining_s": max(0, _safe_int(src.get("timeRemaining", 0), 0)),
   }
 
 
@@ -872,6 +1023,7 @@ class RearCameraMotion:
 class Port:
   BROADCAST_PORT = 2899
   RECEIVE_PORT = 3843
+  ROUTE_RECEIVE_PORT = 2845
   LOCATION_PORT = BROADCAST_PORT
   CARROT_BROADCAST_PORT = 7705
   CARROT_RECEIVE_PORT = 7706
@@ -898,6 +1050,7 @@ class NaviServer:
     self.carrot_json_road_limit = None
     self.carrot_json_traffic_signal = None
     self.carrot_tbt = None
+    self.carrot_tbt_updated = 0.0
     self.carrot_active = 0
     self.carrot_last_updated = 0.0
     self.carrot_last_ts_updated = 0.0
@@ -910,6 +1063,20 @@ class NaviServer:
     self.carrot_last_remote_ip = ""
     self.carrot_last_error_msg = ""
     self.carrot_broadcast_count = 0
+
+    # nMirrorOS / NDA Route & TBT (TCP 2845) state
+    self.nmirror_tbt = None
+    self.nmirror_tbt_updated = 0.0
+    self.route_listening = False
+    self.route_rx_packets = 0
+    self.route_rx_errors = 0
+    self.route_remote_ip = ""
+    self.route_last_rx_mono = 0.0
+    self.route_last_raw_keys: list[str] = []
+    self.route_last_raw_preview = ""
+    self.route_last_error_msg = ""
+    self.route_coords_count = 0
+    self._route_pm = None
 
     self.remote_gps_addr = None
     self.last_time_location = 0
@@ -1286,6 +1453,17 @@ class NaviServer:
           self.last_valid_data_mono = now_mono
       elif is_nda_pkt and not explicit_inactive:
         self.nda_empty_packets += 1
+
+      # Also capture inline TBT if nMirrorOS / NDA embeds turn fields directly in UDP 3843 JSON
+      inline_tbt = extract_nmirror_route_tbt(json_obj) or extract_carrotlink_tbt(json_obj)
+      if inline_tbt is not None:
+        if explicit_inactive or not inline_tbt.get("active"):
+          self.nmirror_tbt = None
+          self.nmirror_tbt_updated = 0.0
+        else:
+          inline_tbt["source"] = "nmirror"
+          self.nmirror_tbt = inline_tbt
+          self.nmirror_tbt_updated = now_mono
       nda_hwy = bool(self.json_road_limit.get("is_highway", False)) if isinstance(self.json_road_limit, dict) else False
     if explicit_inactive or traffic_signal_in is not None:
       self._maybe_log_cits_rx(
@@ -1367,6 +1545,7 @@ class NaviServer:
         self.carrot_last_ts_updated = now_mono
       if tbt_in is not None:
         self.carrot_tbt = tbt_in if tbt_in.get("active") else None
+        self.carrot_tbt_updated = now_mono if tbt_in.get("active") else 0.0
         self.carrot_last_updated = now_mono
 
       if has_external_navi_data(self.carrot_json_road_limit, self.carrot_json_traffic_signal):
@@ -1461,6 +1640,103 @@ class NaviServer:
         self.carrot_remote_addr = None
         self.carrot_last_valid_data_mono = 0.0
         self.carrot_tbt = None
+        self.carrot_tbt_updated = 0.0
+
+      if self.nmirror_tbt is not None and (now - self.nmirror_tbt_updated) > NMIRROR_TBT_TIMEOUT_S:
+        self.nmirror_tbt = None
+        self.nmirror_tbt_updated = 0.0
+
+  def _ensure_route_pm(self):
+    if self._route_pm is None:
+      try:
+        self._route_pm = messaging.PubMaster(['navInstruction', 'navRoute'])
+      except Exception:
+        self._route_pm = False
+    return self._route_pm if self._route_pm is not False else None
+
+  def ingest_route_coords(self, coords: list[dict], client_ip: str = "") -> None:
+    now_mono = time.monotonic()
+    with self.lock:
+      self.route_rx_packets += 1
+      self.route_last_rx_mono = now_mono
+      if client_ip:
+        self.route_remote_ip = str(client_ip)
+      self.route_coords_count = len(coords)
+      self.route_last_raw_keys = [f"route_coords({len(coords)})"]
+      self.route_last_raw_preview = f"route coords={len(coords)}"
+      if len(coords) == 0:
+        self.nmirror_tbt = None
+        self.nmirror_tbt_updated = 0.0
+    pm = self._ensure_route_pm()
+    if pm is not None:
+      try:
+        msg = messaging.new_message('navRoute', valid=True)
+        if coords:
+          msg.navRoute.coordinates = coords
+        pm.send('navRoute', msg)
+        if not coords:
+          pm.send('navInstruction', messaging.new_message('navInstruction', valid=True))
+      except Exception:
+        pass
+
+  def ingest_route_instruction(self, json_obj: dict, client_ip: str = "") -> dict | None:
+    now_mono = time.monotonic()
+    raw_keys, raw_preview = summarize_raw_packet(json_obj)
+    tbt_in = extract_nmirror_route_tbt(json_obj)
+    with self.lock:
+      self.route_rx_packets += 1
+      self.route_last_rx_mono = now_mono
+      if client_ip:
+        self.route_remote_ip = str(client_ip)
+      self.route_last_raw_keys = raw_keys
+      self.route_last_raw_preview = raw_preview
+      self.route_last_error_msg = ""
+      if tbt_in is not None and tbt_in.get("active"):
+        self.nmirror_tbt = tbt_in
+        self.nmirror_tbt_updated = now_mono
+      else:
+        self.nmirror_tbt = None
+        self.nmirror_tbt_updated = 0.0
+
+    # Publish standard cereal navInstruction for openpilot consumers
+    pm = self._ensure_route_pm()
+    if pm is not None:
+      try:
+        msg = messaging.new_message('navInstruction', valid=True)
+        ins = msg.navInstruction
+        if 'maneuverDistance' in json_obj:
+          ins.maneuverDistance = float(_safe_float(json_obj.get('maneuverDistance'), 0.0))
+        if 'distanceRemaining' in json_obj:
+          ins.distanceRemaining = float(_safe_float(json_obj.get('distanceRemaining'), 0.0))
+        if 'timeRemaining' in json_obj:
+          ins.timeRemaining = float(_safe_float(json_obj.get('timeRemaining'), 0.0))
+        if 'timeRemainingTypical' in json_obj:
+          ins.timeRemainingTypical = float(_safe_float(json_obj.get('timeRemainingTypical'), 0.0))
+        if 'speedLimit' in json_obj:
+          ins.speedLimit = float(_safe_float(json_obj.get('speedLimit'), 0.0))
+        if 'maneuverPrimaryText' in json_obj:
+          ins.maneuverPrimaryText = str(json_obj.get('maneuverPrimaryText') or "")
+        if 'maneuverSecondaryText' in json_obj:
+          ins.maneuverSecondaryText = str(json_obj.get('maneuverSecondaryText') or "")
+        if 'maneuverType' in json_obj or 'type' in json_obj:
+          ins.maneuverType = str(json_obj.get('maneuverType', json_obj.get('type', '')) or "")
+        if 'maneuverModifier' in json_obj or 'modifier' in json_obj:
+          ins.maneuverModifier = str(json_obj.get('maneuverModifier', json_obj.get('modifier', '')) or "")
+        maneuvers_in = json_obj.get('maneuvers') if isinstance(json_obj.get('maneuvers'), list) else []
+        if maneuvers_in:
+          m_out = []
+          for m in maneuvers_in[:16]:
+            if isinstance(m, dict):
+              m_out.append({
+                'distance': float(_safe_float(m.get('distance', 0.0), 0.0)),
+                'type': str(m.get('type', '') or ''),
+                'modifier': str(m.get('modifier', '') or ''),
+              })
+          ins.allManeuvers = m_out
+        pm.send('navInstruction', msg)
+      except Exception:
+        pass
+    return tbt_in
 
   def get_limit_val(self, key, default=None):
     return self.get_json_val(self.json_road_limit, key, default)
@@ -1586,6 +1862,18 @@ def publish_thread(server):
       carrot_road_limit = dict(server.carrot_json_road_limit) if isinstance(server.carrot_json_road_limit, dict) else None
       carrot_traffic_signal = dict(server.carrot_json_traffic_signal) if isinstance(server.carrot_json_traffic_signal, dict) else None
       carrot_tbt = dict(server.carrot_tbt) if isinstance(server.carrot_tbt, dict) else None
+      carrot_tbt_updated = float(server.carrot_tbt_updated)
+      nmirror_tbt = dict(server.nmirror_tbt) if isinstance(server.nmirror_tbt, dict) else None
+      nmirror_tbt_updated = float(server.nmirror_tbt_updated)
+      route_listening = bool(server.route_listening)
+      route_rx_packets = int(server.route_rx_packets)
+      route_rx_errors = int(server.route_rx_errors)
+      route_remote_ip = str(server.route_remote_ip)
+      route_last_rx_mono = float(server.route_last_rx_mono)
+      route_last_raw_keys = list(server.route_last_raw_keys)
+      route_last_raw_preview = str(server.route_last_raw_preview)
+      route_last_error_msg = str(server.route_last_error_msg)
+      route_coords_count = int(server.route_coords_count)
       carrot_ext_active = int(server.carrot_active)
       carrot_last_updated = float(server.carrot_last_updated)
       carrot_last_ts_updated = float(server.carrot_last_ts_updated)
@@ -1816,12 +2104,30 @@ def publish_thread(server):
       fb_reason = "ext_empty_fallback_stock" if any_ext_linked else "ext_no_udp_fallback_stock"
     else:
       fb_reason = "waiting_udp_and_stock"
+    # Resolve active Priority-1 external TBT (freshest between nMirrorOS TCP 2845 and CarrotLink UDP 7706)
+    active_tbt: dict | None = None
+    active_tbt_ts = 0.0
+    c_ok = isinstance(carrot_tbt, dict) and bool(carrot_tbt.get("active"))
+    n_ok = isinstance(nmirror_tbt, dict) and bool(nmirror_tbt.get("active"))
+    if n_ok and (not c_ok or nmirror_tbt_updated >= carrot_tbt_updated):
+      active_tbt = dict(nmirror_tbt)
+      active_tbt_ts = nmirror_tbt_updated
+    elif c_ok:
+      active_tbt = dict(carrot_tbt)
+      active_tbt_ts = carrot_tbt_updated
+    if active_tbt is not None and active_tbt_ts > 0.0 and v_ego > 0.5:
+      tbt_age = min(10.0, max(0.0, now - active_tbt_ts))
+      raw_d = _safe_int(active_tbt.get("dist_m", 0), 0)
+      if raw_d > 0:
+        active_tbt["dist_m"] = max(0, int(round(raw_d - tbt_age * v_ego)))
+
     status_sig = (
       source, ext_protocol, eff_active, fb_reason, last_remote_ip,
       int(navi.roadLimitSpeed), int(navi.camLimitSpeed),
-      (carrot_tbt.get("dir"), int(carrot_tbt.get("dist_m", 0) // 10)) if isinstance(carrot_tbt, dict) else None,
+      route_listening, route_rx_packets,
+      (active_tbt.get("source"), active_tbt.get("dir"), int(active_tbt.get("dist_m", 0) // 5)) if isinstance(active_tbt, dict) else None,
     )
-    shm_interval = 0.35 if (isinstance(carrot_tbt, dict) and carrot_tbt.get("active")) else 1.0
+    shm_interval = 0.35 if (isinstance(active_tbt, dict) and active_tbt.get("active")) else 1.0
     if (now - last_status_shm_mono) >= shm_interval or status_sig != last_status_sig:
       last_status_shm_mono = now
       last_status_sig = status_sig
@@ -1852,6 +2158,15 @@ def publish_thread(server):
         "carrot_remote_ip": carrot_last_remote_ip,
         "carrot_last_rx_age_s": round(max(0.0, now - carrot_last_rx_mono), 1) if carrot_last_rx_mono > 0.0 else None,
         "carrot_broadcast_count": carrot_broadcast_count,
+        "route_listening": route_listening,
+        "route_rx_packets": route_rx_packets,
+        "route_rx_errors": route_rx_errors,
+        "route_remote_ip": route_remote_ip,
+        "route_last_rx_age_s": round(max(0.0, now - route_last_rx_mono), 1) if route_last_rx_mono > 0.0 else None,
+        "route_last_raw_keys": route_last_raw_keys,
+        "route_last_raw_preview": route_last_raw_preview,
+        "route_last_error": route_last_error_msg,
+        "route_coords_count": route_coords_count,
         "last_rx_age_s": round(max(0.0, now - last_rx_mono), 1) if last_rx_mono > 0.0 else None,
         "last_valid_age_s": round(max(0.0, now - last_valid_data_mono), 1) if last_valid_data_mono > 0.0 else None,
         "last_error": last_error_msg,
@@ -1871,10 +2186,98 @@ def publish_thread(server):
         "pub_cam_type": int(navi.camType),
         "is_highway": bool(navi.isHighway),
         "law_zones": extract_korea_law_zones(rl_diag),
-        "tbt": carrot_tbt if isinstance(carrot_tbt, dict) else {"active": False, "dir": "none", "dist_m": 0, "label": ""},
+        "tbt": active_tbt if isinstance(active_tbt, dict) else {"active": False, "dir": "none", "dist_m": 0, "label": ""},
       })
 
     rk.keep_time()
+
+
+class RouteTCPServer(socketserver.ThreadingTCPServer):
+  """Non-blocking threaded TCP 2845 receiver for nMirrorOS / NDA route coordinates & TBT instructions."""
+  allow_reuse_address = True
+  daemon_threads = True
+
+  def __init__(self, server_address, handler_cls, navi_server: NaviServer):
+    self.navi_server = navi_server
+    super().__init__(server_address, handler_cls)
+
+
+class RouteTCPHandler(socketserver.BaseRequestHandler):
+  def _recv_exact(self, length: int) -> bytes:
+    chunks: list[bytes] = []
+    got = 0
+    while got < length:
+      chunk = self.request.recv(min(65536, length - got))
+      if not chunk:
+        break
+      chunks.append(chunk)
+      got += len(chunk)
+    return b"".join(chunks)
+
+  def handle(self) -> None:
+    self.request.settimeout(3.0)
+    client_ip = str(self.client_address[0]) if self.client_address else ""
+    handled = 0
+    try:
+      while not terminate_flag.is_set():
+        try:
+          len_bytes = self._recv_exact(4)
+        except socket.timeout:
+          if handled > 0:
+            return
+          raise
+        if len(len_bytes) == 0:
+          return
+        if len(len_bytes) != 4:
+          raise ValueError("short route header")
+        length = struct.unpack(">I", len_bytes)[0]
+        if length < 4 or length > 10 * 1024 * 1024:
+          raise ValueError(f"invalid route frame len={length}")
+        type_bytes = self._recv_exact(4)
+        if len(type_bytes) != 4:
+          raise ValueError("short route type")
+        msg_type = struct.unpack(">I", type_bytes)[0]
+        payload_len = length - 4
+        data = self._recv_exact(payload_len) if payload_len > 0 else b""
+        if len(data) != payload_len:
+          raise ValueError("truncated route payload")
+
+        if msg_type == 0:  # Route coordinates (pairs of big-endian float32 lat, lon)
+          count = len(data) // 8
+          coords: list[dict[str, float]] = []
+          for i in range(count):
+            off = i * 8
+            lat, lon = struct.unpack(">ff", data[off:off + 8])
+            if math.isfinite(lat) and math.isfinite(lon):
+              coords.append({"latitude": float(lat), "longitude": float(lon)})
+          self.server.navi_server.ingest_route_coords(coords, client_ip=client_ip)
+          handled += 1
+        elif msg_type == 1:  # TBT instruction JSON
+          json_obj = json.loads(data.decode("utf-8", errors="ignore"))
+          if not isinstance(json_obj, dict):
+            raise ValueError("non-dict route instruction")
+          self.server.navi_server.ingest_route_instruction(json_obj, client_ip=client_ip)
+          handled += 1
+    except Exception as exc:
+      with self.server.navi_server.lock:
+        self.server.navi_server.route_rx_errors += 1
+        self.server.navi_server.route_last_error_msg = str(exc)[:120]
+
+
+def start_route_tcp_server(server: NaviServer, host: str = "0.0.0.0", port: int = Port.ROUTE_RECEIVE_PORT) -> RouteTCPServer | None:
+  try:
+    tcp_srv = RouteTCPServer((host, int(port)), RouteTCPHandler, server)
+    with server.lock:
+      server.route_listening = True
+      server.route_last_error_msg = ""
+    th = Thread(target=tcp_srv.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True)
+    th.start()
+    return tcp_srv
+  except Exception as exc:
+    with server.lock:
+      server.route_listening = False
+      server.route_last_error_msg = f"bind{port}:{exc}"[:120]
+    return None
 
 
 def main():
@@ -1884,6 +2287,7 @@ def main():
     pass
 
   server = NaviServer()
+  route_tcp = start_route_tcp_server(server, "0.0.0.0", Port.ROUTE_RECEIVE_PORT)
 
   navi_gps = Thread(target=navi_gps_thread, daemon=True)
   navi_gps.start()
@@ -1935,6 +2339,12 @@ def main():
   except Exception as e:
     server.last_exception = e
   finally:
+    if route_tcp is not None:
+      try:
+        route_tcp.shutdown()
+        route_tcp.server_close()
+      except Exception:
+        pass
     for s in (sock_nda, sock_carrot):
       if s is not None:
         try:

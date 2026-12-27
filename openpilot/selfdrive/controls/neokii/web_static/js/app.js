@@ -796,6 +796,18 @@ function renderDriveLive(root) {
   const dev = S.state?.device || {};
   const cal = S.state?.system?.calibration || {};
   const health = S.state?.system?.health || {};
+  const ns = S.hud?.status?.navi_source || {};
+  const tbt = ns.tbt || {};
+  const tbtTxt = tbt.active
+    ? `${tbt.label || tbt.dir} · ${tbt.dist_m || 0}m (${tbt.source || '외부'})`
+    : '대기 (경로 안내 시 표시)';
+  const routeState = ns.route_listening
+    ? `리슨중 · ${ns.route_rx_packets || 0}pkt${ns.route_remote_ip ? ` (${ns.route_remote_ip})` : ''}`
+    : (ns.route_last_error || '대기');
+  const ndaState = `${ns.nda_rx_packets || 0}pkt${ns.nda_remote_ip ? ` (${ns.nda_remote_ip})` : ''}`;
+  const carrotState = `${ns.carrot_rx_packets || 0}pkt${ns.carrot_remote_ip ? ` (${ns.carrot_remote_ip})` : ''}`;
+  const rawKeys = [...(ns.route_last_raw_keys || []), ...(ns.last_raw_keys || [])].slice(0, 10).join(', ') || '미수신';
+
   root.innerHTML = `
     <section class="np-card np-card-pad">
       <h1 style="margin:0 0 14px;font-size:var(--text-lg);font-weight:750;">실시간 차량 및 장치 상태</h1>
@@ -806,14 +818,37 @@ function renderDriveLive(root) {
         <div class="np-metric-box"><div class="np-metric-lbl">메모리 사용</div><div class="np-metric-val" id="lv-mem">${health.mem_used_pct ?? '—'}%</div></div>
       </div>
     </section>
+    <section class="np-card np-card-pad">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+        <h2 style="margin:0;font-size:var(--text-base);font-weight:700;">내비 · TBT · C-ITS 실시간 수신 진단</h2>
+        <button type="button" id="btn-navi-ref" class="np-btn np-btn-sm">${icon('refresh', 14)} 갱신</button>
+      </div>
+      <ul class="np-list">
+        <li class="np-row np-kv-row"><div class="np-row-main"><div class="np-row-label">활성 내비 소스</div></div><span class="np-row-value" id="lv-navi-src">${escapeHtml(ns.label || '미수신')}</span></li>
+        <li class="np-row np-kv-row"><div class="np-row-main"><div class="np-row-label">활성 TBT 안내</div></div><span class="np-row-value" id="lv-navi-tbt">${escapeHtml(tbtTxt)}</span></li>
+        <li class="np-row np-kv-row"><div class="np-row-main"><div class="np-row-label">nMirrorOS TBT (TCP 2845)</div></div><span class="np-row-value mono" id="lv-navi-2845">${escapeHtml(routeState)}</span></li>
+        <li class="np-row np-kv-row"><div class="np-row-main"><div class="np-row-label">NDA · C-ITS (UDP 3843)</div></div><span class="np-row-value mono" id="lv-navi-3843">${escapeHtml(ndaState)}</span></li>
+        <li class="np-row np-kv-row"><div class="np-row-main"><div class="np-row-label">CarrotLink (UDP 7706)</div></div><span class="np-row-value mono" id="lv-navi-7706">${escapeHtml(carrotState)}</span></li>
+        <li class="np-row np-kv-row"><div class="np-row-main"><div class="np-row-label">최근 수신 패킷 키</div></div><span class="np-row-value mono" style="font-size:11px;max-width:60%;overflow:hidden;text-overflow:ellipsis;" id="lv-navi-keys">${escapeHtml(rawKeys)}</span></li>
+      </ul>
+    </section>
     <section class="np-card">
       <ul class="np-list">
         <li class="np-row np-kv-row"><div class="np-row-main"><div class="np-row-label">선택 차량</div></div><span class="np-row-value">${escapeHtml(dev.selected_car || 'KIA EV4')}</span></li>
         <li class="np-row np-kv-row"><div class="np-row-main"><div class="np-row-label">캘리브레이션</div></div><span class="np-row-value">${escapeHtml(cal.summary || '—')}</span></li>
-        <li class="np-row np-kv-row"><div class="np-row-main"><div class="np-row-label">네트워크 주소</div></div><span class="np-row-value mono">${escapeHtml(dev.ip || '—')}:${dev.port || 8082}</span></li>
+        <li class="np-row np-kv-row"><div class="np-row-main"><div class="np-row-label">네트워크 주소</div></div><span class="np-row-value mono">${escapeHtml(dev.ip || '—')}:${dev.port || 8080}</span></li>
       </ul>
     </section>
   `;
+  root.querySelector('#btn-navi-ref')?.addEventListener('click', async () => {
+    try {
+      S.hud = await apiGet('/api/hud');
+      renderDriveLive(root);
+      showToast('내비·TBT 수신 상태를 갱신했습니다.', 'ok');
+    } catch (e) {
+      showToast(`갱신 실패: ${e.message}`, 'danger');
+    }
+  });
 }
 
 // ============================================================================
