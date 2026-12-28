@@ -329,12 +329,17 @@ class CerealHarnessCanIo:
     self._state_sm = messaging.SubMaster(["pandaStates", "deviceState", "carState", "selfdriveState"])
     self._can_sock = messaging.sub_sock("can", conflate=False)
     self._sendcan_pm: Any | None = None
+    self._last_is_onroad: bool = False
 
   def read_state(self) -> dict[str, Any]:
     self._state_sm.update(0)
-    is_onroad = False
-    if self._state_sm.alive["deviceState"]:
+    device_state_alive = bool(self._state_sm.alive["deviceState"])
+    if device_state_alive:
       is_onroad = bool(self._state_sm["deviceState"].started)
+      self._last_is_onroad = is_onroad
+    else:
+      # Never misclassify a transient deviceState heartbeat stall as an onroad->offroad transition.
+      is_onroad = self._last_is_onroad
     harness_connected = False
     car_voltage_v: float | None = None
     ignition_line = False
@@ -404,6 +409,7 @@ class CerealHarnessCanIo:
     )
     return {
       "is_onroad": is_onroad,
+      "device_state_alive": device_state_alive,
       "harness_connected": harness_connected,
       "harness_status": harness_status,
       "car_voltage_v": car_voltage_v,
@@ -1920,10 +1926,13 @@ class Ev4ObdController:
         car_v = st.get("car_voltage_v")
         cfg = self.get_config()
 
-        # Detect onroad -> offroad transition and schedule a 1-shot post-drive snapshot (2.0s settle so card releases sendcan)
+        # Detect genuine onroad -> offroad transition (require live deviceState so a transient
+        # heartbeat stall never triggers a spurious post-drive OBD attempt mid-drive)
+        device_state_alive = bool(st.get("device_state_alive", True))
         if (
           prev_onroad
           and not is_onroad
+          and device_state_alive
           and cfg.get("enabled")
           and cfg.get("post_drive_scan", True)
           and time.monotonic() >= suppress_post_drive_until

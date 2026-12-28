@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 import os
 import shutil
+import sys
 import threading
+import time
 from openpilot.common.hardware.hw import Paths
+from openpilot.common.realtime import set_core_affinity
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.loggerd.config import get_available_bytes, get_available_percent
 from openpilot.system.loggerd.uploader import listdir_by_creation
@@ -10,6 +13,8 @@ from openpilot.system.loggerd.xattr_cache import getxattr
 
 MIN_BYTES = 5 * 1024 * 1024 * 1024
 MIN_PERCENT = 20
+LARGE_UNLINK_BYTES = 1 * 1024 * 1024
+LARGE_UNLINK_YIELD_S = 0.15
 
 DELETE_LAST = ['boot', 'crash']
 
@@ -45,7 +50,39 @@ def get_preserved_segments(dirs_by_creation: list[str]) -> set[str]:
   return preserved
 
 
-def deleter_step() -> tuple[bool, str | None]:
+def _gentle_rmtree(delete_path: str, exit_event: threading.Event | None = None) -> None:
+  """Delete a segment directory pacing large unlinks so ext4 mount -o discard doesn't stall UFS/loggerd."""
+  for root, dirs, files in os.walk(delete_path, topdown=False):
+    for fn in files:
+      fp = os.path.join(root, fn)
+      sz = 0
+      try:
+        sz = os.path.getsize(fp)
+      except OSError:
+        pass
+      try:
+        os.unlink(fp)
+      except FileNotFoundError:
+        continue
+      if sz >= LARGE_UNLINK_BYTES:
+        if exit_event is not None:
+          exit_event.wait(LARGE_UNLINK_YIELD_S)
+        else:
+          time.sleep(LARGE_UNLINK_YIELD_S)
+    for dn in dirs:
+      try:
+        os.rmdir(os.path.join(root, dn))
+      except FileNotFoundError:
+        pass
+  try:
+    os.rmdir(delete_path)
+  except FileNotFoundError:
+    pass
+  except OSError:
+    shutil.rmtree(delete_path, ignore_errors=True)
+
+
+def deleter_step(exit_event: threading.Event | None = None) -> tuple[bool, str | None]:
   out_of_bytes = get_available_bytes(default=MIN_BYTES + 1) < MIN_BYTES
   out_of_percent = get_available_percent(default=MIN_PERCENT + 1) < MIN_PERCENT
   out_of_space = out_of_percent or out_of_bytes
@@ -67,7 +104,7 @@ def deleter_step() -> tuple[bool, str | None]:
 
     try:
       cloudlog.info(f"deleting {delete_path}")
-      shutil.rmtree(delete_path)
+      _gentle_rmtree(delete_path, exit_event=exit_event)
       return True, delete_path
     except OSError:
       cloudlog.exception(f"issue deleting {delete_path}")
@@ -76,11 +113,17 @@ def deleter_step() -> tuple[bool, str | None]:
 
 def deleter_thread(exit_event: threading.Event):
   while not exit_event.is_set():
-    out_of_space, _ = deleter_step()
-    exit_event.wait(.1 if out_of_space else 30)
+    out_of_space, _ = deleter_step(exit_event=exit_event)
+    exit_event.wait(.5 if out_of_space else 30)
 
 
 def main():
+  if sys.platform == "linux":
+    try:
+      set_core_affinity([0, 2])
+      os.nice(19)
+    except Exception:
+      pass
   deleter_thread(threading.Event())
 
 

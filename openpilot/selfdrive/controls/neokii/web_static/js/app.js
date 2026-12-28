@@ -529,12 +529,20 @@ function renderDriveSubBar() {
   });
 }
 
-function refreshHudPreviewImage() {
+function detachHudStreamImg() {
+  const prevImg = document.getElementById('hud-preview-img');
+  if (prevImg && prevImg.src && prevImg.src.includes('/api/hud/stream.mjpg')) {
+    prevImg.src = '';
+  }
+}
+
+function refreshHudPreviewImage(forceReconnect = false) {
   const img = document.getElementById('hud-preview-img');
   if (!img) return;
   if (S.hudLiveStream) {
-    if (!img.src.includes('/api/hud/stream.mjpg')) {
-      img.src = `/api/hud/stream.mjpg?fps=8&q=80&t=${Date.now()}`;
+    if (forceReconnect || !img.src.includes('/api/hud/stream.mjpg')) {
+      img.src = '';
+      img.src = `/api/hud/stream.mjpg?fps=8&q=72&w=960&t=${Date.now()}`;
     }
   } else {
     img.src = `/api/hud/preview.jpg?t=${Date.now()}`;
@@ -565,6 +573,7 @@ function patchHudLiveMetrics() {
 }
 
 function renderDriveHud(root) {
+  detachHudStreamImg();
   const cfg = S.hud?.config || {
     enabled: true, page: 1, theme: 'auto', brightness: 80, fps: 15,
     rotate_180: false, tpms_always: true, auto_dim: true, auto_park_summary: true,
@@ -589,7 +598,7 @@ function renderDriveHud(root) {
       </div>
 
       <div class="np-hud-stage">
-        <img id="hud-preview-img" src="${S.hudLiveStream ? '/api/hud/stream.mjpg?fps=8&q=80' : '/api/hud/preview.jpg?t=' + Date.now()}" alt="TURZX 외장 HUD 실시간 미리보기">
+        <img id="hud-preview-img" src="${S.hudLiveStream ? '/api/hud/stream.mjpg?fps=8&q=72&w=960&t=' + Date.now() : '/api/hud/preview.jpg?t=' + Date.now()}" alt="TURZX 외장 HUD 실시간 미리보기">
       </div>
 
       <div class="np-chips" style="margin-top:12px;margin-bottom:0;" role="group" aria-label="HUD 페이지 선택">
@@ -617,10 +626,27 @@ function renderDriveHud(root) {
     </section>
   `;
 
-  root.querySelector('#btn-hud-snap')?.addEventListener('click', refreshHudPreviewImage);
+  const hudImg = root.querySelector('#hud-preview-img');
+  if (hudImg) {
+    hudImg.addEventListener('error', () => {
+      if (!S.hudLiveStream) return;
+      setTimeout(() => {
+        if (S.hudLiveStream && document.getElementById('hud-preview-img') === hudImg) {
+          refreshHudPreviewImage(true);
+        }
+      }, 1500);
+    });
+  }
+  root.querySelector('#btn-hud-snap')?.addEventListener('click', () => refreshHudPreviewImage(true));
   root.querySelector('#btn-hud-stream')?.addEventListener('click', () => {
     S.hudLiveStream = !S.hudLiveStream;
-    renderDriveHud(root);
+    const btn = root.querySelector('#btn-hud-stream');
+    if (btn) {
+      btn.textContent = S.hudLiveStream ? '실시간 스트림 중' : '라이브 스트림';
+      btn.classList.toggle('np-btn-primary', S.hudLiveStream);
+    }
+    detachHudStreamImg();
+    refreshHudPreviewImage(true);
     patchHudLiveMetrics();
   });
   root.querySelectorAll('[data-hud-page]').forEach((btn) => {
@@ -2310,6 +2336,7 @@ function configurePollsForCurrentTab() {
 }
 
 function renderCurrentView() {
+  detachHudStreamImg();
   renderNav();
   renderDriveSubBar();
   const root = document.getElementById('view-root');

@@ -208,14 +208,14 @@ def encode_portrait_jpeg(
       from turbojpeg import TJPF_RGB, TJSAMP_420, TJSAMP_422, TJSAMP_444
       rgb_arr = np.asarray(rotated, dtype=np.uint8)
       samp_map = {0: TJSAMP_444, 1: TJSAMP_422, 2: TJSAMP_420}
-      for try_q, try_sub in ((q, sub), (min(q, 82), sub), (min(q, 72), 2)):
+      for try_q, try_sub in ((q, sub), (min(q, 76), sub), (min(q, 64), 2), (min(q, 54), 2)):
         data = tj.encode(rgb_arr, quality=try_q, pixel_format=TJPF_RGB, jpeg_subsample=samp_map[try_sub])
-        if max_bytes <= 0 or len(data) <= max_bytes or try_q <= 72:
+        if max_bytes <= 0 or len(data) <= max_bytes or try_q <= 54:
           return data
     except Exception:
       pass
 
-  for try_q, try_sub in ((q, sub), (min(q, 82), sub), (min(q, 72), 2)):
+  for try_q, try_sub in ((q, sub), (min(q, 76), sub), (min(q, 64), 2), (min(q, 54), 2)):
     target.seek(0)
     target.truncate(0)
     rotated.save(
@@ -227,7 +227,7 @@ def encode_portrait_jpeg(
       subsampling=try_sub,
     )
     data = target.getvalue()
-    if max_bytes <= 0 or len(data) <= max_bytes or try_q <= 72:
+    if max_bytes <= 0 or len(data) <= max_bytes or try_q <= 54:
       return data
   return target.getvalue()
 

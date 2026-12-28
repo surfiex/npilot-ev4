@@ -703,3 +703,46 @@ class TestEv4StockNavi:
     # Genuine large clock rewind (> 2.5s) still resets navi_turn cleanly
     mgr.navi_turn.evaluate(t_in - 3.5, mgr.adasis.total_dist_m, live=True, link_class=4, tbt_present=False)
     assert mgr.navi_turn.path is None and len(mgr.navi_turn.points) == 0
+
+  def test_navi_turn_angled_40deg_consecutive_41m_blocks_and_rs2_close_hold(self):
+    # 1) Real EV4 00000101 seg 40: routed 40.8 deg right turn at 1995m must be accepted (>=35 deg)
+    mgr = Ev4AdasNaviManager()
+    t = 500.0
+    mgr.feed_frame(0, 0x364, _pack_364(link_class=5, speed_limit=60), now=t)
+    mgr.feed_frame(0, 0x363, _pack_363(pos_offset=100, range_avg=0, map_lanes=3), now=t)
+    mgr.feed_frame(0, 0x099, _pack_099(path_idx=8, route_state=1, road_class=5), now=t)
+    mgr.feed_frame(0, 0x09A, _pack_09a(offset=1995, path_idx=8, branch_type=0xA9, road_attr=0xAD, angle_deg=40.8), now=t + 0.1)
+    mgr.feed_frame(0, 0x363, _pack_363(pos_offset=100, range_avg=0, map_lanes=3), now=t + 1.3)
+    s40 = mgr.to_dict(t + 1.3)["tbt"]
+    assert s40["active"] is True and s40["direction"] == "right" and abs(s40["dist_m"] - 1995.0) < 1.0
+
+    # 2) Real EV4 00000101 seg 56: two consecutive right turns 41.5m apart must NOT cancel each other
+    mgr2 = Ev4AdasNaviManager()
+    t2 = 600.0
+    mgr2.feed_frame(0, 0x364, _pack_364(link_class=0, speed_limit=40), now=t2)
+    mgr2.feed_frame(0, 0x363, _pack_363(pos_offset=100, range_avg=0, map_lanes=2), now=t2)
+    mgr2.feed_frame(0, 0x099, _pack_099(path_idx=8, route_state=1, road_class=5), now=t2)
+    mgr2.feed_frame(0, 0x09A, _pack_09a(offset=1956, path_idx=8, branch_type=0xA9, road_attr=0xAD, angle_deg=87.2), now=t2 + 0.1)
+    mgr2.feed_frame(0, 0x09A, _pack_09a(offset=1998, path_idx=8, branch_type=0xA9, road_attr=0xAE, angle_deg=90.0), now=t2 + 0.2)
+    mgr2.feed_frame(0, 0x363, _pack_363(pos_offset=100, range_avg=0, map_lanes=2), now=t2 + 1.4)
+    s56 = mgr2.to_dict(t2 + 1.4)["tbt"]
+    assert s56["active"] is True and s56["direction"] == "right" and abs(s56["dist_m"] - 1956.0) < 1.0
+
+    # 3) Real EV4 00000101 seg 60: imminent turn (32m) holds briefly across transient rs=2 re-anchor,
+    #    but clears immediately on explicit route cancel (rs=0).
+    mgr3 = Ev4AdasNaviManager()
+    t3 = 700.0
+    mgr3.feed_frame(0, 0x364, _pack_364(link_class=5, speed_limit=50), now=t3)
+    mgr3.feed_frame(0, 0x363, _pack_363(pos_offset=100, range_avg=0, map_lanes=2), now=t3)
+    mgr3.feed_frame(0, 0x099, _pack_099(path_idx=8, route_state=1, road_class=5), now=t3)
+    mgr3.feed_frame(0, 0x09A, _pack_09a(offset=32, path_idx=8, branch_type=0xA9, road_attr=0xAD, angle_deg=-90.0), now=t3 + 0.1)
+    mgr3.feed_frame(0, 0x363, _pack_363(pos_offset=100, range_avg=0, map_lanes=2), now=t3 + 0.5)
+    assert mgr3.to_dict(t3 + 0.5)["tbt"]["active"] is True
+    # Transient rs=2 re-anchor at t3+0.6 -> still active at t3+1.5
+    mgr3.feed_frame(0, 0x099, _pack_099(path_idx=0, route_state=2, road_class=5), now=t3 + 0.6)
+    mgr3.feed_frame(0, 0x363, _pack_363(pos_offset=100, range_avg=0, map_lanes=2), now=t3 + 1.5)
+    s_hold = mgr3.to_dict(t3 + 1.5)["tbt"]
+    assert s_hold["active"] is True and s_hold["direction"] == "left"
+    # Explicit route cancel (rs=0) clears immediately
+    mgr3.feed_frame(0, 0x099, _pack_099(path_idx=8, route_state=0, road_class=5), now=t3 + 1.7)
+    assert mgr3.to_dict(t3 + 1.7)["tbt"]["active"] is False

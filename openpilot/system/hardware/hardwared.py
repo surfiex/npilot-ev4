@@ -501,7 +501,115 @@ def hw_state_thread(end_event, hw_queue):
     time.sleep(DT_HW)
 
 
-def hardware_thread(end_event, hw_queue) -> None:
+class AsyncHardwareParamsCache:
+  """Offloads periodic /data disk reads & writes from hardware_thread so UFS/ext4 stalls never freeze deviceState."""
+
+  def __init__(self, params: Params, *, refresh_s: float = 1.0):
+    self._params = params
+    self._refresh_s = max(0.25, float(refresh_s))
+    self._lock = threading.Lock()
+    self._wake = threading.Event()
+    self._write_q: queue.SimpleQueue[tuple[str, object, bool]] = queue.SimpleQueue()
+    self._free_space_pct: float = get_available_percent(default=100.0)
+    self._last_athena_ping: object = self._safe_get("LastAthenaPingTime")
+    self._chestnut_loading: bool = self._safe_get_bool("ChestnutLoading")
+    self._chestnut_active: object = self._safe_get("ChestnutActive")
+    self._onroad_cycle_pending: bool = False
+    self._last_network_metered: bool | None = self._safe_get_bool_opt("NetworkMetered")
+
+  def _safe_get(self, key: str) -> object:
+    try:
+      return self._params.get(key)
+    except Exception:
+      return None
+
+  def _safe_get_bool(self, key: str) -> bool:
+    try:
+      return bool(self._params.get_bool(key))
+    except Exception:
+      return False
+
+  def _safe_get_bool_opt(self, key: str) -> bool | None:
+    try:
+      val = self._params.get(key)
+      return None if val is None else bool(val)
+    except Exception:
+      return None
+
+  def snapshot(self) -> tuple[float, object, bool, object]:
+    with self._lock:
+      return (self._free_space_pct, self._last_athena_ping, self._chestnut_loading, self._chestnut_active)
+
+  def consume_onroad_cycle(self) -> bool:
+    with self._lock:
+      pending = self._onroad_cycle_pending
+      self._onroad_cycle_pending = False
+      return pending
+
+  def enqueue_put(self, key: str, value: object, *, is_bool: bool = False) -> None:
+    self._write_q.put((key, value, is_bool))
+    self._wake.set()
+
+  def enqueue_network_metered(self, metered: bool) -> None:
+    m = bool(metered)
+    with self._lock:
+      if self._last_network_metered is m:
+        return
+      self._last_network_metered = m
+    self.enqueue_put("NetworkMetered", m, is_bool=True)
+
+  def step_once(self) -> None:
+    # 1) Drain queued non-blocking writes off hardware_thread
+    while True:
+      try:
+        key, val, is_bool = self._write_q.get_nowait()
+      except queue.Empty:
+        break
+      try:
+        if is_bool:
+          self._params.put_bool(key, bool(val), block=True)
+        else:
+          self._params.put(key, val, block=True)
+      except Exception:
+        pass
+
+    # 2) Refresh cached /data metrics & check OnroadCycleRequested
+    free_pct = get_available_percent(default=100.0)
+    last_ping = self._safe_get("LastAthenaPingTime")
+    ch_loading = self._safe_get_bool("ChestnutLoading")
+    ch_active = self._safe_get("ChestnutActive")
+    cycle_req = False
+    if self._safe_get_bool("OnroadCycleRequested"):
+      try:
+        self._params.put_bool("OnroadCycleRequested", False, block=False)
+      except Exception:
+        pass
+      cycle_req = True
+
+    with self._lock:
+      self._free_space_pct = free_pct
+      self._last_athena_ping = last_ping
+      self._chestnut_loading = ch_loading
+      self._chestnut_active = ch_active
+      if cycle_req:
+        self._onroad_cycle_pending = True
+
+  def run(self, end_event: threading.Event) -> None:
+    if COMMA_HARDWARE:
+      try:
+        set_core_affinity([0, 2])
+      except Exception:
+        pass
+    while not end_event.is_set():
+      try:
+        self.step_once()
+      except Exception:
+        cloudlog.exception("AsyncHardwareParamsCache step failed")
+      self._wake.wait(self._refresh_s)
+      self._wake.clear()
+
+
+def hardware_thread(end_event, hw_queue, params_cache: AsyncHardwareParamsCache | None = None) -> None:
   if COMMA_HARDWARE:
     try:
       # Pin 2Hz deviceState publisher to quiet Silver core 3 so Core 4/Core 1 load never stalls heartbeat
@@ -553,6 +661,8 @@ def hardware_thread(end_event, hw_queue) -> None:
   offroad_cycle_count = 0
 
   params = Params()
+  if params_cache is None:
+    params_cache = AsyncHardwareParamsCache(params)
   power_monitor = PowerMonitoring()
 
   uptime_offroad: float = params.get("UptimeOffroad", return_default=True)
@@ -573,9 +683,8 @@ def hardware_thread(end_event, hw_queue) -> None:
     pandaStates = sm['pandaStates']
     peripheralState = sm['peripheralState']
 
-    # handle requests to cycle system started state
-    if params.get_bool("OnroadCycleRequested"):
-      params.put_bool("OnroadCycleRequested", False, block=True)
+    # handle requests to cycle system started state (non-blocking via AsyncHardwareParamsCache)
+    if params_cache.consume_onroad_cycle():
       offroad_cycle_count = sm.frame
     onroad_conditions["not_onroad_cycle"] = (sm.frame - offroad_cycle_count) >= ONROAD_CYCLE_TIME * SERVICE_LIST['pandaStates'].frequency
 
@@ -663,7 +772,8 @@ def hardware_thread(end_event, hw_queue) -> None:
     memory_usage = system_stats.memory_usage_percent() if system_stats is not None else 0.
     cpu_usage = system_stats.cpu_usage_percent() if system_stats is not None else []
 
-    msg.deviceState.freeSpacePercent = get_available_percent(default=100.0)
+    free_space_pct, last_ping_cached, chestnut_loading_cached, chestnut_active_cached = params_cache.snapshot()
+    msg.deviceState.freeSpacePercent = free_space_pct
     msg.deviceState.memoryUsagePercent = int(round(memory_usage))
     msg.deviceState.gpuUsagePercent = int(round(HARDWARE.get_gpu_usage_percent()))
     online_cpu_usage = [int(round(n)) for n in cpu_usage]
@@ -686,7 +796,7 @@ def hardware_thread(end_event, hw_queue) -> None:
     chestnut_state = sm["chestnutState"]
     chestnut_valid = sm.alive["chestnutState"] and sm.valid["chestnutState"]
     chestnut_status.update(started_ts is None or not onroad_conditions["ignition"], branch, last_hw_state.usb_state, chestnut.failed,
-                           params.get_bool("ChestnutLoading"), params.get("ChestnutActive"),
+                           chestnut_loading_cached, chestnut_active_cached,
                            chestnut_state if chestnut_valid else None, set_offroad_alert_if_changed)
     # this subset is only used for offroad
     temp_sources = [
@@ -717,21 +827,23 @@ def hardware_thread(end_event, hw_queue) -> None:
         thermal_status = list(THERMAL_BANDS.keys())[band_idx + 1]
 
     # **** starting logic ****
-
-    startup_conditions["up_to_date"] = params.get("Offroad_ConnectivityNeeded") is None or params.get_bool("DisableUpdates") or params.get_bool("SnoozeUpdate")
-    startup_conditions["no_excessive_actuation"] = params.get("Offroad_ExcessiveActuation") is None
-    startup_conditions["not_uninstalling"] = not params.get_bool("DoUninstall")
-    startup_conditions["accepted_terms"] = params.get("HasAcceptedTerms") == terms_version
-
-    # with 2% left, we killall, otherwise the phone will take a long time to boot
-    startup_conditions["free_space"] = msg.deviceState.freeSpacePercent > 2
-    startup_conditions["completed_training"] = params.get("CompletedTrainingVersion") == training_version
-    startup_conditions["not_driver_view"] = not params.get_bool("IsDriverViewEnabled")
-
-    # must be at an engageable thermal band to go onroad
+    # Must be at an engageable thermal band to go onroad (also drives thermal alert onroad)
     startup_conditions["device_temp_engageable"] = thermal_status < ThermalStatus.overheated
-
+    startup_conditions["free_space"] = msg.deviceState.freeSpacePercent > 2
     startup_conditions["not_flashing_chestnut"] = not chestnut.flashing
+
+    # Startup params are only evaluated while offroad (started_ts is None); skip ~9 /data reads per tick onroad
+    # so UFS/ext4 discard stalls can never block the 2Hz deviceState heartbeat while driving.
+    if started_ts is None:
+      startup_conditions["up_to_date"] = params.get("Offroad_ConnectivityNeeded") is None or params.get_bool("DisableUpdates") or params.get_bool("SnoozeUpdate")
+      startup_conditions["no_excessive_actuation"] = params.get("Offroad_ExcessiveActuation") is None
+      startup_conditions["not_uninstalling"] = not params.get_bool("DoUninstall")
+      startup_conditions["accepted_terms"] = params.get("HasAcceptedTerms") == terms_version
+      startup_conditions["completed_training"] = params.get("CompletedTrainingVersion") == training_version
+      startup_conditions["not_driver_view"] = not params.get_bool("IsDriverViewEnabled")
+      if not PC:
+        # Allow offline operation without comma.ai registration when comma API is disabled
+        startup_conditions["registered_device"] = (not is_comma_api_enabled()) or (params.get("DongleId") != UNREGISTERED_DONGLE_ID)
 
     # if the temperature enters the danger zone, go offroad to cool down
     onroad_conditions["device_temp_good"] = thermal_status < ThermalStatus.critical
@@ -742,24 +854,19 @@ def hardware_thread(end_event, hw_queue) -> None:
     if show_alert:
       msg.deviceState.fanSpeedPercentDesired = 100
 
-    # *** registration check ***
-    if not PC:
-      # Allow offline operation without comma.ai registration when comma API is disabled
-      startup_conditions["registered_device"] = (not is_comma_api_enabled()) or (params.get("DongleId") != UNREGISTERED_DONGLE_ID)
-
     # Handle offroad/onroad transition
     should_start = all(onroad_conditions.values())
     if started_ts is None:
       should_start = should_start and all(startup_conditions.values())
 
     if should_start != should_start_prev or (count == 0):
-      params.put_bool("IsEngaged", False, block=False)
+      params_cache.enqueue_put("IsEngaged", False, is_bool=True)
       engaged_prev = False
 
     if sm.updated['selfdriveState']:
       engaged = sm['selfdriveState'].enabled
       if engaged != engaged_prev:
-        params.put_bool("IsEngaged", engaged, block=False)
+        params_cache.enqueue_put("IsEngaged", engaged, is_bool=True)
         engaged_prev = engaged
         try:
           with open('/dev/kmsg', 'w') as kmsg:
@@ -819,9 +926,8 @@ def hardware_thread(end_event, hw_queue) -> None:
     msg.deviceState.started = started_ts is not None
     msg.deviceState.startedMonoTime = int(1e9*(started_ts or 0))
 
-    last_ping = params.get("LastAthenaPingTime")
-    if last_ping is not None:
-      msg.deviceState.lastAthenaPingTime = last_ping
+    if last_ping_cached is not None:
+      msg.deviceState.lastAthenaPingTime = last_ping_cached
 
     msg.deviceState.thermalStatus = thermal_status
     pm.send("deviceState", msg)
@@ -842,15 +948,13 @@ def hardware_thread(end_event, hw_queue) -> None:
       # save last one before going onroad
       if rising_edge_started:
         try:
-          params.put("LastOffroadStatusPacket", dat, block=False)
+          params_cache.enqueue_put("LastOffroadStatusPacket", dat)
         except Exception:
           cloudlog.exception("failed to save offroad status")
 
-    # Recheck storage at startup and on each hardware sample so a dropped write or
-    # restored parameter self-heals without rewriting unchanged values.
+    # Offload NetworkMetered & Uptime writes to AsyncHardwareParamsCache so fsync never stalls hardware_thread.
     if check_metered:
-      if params.get("NetworkMetered") != msg.deviceState.networkMetered:
-        params.put_bool("NetworkMetered", msg.deviceState.networkMetered)
+      params_cache.enqueue_network_metered(msg.deviceState.networkMetered)
       check_metered = False
 
     now_ts = time.monotonic()
@@ -861,8 +965,8 @@ def hardware_thread(end_event, hw_queue) -> None:
     last_uptime_ts = now_ts
 
     if (count % int(60. / DT_HW)) == 0:
-      params.put("UptimeOffroad", uptime_offroad, block=False)
-      params.put("UptimeOnroad", uptime_onroad, block=False)
+      params_cache.enqueue_put("UptimeOffroad", uptime_offroad)
+      params_cache.enqueue_put("UptimeOnroad", uptime_onroad)
 
     count += 1
     should_start_prev = should_start
@@ -871,10 +975,12 @@ def hardware_thread(end_event, hw_queue) -> None:
 def main():
   hw_queue = queue.Queue(maxsize=1)
   end_event = threading.Event()
+  params_cache = AsyncHardwareParamsCache(Params())
 
   threads = [
     threading.Thread(target=hw_state_thread, args=(end_event, hw_queue)),
-    threading.Thread(target=hardware_thread, args=(end_event, hw_queue)),
+    threading.Thread(target=params_cache.run, args=(end_event,), name="hw_params_io"),
+    threading.Thread(target=hardware_thread, args=(end_event, hw_queue, params_cache)),
   ]
 
   if COMMA_HARDWARE:

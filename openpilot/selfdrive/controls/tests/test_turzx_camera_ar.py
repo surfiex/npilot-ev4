@@ -279,6 +279,13 @@ class TestTurzxCameraAr(unittest.TestCase):
         self.assertEqual(resp["config"]["center_mode"], "camera_ar")
         self.assertIn("camera_ar_active", resp["status"])
         self.assertIn("camera_ar_fallback_reason", resp["status"])
+
+        # Verify downscaled preview JPEG (<=960px wide) returns fast & compact
+        with urlopen(f"{base}/api/hud/preview.jpg", timeout=3.0) as r:
+          jpg_bytes = r.read()
+        from io import BytesIO
+        im_prev = Image.open(BytesIO(jpg_bytes))
+        self.assertLessEqual(im_prev.width, 960)
       finally:
         srv.shutdown()
         srv.server_close()

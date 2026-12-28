@@ -1529,6 +1529,8 @@ class Ev4NaviTurnDecoder:
     self.route_time: float = 0.0
     self.reset_time: float = 0.0
     self.points: list[dict[str, Any]] = []
+    self._rs2_hold_point: dict[str, Any] | None = None
+    self._rs2_hold_until: float = 0.0
     self.last_time: float | None = None
     self.last_distance: float | None = None
     self.explicit_tbt_seen: bool = False
@@ -1536,6 +1538,8 @@ class Ev4NaviTurnDecoder:
   def reset(self) -> None:
     self.path = None
     self.points = []
+    self._rs2_hold_point = None
+    self._rs2_hold_until = 0.0
     self.route_time = 0.0
     self.reset_time = 0.0
 
@@ -1568,6 +1572,17 @@ class Ev4NaviTurnDecoder:
     if (raw & 0x1FFF) == 0x1FFF:
       route = 3
     if route != 1 or path in (0, 63) or path != self.path:
+      # Preserve an imminent turn (<=80m) briefly across EV4's transient rs=2 intersection re-anchor
+      # so TBT does not vanish 30m before turning. Explicit route cancel (rs=0/3) clears immediately.
+      if route == 2 and self.points and self.last_distance is not None:
+        first = self.points[0]
+        rem = float(first["target"] - self.last_distance)
+        if first.get("side", 0) != 0 and -10.0 <= rem <= 80.0:
+          self._rs2_hold_point = dict(first)
+          self._rs2_hold_until = now + 3.0
+      elif route != 2:
+        self._rs2_hold_point = None
+        self._rs2_hold_until = 0.0
       self.points = []
       self.reset_time = now
       if route != 1 or path in (0, 63):
@@ -1606,9 +1621,12 @@ class Ev4NaviTurnDecoder:
       self.points, self.path = [], None
       self.reset_time = now
       return
-    if not (0.0 < offset <= 2000.0 and 45.0 <= abs(angle) <= 135.0):
+    # Verified on real Kia EV4 Stock Navi (00000101 seg 40): routed angled turns/ramps appear at 35..45 deg (e.g. 40.8 deg).
+    if not (0.0 < offset <= 2000.0 and 35.0 <= abs(angle) <= 135.0):
       return
 
+    self._rs2_hold_point = None
+    self._rs2_hold_until = 0.0
     target = dist + offset
     side = 1 if angle < 0.0 else 2
     near = next((p for p in self.points if abs(p["target"] - target) < 15.0), None)
@@ -1617,8 +1635,10 @@ class Ev4NaviTurnDecoder:
         near["side"] = 0
       return
     point: dict[str, Any] = {"target": target, "side": side, "angle": angle, "created": now, "passed": None}
+    # Reject tight compound U-turns (<35m apart, e.g. median-split double 90deg),
+    # without canceling distinct consecutive block turns 40..60m apart (EV4 00000101 seg 56: 41.5m).
     for other in self.points:
-      if abs(other["target"] - target) < 60.0 and abs(other["angle"] + angle) > 135.0:
+      if abs(other["target"] - target) < 35.0 and abs(other["angle"] + angle) > 135.0:
         other["side"] = point["side"] = 0
     self.points.append(point)
     self.points.sort(key=lambda p: p["target"])
@@ -1639,8 +1659,13 @@ class Ev4NaviTurnDecoder:
     self.explicit_tbt_seen |= bool(tbt_present)
     if not live or self.explicit_tbt_seen:
       self.points = []
+      self._rs2_hold_point = None
+      self._rs2_hold_until = 0.0
     if self.path is None or not (-2.5 <= now - self.route_time <= 600.0):
       self.path, self.points = None, []
+      if not (-2.5 <= now - self.route_time <= 600.0):
+        self._rs2_hold_point = None
+        self._rs2_hold_until = 0.0
     if not live or self.explicit_tbt_seen:
       return None
 
@@ -1654,7 +1679,18 @@ class Ev4NaviTurnDecoder:
         remaining.append(point)
     self.points = remaining
 
-    if link_class not in (0, 4, 5) or not self.points or self.points[0]["side"] == 0:
+    if link_class not in (0, 4, 5):
+      return None
+    if not self.points:
+      hp = self._rs2_hold_point
+      if hp is not None and eval_now <= self._rs2_hold_until:
+        rem_h = float(hp["target"] - dist)
+        if -15.0 <= rem_h <= 85.0 and int(hp.get("side", 0)) != 0:
+          return int(hp["side"]), rem_h
+      self._rs2_hold_point = None
+      self._rs2_hold_until = 0.0
+      return None
+    if self.points[0]["side"] == 0:
       return None
     point = self.points[0]
     rem = float(point["target"] - dist)

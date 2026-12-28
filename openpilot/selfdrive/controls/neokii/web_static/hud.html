@@ -37,7 +37,7 @@
 </head>
 <body>
   <div class="kiosk-wrap">
-    <img id="hud-img" src="/api/hud/stream.mjpg?fps=10&q=82" alt="실시간 TURZX 외장 HUD 스트림">
+    <img id="hud-img" src="/api/hud/stream.mjpg?fps=10&q=75&w=1280" alt="실시간 TURZX 외장 HUD 스트림">
   </div>
   <nav class="kiosk-bar" id="kiosk-bar" aria-label="무선 HUD 페이지 제어">
     <span id="dot" class="status-dot" title="스트림 상태"></span>
@@ -83,8 +83,18 @@
 
       function reconnect() {
         dot.classList.remove('off');
-        img.src = `/api/hud/stream.mjpg?fps=${fps}&q=82&t=${Date.now()}`;
+        img.src = '';
+        img.src = `/api/hud/stream.mjpg?fps=${fps}&q=75&w=1280&t=${Date.now()}`;
       }
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+          img.src = '';
+        } else {
+          reconnect();
+        }
+      });
+      window.addEventListener('pagehide', () => { img.src = ''; });
 
       img.addEventListener('error', () => {
         dot.classList.add('off');

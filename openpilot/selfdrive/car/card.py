@@ -295,7 +295,9 @@ class Car:
 
 
 def main():
-  config_realtime_process(4, Priority.CTRL_HIGH)
+  # Place card (100Hz CAN + EV4 ADASIS/radar/BMS) on idle Gold core 5 so Core 4
+  # (controlsd + selfdrived) never saturates at 99%+ and triggers selfdrivedLagging.
+  config_realtime_process(5, Priority.CTRL_HIGH)
   car = Car()
   car.card_thread()
 

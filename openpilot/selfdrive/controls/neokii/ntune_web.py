@@ -2046,7 +2046,7 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
     self._resp_started = False
     try:
       self._dispatch_GET()
-    except (BrokenPipeError, ConnectionResetError):
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
       return
     except Exception as exc:
       cloudlog.exception(f"ntune_web GET error on {self.path}: {exc}")
@@ -2754,7 +2754,11 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
 
   def _handle_hud_preview(self) -> None:
     try:
-      jpg = self.server.hud_controller.get_preview_jpeg(force=True)
+      self.request.settimeout(4.0)
+    except Exception:
+      pass
+    try:
+      jpg = self.server.hud_controller.get_preview_jpeg(force=False, max_width=960, quality=78)
     except Exception as exc:
       self._send_json(500, {"ok": False, "error": str(exc)})
       return
@@ -2765,20 +2769,32 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
 
   def _handle_hud_stream(self, query: dict[str, list[str]]) -> None:
     try:
-      req_fps = max(2, min(15, int((query.get("fps") or ["10"])[0])))
+      req_fps = max(2, min(15, int((query.get("fps") or ["8"])[0])))
     except Exception:
-      req_fps = 10
+      req_fps = 8
     try:
-      req_q = max(55, min(92, int((query.get("q") or ["82"])[0])))
+      req_q = max(50, min(90, int((query.get("q") or ["72"])[0])))
     except Exception:
-      req_q = 82
+      req_q = 72
+    try:
+      req_w = int((query.get("w") or ["960"])[0])
+      if req_w > 0:
+        req_w = max(640, min(1920, req_w))
+    except Exception:
+      req_w = 960
 
     ctrl = self.server.hud_controller
-    if not ctrl.register_stream_client(fps=req_fps, quality=req_q, max_clients=3):
-      self._send_json(503, {"ok": False, "error": "동시 무선 HUD 스트림 제한(최대 3대)을 초과했습니다."})
+    if not ctrl.register_stream_client(fps=req_fps, quality=req_q, max_width=req_w, max_clients=6):
+      self._send_json(503, {"ok": False, "error": "동시 무선 HUD 스트림 제한(최대 6대)을 초과했습니다."})
       return
 
     try:
+      # Bound write timeout & disable Nagle so stale Tailscale/Wi-Fi sockets close in 4s instead of leaking slots
+      try:
+        self.request.settimeout(4.0)
+        self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+      except Exception:
+        pass
       self.send_response(200)
       self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
       self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
@@ -2786,8 +2802,8 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       self.send_header("Connection", "close")
       self.end_headers()
 
-      # Send an initial frame immediately so clients render without waiting
-      first_jpg = ctrl.get_preview_jpeg(force=True)
+      # Send an initial frame immediately (reusing cached stream frame when fresh)
+      first_jpg = ctrl.get_preview_jpeg(force=False, max_width=req_w, quality=req_q)
       self.wfile.write(
         b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
         + str(len(first_jpg)).encode("ascii")
@@ -2818,7 +2834,7 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
           + b"\r\n"
         )
         self.wfile.flush()
-    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
       pass
     finally:
       ctrl.unregister_stream_client()
