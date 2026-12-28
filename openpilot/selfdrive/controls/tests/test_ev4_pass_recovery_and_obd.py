@@ -367,8 +367,9 @@ class TestHardwaredNetworkMeteredReconcile(unittest.TestCase):
     src = (root / "openpilot/system/hardware/hardwared.py").read_text(encoding="utf-8")
     ast.parse(src)
     self.assertIn("check_metered = True", src)
-    self.assertIn('if params.get("NetworkMetered") != msg.deviceState.networkMetered:', src)
-    self.assertIn('params.put_bool("NetworkMetered", msg.deviceState.networkMetered)', src)
+    self.assertIn("params_cache.enqueue_network_metered(msg.deviceState.networkMetered)", src)
+    self.assertIn('if self._params.get("NetworkMetered") != desired_metered:', src)
+    self.assertIn('self._params.put_bool("NetworkMetered", desired_metered, block=True)', src)
     self.assertNotIn("network_metered_prev", src)
 
 

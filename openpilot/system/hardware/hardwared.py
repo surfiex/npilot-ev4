@@ -515,7 +515,7 @@ class AsyncHardwareParamsCache:
     self._chestnut_loading: bool = self._safe_get_bool("ChestnutLoading")
     self._chestnut_active: object = self._safe_get("ChestnutActive")
     self._onroad_cycle_pending: bool = False
-    self._last_network_metered: bool | None = self._safe_get_bool_opt("NetworkMetered")
+    self._pending_network_metered: bool | None = None
 
   def _safe_get(self, key: str) -> object:
     try:
@@ -528,13 +528,6 @@ class AsyncHardwareParamsCache:
       return bool(self._params.get_bool(key))
     except Exception:
       return False
-
-  def _safe_get_bool_opt(self, key: str) -> bool | None:
-    try:
-      val = self._params.get(key)
-      return None if val is None else bool(val)
-    except Exception:
-      return None
 
   def snapshot(self) -> tuple[float, object, bool, object]:
     with self._lock:
@@ -551,15 +544,12 @@ class AsyncHardwareParamsCache:
     self._wake.set()
 
   def enqueue_network_metered(self, metered: bool) -> None:
-    m = bool(metered)
     with self._lock:
-      if self._last_network_metered is m:
-        return
-      self._last_network_metered = m
-    self.enqueue_put("NetworkMetered", m, is_bool=True)
+      self._pending_network_metered = bool(metered)
+    self._wake.set()
 
   def step_once(self) -> None:
-    # 1) Drain queued non-blocking writes off hardware_thread
+    # 1) Drain queued non-blocking writes & reconcile NetworkMetered off hardware_thread
     while True:
       try:
         key, val, is_bool = self._write_q.get_nowait()
@@ -570,6 +560,16 @@ class AsyncHardwareParamsCache:
           self._params.put_bool(key, bool(val), block=True)
         else:
           self._params.put(key, val, block=True)
+      except Exception:
+        pass
+
+    with self._lock:
+      desired_metered = self._pending_network_metered
+      self._pending_network_metered = None
+    if desired_metered is not None:
+      try:
+        if self._params.get("NetworkMetered") != desired_metered:
+          self._params.put_bool("NetworkMetered", desired_metered, block=True)
       except Exception:
         pass
 
