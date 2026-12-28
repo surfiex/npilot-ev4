@@ -11,7 +11,8 @@ import openpilot.cereal.messaging as messaging
 from openpilot.common.utils import atomic_write
 from openpilot.common.params import Params, ParamKeyFlag
 from openpilot.common.text_window import TextWindow
-from openpilot.common.hardware import HARDWARE
+from openpilot.common.hardware import AGNOS, HARDWARE
+from openpilot.system.loggerd.boot_cleanup import clear_recording_locks
 from openpilot.system.manager.helpers import unblock_stdout, save_bootlog
 from openpilot.system.manager.process import ensure_running
 from openpilot.system.manager.process_config import managed_processes
@@ -231,6 +232,14 @@ def main() -> None:
   manager_init()
   if os.getenv("PREPAREONLY") is not None:
     return
+
+  if AGNOS:
+    try:
+      cleared = clear_recording_locks(Paths.log_root(), Paths.shm_path())
+      if cleared:
+        cloudlog.info(f"Cleared {cleared} stale recording locks")
+    except OSError:
+      cloudlog.exception("Could not clear stale recording locks")
 
   # SystemExit on sigterm
   signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(1))

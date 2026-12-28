@@ -937,14 +937,22 @@ class TestAutospeedAndCcncClusterStability(unittest.TestCase):
       m161 = [m for m in msgs if m[0] == 0x161][0]
       cp_out = CANParser("hyundai_canfd_generated", [("CCNC_0x161", 0)], bus=m161[2])
       cp_out.update([(0, [m161])])
-      return int(cp_out.vl["CCNC_0x161"]["LFA_ICON"]), int(cp_out.vl["CCNC_0x161"]["LKA_ICON"])
+      v = cp_out.vl["CCNC_0x161"]
+      return (
+        int(v["LFA_ICON"]),
+        int(v["LKA_ICON"]),
+        int(v["LANELINE_LEFT"]),
+        int(v["LANELINE_RIGHT"]),
+        int(v["LANE_HIGHLIGHT"]),
+        int(v["BACKGROUND"]),
+      )
 
     # Low-speed crawl pause (enabled=True, latActive=False, standstill=False, no steerFault) stays steady!
-    self.assertEqual(_run(enabled=True, lat_active=False, steer_fault=False, stock_lka_icon=0), (2, 4))
-    # Active steer fault drops icons cleanly to standby
-    self.assertEqual(_run(enabled=True, lat_active=False, steer_fault=True, stock_lka_icon=0), (1, 3))
+    self.assertEqual(_run(enabled=True, lat_active=False, steer_fault=False, stock_lka_icon=0), (2, 4, 6, 6, 1, 1))
+    # Active steer fault drops icons & lanes to standby while showing orange LANE_HIGHLIGHT=4
+    self.assertEqual(_run(enabled=True, lat_active=False, steer_fault=True, stock_lka_icon=0), (1, 3, 2, 2, 4, 1))
     # Stock orange LKA fault icon (1) is preserved instead of overwritten
-    self.assertEqual(_run(enabled=True, lat_active=True, steer_fault=False, stock_lka_icon=1), (2, 1))
+    self.assertEqual(_run(enabled=True, lat_active=True, steer_fault=False, stock_lka_icon=1), (2, 1, 6, 6, 1, 1))
 
   def test_carstate_standstill_lane_dashed_latch(self):
     # Reproduces standstill flicker protection from npilot e4a3c43:

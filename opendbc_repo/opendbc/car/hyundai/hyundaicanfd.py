@@ -722,7 +722,7 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
         "DISTANCE_SPACING": 1 if cruise_enabled else 0,
         "TARGET": 1 if (lead_visible and cruise_enabled) else 0,
         "TARGET_DISTANCE": lead_distance,
-        "BACKGROUND": 6 if (lat_active and desire in (1, 2)) else (1 if (cruise_enabled or lat_active) else 7),
+        "BACKGROUND": 6 if (lat_active and desire in (1, 2)) else (1 if (cruise_enabled or lat_icon) else 7),
         "CENTERLINE": 1 if hda_cntrl_mod > 0 else 0,
         "CAR_CIRCLE": 1 if cruise_enabled else 0,
         "NAV_ICON": 2 if (nav_active and cruise_enabled) else (1 if (show_cruise_standby and nav_active) else 0),
@@ -742,8 +742,8 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
       # Lane lines (orange on blindspot/depart, green when lane change available, white when visible)
       ev4_visual = (CP.carFingerprint == CAR.KIA_EV4) and _ev4_cluster_visual_enabled()
       if ev4_visual:
-        left_color = 4 if CS.out.leftBlindspot else (6 if lat_active else 2)
-        right_color = 4 if CS.out.rightBlindspot else (6 if lat_active else 2)
+        left_color = 4 if CS.out.leftBlindspot else (6 if lat_icon else 2)
+        right_color = 4 if CS.out.rightBlindspot else (6 if lat_icon else 2)
         if getattr(CS, "left_lane_dashed", False):
           left_color = {2: 8, 6: 10}.get(left_color, left_color)
         if getattr(CS, "right_lane_dashed", False):
@@ -763,10 +763,10 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
         u161["LANELINE_RIGHT"] = right_color if hud_control.rightLaneVisible else 0
 
       if ev4_visual:
-        if not lat_active:
-          u161["LANE_HIGHLIGHT"] = 0
-        elif CS.out.steerFaultTemporary:
+        if CS.out.steerFaultTemporary and CC.enabled:
           u161["LANE_HIGHLIGHT"] = 4
+        elif not lat_icon:
+          u161["LANE_HIGHLIGHT"] = 0
         else:
           u161["LANE_HIGHLIGHT"] = 3 if _use_lanelines_cached() else 1
         u161["LANE_HIGHLIGHT_DISTANCE"] = 50.0 if u161["LANE_HIGHLIGHT"] > 0 else 0.0
