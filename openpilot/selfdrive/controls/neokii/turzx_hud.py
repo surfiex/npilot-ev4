@@ -13213,7 +13213,7 @@ class TurzxHudController:
               portrait_size=p_size,
               quality=64 if self._camera_ar_active else 78,
               subsampling=2,
-              max_bytes=120_000 if self._camera_ar_active else 900_000,
+              max_bytes=145_000 if self._camera_ar_active else 900_000,
               rotate_180=bool(cfg["rotate_180"]),
               buf=self._portrait_buf,
               pad_canvas=self._pad_canvas,
@@ -13265,7 +13265,7 @@ class TurzxHudController:
           elapsed = time.monotonic() - frame_start
           rem = interval - elapsed
           if usb_active and rem < 0.008:
-            # Always give Core 4 a brief breather sleep so HUD never pins a big core at 100% continuously
+            # Always give Core 5 a brief breather sleep so HUD never pins a big core at 100% continuously
             rem = 0.008
           if rem > 0.002:
             self._wake_event.wait(rem)

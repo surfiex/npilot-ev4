@@ -290,6 +290,31 @@ class TestTurzxCameraAr(unittest.TestCase):
         srv.shutdown()
         srv.server_close()
 
+  def test_encode_portrait_jpeg_deduplicates_quality_attempts(self) -> None:
+    if turzx_hud.np is None:
+      self.skipTest("numpy not installed in this environment")
+    from unittest import mock
+    from openpilot.selfdrive.controls.neokii import turzx_usb
+
+    img = Image.new("RGB", (64, 64), (120, 140, 160))
+    seen: list[tuple[int, int]] = []
+    orig_save = Image.Image.save
+
+    def spy_save(self_im, fp, *args, **kwargs):
+      seen.append((int(kwargs.get("quality", -1)), int(kwargs.get("subsampling", -1))))
+      return orig_save(self_im, fp, *args, **kwargs)
+
+    with mock.patch.object(turzx_usb, "_get_turbojpeg", return_value=None):
+      with mock.patch.object(Image.Image, "save", new=spy_save):
+        turzx_usb.encode_portrait_jpeg(
+          img,
+          portrait_size=(64, 64),
+          quality=64,
+          subsampling=2,
+          max_bytes=1,  # force full step-down
+        )
+    self.assertEqual(seen, [(64, 2), (54, 2)])
+
 
 if __name__ == "__main__":
   unittest.main()

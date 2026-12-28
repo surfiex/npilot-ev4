@@ -201,6 +201,10 @@ def encode_portrait_jpeg(
   target = buf if buf is not None else BytesIO()
   q = max(30, min(95, int(quality)))
   sub = 0 if int(subsampling) == 0 else (1 if int(subsampling) == 1 else 2)
+  attempts: list[tuple[int, int]] = []
+  for cand in ((q, sub), (min(q, 76), sub), (min(q, 64), 2), (min(q, 54), 2)):
+    if cand not in attempts:
+      attempts.append(cand)
 
   tj = _get_turbojpeg()
   if tj is not None:
@@ -208,14 +212,14 @@ def encode_portrait_jpeg(
       from turbojpeg import TJPF_RGB, TJSAMP_420, TJSAMP_422, TJSAMP_444
       rgb_arr = np.asarray(rotated, dtype=np.uint8)
       samp_map = {0: TJSAMP_444, 1: TJSAMP_422, 2: TJSAMP_420}
-      for try_q, try_sub in ((q, sub), (min(q, 76), sub), (min(q, 64), 2), (min(q, 54), 2)):
+      for try_q, try_sub in attempts:
         data = tj.encode(rgb_arr, quality=try_q, pixel_format=TJPF_RGB, jpeg_subsample=samp_map[try_sub])
         if max_bytes <= 0 or len(data) <= max_bytes or try_q <= 54:
           return data
     except Exception:
       pass
 
-  for try_q, try_sub in ((q, sub), (min(q, 76), sub), (min(q, 64), 2), (min(q, 54), 2)):
+  for try_q, try_sub in attempts:
     target.seek(0)
     target.truncate(0)
     rotated.save(
