@@ -709,6 +709,21 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
     )
     nav_active = bool((speed_limiter is not None and speed_limiter.get_active()) or CS.out.exState.navSpeedLimit > 0)
 
+    stock_162_pre = CS.ccnc_0x162 if isinstance(getattr(CS, "ccnc_0x162", None), dict) else {}
+    real_sensor_or_aeb_fault = any(
+      stock_162_pre.get(k, 0) != 0 for k in ("FAULT_FSS", "FAULT_FCA", "FAULT_SCC", "FAULT_ESS")
+    )
+    scc_ctrl_pre = getattr(CS, "scc_control", None)
+    scc_fail_pre = (scc_ctrl_pre.get("SysFailState", 0) != 0) if isinstance(scc_ctrl_pre, dict) else False
+    # On EV4 angle-control, stock camera latches harmless FAULT_LSS=1 + LKA_ICON=1 (orange) 0.7s after engage
+    # while MDPS/SCC/sensors report zero faults. Mask both FAULT_LSS=1 (0x162) and its paired orange LKA_ICON=1
+    # (0x161) under the exact same strict hardware-healthy guard; preserve FAULT_LSS>=2 and all real faults.
+    ev4_mask_false_lss = (
+      CP.carFingerprint == CAR.KIA_EV4
+      and stock_162_pre.get("FAULT_LSS", 0) == 1
+      and not (real_sensor_or_aeb_fault or scc_fail_pre or bool(CS.out.steerFaultPermanent))
+    )
+
     if CS.ccnc_0x161 is not None:
       stock_161 = CS.ccnc_0x161
       set_speed_units = hud_control.setSpeed * (CV.MS_TO_KPH if CS.is_metric else CV.MS_TO_MPH)
@@ -728,7 +743,11 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
         "NAV_ICON": 2 if (nav_active and cruise_enabled) else (1 if (show_cruise_standby and nav_active) else 0),
         "HDA_ICON": 2 if cruise_enabled else (1 if show_cruise_standby else 0),
         "LFA_ICON": 2 if lat_icon else (1 if main_enabled else 0),
-        "LKA_ICON": 1 if stock_161.get("LKA_ICON", 0) == 1 else (4 if lat_icon else (3 if main_enabled else 0)),
+        "LKA_ICON": (
+          1
+          if (stock_161.get("LKA_ICON", 0) == 1 and not ev4_mask_false_lss)
+          else (4 if lat_icon else (3 if main_enabled else 0))
+        ),
         "FCA_ALT_ICON": 0,
         "LANELINE_CURVATURE": _encode_ccnc_0x161_curvature(CS.out.steeringAngleDeg, lat_active, desire),
         "LCA_LEFT_ARROW": 2 if CS.out.leftBlinker else 0,
@@ -855,24 +874,14 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
         u162["VIBRATE"] = 1
 
       # Hide replaced ADAS LCA/HDA service warnings while keeping genuine sensor/AEB faults
-      real_sensor_or_aeb_fault = any(
-        stock_162.get(k, 0) != 0 for k in ("FAULT_FSS", "FAULT_FCA", "FAULT_SCC", "FAULT_ESS")
-      )
       service_hidden = False
       for fault in ("FAULT_LCA", "FAULT_HDA"):
         if stock_162.get(fault, 0) == 1:
           u162[fault] = 0
           service_hidden = True
-      # On EV4 angle-control, Bus-0 openpilot steering while stock camera LFA is idle latches
-      # FAULT_LSS=1 + FAULT_DAS=1 even when MDPS/SCC/sensors report zero faults. Mask only
-      # FAULT_LSS=1 under strict hardware-healthy guards; preserve FAULT_LSS>=2 (blockage)
-      # and all genuine sensor/AEB/MDPS/SCC faults.
-      if CP.carFingerprint == CAR.KIA_EV4 and stock_162.get("FAULT_LSS", 0) == 1:
-        scc_ctrl = getattr(CS, "scc_control", None)
-        scc_fail = (scc_ctrl.get("SysFailState", 0) != 0) if isinstance(scc_ctrl, dict) else False
-        if not (real_sensor_or_aeb_fault or scc_fail or bool(CS.out.steerFaultPermanent)):
-          u162["FAULT_LSS"] = 0
-          service_hidden = True
+      if ev4_mask_false_lss:
+        u162["FAULT_LSS"] = 0
+        service_hidden = True
       if service_hidden and stock_162.get("FAULT_DAS", 0) == 1 and not real_sensor_or_aeb_fault:
         u162["FAULT_DAS"] = 0
 

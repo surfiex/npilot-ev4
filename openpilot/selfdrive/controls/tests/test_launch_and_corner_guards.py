@@ -907,24 +907,33 @@ class TestAutospeedAndCcncClusterStability(unittest.TestCase):
     cp_ccnc = CANParser("hyundai_canfd_generated", [("CCNC_0x161", 0)], bus=2)
     cp_ccnc.update([(0, [(0x161, raw_161, 2)])])
 
-    def _run(*, enabled: bool, lat_active: bool, steer_fault: bool, stock_lka_icon: int):
+    def _run(
+      *,
+      enabled: bool,
+      lat_active: bool,
+      steer_fault: bool,
+      stock_lka_icon: int,
+      stock_162: dict | None = None,
+      steer_fault_perm: bool = False,
+      scc_fail: int = 0,
+    ):
       s161 = dict(cp_ccnc.vl["CCNC_0x161"])
       s161["LKA_ICON"] = stock_lka_icon
       cs_out = SimpleNamespace(
         canValid=True, vEgo=1.0, gearShifter=structs.CarState.GearShifter.drive,
         brakePressed=False, brakeHoldActive=False, parkingBrake=False, standstill=False,
         steeringAngleDeg=0.0, steeringPressed=False,
-        steerFaultTemporary=steer_fault, steerFaultPermanent=False,
+        steerFaultTemporary=steer_fault, steerFaultPermanent=steer_fault_perm,
         leftBlinker=False, rightBlinker=False, leftBlindspot=False, rightBlindspot=False,
         cruiseState=SimpleNamespace(available=True, enabled=enabled),
         exState=SimpleNamespace(navSpeedLimit=0),
       )
       cs_obj = SimpleNamespace(
         out=cs_out, is_metric=True, radar_state=None, model_v2=None,
-        scc_control={"SysFailState": 0}, lfahda_cluster={"HDA_CntrlModSta": 0, "HDA_LFA_SymSta": 2},
+        scc_control={"SysFailState": scc_fail}, lfahda_cluster={"HDA_CntrlModSta": 0, "HDA_LFA_SymSta": 2},
         cruise_buttons_alt2=None, canfd_buttons=None,
         ccnc_0x161=s161, ccnc_0x161_raw=raw_161,
-        adrv_0x200=None, adrv_0x1ea=None, ccnc_0x162=None, ccnc_0x162_raw=None,
+        adrv_0x200=None, adrv_0x1ea=None, ccnc_0x162=stock_162, ccnc_0x162_raw=None,
       )
       cc_obj = SimpleNamespace(enabled=enabled, latActive=lat_active, driverMonitoringEscalation=False)
       hud = SimpleNamespace(
@@ -951,8 +960,34 @@ class TestAutospeedAndCcncClusterStability(unittest.TestCase):
     self.assertEqual(_run(enabled=True, lat_active=False, steer_fault=False, stock_lka_icon=0), (2, 4, 6, 6, 1, 1))
     # Active steer fault drops icons & lanes to standby while showing orange LANE_HIGHLIGHT=4
     self.assertEqual(_run(enabled=True, lat_active=False, steer_fault=True, stock_lka_icon=0), (1, 3, 2, 2, 4, 1))
-    # Stock orange LKA fault icon (1) is preserved instead of overwritten
+    # Genuine orange LKA fault icon (1) without masked FAULT_LSS=1 is preserved
     self.assertEqual(_run(enabled=True, lat_active=True, steer_fault=False, stock_lka_icon=1), (2, 1, 6, 6, 1, 1))
+    # EV4 harmless angle-control latch (FAULT_LSS=1, healthy sensors/MDPS/SCC) stays GREEN (4) when engaged & WHITE (3) in standby!
+    self.assertEqual(
+      _run(enabled=True, lat_active=True, steer_fault=False, stock_lka_icon=1, stock_162={"FAULT_LSS": 1, "FAULT_DAS": 1}),
+      (2, 4, 6, 6, 1, 1),
+    )
+    self.assertEqual(
+      _run(enabled=False, lat_active=False, steer_fault=False, stock_lka_icon=1, stock_162={"FAULT_LSS": 1, "FAULT_DAS": 1}),
+      (1, 3, 2, 2, 0, 7),
+    )
+    # Camera blockage (FAULT_LSS=2) or genuine sensor/AEB/SCC/MDPS fault STILL shows orange LKA_ICON=1!
+    self.assertEqual(
+      _run(enabled=True, lat_active=True, steer_fault=False, stock_lka_icon=1, stock_162={"FAULT_LSS": 2}),
+      (2, 1, 6, 6, 1, 1),
+    )
+    self.assertEqual(
+      _run(enabled=True, lat_active=True, steer_fault=False, stock_lka_icon=1, stock_162={"FAULT_LSS": 1, "FAULT_FCA": 1}),
+      (2, 1, 6, 6, 1, 1),
+    )
+    self.assertEqual(
+      _run(enabled=True, lat_active=True, steer_fault=False, stock_lka_icon=1, stock_162={"FAULT_LSS": 1}, scc_fail=1),
+      (2, 1, 6, 6, 1, 1),
+    )
+    self.assertEqual(
+      _run(enabled=True, lat_active=True, steer_fault=False, stock_lka_icon=1, stock_162={"FAULT_LSS": 1}, steer_fault_perm=True),
+      (2, 1, 6, 6, 1, 1),
+    )
 
   def test_carstate_standstill_lane_dashed_latch(self):
     # Reproduces standstill flicker protection from npilot e4a3c43:
