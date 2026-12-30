@@ -346,7 +346,14 @@ class TestEv4SignalsAndMpc(unittest.TestCase):
       cruiseState=SimpleNamespace(enabled=True, speed=100.0 / 3.6),
       leadDistanceBars=3,
     )
-    lane_cam = {"available": True, "left_style": "white_dashed", "right_style": "white_dashed", "current_lane": 3, "lane_count": 3}
+    lane_cam = {
+      "available": True,
+      "left_style": "dashed",
+      "right_style": "dashed",
+      "lane_pos_valid": True,
+      "current_lane": 3,
+      "lane_count": 3,
+    }
     adasis_hwy = {"available": True, "link_class": 1, "road_class": 1, "speed_limit_kph": 100, "map_lane_count": 3}
     radar_empty = {"leadOne": {"present": False}}
 
@@ -354,11 +361,11 @@ class TestEv4SignalsAndMpc(unittest.TestCase):
     atc_off = Ev4AtcController()
     cfg_off = AutoOvertakeConfig(enabled=True, prefer_lane2=False, min_speed_kph=60.0)
     dec_off = None
-    for i in range(30):
+    for i in range(65):
       dec_off = atc_off.update(
         cs, True, atc_mode=ATC_MODE_FULL,
         ev4_shm={"lane_cam": lane_cam, "adasis": adasis_hwy, "rear_radar": {}, "chassis": {}},
-        radar_state=radar_empty, overtake_cfg=cfg_off, now=10.0 + i * 0.5, publish_shm=False,
+        radar_state=radar_empty, overtake_cfg=cfg_off, now=10.0 + i * 0.25, publish_shm=False,
       )
     self.assertEqual(dec_off.action, "none")
 
@@ -366,11 +373,11 @@ class TestEv4SignalsAndMpc(unittest.TestCase):
     atc_on = Ev4AtcController()
     cfg_on = AutoOvertakeConfig(enabled=True, prefer_lane2=True, min_speed_kph=60.0)
     dec_on = None
-    for i in range(30):
+    for i in range(65):
       dec_on = atc_on.update(
         cs, True, atc_mode=ATC_MODE_FULL,
         ev4_shm={"lane_cam": lane_cam, "adasis": adasis_hwy, "rear_radar": {}, "chassis": {}},
-        radar_state=radar_empty, overtake_cfg=cfg_on, now=10.0 + i * 0.5, publish_shm=False,
+        radar_state=radar_empty, overtake_cfg=cfg_on, now=10.0 + i * 0.25, publish_shm=False,
       )
       if dec_on.action == "prefer_lane2_left":
         break
