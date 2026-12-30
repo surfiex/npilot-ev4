@@ -82,10 +82,12 @@ class TestTurzxCameraAr(unittest.TestCase):
     y = np.full((h, w), 180, dtype=np.uint8)
     u = np.full((h // 2, w // 2), 128, dtype=np.uint8)
     v = np.full((h // 2, w // 2), 128, dtype=np.uint8)
+    from unittest import mock
+    from openpilot.selfdrive.controls.neokii import turzx_accel
+
     lut: dict = {}
     im1 = nv12_planes_to_hud_rgb(y, u, v, lut_cache=lut)
     self.assertEqual(im1.size, (AR_CAM_WIN_W, AR_CAM_WIN_H))
-    self.assertEqual(len(lut), 1)
     # Neutral gray (Y=180, U=128, V=128) -> R~G~B~191 (also verifies no int16 overflow for Y > 125)
     px = im1.getpixel((420, 230))
     self.assertTrue(180 <= px[0] <= 205 and abs(px[0] - px[1]) <= 2 and abs(px[1] - px[2]) <= 2, f"unexpected gray px={px}")
@@ -93,6 +95,15 @@ class TestTurzxCameraAr(unittest.TestCase):
     im_hi = nv12_planes_to_hud_rgb(np.full((h, w), 235, dtype=np.uint8), u, v, lut_cache=lut)
     px_hi = im_hi.getpixel((420, 230))
     self.assertEqual(px_hi, (255, 255, 255))
+
+    # Also explicitly verify NumPy LUT fallback path & native-vs-NumPy BT.601 parity
+    lut_np: dict = {}
+    with mock.patch.object(turzx_accel, "nv12_planes_to_rgb_native", return_value=None):
+      im_np = nv12_planes_to_hud_rgb(y, u, v, lut_cache=lut_np)
+      self.assertEqual(im_np.size, (AR_CAM_WIN_W, AR_CAM_WIN_H))
+      self.assertEqual(len(lut_np), 1)
+      px_np = im_np.getpixel((420, 230))
+      self.assertTrue(all(abs(px[i] - px_np[i]) <= 2 for i in range(3)), f"native={px} numpy={px_np}")
 
     # Test VisionIpcCameraReader with a mocked VisionBuf & client (verifies zero-leak & hold time)
     stride = 1344
@@ -227,7 +238,7 @@ class TestTurzxCameraAr(unittest.TestCase):
       self.assertIn("camera_ar_active", st_dict)
       self.assertIn("camera_ar_fallback_reason", st_dict)
 
-      # Verify Camera AR pacing cap (<=12 FPS even in auto fps=0 or fps=20)
+      # Verify Camera AR pacing cap (<=18 FPS even in auto fps=0 or fps=20)
       ctrl.telemetry.onroad = True
       ctrl.telemetry.v_kph = 70.0
       ctrl.telemetry.standstill = False
@@ -236,12 +247,32 @@ class TestTurzxCameraAr(unittest.TestCase):
         {"page": 1, "fps": 0, "center_mode": "camera_ar"},
         in_park_grace=False, show_park=False, camera_ar_active=True,
       )
-      self.assertGreaterEqual(iv_ar, 1.0 / 12.0 - 1e-6)
+      self.assertGreaterEqual(iv_ar, 1.0 / 18.0 - 1e-6)
       self.assertIn("카메라 AR", lbl_ar)
 
       # Verify thermal fallback constants have proper hysteresis
       self.assertGreater(AR_THERMAL_FALLBACK_ON_C, AR_THERMAL_FALLBACK_OFF_C)
       self.assertEqual(AR_THERMAL_FALLBACK_ON_C, 75.0)
+
+      # Verify async web MJPEG encoder thread publishes stream frame without blocking main lock
+      import threading as _th
+      import time as _t
+      ctrl._stop_event.clear()
+      ctrl._web_thread = _th.Thread(target=ctrl._web_enc_loop, daemon=True)
+      ctrl._web_thread.start()
+      try:
+        self.assertTrue(ctrl.register_stream_client(fps=10, quality=72, max_width=960))
+        with ctrl._web_slot_lock:
+          ctrl._web_pending_job = (Image.new("RGB", (HUD_W, HUD_H), (12, 24, 36)), 72, 960, _t.monotonic())
+          ctrl._web_has_frame.set()
+        seq, jpg = ctrl.wait_stream_jpeg(0, timeout=2.0)
+        self.assertEqual(seq, 1)
+        self.assertIsNotNone(jpg)
+        self.assertGreater(len(jpg or b""), 200)
+        ctrl.unregister_stream_client()
+        self.assertEqual(ctrl.get_status()["stream_clients"], 0)
+      finally:
+        ctrl.stop()
 
   def test_web_static_and_hud_api_center_mode_roundtrip(self) -> None:
     if turzx_hud.np is None:
