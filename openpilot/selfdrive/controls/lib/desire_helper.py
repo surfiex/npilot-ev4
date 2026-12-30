@@ -871,7 +871,7 @@ class DesireHelper:
           if not still_valid or self.atc_pre_blink_wait >= ATC_PRE_BLINK_MAX_WAIT_S:
             aborted_act = self.atc_action
             already_handled = (atc_dec is not None and atc_dec.overtake_stage in ("returning_backoff", "manual_return"))
-            if self.atc is not None and not already_handled and aborted_act in ("overtake_left", "overtake_return_right", "keep_right_return", "merge_yield_left"):
+            if self.atc is not None and not already_handled and aborted_act in ("overtake_left", "overtake_return_right", "keep_right_return", "merge_yield_left", "prefer_lane2_left"):
               self.atc.notify_lane_change_aborted(aborted_act, "pre_blink_abort", t)
             self._local_kick_until = max(self._local_kick_until, t + LOCAL_KICK_ECHO_TAIL_S)
             self._reset_to_off(now=t)
@@ -1293,6 +1293,8 @@ class DesireHelper:
           atc_dec.hud_badge = "1차로 양보 깜빡이" if phase == "pre_blink" else "1차로 양보 →"
         elif self.atc_action == "merge_yield_left":
           atc_dec.hud_badge = "합류차 양보 깜빡이" if phase == "pre_blink" else "합류차 양보 ←"
+        elif self.atc_action == "prefer_lane2_left":
+          atc_dec.hud_badge = "2차로 이동 깜빡이" if phase == "pre_blink" else "2차로 이동 ←"
         else:
           act_kr = "진출" if self.atc_action.startswith("fork_") else "차로이동"
           atc_dec.hud_badge = f"ATC {side_kr} 깜빡이" if phase == "pre_blink" else f"ATC {side_kr} {act_kr}"

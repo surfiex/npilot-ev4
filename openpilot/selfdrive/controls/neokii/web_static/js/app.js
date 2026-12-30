@@ -747,7 +747,7 @@ function patchBatteryLive() {
   setT('bm-pack', b.pack_v != null ? `${Number(b.pack_v).toFixed(1)}V · ${Number(b.current_a || 0).toFixed(1)}A` : '—');
   setT('bm-diff', b.cell_diff_mv != null ? `${b.cell_diff_mv} mV` : '—');
   setT('bm-temp', b.temp_min_c != null ? `${b.temp_min_c}~${b.temp_max_c}°C` : '—');
-  setT('bm-12v', b.aux_12v != null ? `${Number(b.aux_12v).toFixed(2)}V` : '—');
+  setT('bm-12v', b.aux_12v_fine_v != null ? `${Number(b.aux_12v_fine_v).toFixed(3)}V` : (b.aux_12v != null ? `${Number(b.aux_12v).toFixed(2)}V` : '—'));
   setT('bm-soh', b.soh_pct != null ? `${Number(b.soh_pct).toFixed(1)}%` : (b.uds_status || '주차 조회'));
   const hIn = b.hvac_indoor_c != null ? `${Number(b.hvac_indoor_c).toFixed(1)}°C` : '—';
   const hOut = b.hvac_outdoor_c != null ? `${Number(b.hvac_outdoor_c).toFixed(1)}°C` : '—';
@@ -755,6 +755,19 @@ function patchBatteryLive() {
   const qc = b.quick_charge_count != null ? `${b.quick_charge_count}회` : '—';
   const nc = b.normal_charge_count != null ? `${b.normal_charge_count}회` : '—';
   setT('bm-chg', `급속 ${qc} · 완속 ${nc}`);
+  const effParts = [];
+  if (b.cluster_eff_km_kwh != null && b.cluster_eff_km_kwh > 0) effParts.push(`${Number(b.cluster_eff_km_kwh).toFixed(1)} km/kWh`);
+  else if (b.est_eff_km_per_kwh != null) effParts.push(`${Number(b.est_eff_km_per_kwh).toFixed(1)} km/kWh`);
+  if (b.pack_throughput_kwh != null) effParts.push(`누적 ${Math.round(Number(b.pack_throughput_kwh)).toLocaleString()} kWh`);
+  setT('bm-eff', effParts.length ? effParts.join(' · ') : '—');
+  if (Number(b.chg_state) === 1 || (b.chg_remain_min != null && Number(b.chg_remain_min) > 0)) {
+    const cp = b.chg_power_kw != null ? `${Number(b.chg_power_kw).toFixed(0)}kW` : '충전중';
+    const cv = b.chg_voltage_v != null && b.chg_current_a != null ? ` (${Number(b.chg_voltage_v).toFixed(0)}V/${Number(b.chg_current_a).toFixed(1)}A)` : '';
+    const cm = b.chg_remain_min != null && Number(b.chg_remain_min) > 0 ? ` · 잔여 ${Math.round(Number(b.chg_remain_min))}분` : '';
+    setT('bm-chg-live', `${cp}${cv}${cm}`);
+  } else {
+    setT('bm-chg-live', b.illumination_raw != null ? `충전 대기 · 조도 ${b.illumination_raw}` : '충전 대기');
+  }
 
   const chart = document.getElementById('bm-cells');
   const cells = Array.isArray(b.cells_mv) ? b.cells_mv.filter((v) => v > 0) : [];
@@ -796,6 +809,8 @@ function renderDriveBattery(root) {
         <div class="np-metric-box"><div class="np-metric-lbl">건강도 (SOH)</div><div class="np-metric-val" id="bm-soh">—</div></div>
         <div class="np-metric-box"><div class="np-metric-lbl">실내 / 외기 온도 (0x31A·0x2B0 / OBD)</div><div class="np-metric-val" id="bm-hvac">—</div></div>
         <div class="np-metric-box"><div class="np-metric-lbl">충전 횟수 (급속 · 완속)</div><div class="np-metric-val" id="bm-chg">—</div></div>
+        <div class="np-metric-box"><div class="np-metric-lbl">실시간 전비 · 누적 전력량 (0x2B5·0x4FA)</div><div class="np-metric-val" id="bm-eff">—</div></div>
+        <div class="np-metric-box"><div class="np-metric-lbl">실시간 충전 · 실내 조도 (0x33A·0x1F5·0x41C)</div><div class="np-metric-val" id="bm-chg-live">—</div></div>
       </div>
     </section>
 

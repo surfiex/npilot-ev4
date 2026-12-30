@@ -310,6 +310,7 @@ class AutoOvertakeConfig:
   profile: int = OVERTAKE_PROFILE_STANDARD
   gap_seek: bool = True
   keep_right: bool = True
+  prefer_lane2: bool = False
   merge_yield: bool = True
   return_retry_max: int = 2
   adjacent_shyness: bool = True
@@ -642,6 +643,7 @@ class Ev4AtcController:
     self._ot_low_qual_timer: float = 0.0
     self._lead_v_hist: deque[tuple[float, float]] = deque(maxlen=40)
     self._lane1_cruise_timer: float = 0.0
+    self._lane3_cruise_timer: float = 0.0
     self._merge_yield_timer: float = 0.0
     self._gap_seek_mode: str = "none"
     self._gap_seek_timer_s: float = 0.0
@@ -675,6 +677,7 @@ class Ev4AtcController:
     self._ot_low_qual_timer = 0.0
     self._lead_v_hist.clear()
     self._lane1_cruise_timer = 0.0
+    self._lane3_cruise_timer = 0.0
     self._merge_yield_timer = 0.0
     self._gap_seek_mode = "none"
     self._gap_seek_timer_s = 0.0
@@ -712,6 +715,7 @@ class Ev4AtcController:
     self._ot_manual_suppress_until = max(self._ot_manual_suppress_until, float(now) + OVERTAKE_MANUAL_COOLDOWN_S)
     self._ot_manual_return_until = 0.0
     self._lane1_cruise_timer = 0.0
+    self._lane3_cruise_timer = 0.0
     self._reset_overtake_timers(clear_return=True)
 
   def notify_lane_change_aborted(self, action: str, reason: str, now: float) -> None:
@@ -741,9 +745,10 @@ class Ev4AtcController:
       self._ot_left_clear_timer = 0.0
       self._ot_blocked_timer = 0.0
       self._ot_cooldown_until = max(self._ot_cooldown_until, t + 5.0)
-    elif action in ("keep_right_return", "merge_yield_left"):
+    elif action in ("keep_right_return", "merge_yield_left", "prefer_lane2_left"):
       self._ot_epoch += 1
       self._lane1_cruise_timer = 0.0
+      self._lane3_cruise_timer = 0.0
       self._merge_yield_timer = 0.0
       self._ot_cooldown_until = max(self._ot_cooldown_until, t + 10.0)
 
@@ -772,6 +777,7 @@ class Ev4AtcController:
       self._ot_return_backoff_until = 0.0
       self._ot_manual_return_until = 0.0
       self._lane1_cruise_timer = 0.0
+      self._lane3_cruise_timer = 0.0
       self._active_blinker_key = None
     elif action == "overtake_return_right":
       self._ot_epoch += 1
@@ -789,12 +795,14 @@ class Ev4AtcController:
       self._ot_latch_until = 0.0
       self._ot_cooldown_until = float(now) + self._ot_last_cooldown_s
       self._lane1_cruise_timer = 0.0
+      self._lane3_cruise_timer = 0.0
       self._active_blinker_key = None
-    elif action in ("keep_right_return", "merge_yield_left"):
+    elif action in ("keep_right_return", "merge_yield_left", "prefer_lane2_left"):
       self._ot_epoch += 1
       self._ot_latch_action = "none"
       self._ot_latch_until = 0.0
       self._lane1_cruise_timer = 0.0
+      self._lane3_cruise_timer = 0.0
       self._merge_yield_timer = 0.0
       self._ot_cooldown_until = float(now) + min(self._ot_last_cooldown_s, 15.0)
       self._active_blinker_key = None
@@ -806,6 +814,7 @@ class Ev4AtcController:
     self._reset_overtake_timers(clear_return=True)
     self._ot_manual_return_until = 0.0
     self._lane1_cruise_timer = 0.0
+    self._lane3_cruise_timer = 0.0
     self._ot_cancel_memory_until = max(self._ot_cancel_memory_until, float(now) + OVERTAKE_CANCEL_MEMORY_S)
     self._ot_cooldown_until = max(self._ot_cooldown_until, float(now) + self._ot_last_cooldown_s)
     self._active_blinker_key = None
@@ -843,6 +852,7 @@ class Ev4AtcController:
       profile=prof,
       gap_seek=_flag("autoOvertakeGapSeek", True),
       keep_right=_flag("autoKeepRightEnabled", True),
+      prefer_lane2=_flag("autoPreferLane2", False),
       merge_yield=_flag("autoMergeYieldEnabled", True),
       return_retry_max=int(round(_num("autoOvertakeReturnRetryMax", 2.0, 0.0, 3.0))),
       adjacent_shyness=_flag("fsdAdjacentShyness", True),
@@ -1351,7 +1361,7 @@ class Ev4AtcController:
     return True, "", False
 
   def _next_blinker_id(self, action: str, side: str) -> int:
-    is_ot_act = action in ("overtake_left", "overtake_return_right", "keep_right_return", "merge_yield_left")
+    is_ot_act = action in ("overtake_left", "overtake_return_right", "keep_right_return", "merge_yield_left", "prefer_lane2_left")
     epoch = self._ot_epoch if is_ot_act else self._tbt_epoch
     key = (action, side, epoch)
     if key != self._active_blinker_key:
@@ -1663,6 +1673,7 @@ class Ev4AtcController:
       self._reset_overtake_timers(clear_return=True)
       self._ot_manual_return_until = 0.0
       self._lane1_cruise_timer = 0.0
+      self._lane3_cruise_timer = 0.0
       if publish_shm:
         self.publish_status(dec, "idle" if mode > ATC_MODE_OFF else "off", t)
       return dec
@@ -1739,6 +1750,7 @@ class Ev4AtcController:
     if tbt_near or stub_near or adasis_toll_active or tunnel_active or school_zone or cits_stop or no_overtake_zone or odd_pause_reason:
       self._reset_overtake_timers(clear_return=True)
       self._lane1_cruise_timer = 0.0
+      self._lane3_cruise_timer = 0.0
       if odd_pause_reason:
         dec.odd_degraded_reason = odd_pause_reason
         dec.hud_badge = odd_pause_reason
@@ -1768,6 +1780,7 @@ class Ev4AtcController:
     ):
       self._reset_overtake_timers(clear_return=True)
       self._lane1_cruise_timer = 0.0
+      self._lane3_cruise_timer = 0.0
       if publish_shm:
         self.publish_status(dec, "idle" if mode > ATC_MODE_OFF else "off", t)
       return dec
@@ -1780,6 +1793,7 @@ class Ev4AtcController:
       self._gap_seek_mode = "none"
       self._gap_seek_timer_s = 0.0
       self._lane1_cruise_timer = 0.0
+      self._lane3_cruise_timer = 0.0
       if publish_shm:
         self.publish_status(dec, "idle" if mode > ATC_MODE_OFF else "off", t)
       return dec
@@ -1832,6 +1846,7 @@ class Ev4AtcController:
     # ── Phase C: Passing Acceleration + Physical Pass Verification + Convoy + Unforgiving Right Return ──
     if self._ot_return_pending:
       self._lane1_cruise_timer = 0.0
+      self._lane3_cruise_timer = 0.0
       elapsed_after = t - self._ot_completed_mono
       if elapsed_after > OVERTAKE_RETURN_EXPIRE_S or v_ego_kph < ot_cfg.min_speed_kph * 0.7:
         if self._ot_return_retry_count > 0:
@@ -1898,14 +1913,15 @@ class Ev4AtcController:
         else:
           passing_boost_kph, passing_accel_cap = 0.0, 0.0
 
-        if not ot_cfg.return_right:
+        stay_in_lane2 = bool(ot_cfg.prefer_lane2 and ctrl_access and lane_pos_valid and lane_cnt >= 3 and cur_lane == 2)
+        if (not ot_cfg.return_right) or stay_in_lane2:
           if (physically_passed and not convoy_active) or elapsed_after > pass_time_lim:
             self._reset_overtake_timers(clear_return=True)
           else:
             dec.overtake_stage = "passing"
             dec.overtake_boost_kph = passing_boost_kph
             dec.overtake_accel_cap = passing_accel_cap
-            dec.hud_badge = f"추월 가속 +{int(round(passing_boost_kph))}" if passing_boost_kph >= 1.0 else "추월 주행중"
+            dec.hud_badge = f"추월 가속 +{int(round(passing_boost_kph))}" if passing_boost_kph >= 1.0 else ("2차로 추월 유지" if stay_in_lane2 else "추월 주행중")
             if publish_shm:
               self.publish_status(dec, "passing", t)
             return dec
@@ -2098,6 +2114,7 @@ class Ev4AtcController:
       self._ot_fast_timer = 0.0
       self._ot_blocked_timer = 0.0
       self._lane1_cruise_timer = 0.0
+      self._lane3_cruise_timer = 0.0
       self._merge_yield_timer = 0.0
       if publish_shm:
         self.publish_status(dec, "idle" if mode > ATC_MODE_OFF else "off", t)
@@ -2113,7 +2130,7 @@ class Ev4AtcController:
         if 5.0 <= rf_d <= 90.0 and rf_v > 0.0 and rf_v < (set_kph - 5.0):
           right_slow_far = False
       if (
-        ot_cfg.keep_right
+        (ot_cfg.keep_right or ot_cfg.prefer_lane2)
         and bool(prof["allow_keep_right"])
         and t >= self._ot_cooldown_until
         and v_ego_kph >= max(65.0, ot_cfg.min_speed_kph)
@@ -2190,16 +2207,19 @@ class Ev4AtcController:
       self._ot_slow_timer = 0.0
       self._ot_fast_timer = 0.0
       self._ot_blocked_timer = 0.0
+      self._lane3_cruise_timer = 0.0
       if publish_shm:
         self.publish_status(dec, "idle" if mode > ATC_MODE_OFF else "off", t)
       return dec
 
-    # Respect cooldown unless an active overtake / merge-yield is already latched in pre_blink/execution
+    # Respect cooldown unless an active overtake / merge-yield / prefer-lane2 is already latched in pre_blink/execution
     ot_latched = (self._ot_latch_action == "overtake_left" and t <= self._ot_latch_until)
     my_latched = (self._ot_latch_action == "merge_yield_left" and t <= self._ot_latch_until)
-    if not (ot_latched or my_latched) and t < self._ot_cooldown_until:
+    p2_latched = (self._ot_latch_action == "prefer_lane2_left" and t <= self._ot_latch_until)
+    if not (ot_latched or my_latched or p2_latched) and t < self._ot_cooldown_until:
       self._ot_slow_timer = 0.0
       self._ot_fast_timer = 0.0
+      self._lane3_cruise_timer = 0.0
       self._merge_yield_timer = 0.0
       if publish_shm:
         self.publish_status(dec, "idle" if mode > ATC_MODE_OFF else "off", t)
@@ -2279,6 +2299,89 @@ class Ev4AtcController:
           self._active_blinker_key = None
     else:
       self._merge_yield_timer = 0.0
+
+    # ── Highway Prefer-Lane-2 (opt-in): on >=3-lane mainline, cruise-shift from Lane 3+ into Lane 2 when left is clear ──
+    if (
+      ot_cfg.prefer_lane2
+      and ctrl_access
+      and lane_pos_valid
+      and lane_cnt >= 3
+      and cur_lane >= 3
+      and not ot_latched
+      and not my_latched
+      and not rain_mode
+    ):
+      left_slow_far = True
+      if ot_cfg.multi_radar_guard and isinstance(mr_l, dict):
+        lf_d = float(mr_l.get("front_slow_dist_m", 0.0) or 0.0)
+        lf_v = float(mr_l.get("front_slow_v_kph", 0.0) or 0.0)
+        if 5.0 <= lf_d <= 90.0 and lf_v > 0.0 and lf_v < (set_kph - 5.0):
+          left_slow_far = False
+      if (
+        t >= self._ot_cooldown_until
+        and v_ego_kph >= max(65.0, ot_cfg.min_speed_kph)
+        and (not lead_present or lead_d_rel > 80.0)
+        and left_slow_far
+      ):
+        self._lane3_cruise_timer = min(60.0, self._lane3_cruise_timer + dt)
+      else:
+        self._lane3_cruise_timer = 0.0
+
+      if p2_latched or self._lane3_cruise_timer >= OVERTAKE_KEEP_RIGHT_HOLD_S:
+        p2_clear, _p2_reason = self._side_gates(
+          side="left",
+          is_pre_lane=True,
+          lane_cam_avail=lc_avail,
+          side_style=l_style,
+          bsd_active=bool(getattr(carstate, "leftBlindspot", False)),
+          bsd_hold_active=left_bsd_hold,
+          geom_available=left_geom_ok,
+          rear_radar=rear_radar,
+          tunnel_active=tunnel_active,
+          far_bsd_block=ot_cfg.far_bsd_guard,
+          now=t,
+          strict_rear_dist=True,
+          allow_receding_rear=False,
+          multi_radar=multi_radar if ot_cfg.multi_radar_guard else None,
+          lane_cam=lane_cam,
+          law_zones=lz,
+          tsr_dict=tsr,
+          cur_lane=cur_lane,
+          lane_cnt=lane_cnt,
+          lane_pos_valid=lane_pos_valid,
+          ctrl_access=ctrl_access,
+          cits_dist_m=cits_dist_m,
+          tbt_active=tbt_active,
+          tbt_dist_m=tbt_dist_m,
+          is_overtake=True,
+          solid_on=solid_on,
+          bus_on=bus_on,
+          law_on=law_on,
+        )
+        if p2_clear:
+          if not p2_latched:
+            self._ot_latch_action = "prefer_lane2_left"
+            self._ot_latch_mode = "prefer_lane2"
+            self._ot_latch_until = t + OVERTAKE_LATCH_MAX_S
+          dec.active = True
+          dec.action = "prefer_lane2_left"
+          dec.side = "left"
+          dec.desire_type = "lane_change"
+          dec.should_execute = True
+          dec.pre_blink_sec = OVERTAKE_PRE_BLINK_S if kick_on else 0.0
+          dec.gates_clear = True
+          dec.blinker_req = "left"
+          dec.blinker_req_id = self._next_blinker_id(dec.action, "left")
+          dec.hud_badge = "2차로 이동 ←"
+          if publish_shm:
+            self.publish_status(dec, "ready", t)
+          return dec
+        elif p2_latched:
+          self._ot_latch_action = "none"
+          self._ot_latch_until = 0.0
+          self._active_blinker_key = None
+    else:
+      self._lane3_cruise_timer = 0.0
 
     # ── Left Overtake Evaluation (FSD v3: Brake-First, Adaptive Envelope, Re-Accel Filter, Curve Preview, Smart Section) ──
     # 1. Brake-First Emergency Freeze (hard braking lead1/lead2 or closer than adaptive safety floor)
@@ -2754,7 +2857,7 @@ class Ev4AtcController:
     if not tbt_active:
       self._last_tbt_dir = "none"
       self._last_tbt_dist_m = 0.0
-      if adasis_toll_active and not highway_multilane_hipass:
+      if adasis_toll_active:
         self._active_blinker_key = None
         self._reset_overtake_timers(clear_return=True)
         dec = AtcDecision(
@@ -2766,8 +2869,8 @@ class Ev4AtcController:
           tbt_label="톨게이트",
           current_lane=cur_lane,
           lane_count=lane_cnt,
-          target_speed_kph=ATC_TOLL_TARGET_KPH if mode >= ATC_MODE_HIGHWAY else 0.0,
-          hud_badge="ATC 톨게이트 감속",
+          target_speed_kph=0.0,
+          hud_badge="다차로 하이패스 통과" if highway_multilane_hipass else "톨게이트 통과",
         )
         if publish_shm:
           self.publish_status(dec, "ready", t)
@@ -2892,31 +2995,14 @@ class Ev4AtcController:
         self.publish_status(dec, "idle", t)
       return dec
 
-    # ── Special Branch B: Hi-Pass / Expressway Tollgate (55 km/h only for narrow <=2-lane / IC tollgates;
-    #    highway 3+ lane multi-lane Hi-Pass passes smoothly at current cruise speed with no slowdown!) ──
+    # ── Special Branch B: Hi-Pass / Expressway Tollgate (visual awareness + overtake guard only; NO auto-decel) ──
     if tbt_dir == "toll" or (tbt_dir == "straight" and adasis_toll_active):
-      if tbt_dir == "toll" and dist_m <= ATC_TOLL_DECEL_MAX_DIST_M:
+      if (tbt_dir == "toll" and dist_m <= ATC_TOLL_DECEL_MAX_DIST_M) or adasis_toll_active:
         dec.active = True
         dec.action = "toll"
         dec.desire_type = "none"
-        if highway_multilane_hipass:
-          dec.target_speed_kph = 0.0
-          dec.hud_badge = "다차로 하이패스 통과"
-        else:
-          env_kph = _compute_approach_speed_kph(dist_m, ATC_TOLL_TARGET_KPH, decel_ms2=0.95, buffer_m=25.0)
-          if mode >= ATC_MODE_HIGHWAY and env_kph < 120.0:
-            dec.target_speed_kph = env_kph
-          dec.hud_badge = "ATC 톨게이트 감속"
-        if publish_shm:
-          self.publish_status(dec, "ready", t)
-        return dec
-      if adasis_toll_active and not highway_multilane_hipass:
-        dec.active = True
-        dec.action = "toll"
-        dec.desire_type = "none"
-        if mode >= ATC_MODE_HIGHWAY:
-          dec.target_speed_kph = ATC_TOLL_TARGET_KPH
-        dec.hud_badge = "ATC 톨게이트 감속"
+        dec.target_speed_kph = 0.0
+        dec.hud_badge = "다차로 하이패스 통과" if highway_multilane_hipass else "톨게이트 통과"
         if publish_shm:
           self.publish_status(dec, "ready", t)
         return dec

@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+from types import SimpleNamespace
 import unittest
 
-from openpilot.selfdrive.controls.neokii.ev4_adas_navi import Ev4MultiRadarTracker
-from openpilot.selfdrive.controls.neokii.turzx_hud import Ev4SideRadarTracker
+from openpilot.selfdrive.controls.neokii.ev4_adas_navi import Ev4AdasisDecoder, Ev4MultiRadarTracker
+from openpilot.selfdrive.controls.neokii.ev4_battery import Ev4BatteryDecoder, _hkg_can_fd_checksum
+from openpilot.selfdrive.controls.neokii.turzx_hud import Ev4SideRadarTracker, HudTelemetryState, TurzxHudRenderer
 
 
 def _with_crc16(addr: int, buf: bytearray) -> bytes:
-  from opendbc.car.hyundai.hyundaicanfd import hkg_can_fd_checksum
-  crc = hkg_can_fd_checksum(addr, None, bytes(buf))
-  buf[0] = crc & 0xFF
-  buf[1] = (crc >> 8) & 0xFF
+  if _hkg_can_fd_checksum is not None:
+    crc = _hkg_can_fd_checksum(addr, None, bytes(buf))
+    buf[0] = crc & 0xFF
+    buf[1] = (crc >> 8) & 0xFF
   return bytes(buf)
 
 
@@ -169,6 +171,235 @@ class TestEv4SignalsAndMpc(unittest.TestCase):
     # Gentle closing (0.45 m/s) -> half fade-in between base and full closing
     f_mid = moving_lead_danger_factors(np.full(13, 25.0), safe_d, v_rel=-0.45)
     self.assertTrue(np.all((f_mid > LEAD_DANGER_FACTOR) & (f_mid < f_close)))
+
+  def test_ev4_battery_new_can_signals(self) -> None:
+    dec = Ev4BatteryDecoder()
+
+    # 0x41C: cabin illumination sensor (night 68 vs day 466)
+    b41c_night = bytearray(16)
+    b41c_night[14:16] = (68 << 6).to_bytes(2, "little")
+    dec.feed_frame(0, 0x41C, _with_crc16(0x41C, b41c_night), now=10.0)
+    self.assertEqual(dec.to_dict(now=10.1)["illumination_raw"], 68)
+
+    b41c_day = bytearray(16)
+    b41c_day[14:16] = (466 << 6).to_bytes(2, "little")
+    dec.feed_frame(0, 0x41C, _with_crc16(0x41C, b41c_day), now=10.2)
+    self.assertEqual(dec.to_dict(now=10.3)["illumination_raw"], 466)
+
+    # 0x357: 1mV 12V supply voltage (14.807V)
+    b357 = bytearray(32)
+    b357[16:18] = (14807).to_bytes(2, "little")
+    dec.feed_frame(0, 0x357, _with_crc16(0x357, b357), now=10.4)
+    d = dec.to_dict(now=10.5)
+    self.assertAlmostEqual(d["aux_12v_fine_v"], 14.807, places=3)
+    self.assertAlmostEqual(d["aux_12v"], 14.81, places=2)
+
+    # 0x2B5: consumption B27 (18.0 kWh/100km) & efficiency B28 (6.4 km/kWh)
+    b2b5 = bytearray(32)
+    b2b5[8:10] = (420).to_bytes(2, "little")
+    b2b5[27] = 36
+    b2b5[28] = 64
+    dec.feed_frame(0, 0x2B5, _with_crc16(0x2B5, b2b5), now=10.6)
+    d = dec.to_dict(now=10.7)
+    self.assertAlmostEqual(d["cluster_cons_kwh100"], 18.0, places=1)
+    self.assertAlmostEqual(d["cluster_eff_km_kwh"], 6.4, places=1)
+
+    # 0x4FA: cumulative pack throughput (12,040 kWh)
+    b4fa = bytearray(32)
+    b4fa[3:5] = (1204).to_bytes(2, "little")
+    dec.feed_frame(0, 0x4FA, _with_crc16(0x4FA, b4fa), now=10.8)
+    self.assertAlmostEqual(dec.to_dict(now=10.9)["pack_throughput_kwh"], 12040.0, places=1)
+
+    # 0x33A & 0x1F5: real-time charging metrics & remaining time
+    b33a = bytearray(32)
+    b33a[5:7] = (320).to_bytes(2, "little")
+    b33a[8:10] = (4000).to_bytes(2, "little")
+    b33a[10:12] = (280).to_bytes(2, "little")
+    b33a[21:24] = (1 | (11 << 7)).to_bytes(3, "little")
+    dec.feed_frame(0, 0x33A, _with_crc16(0x33A, b33a), now=11.0)
+    b1f5 = bytearray(32)
+    b1f5[21:23] = (45).to_bytes(2, "little")
+    dec.feed_frame(0, 0x1F5, _with_crc16(0x1F5, b1f5), now=11.1)
+    d = dec.to_dict(now=11.2)
+    self.assertEqual(d["chg_state"], 1)
+    self.assertAlmostEqual(d["chg_power_kw"], 11.0, places=1)
+    self.assertAlmostEqual(d["chg_voltage_v"], 400.0, places=1)
+    self.assertAlmostEqual(d["chg_current_a"], 28.0, places=1)
+    self.assertAlmostEqual(d["chg_current_limit_a"], 32.0, places=1)
+    self.assertEqual(d["chg_remain_min"], 45)
+
+    # Bad CRC16 rejected when opendbc checksum helper is loaded
+    if _hkg_can_fd_checksum is not None:
+      bad_41c = bytearray(b41c_night)
+      bad_41c[0] ^= 0xFF
+      dec.feed_frame(0, 0x41C, bytes(bad_41c), now=11.3)
+      self.assertEqual(dec.to_dict(now=11.4)["illumination_raw"], 466)
+
+  def test_turzx_hud_illum_auto_dim_and_theme(self) -> None:
+    st = HudTelemetryState()
+    rnd = TurzxHudRenderer()
+    cfg = {"brightness": 100, "auto_dim": True}
+
+    # Night illumination (68) dims display significantly and selects dark theme
+    st.ev4_illum_raw = 68
+    br_night = rnd.compute_auto_brightness(st, cfg)
+    self.assertLessEqual(br_night, 55)
+    self.assertEqual(TurzxHudRenderer.resolve_theme("auto", st), "dark")
+
+    # Hysteresis band (200) holds dark theme without flickering
+    st.ev4_illum_raw = 200
+    self.assertEqual(TurzxHudRenderer.resolve_theme("auto", st), "dark")
+
+    # Bright daylight illumination (466) brightens display cleanly and switches to light after 1.2s debounce
+    st.ev4_illum_raw = 466
+    rnd._auto_dim_ema = None
+    br_day = rnd.compute_auto_brightness(st, cfg)
+    self.assertGreaterEqual(br_day, 95)
+    TurzxHudRenderer.resolve_theme("auto", st)
+    st._illum_dark_since -= 1.5
+    self.assertEqual(TurzxHudRenderer.resolve_theme("auto", st), "light")
+
+  def test_adasis_box_speedcam_and_363_speed_limit_fallback(self) -> None:
+    dec = Ev4AdasisDecoder()
+
+    def _make_364(spd: int, link_class: int, map_source: int) -> bytes:
+      b = bytearray(16)
+      v = (link_class & 7) | ((spd & 0xFF) << 8) | ((map_source & 7) << 27)
+      b[8:16] = v.to_bytes(8, "little")
+      return bytes(b)
+
+    def _make_363(pidx: int, off: int, avg: int, frc: int, fow: int, lanes: int, spc: int) -> bytes:
+      b = bytearray(16)
+      v = (
+        (off & 0x1FFF)
+        | ((pidx & 0x1F) << 13)
+        | ((avg & 0x1FF) << 21)
+        | ((frc & 7) << 43)
+        | ((fow & 0xF) << 46)
+        | ((lanes & 0xF) << 50)
+        | ((spc & 0x1F) << 54)
+      )
+      b[8:16] = v.to_bytes(8, "little")
+      return bytes(b)
+
+    # 1) Expressway MapSource==1 suppresses distant (>600m) unconfirmed box speedcam (kind==2)
+    dec.feed_frame(0, 0x364, _make_364(100, link_class=1, map_source=1), now=10.0)
+    dec._add_event("camera", 100, 2, 1200.0)
+    out_far = dec.to_dict(now=10.1)
+    self.assertEqual(out_far["cam_speed_kph"], 0)
+
+    # Within <=600m box camera becomes visible
+    dec.total_dist_m = 650.0  # remaining 550m
+    out_near = dec.to_dict(now=10.2)
+    self.assertEqual(out_near["cam_speed_kph"], 100)
+    self.assertEqual(out_near["cam_kind"], 2)
+
+    # Fixed speedcam (kind==0) is NEVER suppressed even at 1200m
+    dec2 = Ev4AdasisDecoder()
+    dec2.feed_frame(0, 0x364, _make_364(100, link_class=1, map_source=1), now=10.0)
+    dec2._add_event("camera", 100, 0, 1200.0)
+    self.assertEqual(dec2.to_dict(now=10.1)["cam_speed_kph"], 100)
+
+    # MapSource==2 active warning confirms distant box camera immediately
+    dec3 = Ev4AdasisDecoder()
+    dec3.feed_frame(0, 0x364, _make_364(100, link_class=1, map_source=2), now=10.0)
+    dec3._add_event("camera", 100, 2, 1200.0)
+    self.assertEqual(dec3.to_dict(now=10.1)["cam_speed_kph"], 100)
+
+    # 2) 0x363 map road speed limit fallback when 0x364 speed==0 (spc=21 -> 100 kph)
+    dec4 = Ev4AdasisDecoder()
+    dec4.feed_frame(0, 0x364, _make_364(0, link_class=1, map_source=1), now=20.0)
+    dec4.feed_frame(0, 0x363, _make_363(pidx=8, off=100, avg=95, frc=1, fow=2, lanes=3, spc=21), now=20.0)
+    out4 = dec4.to_dict(now=20.1)
+    self.assertEqual(out4["speed_limit_kph"], 100)
+    self.assertEqual(out4["pos_map_speed_limit_kph"], 100)
+    self.assertEqual(out4["pos_map_frc"], 1)
+    self.assertEqual(out4["pos_map_fow"], 2)
+
+    # Boot sentinel pos_avg==510 must NOT leak speed limit
+    dec4.feed_frame(0, 0x363, _make_363(pidx=8, off=100, avg=510, frc=1, fow=2, lanes=3, spc=21), now=20.2)
+    self.assertEqual(dec4.to_dict(now=20.3)["speed_limit_kph"], 0)
+
+  def test_atc_prefer_lane2_and_zero_tollgate_decel(self) -> None:
+    try:
+      from openpilot.selfdrive.controls.neokii.atc_controller import (
+        ATC_MODE_FULL,
+        AutoOvertakeConfig,
+        Ev4AtcController,
+      )
+    except Exception as exc:
+      self.skipTest(f"atc_controller unavailable in this env: {exc}")
+    cs = SimpleNamespace(
+      vEgo=28.0,
+      canValid=True,
+      gearShifter="drive",
+      steeringPressed=False,
+      brakePressed=False,
+      gasPressed=False,
+      steerFaultTemporary=False,
+      steerFaultPermanent=False,
+      steeringAngleDeg=0.0,
+      leftBlindspot=False,
+      rightBlindspot=False,
+      leftBlinker=False,
+      rightBlinker=False,
+      cruiseState=SimpleNamespace(enabled=True, speed=100.0 / 3.6),
+      leadDistanceBars=3,
+    )
+    lane_cam = {"available": True, "left_style": "white_dashed", "right_style": "white_dashed", "current_lane": 3, "lane_count": 3}
+    adasis_hwy = {"available": True, "link_class": 1, "road_class": 1, "speed_limit_kph": 100, "map_lane_count": 3}
+    radar_empty = {"leadOne": {"present": False}}
+
+    # 1) prefer_lane2=False (default) -> stays in Lane 3
+    atc_off = Ev4AtcController()
+    cfg_off = AutoOvertakeConfig(enabled=True, prefer_lane2=False, min_speed_kph=60.0)
+    dec_off = None
+    for i in range(30):
+      dec_off = atc_off.update(
+        carstate=cs, v_ego=28.0, lateral_active=True, atc_mode=ATC_MODE_FULL,
+        ev4_shm={"lane_cam": lane_cam, "adasis": adasis_hwy, "rear_radar": {}, "chassis": {}},
+        radar_state=radar_empty, overtake_cfg=cfg_off, now=10.0 + i * 0.5, publish_shm=False,
+      )
+    self.assertEqual(dec_off.action, "none")
+
+    # 2) prefer_lane2=True -> shifts from Lane 3 to Lane 2 after hold
+    atc_on = Ev4AtcController()
+    cfg_on = AutoOvertakeConfig(enabled=True, prefer_lane2=True, min_speed_kph=60.0)
+    dec_on = None
+    for i in range(30):
+      dec_on = atc_on.update(
+        carstate=cs, v_ego=28.0, lateral_active=True, atc_mode=ATC_MODE_FULL,
+        ev4_shm={"lane_cam": lane_cam, "adasis": adasis_hwy, "rear_radar": {}, "chassis": {}},
+        radar_state=radar_empty, overtake_cfg=cfg_on, now=10.0 + i * 0.5, publish_shm=False,
+      )
+      if dec_on.action == "prefer_lane2_left":
+        break
+    self.assertEqual(dec_on.action, "prefer_lane2_left")
+    self.assertEqual(dec_on.side, "left")
+    self.assertEqual(dec_on.hud_badge, "2차로 이동 ←")
+
+    # 3) After overtaking from Lane 3 into Lane 2, prefer_lane2=True suppresses right-return to Lane 3
+    atc_on._ot_return_pending = True
+    atc_on._ot_completed_mono = 50.0
+    atc_on._ot_passed_receding_seen = True
+    lane_cam_l2 = dict(lane_cam, current_lane=2)
+    dec_l2 = atc_on.update(
+      carstate=cs, v_ego=28.0, lateral_active=True, atc_mode=ATC_MODE_FULL,
+      ev4_shm={"lane_cam": lane_cam_l2, "adasis": adasis_hwy, "rear_radar": {}, "chassis": {}},
+      radar_state=radar_empty, overtake_cfg=cfg_on, now=58.0, publish_shm=False,
+    )
+    self.assertNotEqual(dec_l2.action, "overtake_return_right")
+    self.assertFalse(atc_on._ot_return_pending)
+
+    # 4) Tollgate never commands automatic deceleration
+    atc_toll = Ev4AtcController()
+    adasis_toll = dict(adasis_hwy, toll_active=True, toll_exist=1)
+    dec_toll = atc_toll.update(
+      carstate=cs, v_ego=28.0, lateral_active=True, atc_mode=ATC_MODE_FULL,
+      ev4_shm={"lane_cam": lane_cam_l2, "adasis": adasis_toll, "rear_radar": {}, "chassis": {}},
+      radar_state=radar_empty, overtake_cfg=cfg_on, now=100.0, publish_shm=False,
+    )
+    self.assertEqual(dec_toll.target_speed_kph, 0.0)
 
 
 if __name__ == "__main__":

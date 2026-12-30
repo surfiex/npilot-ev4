@@ -183,6 +183,8 @@ NTUNE_SCHEMA: dict[str, list[dict]] = {
      "desc": "옆 차와 나란히 걸렸을 때 부드럽게 속도를 맞춰 빈 공간을 만들어 진입합니다."},
     {"key": "autoKeepRightEnabled", "label": "1차로 비어 있을 때 자동 양보", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool", "rec": "권장",
      "desc": "고속도로 1차로 정속 주행을 줄이기 위해 우측이 넓게 비면 2차로로 복귀합니다."},
+    {"key": "autoPreferLane2", "label": "고속도로 2차로 선호 (3차로 이상 본선)", "min": 0.0, "max": 1.0, "default": 0.0, "step": 1.0, "unit": "", "kind": "bool",
+     "desc": "자동 추월 ON 시 편도 3차로 이상 고속도로 본선에서 2차로 추월 후 2차로를 유지하고, 3차로 이상 정속 주행 중 좌측이 비면 2차로로 이동합니다."},
     {"key": "autoMergeYieldEnabled", "label": "합류 차량 좌측 양보", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool", "rec": "권장",
      "desc": "최우측 차로 주행 중 오른쪽 합류 차가 들어오면 좌측이 비었을 때 미리 비켜줍니다."},
     {"key": "autoOvertakeReturnRetryMax", "label": "우측 복귀 재시도 횟수", "min": 0.0, "max": 3.0, "default": 2.0, "step": 1.0, "unit": "회", "kind": "float",

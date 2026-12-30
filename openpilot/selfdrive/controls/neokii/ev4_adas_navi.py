@@ -610,9 +610,13 @@ class Ev4AdasisDecoder:
     # 0x363 POSITION (Bus 0, 16B)
     self.last_363_mono: float = 0.0
     self.pos_offset_m: int = 8191
+    self.pos_path_index: int = 0
     self.pos_cyclic: int = 0
     self.pos_range_avg_raw: int = 511
     self.pos_range_avg_speed_kph: int = 0
+    self.pos_map_frc: int = 0
+    self.pos_map_fow: int = 0
+    self.pos_map_speed_limit_kph: int = 0
     self.map_lane_count: int = 0
 
     # 0x099 SEGMENT
@@ -795,15 +799,28 @@ class Ev4AdasisDecoder:
 
     if addr == 0x363 and n == 16:
       # CANFD_NAVI_POSITION_363 (Bus 0, 16B; exclude Bus 1 32B message):
-      # POS_OFFSET: 64|13@1+, POS_CYCLIC_COUNTER: 83|2@1+, POS_RANGE_AVG_SPEED: 85|9@1+, MAP_LANE_COUNT: 114|4@1+
+      # POS_OFFSET: 64|13@1+, POS_PATH_INDEX: 77|5@1+, POS_CYCLIC_COUNTER: 83|2@1+,
+      # POS_RANGE_AVG_SPEED: 85|9@1+, MAP_FRC: 107|3@1+, MAP_FOW: 110|4@1+,
+      # MAP_LANE_COUNT: 114|4@1+, MAP_SPEED_CODE: 118|5@1+
       val = int.from_bytes(dat[8:16], "little")
       self.pos_offset_m = val & 0x1FFF
+      pos_path = (val >> 13) & 0x1F
+      self.pos_path_index = pos_path
       self.pos_cyclic = (val >> 19) & 0x3
       raw_avg = (val >> 21) & 0x1FF
       self.pos_range_avg_raw = raw_avg
       self.pos_range_avg_speed_kph = raw_avg if (1 <= raw_avg <= ADASIS_RANGE_AVG_MAX_SPEED) else 0
       raw_lanes = (val >> 50) & 0xF
       self.map_lane_count = raw_lanes if (1 <= raw_lanes <= 14) else 0
+      if pos_path == 8 and self.pos_offset_m < 8191 and raw_avg != 510:
+        self.pos_map_frc = (val >> 43) & 0x7
+        self.pos_map_fow = (val >> 46) & 0xF
+        spc = (val >> 54) & 0x1F
+        self.pos_map_speed_limit_kph = (spc - 1) * 5 if spc in (7, 9, 11, 13, 15, 17, 19, 21, 23) else 0
+      else:
+        self.pos_map_frc = 0
+        self.pos_map_fow = 0
+        self.pos_map_speed_limit_kph = 0
       self.last_363_mono = t
       self.last_rx_mono = t
       self.rx_counts["0x363"] += 1
@@ -1332,6 +1349,21 @@ class Ev4AdasisDecoder:
         # Ignore unconfirmed mobile enforcement zones (kind 3) until 0x364 MapSource == 2 warns.
         if ev_kind == 3 and not ev_rear:
           continue
+        # On expressway mainline (link_class==1, MapSource==1, 80..150 kph, no active section),
+        # suppress distant (>600m) unconfirmed box speedcam previews (kind==2, >=80 kph)
+        # until 0x364 MapSource==2 confirms or we are within 600m (never hides fixed kind 0/1).
+        if (
+          fresh_364
+          and self.link_class == 1
+          and self.map_source == 1
+          and 80 <= self.speed_limit_kph <= 150
+          and self.section is None
+          and ev_kind == 2
+          and not ev_rear
+          and ev_spd >= 80
+          and rem > 600.0
+        ):
+          continue
         # Guard against unconfirmed side-street/ghost 30 km/h cameras hijacking >= 50 km/h roads:
         # wait for 0x364 MapSource == 2 to confirm when the preview is far below the posted limit.
         if fresh_364 and self.speed_limit_kph >= 50 and (ev_spd <= 30 or ev_spd <= self.speed_limit_kph - 30):
@@ -1383,9 +1415,17 @@ class Ev4AdasisDecoder:
     fresh_363 = self.last_363_mono > 0.0 and (now - self.last_363_mono) <= 1.5
     pos_live = bool(fresh_364 and fresh_363 and self.pos_offset_m != 8191 and self.pos_range_avg_raw < 510)
     highway_exit_active = bool(fresh_364 and self.link_class in ADASIS_ALLOWED_LINK_CLASSES and self.frw_info in ADASIS_RAMP_FRWINFO_VALUES)
+    eff_speed_limit_kph = (
+      self.speed_limit_kph
+      if (fresh_364 and self.speed_limit_kph > 0)
+      else (self.pos_map_speed_limit_kph if (fresh_363 and self.pos_map_speed_limit_kph > 0) else 0)
+    )
     return {
       "available": fresh_364 or (self.last_rx_mono > 0.0 and (now - self.last_rx_mono) <= 5.0),
-      "speed_limit_kph": self.speed_limit_kph if fresh_364 else 0,
+      "speed_limit_kph": eff_speed_limit_kph,
+      "pos_map_speed_limit_kph": self.pos_map_speed_limit_kph if fresh_363 else 0,
+      "pos_map_frc": self.pos_map_frc if fresh_363 else 0,
+      "pos_map_fow": self.pos_map_fow if fresh_363 else 0,
       "link_class": self.link_class if fresh_364 else 0,
       "road_type_label": ADASIS_ROAD_TYPE_MAP.get(self.link_class, "") if fresh_364 else "",
       "frw_info": self.frw_info if fresh_364 else 0,

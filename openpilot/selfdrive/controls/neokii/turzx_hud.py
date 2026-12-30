@@ -59,7 +59,10 @@ try:
     read_ev4_battery_snapshot,
   )
 except Exception:
-  EV4_BATT_CAN_ADDRS = (0x055, 0x150, 0x215, 0x21A, 0x225, 0x235, 0x255, 0x2B5, 0x2FA, 0x320)
+  EV4_BATT_CAN_ADDRS = (
+    0x055, 0x120, 0x150, 0x1F5, 0x215, 0x21A, 0x225, 0x235,
+    0x255, 0x2B0, 0x2B5, 0x2FA, 0x31A, 0x320, 0x33A, 0x357, 0x41C, 0x4FA,
+  )
   EV4_CELL_COUNT = 93
   Ev4BatteryDecoder = None  # type: ignore[assignment]
 
@@ -1007,10 +1010,22 @@ class Ev4BatteryMonitor:
     h_out = getattr(d, "hvac_outdoor_c", None)
     st.batt_obd_hvac_indoor_c = h_in if h_in is not None else getattr(d, "obd_hvac_indoor_c", None)
     st.batt_obd_hvac_outdoor_c = h_out if h_out is not None else getattr(d, "obd_hvac_outdoor_c", None)
+    st.ev4_illum_raw = getattr(d, "illumination_raw", None)
+    st.batt_aux_12v_fine_v = getattr(d, "aux_12v_fine_v", None)
+    st.batt_cluster_cons_kwh100 = getattr(d, "cluster_cons_kwh100", None)
+    st.batt_cluster_eff_km_kwh = getattr(d, "cluster_eff_km_kwh", None)
+    st.batt_pack_throughput_kwh = getattr(d, "pack_throughput_kwh", None)
+    st.batt_chg_state = int(getattr(d, "chg_state", 0) or 0)
+    st.batt_chg_voltage_v = getattr(d, "chg_voltage_v", None)
+    st.batt_chg_current_a = getattr(d, "chg_current_a", None)
+    st.batt_chg_power_kw = getattr(d, "chg_power_kw", None)
+    st.batt_chg_remain_min = getattr(d, "chg_remain_min", None)
+    if st.batt_aux_12v_fine_v is not None and 6.0 <= st.batt_aux_12v_fine_v <= 18.0:
+      st.aux_12v = st.batt_aux_12v_fine_v
     if not st.trace_batt_kw and d.kw_history:
       for _, kw in d.kw_history:
         st.trace_batt_kw.append(kw)
-    if st.aux_12v is not None:
+    if st.aux_12v is not None and st.batt_aux_12v_fine_v is None:
       d.set_aux_12v(st.aux_12v)
 
   def get_battery_payload(self, aux_12v: float | None = None) -> dict[str, Any]:
@@ -1353,6 +1368,18 @@ class HudTelemetryState:
     self.chassis_epb_active: bool = False
     self.ambient_dark_available: bool = False
     self.ambient_dark_active: bool = False
+    self.ev4_illum_raw: int | None = None
+    self._illum_dark_latched: bool | None = None
+    self._illum_dark_since: float = 0.0
+    self.batt_aux_12v_fine_v: float | None = None
+    self.batt_cluster_cons_kwh100: float | None = None
+    self.batt_cluster_eff_km_kwh: float | None = None
+    self.batt_pack_throughput_kwh: float | None = None
+    self.batt_chg_state: int = 0
+    self.batt_chg_voltage_v: float | None = None
+    self.batt_chg_current_a: float | None = None
+    self.batt_chg_power_kw: float | None = None
+    self.batt_chg_remain_min: int | None = None
     self.chassis_axle_slip_pct: float = 0.0
     self.chassis_slip_active: bool = False
 
@@ -2882,13 +2909,18 @@ class TurzxHudRenderer:
     if not bool(cfg.get("auto_dim", True)):
       return base_br
     dark_f = 0.0
+    illum_v = getattr(st, "ev4_illum_raw", None)
     if bool(getattr(st, "adasis_tunnel_active", False)):
       dark_f = 0.85
+    elif illum_v is not None and 50 <= int(illum_v) <= 1000:
+      # Priority 2: EV4 OEM cabin illumination sensor (0x41C: night 50..100 -> 0.88 dark, day >=420 -> 0.0 bright)
+      il = float(illum_v)
+      dark_f = max(0.0, min(0.88, (420.0 - il) / 340.0 * 0.88))
+    elif bool(getattr(st, "ambient_dark_available", False)):
+      dark_f = 0.85 if bool(getattr(st, "ambient_dark_active", False)) else 0.0
     elif getattr(st, "screen_brightness_pct", None) is not None:
       sb = max(0.0, min(100.0, float(st.screen_brightness_pct)))
       dark_f = max(0.0, min(1.0, (80.0 - sb) / 70.0))
-    elif bool(getattr(st, "ambient_dark_available", False)):
-      dark_f = 0.85 if bool(getattr(st, "ambient_dark_active", False)) else 0.0
     else:
       hour = datetime.now().hour
       dark_f = 0.0 if 7 <= hour < 19 else 0.80
@@ -2937,7 +2969,25 @@ class TurzxHudRenderer:
             st._tunnel_latched = False
       if st._tunnel_latched:
         return "dark"
-      # Priority 2: EV4 OEM ambient illumination sensor with 1.2s debounce
+      # Priority 2: EV4 OEM continuous cabin illumination sensor (0x41C: <=140 dark, >=260 light, 1.2s debounce)
+      illum_v = getattr(st, "ev4_illum_raw", None)
+      if illum_v is not None and 50 <= int(illum_v) <= 1000:
+        il = int(illum_v)
+        if st._illum_dark_latched is None:
+          st._illum_dark_latched = (il <= 180)
+          st._illum_dark_since = 0.0
+        else:
+          want_dark = True if il <= 140 else (False if il >= 260 else st._illum_dark_latched)
+          if want_dark != st._illum_dark_latched:
+            if st._illum_dark_since <= 0.0:
+              st._illum_dark_since = now
+            elif (now - st._illum_dark_since) >= 1.20:
+              st._illum_dark_latched = want_dark
+              st._illum_dark_since = 0.0
+          else:
+            st._illum_dark_since = 0.0
+        return "dark" if st._illum_dark_latched else "light"
+      # Priority 3: EV4 0x2BA binary ambient dark flag with 1.2s debounce
       if bool(getattr(st, "ambient_dark_available", False)):
         amb_raw = bool(getattr(st, "ambient_dark_active", False))
         if st._amb_dark_latched is None:
@@ -11770,12 +11820,19 @@ class TurzxHudRenderer:
       dte_txt = f"주행가능 {int(st.batt_dte_km)} km" if (st.batt_dte_km is not None and st.batt_dte_km > 0) else "주행거리 수신중"
       self._text(d, (336, top + (54 if compact else 58)), dte_txt, fill=pal["text"], size=25 if compact else 28, bold=True)
       sub_soc_parts = []
-      if st.batt_bms_soc_pct is not None:
-        sub_soc_parts.append(f"BMS {st.batt_bms_soc_pct:.1f}%")
-      if st.batt_est_eff_km_per_kwh is not None:
-        sub_soc_parts.append(f"{st.batt_est_eff_km_per_kwh:.1f} km/kWh")
+      if st.batt_chg_state == 1 and (st.batt_chg_power_kw is not None or st.batt_chg_remain_min is not None):
+        chg_p = f"충전 {st.batt_chg_power_kw:.0f}kW" if st.batt_chg_power_kw is not None else "충전중"
+        if st.batt_chg_remain_min is not None and st.batt_chg_remain_min > 0:
+          chg_p += f" · 잔여 {int(st.batt_chg_remain_min)}분"
+        sub_soc_parts.append(chg_p)
+      else:
+        if st.batt_bms_soc_pct is not None:
+          sub_soc_parts.append(f"BMS {st.batt_bms_soc_pct:.1f}%")
+        eff_live = st.batt_cluster_eff_km_kwh if (st.batt_cluster_eff_km_kwh is not None and st.batt_cluster_eff_km_kwh > 0.0) else st.batt_est_eff_km_per_kwh
+        if eff_live is not None:
+          sub_soc_parts.append(f"{eff_live:.1f} km/kWh")
       if sub_soc_parts:
-        self._text(d, (336, top + (88 if compact else 98)), " · ".join(sub_soc_parts), fill=pal["sub"], size=18 if compact else 19, bold=True, prefer_mono=True)
+        self._text(d, (336, top + (88 if compact else 98)), " · ".join(sub_soc_parts), fill=pal["green"] if st.batt_chg_state == 1 else pal["sub"], size=18 if compact else 19, bold=True, prefer_mono=True)
 
       bar_x0, bar_y0, bar_w, bar_h = 32, top + (126 if compact else 144), 564, 16
       d.rounded_rectangle((bar_x0, bar_y0, bar_x0 + bar_w, bar_y0 + bar_h), radius=8, fill=pal["track"])
@@ -11802,7 +11859,8 @@ class TurzxHudRenderer:
     tile_w = 274
     v_str = f"{st.batt_pack_v:.1f}V" if st.batt_pack_v is not None else "--.-V"
     a_str = f"{st.batt_current_a:+.1f}A" if st.batt_current_a is not None else "--.-A"
-    eff_str = f"{st.batt_est_eff_km_per_kwh:.1f} km/kWh" if st.batt_est_eff_km_per_kwh is not None else "--.- km/kWh"
+    eff_val = st.batt_cluster_eff_km_kwh if (st.batt_cluster_eff_km_kwh is not None and st.batt_cluster_eff_km_kwh > 0.0) else st.batt_est_eff_km_per_kwh
+    eff_str = f"{eff_val:.1f} km/kWh" if eff_val is not None else "--.- km/kWh"
     if st.batt_cell_temps_c:
       t0_f, t1_f = min(st.batt_cell_temps_c), max(st.batt_cell_temps_c)
       t_str = f"{t0_f:.1f}°C" if abs(t1_f - t0_f) < 0.05 else f"{t0_f:.1f}~{t1_f:.1f}°C"
@@ -11841,7 +11899,11 @@ class TurzxHudRenderer:
       d_kwh = f"{int(round(st.batt_cum_dischg_kwh)):,}" if st.batt_cum_dischg_kwh is not None else "--"
       cum_val_s = f"충{c_kwh}/방{d_kwh}kWh"
       cum_col = pal["text"]
-      cum_sub = f"12V {v12_str}" + (f" · {eff_str}" if st.batt_est_eff_km_per_kwh is not None else "")
+      cum_sub = f"12V {v12_str}" + (f" · {eff_str}" if eff_val is not None else "")
+    elif st.batt_pack_throughput_kwh is not None:
+      cum_val_s = f"12V {v12_str}"
+      cum_col = v12_col
+      cum_sub = f"누적 {int(round(st.batt_pack_throughput_kwh)):,}kWh" + (f" · {eff_str}" if eff_val is not None else "")
     else:
       cum_val_s = f"12V {v12_str}"
       cum_col = v12_col

@@ -8,7 +8,21 @@ import threading
 import time
 from typing import Any, Callable
 
-EV4_BATT_CAN_ADDRS = (0x055, 0x120, 0x150, 0x215, 0x21A, 0x225, 0x235, 0x255, 0x2B0, 0x2B5, 0x2FA, 0x31A, 0x320)
+EV4_BATT_CAN_ADDRS = (
+  0x055, 0x120, 0x150, 0x1F5, 0x215, 0x21A, 0x225, 0x235,
+  0x255, 0x2B0, 0x2B5, 0x2FA, 0x31A, 0x320, 0x33A, 0x357, 0x41C, 0x4FA,
+)
+
+try:
+  from opendbc.car.hyundai.hyundaicanfd import hkg_can_fd_checksum as _hkg_can_fd_checksum
+except Exception:
+  _hkg_can_fd_checksum = None
+
+
+def _valid_canfd_crc16(addr: int, dat: bytes) -> bool:
+  if _hkg_can_fd_checksum is None:
+    return True
+  return int.from_bytes(dat[:2], "little") == _hkg_can_fd_checksum(addr, None, dat)
 EV4_BMS_UDS_TX_ADDR = 0x7E4
 EV4_BMS_UDS_RX_ADDR = 0x7EC
 EV4_BMS_UDS_FC_FRAME = b"\x30\x00\x19\x00\x00\x00\x00\x00"  # ISO-TP Flow Control: CTS, BS=0, STmin=25ms
@@ -534,6 +548,17 @@ class Ev4BatteryDecoder:
     self.cell_min_mv: int = 0
     self.cells_mv: list[int] = [0] * EV4_CELL_COUNT
     self.aux_12v: float | None = None
+    self.aux_12v_fine_v: float | None = None
+    self.illumination_raw: int | None = None
+    self.cluster_cons_kwh100: float | None = None
+    self.cluster_eff_km_kwh: float | None = None
+    self.pack_throughput_kwh: float | None = None
+    self.chg_state: int = 0
+    self.chg_voltage_v: float | None = None
+    self.chg_current_a: float | None = None
+    self.chg_power_kw: float | None = None
+    self.chg_current_limit_a: float | None = None
+    self.chg_remain_min: int | None = None
     self.odo_km: float | None = None
     self.peak_discharge_kw: float | None = None
     self.peak_regen_kw: float | None = None
@@ -1128,6 +1153,68 @@ class Ev4BatteryDecoder:
       if 0 <= raw_dte <= 1500:
         self.dte_km = raw_dte
         updated = True
+      if len(dat) >= 29 and _valid_canfd_crc16(0x2B5, dat):
+        cons = dat[27]
+        if cons <= 124:
+          self.cluster_cons_kwh100 = round(cons * 0.5, 1)
+          updated = True
+        eff = dat[28]
+        if eff <= 124:
+          self.cluster_eff_km_kwh = round(eff * 0.1, 1)
+          updated = True
+
+    elif addr == 0x41C and len(dat) == 16:
+      # Verified Kia EV4 Bus 0 0x41C (16B, CRC16): cabin illumination sensor (50..1000; night 50..100 vs day 373..500)
+      if _valid_canfd_crc16(0x41C, dat):
+        illum = (int.from_bytes(dat[14:16], "little") >> 6) & 0x3FF
+        if 50 <= illum <= 1000:
+          self.illumination_raw = int(illum)
+          updated = True
+
+    elif addr == 0x357 and len(dat) == 32:
+      # Verified Kia EV4 Bus 0 0x357 (32B, CRC16): 1 mV precision 12V low-voltage bus
+      if _valid_canfd_crc16(0x357, dat):
+        lv = round(int.from_bytes(dat[16:18], "little") * 0.001, 3)
+        if 6.0 <= lv <= 18.0:
+          self.aux_12v_fine_v = lv
+          self.aux_12v = round(lv, 2)
+          updated = True
+
+    elif addr == 0x4FA and len(dat) == 32:
+      # Verified Kia EV4 Bus 0 0x4FA (32B, CRC16): cumulative pack throughput (10 kWh steps)
+      if _valid_canfd_crc16(0x4FA, dat):
+        raw_tp = int.from_bytes(dat[3:5], "little")
+        if 0 < raw_tp < 0xFFFF:
+          self.pack_throughput_kwh = round(raw_tp * 10.0, 1)
+          updated = True
+
+    elif addr == 0x33A and len(dat) == 32:
+      # Verified Kia EV4 Bus 0 0x33A (32B, CRC16): charger display voltage/current/power/limit
+      if _valid_canfd_crc16(0x33A, dat):
+        state = dat[21] & 7
+        self.chg_state = int(state)
+        v_word = int.from_bytes(dat[8:10], "little")
+        i_word = int.from_bytes(dat[10:12], "little")
+        p_raw = (int.from_bytes(dat[21:24], "little") >> 7) & 0x1FF
+        lim_raw = int.from_bytes(dat[5:7], "little") & 0xFFF
+        if state == 1 and (v_word & 0xF000) == 0 and (i_word & 0xF800) == 0 and (i_word & 0x7FF) > 0 and p_raw < 511:
+          self.chg_voltage_v = round((v_word & 0xFFF) * 0.1, 1)
+          self.chg_current_a = round((i_word & 0x7FF) * 0.1, 1)
+          self.chg_power_kw = float(p_raw)
+          self.chg_current_limit_a = round(lim_raw * 0.1, 1) if lim_raw != 3500 else None
+        else:
+          self.chg_voltage_v = None
+          self.chg_current_a = None
+          self.chg_power_kw = None
+          self.chg_current_limit_a = None
+        updated = True
+
+    elif addr == 0x1F5 and len(dat) == 32:
+      # Verified Kia EV4 Bus 0 0x1F5 (32B, CRC16): cluster charge time remaining in minutes (0 = hidden)
+      if _valid_canfd_crc16(0x1F5, dat):
+        mins = int.from_bytes(dat[21:23], "little")
+        self.chg_remain_min = int(mins) if (0 < mins < 0xFFFF) else None
+        updated = True
 
     elif addr == 0x055 and len(dat) >= 12:
       c_max = struct.unpack_from("<H", dat, 8)[0]
@@ -1271,6 +1358,17 @@ class Ev4BatteryDecoder:
       "cells_populated": cells_populated,
       "cells_mv": list(self.cells_mv),
       "aux_12v": self.aux_12v,
+      "aux_12v_fine_v": self.aux_12v_fine_v,
+      "illumination_raw": self.illumination_raw,
+      "cluster_cons_kwh100": self.cluster_cons_kwh100,
+      "cluster_eff_km_kwh": self.cluster_eff_km_kwh,
+      "pack_throughput_kwh": self.pack_throughput_kwh,
+      "chg_state": self.chg_state,
+      "chg_voltage_v": self.chg_voltage_v,
+      "chg_current_a": self.chg_current_a,
+      "chg_power_kw": self.chg_power_kw,
+      "chg_current_limit_a": self.chg_current_limit_a,
+      "chg_remain_min": self.chg_remain_min,
       "odo_km": self.odo_km,
       "peak_discharge_kw": self.peak_discharge_kw,
       "peak_regen_kw": self.peak_regen_kw,
@@ -1377,6 +1475,25 @@ class Ev4BatteryDecoder:
       if data.get("hvac_outdoor_c") is not None:
         self.hvac_outdoor_c = round(float(data["hvac_outdoor_c"]), 1)
         self.hvac_source = "bus0"
+    if data.get("aux_12v_fine_v") is not None:
+      self.aux_12v_fine_v = round(float(data["aux_12v_fine_v"]), 3)
+      self.aux_12v = round(self.aux_12v_fine_v, 2)
+    if data.get("illumination_raw") is not None:
+      self.illumination_raw = int(data["illumination_raw"])
+    if data.get("cluster_cons_kwh100") is not None:
+      self.cluster_cons_kwh100 = round(float(data["cluster_cons_kwh100"]), 1)
+    if data.get("cluster_eff_km_kwh") is not None:
+      self.cluster_eff_km_kwh = round(float(data["cluster_eff_km_kwh"]), 1)
+    if data.get("pack_throughput_kwh") is not None:
+      self.pack_throughput_kwh = round(float(data["pack_throughput_kwh"]), 1)
+    if "chg_state" in data and data.get("chg_state") is not None:
+      self.chg_state = int(data["chg_state"])
+      self.chg_voltage_v = round(float(data["chg_voltage_v"]), 1) if data.get("chg_voltage_v") is not None else None
+      self.chg_current_a = round(float(data["chg_current_a"]), 1) if data.get("chg_current_a") is not None else None
+      self.chg_power_kw = float(data["chg_power_kw"]) if data.get("chg_power_kw") is not None else None
+      self.chg_current_limit_a = round(float(data["chg_current_limit_a"]), 1) if data.get("chg_current_limit_a") is not None else None
+    if "chg_remain_min" in data:
+      self.chg_remain_min = int(data["chg_remain_min"]) if data.get("chg_remain_min") is not None else None
     self.last_rx_wall = float(data.get("updated_wall") or self.last_rx_wall)
     if self.last_rx_mono <= 0.0:
       self.last_rx_mono = time.monotonic()
@@ -1412,6 +1529,13 @@ class Ev4BatteryDecoder:
       "cells_populated": cells_populated,
       "cells_mv": list(self.cells_mv),
       "aux_12v": self.aux_12v,
+      "aux_12v_fine_v": self.aux_12v_fine_v,
+      "cluster_cons_kwh100": self.cluster_cons_kwh100,
+      "cluster_eff_km_kwh": self.cluster_eff_km_kwh,
+      "pack_throughput_kwh": self.pack_throughput_kwh,
+      "chg_state": self.chg_state,
+      "chg_power_kw": self.chg_power_kw,
+      "chg_remain_min": self.chg_remain_min,
       "odo_km": self.odo_km,
       "peak_discharge_kw": self.peak_discharge_kw,
       "peak_regen_kw": self.peak_regen_kw,

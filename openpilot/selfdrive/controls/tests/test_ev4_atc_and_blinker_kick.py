@@ -574,14 +574,12 @@ class TestEv4AtcControllerAndDesireHelper(unittest.TestCase):
     self.assertGreater(d_ut_near.target_speed_kph, 19.0)
     self.assertLess(d_ut_near.target_speed_kph, 42.0)
 
-    # 3. Tollgate: smooth 55kph pre-deceleration on narrow <=2-lane / IC tollgate,
-    #    while highway 3+ lane multi-lane Hi-Pass passes smoothly at current speed (no 55kph slowdown)!
+    # 3. Tollgate: visual awareness & overtake guard ONLY — zero automatic speed reduction regardless of lane count
     ev4_toll = _make_ev4_shm(tbt_dir="toll", tbt_dist_m=150.0, current_lane=1, lane_count=2, link_class=1)
     d_toll = atc.update(_make_cs(v_ego=27.8), True, now=620.0, ev4_shm=ev4_toll, nda_shm={}, atc_mode=ATC_MODE_HIGHWAY, publish_shm=False)
     self.assertTrue(d_toll.active)
     self.assertEqual(d_toll.action, "toll")
-    self.assertGreater(d_toll.target_speed_kph, 54.0)
-    self.assertLess(d_toll.target_speed_kph, 85.0)
+    self.assertEqual(d_toll.target_speed_kph, 0.0)
 
     ev4_adasis_toll = _make_ev4_shm(tbt_dir="none", tbt_dist_m=0.0, current_lane=1, lane_count=2, link_class=1)
     ev4_adasis_toll["tbt"]["active"] = False
@@ -589,9 +587,9 @@ class TestEv4AtcControllerAndDesireHelper(unittest.TestCase):
     d_ad_toll = atc.update(_make_cs(v_ego=25.0), True, now=622.0, ev4_shm=ev4_adasis_toll, nda_shm={}, atc_mode=ATC_MODE_HIGHWAY, publish_shm=False)
     self.assertTrue(d_ad_toll.active)
     self.assertEqual(d_ad_toll.action, "toll")
-    self.assertAlmostEqual(d_ad_toll.target_speed_kph, 55.0, delta=0.5)
+    self.assertEqual(d_ad_toll.target_speed_kph, 0.0)
 
-    # 3b. Highway 4-lane multi-lane Hi-Pass (000000b2--23/24): MUST NOT decelerate to 55 km/h!
+    # 3b. Highway 4-lane multi-lane Hi-Pass (000000b2--23/24): MUST NOT decelerate!
     ev4_hipass = _make_ev4_shm(tbt_dir="none", tbt_dist_m=0.0, current_lane=2, lane_count=4, link_class=1)
     ev4_hipass["tbt"]["active"] = False
     ev4_hipass["adasis"]["toll_active"] = True
@@ -605,14 +603,14 @@ class TestEv4AtcControllerAndDesireHelper(unittest.TestCase):
     d_hp_tbt = atc.update(_make_cs(v_ego=27.8), True, now=626.0, ev4_shm=ev4_hipass_tbt, nda_shm={}, atc_mode=ATC_MODE_HIGHWAY, publish_shm=False)
     self.assertEqual(d_hp_tbt.target_speed_kph, 0.0)
 
-    # 4. TURZX HUD renders 3D Roundabout, 3D U-Turn, and Tollgate ATC decel cleanly in dark & light themes
+    # 4. TURZX HUD renders 3D Roundabout, 3D U-Turn, and Tollgate pass-through cleanly in dark & light themes
     renderer = TurzxHudRenderer()
     for theme in ("dark", "light"):
       for tdir, action, dist_m, lbl, spd, blk, badge in (
         ("roundabout", "roundabout", 65, "회전교차로", 28.0, "none", "ATC 회전교차로 감속"),
         ("roundabout", "roundabout", 20, "회전교차로", 28.0, "right", "ATC 회전교차로 탈출"),
         ("uturn", "uturn", 45, "유턴", 20.0, "left", "ATC 유턴 직접 조향"),
-        ("toll", "toll", 160, "서울톨게이트", 55.0, "none", "ATC 톨게이트 감속"),
+        ("toll", "toll", 160, "서울톨게이트", 0.0, "none", "톨게이트 통과"),
       ):
         st = HudTelemetryState("KIA EV4")
         st.onroad = True
