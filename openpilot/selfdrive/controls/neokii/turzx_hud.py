@@ -778,16 +778,18 @@ class Ev4SideRadarTracker:
       val = int.from_bytes(dat[:16], "little")
       qual = (val >> 24) & 0x7F
       age = (val >> 32) & 0xFF
+      track_id = dat[5]
       px = ((val >> 64) & 0x1FFF) * 0.05
       py = ((val >> 78) & 0xFFF) * 0.05 - 102.4
       vx = ((val >> 91) & 0xFFF) * 0.05 - 100.0
-      if qual >= 30 and age >= 4 and vx > -99.0 and 0.0 <= px <= 80.0 and abs(py) < 14.0:
+      if track_id != 0 and qual >= 30 and age >= 4 and vx > -99.0 and 0.0 <= px <= 80.0 and abs(py) < 14.0:
         self._slots_235[addr] = (px, py, vx, qual, now_mono)
       else:
         self._slots_235.pop(addr, None)
     elif 0x3A5 <= addr <= 0x3C4:
       vcnt = dat[5]
-      if vcnt > 12:
+      valid2 = (dat[3] >> 3) & 3
+      if vcnt > 12 and valid2 != 0:
         val = int.from_bytes(dat[:16], "little")
         ld = ((val >> 63) & 0x1FFF) * 0.05
         lr = (val >> 76) & 0xFFF

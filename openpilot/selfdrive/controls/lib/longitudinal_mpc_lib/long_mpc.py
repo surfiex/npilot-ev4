@@ -46,6 +46,7 @@ A_CHANGE_COST = 200.
 DANGER_ZONE_COST = 100.
 CRASH_DISTANCE = .25
 LEAD_DANGER_FACTOR = 0.75
+MOVING_LEAD_DANGER_MAX = 0.90
 LIMIT_COST = 1e6
 ACADOS_SOLVER_TYPE = 'SQP_RTI'
 
@@ -92,6 +93,24 @@ def get_stopped_equivalence_factor(v_lead, brake=COMFORT_BRAKE):
 
 def get_safe_obstacle_distance(v_ego, t_follow):
   return (v_ego**2) / (2 * COMFORT_BRAKE) + t_follow * v_ego + STOP_DISTANCE
+
+def moving_lead_danger_factors(lead_speeds, safe_distances, v_rel, *,
+                               base_factor=LEAD_DANGER_FACTOR,
+                               max_factor=MOVING_LEAD_DANGER_MAX,
+                               brake=COMFORT_BRAKE):
+  """Protect physical following gap when closing on a moving primary radar lead.
+
+  The solver compares (gap + E_lead) against factor * S_ego. As E_lead grows at highway
+  speed, a fixed factor eats deeper into the physical gap (S_ego - E_lead). Adding
+  (1 - base) * E_lead / S_ego (capped at max_factor, faded smoothly over closing speed
+  0.1..0.8 m/s) preserves physical margin without affecting stationary leads or opening gaps.
+  """
+  equivalent = get_stopped_equivalence_factor(lead_speeds, brake=brake)
+  valid = (lead_speeds > 0.) & np.isfinite(equivalent) & (safe_distances > 0.) & np.isfinite(safe_distances)
+  ratio = np.divide(equivalent, safe_distances, out=np.zeros_like(equivalent, dtype=np.float64), where=valid)
+  increase = np.minimum((1. - base_factor) * ratio, max_factor - base_factor)
+  closing = float(np.interp(-float(v_rel), [0.1, 0.8], [0., 1.]))
+  return base_factor + closing * increase
 
 def gen_long_model():
   model = AcadosModel()
@@ -429,17 +448,32 @@ class LongitudinalMpc:
     self.solver.set(N, "yref", self.yref[N][:COST_E_DIM])
 
     # neokii: stronger danger zone when the lead is close (fits existing PARAM_DIM=6 slot)
-    if getattr(radarstate.leadOne, 'present', False) and np.isfinite(radarstate.leadOne.dRel):
-      lead_danger_factor = float(np.interp(radarstate.leadOne.dRel, [STOP_DISTANCE, 10.], [0.85, LEAD_DANGER_FACTOR]))
+    lead1 = radarstate.leadOne
+    if getattr(lead1, 'present', False) and np.isfinite(lead1.dRel):
+      lead_danger_factor = float(np.interp(lead1.dRel, [STOP_DISTANCE, 10.], [0.85, LEAD_DANGER_FACTOR]))
     else:
       lead_danger_factor = LEAD_DANGER_FACTOR
+
+    danger_factors = np.full(N + 1, lead_danger_factor, dtype=np.float64)
+    # carrot: scale danger factor up to 0.90 on primary moving-lead nodes while closing
+    if (self.source == LongitudinalPlanSource.lead0 and getattr(lead1, 'present', False)
+        and getattr(lead1, 'radar', False) and np.isfinite(lead1.vLead) and np.isfinite(lead1.vRel)
+        and lead1.vLead > 0. and lead1.vRel < -0.1):
+      v_ego = float(self.x0[1])
+      gap_v = np.maximum(0.0, self.x_sol[:, 1] + v_ego - self.x_sol[0, 1])
+      gap_safe_distance = get_safe_obstacle_distance(gap_v, t_follow)
+      # Only tighten horizon nodes where lead0 is strictly the limiting obstacle
+      primary = x_obstacles[:, 0] < np.min(x_obstacles[:, 1:], axis=1)
+      if np.any(primary):
+        mv_factors = moving_lead_danger_factors(lead_xv_0[:, 1], gap_safe_distance, lead1.vRel, brake=comfort_brake)
+        danger_factors[primary] = np.maximum(danger_factors[primary], mv_factors[primary])
 
     self.params[:,0] = ACCEL_MIN
     self.params[:,1] = ACCEL_MAX
     self.params[:,2] = np.min(x_obstacles, axis=1)
     self.params[:,3] = np.copy(self.a_prev)
     self.params[:,4] = t_follow
-    self.params[:,5] = lead_danger_factor
+    self.params[:,5] = danger_factors
 
     self.run()
     if (np.any(lead_xv_0[FCW_IDXS,0] - self.x_sol[FCW_IDXS,0] < CRASH_DISTANCE) and

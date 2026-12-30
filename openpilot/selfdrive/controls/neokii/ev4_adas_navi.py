@@ -2545,7 +2545,9 @@ class Ev4MultiRadarTracker:
 
     if 0x3A5 <= addr <= 0x3C4:
       vcnt = dat[5]
-      if vcnt <= 12:
+      valid2 = (dat[3] >> 3) & 3
+      # Verified on EV4 114k Bus-1 frames: VALID2==0 with stale vcnt>12 marks expired ghost tracks (keep v2 in 1,2)
+      if vcnt <= 12 or valid2 == 0:
         if addr in tracks:
           del tracks[addr]
         return False
@@ -2567,7 +2569,8 @@ class Ev4MultiRadarTracker:
       src_tag = "front"
     elif 0x235 <= addr <= 0x248:
       qual = dat[3] & 0x7F
-      if qual < 35 or dat[4] < 4:
+      # Verified on EV4 160k Bus-1 frames: byte 5 TRACK_ID==0 is empty slot (255 is valid when qual>0)
+      if qual < 35 or dat[4] < 4 or dat[5] == 0:
         if addr in tracks:
           del tracks[addr]
         return False

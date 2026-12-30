@@ -119,6 +119,50 @@ class _RawBurstMessageState(MessageState):
     return ok
 
 
+def ev4_virtual_gear_override(data: bytes | None, raw_gear: int) -> tuple[int, int]:
+  """Resolve Kia EV4 0x035 gear during GT Virtual Gear Shift (VGS) and park init.
+
+  Returns (resolved_gear, gear_step):
+  - During VGS (stages 1..6), byte 24 becomes 12 while SHIFT_POSITION (byte 4 bits 0..2) remains 5 (D).
+  - During park init (byte 24 == 9), SHIFT_POSITION remains 0 (P).
+  """
+  if data is None or len(data) != 32:
+    return raw_gear, 0
+  b24 = data[24]
+  shift = data[4] & 7
+  vgear = data[31] & 7
+  gear = raw_gear
+  if b24 == 12 and shift == 5 and 1 <= vgear <= 6:
+    gear = 5
+  elif b24 == 9 and shift == 0 and vgear == 0:
+    gear = 0
+  step = vgear if (gear == 5 and 1 <= vgear <= 6) else 0
+  return gear, step
+
+
+def ev4_esp_disabled_from_060(data: bytes | None) -> bool:
+  """True only when CRC16-valid EV4 0x060 (32B) has all 3 ESC-off indicators agreeing (excludes Limited/On)."""
+  if data is None or len(data) != 32:
+    return False
+  if int.from_bytes(data[:2], "little") != hkg_can_fd_checksum(0x060, None, data):
+    return False
+  tsc = (int.from_bytes(data[5:7], "little") >> 2) & 7
+  off_flag = (data[5] >> 5) & 1
+  off_status = data[9] & 3
+  return tsc == 1 and off_flag == 1 and off_status == 1
+
+
+def ev4_epb_engaged_from_1f0(data: bytes | None) -> bool:
+  """Conservative CRC16-validated EV4 0x1F0 (16B) EPB interlock: Applying (3) or Applied with confirm bit (2 & 1)."""
+  if data is None or len(data) != 16:
+    return False
+  if int.from_bytes(data[:2], "little") != hkg_can_fd_checksum(0x1F0, None, data):
+    return False
+  state = (data[6] >> 2) & 7
+  applied = data[3] & 1
+  return state == 3 or (state == 2 and applied == 1)
+
+
 class CarState(CarStateBase):
   def __init__(self, CP):
     super().__init__(CP)
@@ -208,6 +252,12 @@ class CarState(CarStateBase):
     self._ev4_adas_navi_ts: dict[tuple[int, int], int] = {}
     self._alt2_last_dat: bytes | None = None
     self._alt2_last_valid: bool = False
+    self._ev4_060_last_dat: bytes | None = None
+    self._ev4_060_esp_off: bool = False
+    self._ev4_1f0_last_dat: bytes | None = None
+    self._ev4_1f0_epb_on: bool = False
+    self.ev4_vgear_step: int = 0
+    self._is_ev4: bool = (CP.carFingerprint == CAR.KIA_EV4)
     self._spas_seq: int = -1
     self._ev4_batt_seq: int = -1
     self._ev4_navi_pt_seq: int = -1
@@ -516,14 +566,14 @@ class CarState(CarStateBase):
     ret.brakePressed = tcs_vl["DriverBraking"] == 1
     ret.parkingBrake = int(tcs_vl["ESC_PrkBrkActvSta"]) == 1
 
-    # DOORS_SEATBELTS (0x411) is absent on Kia EV4; fall back to verified Bus 0 0x3E2 (driver door) & 0x3E0 (seatbelt)
+    # DOORS_SEATBELTS (0x411) is absent on Kia EV4; fall back to verified Bus 0 0x3E2 (door), 0x3E0 (belt), 0x1F0 (EPB)
     if 0x411 in cp_dat:
       ds_vl = cp_vl["DOORS_SEATBELTS"]
       ret.doorOpen = ds_vl["DRIVER_DOOR"] == 1
       ret.seatbeltUnlatched = ds_vl["DRIVER_SEATBELT"] == 0
-    elif self.CP.carFingerprint == CAR.KIA_EV4:
+    elif self._is_ev4:
       if not self._ev4_door_belt_registered:
-        self._register_raw_tap(cp, (0x3E2, 0x3E0), "EV4_DOOR_BELT", burst=False)
+        self._register_raw_tap(cp, (0x3E2, 0x3E0, 0x1F0), "EV4_DOOR_BELT", burst=False)
         self._ev4_door_belt_registered = True
       raw_3e2 = cp_dat.get(0x3E2)
       if raw_3e2 is not None and len(raw_3e2) >= 16:
@@ -533,8 +583,26 @@ class CarState(CarStateBase):
         # Dual-bit consensus verified on EV4 parked toggle + 104 km/h highway logs:
         # buckled -> B03 bit0=1 & B11 bit1=1; unbuckled -> both 0
         ret.seatbeltUnlatched = ((raw_3e0[3] & 0x01) == 0) and ((raw_3e0[11] & 0x02) == 0)
+      raw_1f0 = cp_dat.get(0x1F0)
+      if raw_1f0 is not None and len(raw_1f0) == 16:
+        if raw_1f0 != self._ev4_1f0_last_dat:
+          self._ev4_1f0_last_dat = raw_1f0
+          self._ev4_1f0_epb_on = ev4_epb_engaged_from_1f0(raw_1f0)
+        if self._ev4_1f0_epb_on:
+          ret.parkingBrake = True
+
+    if self._is_ev4:
+      raw_060 = cp_dat.get(0x060)
+      if raw_060 is not None and len(raw_060) == 32:
+        if raw_060 != self._ev4_060_last_dat:
+          self._ev4_060_last_dat = raw_060
+          self._ev4_060_esp_off = ev4_esp_disabled_from_060(raw_060)
+        if self._ev4_060_esp_off:
+          ret.espDisabled = True
 
     gear = accel_vl["GEAR"] if self.gear_msg_canfd == self.accelerator_msg_canfd else cp_vl[self.gear_msg_canfd]["GEAR"]
+    if self._is_ev4 and self.gear_msg_canfd == self.accelerator_msg_canfd:
+      gear, self.ev4_vgear_step = ev4_virtual_gear_override(cp_dat.get(0x35), int(gear))
     ret.gearShifter = self.parse_gear_shifter(self.shifter_values.get(gear))
 
     whl = cp_vl["WHEEL_SPEEDS"]
