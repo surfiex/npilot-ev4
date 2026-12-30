@@ -19,12 +19,16 @@ LFS_POINTER_PREFIX = b"version https://git-lfs.github.com/spec/v1\n"
 
 
 def has_unmaterialized_lfs_models(root: Path) -> bool:
-  """Return True if any driving/DM model file under models/ is still a Git LFS pointer text file."""
+  """Return True if any required on-device ONNX model under models/ is still a Git LFS pointer text file.
+
+  Note: Chestnut big_*_tinygrad.safetensors files are intentionally LFS pointers in dev checkouts
+  and gated via helpers.chestnut_compiled(), so only .onnx models are required for on-device builds.
+  """
   models_dir = root / "openpilot" / "selfdrive" / "modeld" / "models"
   if not models_dir.is_dir():
     return False
   for path in models_dir.iterdir():
-    if path.suffix not in {".onnx", ".pkl"} or not path.is_file():
+    if path.suffix != ".onnx" or not path.is_file():
       continue
     try:
       if path.stat().st_size <= 1024 and path.read_bytes().startswith(LFS_POINTER_PREFIX):
