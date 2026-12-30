@@ -356,7 +356,7 @@ class TestEv4SignalsAndMpc(unittest.TestCase):
     dec_off = None
     for i in range(30):
       dec_off = atc_off.update(
-        carstate=cs, v_ego=28.0, lateral_active=True, atc_mode=ATC_MODE_FULL,
+        cs, True, atc_mode=ATC_MODE_FULL,
         ev4_shm={"lane_cam": lane_cam, "adasis": adasis_hwy, "rear_radar": {}, "chassis": {}},
         radar_state=radar_empty, overtake_cfg=cfg_off, now=10.0 + i * 0.5, publish_shm=False,
       )
@@ -368,7 +368,7 @@ class TestEv4SignalsAndMpc(unittest.TestCase):
     dec_on = None
     for i in range(30):
       dec_on = atc_on.update(
-        carstate=cs, v_ego=28.0, lateral_active=True, atc_mode=ATC_MODE_FULL,
+        cs, True, atc_mode=ATC_MODE_FULL,
         ev4_shm={"lane_cam": lane_cam, "adasis": adasis_hwy, "rear_radar": {}, "chassis": {}},
         radar_state=radar_empty, overtake_cfg=cfg_on, now=10.0 + i * 0.5, publish_shm=False,
       )
@@ -384,7 +384,7 @@ class TestEv4SignalsAndMpc(unittest.TestCase):
     atc_on._ot_passed_receding_seen = True
     lane_cam_l2 = dict(lane_cam, current_lane=2)
     dec_l2 = atc_on.update(
-      carstate=cs, v_ego=28.0, lateral_active=True, atc_mode=ATC_MODE_FULL,
+      cs, True, atc_mode=ATC_MODE_FULL,
       ev4_shm={"lane_cam": lane_cam_l2, "adasis": adasis_hwy, "rear_radar": {}, "chassis": {}},
       radar_state=radar_empty, overtake_cfg=cfg_on, now=58.0, publish_shm=False,
     )
@@ -395,7 +395,7 @@ class TestEv4SignalsAndMpc(unittest.TestCase):
     atc_toll = Ev4AtcController()
     adasis_toll = dict(adasis_hwy, toll_active=True, toll_exist=1)
     dec_toll = atc_toll.update(
-      carstate=cs, v_ego=28.0, lateral_active=True, atc_mode=ATC_MODE_FULL,
+      cs, True, atc_mode=ATC_MODE_FULL,
       ev4_shm={"lane_cam": lane_cam_l2, "adasis": adasis_toll, "rear_radar": {}, "chassis": {}},
       radar_state=radar_empty, overtake_cfg=cfg_on, now=100.0, publish_shm=False,
     )

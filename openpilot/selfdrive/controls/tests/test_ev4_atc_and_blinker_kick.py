@@ -759,7 +759,7 @@ class TestEv4AtcControllerAndDesireHelper(unittest.TestCase):
       self.assertEqual(jpg_p2_s, jpg_p2_f)
       self.assertEqual(zcache, {})
 
-    # 2. Verify smart 12 FPS auto cap (commit 68856acd1) and stepped thermal throttling in _compute_pacing
+    # 2. Verify smart 24 FPS auto cap (18 FPS Camera AR) and stepped thermal throttling in _compute_pacing
     class _DummyParams:
       def get(self, *_a, **_k): return None
       def get_bool(self, *_a, **_k): return False
@@ -770,18 +770,22 @@ class TestEv4AtcControllerAndDesireHelper(unittest.TestCase):
     cfg_auto = {"page": 1, "fps": 0}
     ctrl.telemetry.max_temp_c = 52.0
     iv0, m0 = ctrl._compute_pacing(cfg_auto, in_park_grace=False, show_park=False)
-    self.assertAlmostEqual(iv0, 1.0 / 12.0, places=4)
-    self.assertIn("12FPS", m0)
+    self.assertAlmostEqual(iv0, 1.0 / 24.0, places=4)
+    self.assertIn("24FPS", m0)
+
+    iv0_ar, m0_ar = ctrl._compute_pacing(cfg_auto, in_park_grace=False, show_park=False, camera_ar_active=True)
+    self.assertAlmostEqual(iv0_ar, 1.0 / 18.0, places=4)
+    self.assertIn("18FPS", m0_ar)
 
     ctrl.telemetry.max_temp_c = 69.0
     iv1, m1 = ctrl._compute_pacing(cfg_auto, in_park_grace=False, show_park=False)
-    self.assertAlmostEqual(iv1, 1.0 / 10.0, places=4)
-    self.assertIn("10FPS", m1)
+    self.assertAlmostEqual(iv1, 1.0 / 12.0, places=4)
+    self.assertIn("12FPS", m1)
 
     ctrl.telemetry.max_temp_c = 76.0
     iv2, m2 = ctrl._compute_pacing(cfg_auto, in_park_grace=False, show_park=False)
-    self.assertAlmostEqual(iv2, 1.0 / 7.0, places=4)
-    self.assertIn("7FPS", m2)
+    self.assertAlmostEqual(iv2, 1.0 / 8.0, places=4)
+    self.assertIn("8FPS", m2)
 
     ctrl.telemetry.max_temp_c = 83.0
     iv3, m3 = ctrl._compute_pacing(cfg_auto, in_park_grace=False, show_park=False)

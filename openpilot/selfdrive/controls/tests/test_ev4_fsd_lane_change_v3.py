@@ -653,17 +653,16 @@ class TestEv4FsdLaneChangeV3Wave1(unittest.TestCase):
         im = r.render(st, {"page": 1, "theme": theme})
         self.assertEqual(im.size, (1920, 462))
 
-    # 3) Verify ntune_web COMMON_SUBGROUPS exposes all v2 + v3 keys
-    web_path = os.path.join(BASEDIR, "openpilot/selfdrive/controls/neokii/ntune_web.py")
-    with open(web_path, "r", encoding="utf-8") as wf:
-      web_src = wf.read()
+    # 3) Verify NTUNE_SCHEMA (served dynamically by ntune_web.py -> web_static/js/app.js) exposes all v2 + v3 keys
+    from openpilot.selfdrive.controls.ntune import GroupType, NTUNE_SCHEMA
+    common_keys = {item["key"] for item in NTUNE_SCHEMA[GroupType.COMMON]}
     for key in (
       "autoOvertakeProfile", "autoOvertakeBoostKph", "autoOvertakeGapSeek",
-      "autoKeepRightEnabled", "autoMergeYieldEnabled", "autoOvertakeReturnRetryMax",
+      "autoKeepRightEnabled", "autoPreferLane2", "autoMergeYieldEnabled", "autoOvertakeReturnRetryMax",
       "ev4BusLaneBlock", "ev4KoreaLawGuard", "autoLaneChangeOneTouchHold",
       "manualLowSpeedTurn", "fsdLcEntryAssist", "fsdAdjacentShyness",
     ):
-      self.assertIn(f'"{key}"', web_src, f"missing {key} in ntune_web.py")
+      self.assertIn(key, common_keys, f"missing {key} in NTUNE_SCHEMA[common]")
 
 
 if __name__ == "__main__":
