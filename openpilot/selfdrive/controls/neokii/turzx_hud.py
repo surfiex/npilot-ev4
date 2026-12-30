@@ -2780,6 +2780,9 @@ class TurzxHudRenderer:
     self._lead_digit_ts: float = 0.0
     self._ar_vignette_cache: dict[tuple[bool, bool], Image.Image] = {}
     self._ar_proj_cache: tuple[Any, tuple[tuple[float, float, float], ...]] | None = None
+    self._ar_tbt_card_cache: tuple[Any, tuple[int, int], Image.Image] | None = None
+    self._ar_cits_card_cache: tuple[Any, tuple[int, int], Image.Image] | None = None
+    self._ar_cap_base_cache: tuple[Any, Image.Image] | None = None
 
   def _discover_fonts(self) -> dict[str, str | None]:
     fonts_dir = os.path.join(BASEDIR, "openpilot", "selfdrive", "assets", "fonts")
@@ -4866,16 +4869,20 @@ class TurzxHudRenderer:
       base_cam = camera_frame.resize((cw, ch), Image.Resampling.BILINEAR)
     else:
       base_cam = camera_frame
-    cam_rgba = base_cam.convert("RGBA") if base_cam.mode != "RGBA" else base_cam.copy()
+    if base_cam.mode != "RGB":
+      base_cam = base_cam.convert("RGB")
+    # Blit opaque camera frame directly onto target RGB im (avoids RGB->RGBA->alpha_composite->RGB roundtrip!)
+    im.paste(base_cam, (AR_CAM_WIN_X0, AR_CAM_WIN_Y0))
 
     ts_visible = st.ts_distance > 0 and (st.ts_red or st.ts_left or st.ts_green)
     tbt_show = bool(st.tbt_active and (st.tbt_label or (st.tbt_dir and st.tbt_dir != "none")))
     has_cutin = bool(st.cutin_active and st.cutin_dist_m > 0.0)
     tall_top = bool(tbt_show or ts_visible or bool(st.atc_hud_badge))
 
-    # Start overlay from cached feathered vignette
+    # Start overlay from cached feathered vignette; UI sprites pasted directly onto opaque im at end
     overlay = self._get_ar_vignette(tall_top=tall_top, has_cutin=has_cutin).copy()
     od = ImageDraw.Draw(overlay)
+    ui_overlays: list[tuple[Image.Image, int, int]] = []
 
     # Calibrated 3D->2D projection matrix (cached per rpy)
     rpy = st.ar_rpy_calib if (isinstance(st.ar_rpy_calib, tuple) and len(st.ar_rpy_calib) == 3) else (0.0, -0.039, 0.009)
@@ -5046,12 +5053,28 @@ class TurzxHudRenderer:
         _track_pts(pair_l)
         _track_pts(pair_r)
         n_q = len(pair_l) - 1
+        # Batch uniform-alpha near ribbon edges (f_q < 0.60) into single polylines instead of ~60 2-pt line() calls
+        solid_end = 0
         for qi in range(n_q):
           f_q = qi / float(max(1, n_q))
-          fade = 1.0 if f_q < 0.60 else max(0.18, 1.0 - ((f_q - 0.60) / 0.40) * 0.82)
-          qa = int(round(base_al * fade))
-          ea = int(round(edge_al * fade))
+          if f_q < 0.60:
+            solid_end = qi + 1
+            qa = base_al
+          else:
+            fade = max(0.18, 1.0 - ((f_q - 0.60) / 0.40) * 0.82)
+            qa = int(round(base_al * fade))
           aa_cmds.append(("poly", [pair_l[qi], pair_l[qi + 1], pair_r[qi + 1], pair_r[qi]], (r_rgb[0], r_rgb[1], r_rgb[2], qa)))
+        if solid_end >= 1:
+          pl_s = pair_l[: solid_end + 1]
+          pr_s = pair_r[: solid_end + 1]
+          aa_cmds.append(("line", pl_s, (e_rgb[0], e_rgb[1], e_rgb[2], max(16, edge_al // 3)), 6))
+          aa_cmds.append(("line", pr_s, (e_rgb[0], e_rgb[1], e_rgb[2], max(16, edge_al // 3)), 6))
+          aa_cmds.append(("line", pl_s, (e_rgb[0], e_rgb[1], e_rgb[2], edge_al), 3))
+          aa_cmds.append(("line", pr_s, (e_rgb[0], e_rgb[1], e_rgb[2], edge_al), 3))
+        for qi in range(solid_end, n_q):
+          f_q = qi / float(max(1, n_q))
+          fade = max(0.18, 1.0 - ((f_q - 0.60) / 0.40) * 0.82)
+          ea = int(round(edge_al * fade))
           aa_cmds.append(("line", [pair_l[qi], pair_l[qi + 1]], (e_rgb[0], e_rgb[1], e_rgb[2], max(16, ea // 3)), 6))
           aa_cmds.append(("line", [pair_r[qi], pair_r[qi + 1]], (e_rgb[0], e_rgb[1], e_rgb[2], max(16, ea // 3)), 6))
           aa_cmds.append(("line", [pair_l[qi], pair_l[qi + 1]], (e_rgb[0], e_rgb[1], e_rgb[2], ea), 3))
@@ -5081,22 +5104,16 @@ class TurzxHudRenderer:
               al_ch = 215 - ci * 38
               aa_cmds.append(("poly", c_proj, (ch_rgb[0], ch_rgb[1], ch_rgb[2], al_ch)))
 
-    # Rasterize tight projected bounding box directly at 1x native resolution (zero RGBA resize overhead!)
-    if aa_cmds and bb_x1 > bb_x0 and bb_y1 > bb_y0:
-      rx0 = max(0, int(math.floor(bb_x0)) - 10)
-      ry0 = max(140, int(math.floor(bb_y0)) - 10)
-      rx1 = min(cw, int(math.ceil(bb_x1)) + 10)
-      ry1 = min(ch, int(math.ceil(bb_y1)) + 10)
-      rw, rh = rx1 - rx0, ry1 - ry0
-      if rw >= 8 and rh >= 8:
-        road_layer = Image.new("RGBA", (rw, rh), (0, 0, 0, 0))
-        ad = ImageDraw.Draw(road_layer)
-        for cmd in aa_cmds:
-          if cmd[0] == "poly":
-            ad.polygon([(px - rx0, py - ry0) for px, py in cmd[1]], fill=cmd[2])
-          else:
-            ad.line([(px - rx0, py - ry0) for px, py in cmd[1]], fill=cmd[2], width=cmd[3], joint="curve")
-        overlay.alpha_composite(road_layer, (rx0, ry0))
+    # Draw road-AR primitives directly onto overlay at 1x (zero extra RGBA alloc, zero alpha_composite, zero resize!)
+    for cmd in aa_cmds:
+      if cmd[0] == "poly":
+        od.polygon(cmd[1], fill=cmd[2])
+      else:
+        pts_l = cmd[1]
+        if len(pts_l) >= 3:
+          od.line(pts_l, fill=cmd[2], width=cmd[3], joint="curve")
+        else:
+          od.line(pts_l, fill=cmd[2], width=cmd[3])
 
     # 2b) Cached 2x Supersampled Neon-Glow Floating 3D AR Directional Turn Chevrons
     if tbt_turn_mode in (-2, -1, 1, 2, 3):
@@ -5243,7 +5260,7 @@ class TurzxHudRenderer:
         od.rounded_rectangle((px0, py0, px0 + pw, py0 + ph), radius=12, fill=(10, 16, 28, 225), outline=col_l, width=2)
         od.text((px0 + pw // 2, py0 + ph // 2), p_txt, fill=(248, 250, 252, 255), font=f_p, anchor="mm")
 
-    # 5) Left / Right Edge BSD Warning Curtains + Pills
+    # 5) Left / Right Edge BSD Warning Curtains (cached gradient sprites) + Pills
     bsd_top_y = 96 if (tall_top or has_cutin) else 52
     for side, b_on, blk_on in ((-1, st.left_blindspot, eff_left_blinker), (1, st.right_blindspot, eff_right_blinker)):
       if not b_on:
@@ -5251,12 +5268,19 @@ class TurzxHudRenderer:
       urgent = bool(blk_on or (cutin_side_num == side))
       rgb_b = (244, 67, 102) if urgent else (245, 166, 35)
       bw_g = 40 if urgent else 30
-      for dx in range(bw_g):
-        a = int((175 if urgent else 125) * ((1.0 - dx / float(bw_g)) ** 1.8))
-        x_ln = dx if side < 0 else (cw - 1 - dx)
-        od.line((x_ln, bsd_top_y, x_ln, ch - 62), fill=(rgb_b[0], rgb_b[1], rgb_b[2], a))
-      bx_bar = 0 if side < 0 else (cw - 5)
-      od.rectangle((bx_bar, bsd_top_y + 10, bx_bar + 5, ch - 84), fill=(rgb_b[0], rgb_b[1], rgb_b[2], 245))
+      curt_h = max(20, (ch - 62) - bsd_top_y)
+      def _mk_bsd_curtain(_side=side, _urg=urgent, _rgb=rgb_b, _bw=bw_g, _ch=curt_h) -> Image.Image:
+        c_im = Image.new("RGBA", (_bw, _ch), (0, 0, 0, 0))
+        cd = ImageDraw.Draw(c_im)
+        for dx in range(_bw):
+          a = int((175 if _urg else 125) * ((1.0 - dx / float(_bw)) ** 1.8))
+          x_ln = dx if _side < 0 else (_bw - 1 - dx)
+          cd.line((x_ln, 0, x_ln, _ch - 1), fill=(_rgb[0], _rgb[1], _rgb[2], a))
+        bx_bar = 0 if _side < 0 else (_bw - 5)
+        cd.rectangle((bx_bar, 10, bx_bar + 5, max(12, _ch - 22)), fill=(_rgb[0], _rgb[1], _rgb[2], 245))
+        return c_im
+      curt_spr = self._sprite(("ar_bsd_curtain", side, urgent, bsd_top_y, curt_h), _mk_bsd_curtain)
+      im.paste(curt_spr, (AR_CAM_WIN_X0 + (0 if side < 0 else (cw - bw_g)), AR_CAM_WIN_Y0 + bsd_top_y), curt_spr)
       near_sv = closest_by_side[side]
       near_d = _finite(near_sv.get("d_rel", 0.0), 0.0) if near_sv is not None else 0.0
       if near_sv is not None and 2.0 <= near_d <= 9.5:
@@ -5305,84 +5329,97 @@ class TurzxHudRenderer:
           nd_map = {"left": "좌회전", "right": "우회전", "fork_left": "좌측 분기", "fork_right": "우측 분기", "uturn": "유턴", "toll": "요금소"}
           nd_lbl = nd_map.get(st.tbt_next_dir, st.tbt_next_dir)
           next_s = f"다음 안내: {st.tbt_next_dist_m}m 후 {nd_lbl}"
-        f_dist, _ = self._smart_font(dist_s or "0m", 28 if ts_visible else 31, bold=True)
-        f_lbl, _ = self._smart_font(lbl_s or "안내", 20 if ts_visible else 22, bold=True)
-        f_nx, _ = self._smart_font(next_s or "다음", 14, bold=True)
-        row1_w = (od.textbbox((0, 0), dist_s, font=f_dist)[2] + 12 if dist_s else 0) + (od.textbbox((0, 0), lbl_s, font=f_lbl)[2] if lbl_s else 0)
-        row2_w = od.textbbox((0, 0), next_s, font=f_nx)[2] if next_s else 0
-        if ts_visible:
-          tbt_w = 456
-          tbt_x0 = 18
-        else:
-          raw_w = max(296, min(460, 78 + max(row1_w, row2_w) + 32))
-          tbt_w = ((raw_w + 15) // 16) * 16
-          tbt_x0 = (cw - tbt_w) // 2
-        tbt_y0, tbt_h = 12, 66
-        tbt_x1, tbt_y1 = tbt_x0 + tbt_w, tbt_y0 + tbt_h
-        tbt_ac = (244, 114, 182, 200) if tbt_turn_mode in (-2, -1, 1, 2) else (56, 189, 248, 200)
-        tbt_bg = self._sprite(
-          ("ar_pill", tbt_w, tbt_h, 20, (9, 15, 28, 224), tbt_ac, 2),
-          lambda _w=tbt_w, _h=tbt_h, _ac=tbt_ac: self._make_ar_glass_pill_sprite(_w, _h, 20, (9, 15, 28, 224), _ac, 2),
-        )
-        overlay.alpha_composite(tbt_bg, (tbt_x0, tbt_y0))
         tbt_rb_clk = rb_clock if _is_roundabout_dir(st.tbt_dir) else 0
-        arr_spr = self._sprite(
-          ("tbt_arr", st.tbt_dir, tbt_rb_clk, "dark", 48),
-          lambda td=st.tbt_dir, rc=tbt_rb_clk: self._make_tbt_arrow_sprite(td, "dark", 48, rb_clock=rc),
-        )
-        overlay.alpha_composite(arr_spr.convert("RGBA"), (tbt_x0 + 14, tbt_y0 + (tbt_h - arr_spr.height) // 2))
-        tx_cur = tbt_x0 + 74
-        tcy = tbt_y0 + tbt_h // 2
-        if dist_s:
-          od.text((tx_cur, tcy - (9 if next_s else 0)), dist_s, fill=(56, 240, 195, 255), font=f_dist, anchor="lm")
-          tx_cur += od.textbbox((0, 0), dist_s, font=f_dist)[2] + 12
-        if lbl_s:
-          od.text((tx_cur, tcy - (9 if next_s else 0)), lbl_s, fill=(248, 250, 252, 255), font=f_lbl, anchor="lm")
-        if next_s:
-          od.text((tbt_x0 + 74, tbt_y1 - 15), next_s, fill=(148, 163, 184, 255), font=f_nx, anchor="lm")
+        tbt_key = (st.tbt_dir, tbt_rb_clk, dist_s, lbl_s, next_s, ts_visible, tbt_turn_mode in (-2, -1, 1, 2))
+        if self._ar_tbt_card_cache is not None and self._ar_tbt_card_cache[0] == tbt_key:
+          (tbt_x0, tbt_y0), tbt_card = self._ar_tbt_card_cache[1], self._ar_tbt_card_cache[2]
+        else:
+          f_dist, _ = self._smart_font(dist_s or "0m", 28 if ts_visible else 31, bold=True)
+          f_lbl, _ = self._smart_font(lbl_s or "안내", 20 if ts_visible else 22, bold=True)
+          f_nx, _ = self._smart_font(next_s or "다음", 14, bold=True)
+          dist_w = od.textbbox((0, 0), dist_s, font=f_dist)[2] if dist_s else 0
+          row1_w = (dist_w + 12 if dist_s else 0) + (od.textbbox((0, 0), lbl_s, font=f_lbl)[2] if lbl_s else 0)
+          row2_w = od.textbbox((0, 0), next_s, font=f_nx)[2] if next_s else 0
+          if ts_visible:
+            tbt_w = 456
+            tbt_x0 = 18
+          else:
+            raw_w = max(296, min(460, 78 + max(row1_w, row2_w) + 32))
+            tbt_w = ((raw_w + 15) // 16) * 16
+            tbt_x0 = (cw - tbt_w) // 2
+          tbt_y0, tbt_h = 12, 66
+          tbt_ac = (244, 114, 182, 200) if tbt_turn_mode in (-2, -1, 1, 2) else (56, 189, 248, 200)
+          tbt_bg = self._sprite(
+            ("ar_pill", tbt_w, tbt_h, 20, (9, 15, 28, 224), tbt_ac, 2),
+            lambda _w=tbt_w, _h=tbt_h, _ac=tbt_ac: self._make_ar_glass_pill_sprite(_w, _h, 20, (9, 15, 28, 224), _ac, 2),
+          )
+          tbt_card = tbt_bg.copy()
+          arr_spr = self._sprite(
+            ("tbt_arr_rgba", st.tbt_dir, tbt_rb_clk, "dark", 48),
+            lambda td=st.tbt_dir, rc=tbt_rb_clk: self._make_tbt_arrow_sprite(td, "dark", 48, rb_clock=rc).convert("RGBA"),
+          )
+          tbt_card.alpha_composite(arr_spr, (14, (tbt_h - arr_spr.height) // 2))
+          tdr = ImageDraw.Draw(tbt_card)
+          tx_cur = 74
+          tcy = tbt_h // 2
+          if dist_s:
+            tdr.text((tx_cur, tcy - (9 if next_s else 0)), dist_s, fill=(56, 240, 195, 255), font=f_dist, anchor="lm")
+            tx_cur += dist_w + 12
+          if lbl_s:
+            tdr.text((tx_cur, tcy - (9 if next_s else 0)), lbl_s, fill=(248, 250, 252, 255), font=f_lbl, anchor="lm")
+          if next_s:
+            tdr.text((74, tbt_h - 15), next_s, fill=(148, 163, 184, 255), font=f_nx, anchor="lm")
+          self._ar_tbt_card_cache = (tbt_key, (tbt_x0, tbt_y0), tbt_card)
+        ui_overlays.append((tbt_card, tbt_x0, tbt_y0))
 
       if ts_visible:
         ts_w, ts_h = 336, 66
         ts_x0, ts_y0 = (486, 12) if tbt_show else ((cw - ts_w) // 2, 12)
-        ts_bd = (24, 220, 150, 200) if (st.ts_left or st.ts_green) else (244, 67, 102, 200)
-        ts_bg = self._sprite(
-          ("ar_pill", ts_w, ts_h, 20, (9, 15, 28, 224), ts_bd, 2),
-          lambda _w=ts_w, _h=ts_h, _bd=ts_bd: self._make_ar_glass_pill_sprite(_w, _h, 20, (9, 15, 28, 224), _bd, 2),
-        )
-        overlay.alpha_composite(ts_bg, (ts_x0, ts_y0))
-        # 2x anti-aliased glowing traffic signal lamps sprite
-        lamp_key = ("ar_cits_lamps", bool(st.ts_red), bool(st.ts_left), bool(st.ts_green))
-        def _mk_lamps(_r=bool(st.ts_red), _l=bool(st.ts_left), _g=bool(st.ts_green)) -> Image.Image:
-          lw, lh, sc = 122, 40, 2
-          gl = Image.new("RGBA", (lw * sc, lh * sc), (0, 0, 0, 0))
-          fg = Image.new("RGBA", (lw * sc, lh * sc), (0, 0, 0, 0))
-          gdr, fdr = ImageDraw.Draw(gl), ImageDraw.Draw(fg)
-          cy2 = lh
-          for cx1, on_b, c_on, c_off, is_arr in (
-            (20, _r, (244, 67, 102, 255), (45, 20, 28, 220), False),
-            (61, _l, (24, 220, 150, 255), (20, 42, 36, 220), True),
-            (102, _g, (24, 220, 150, 255), (20, 42, 36, 220), False),
-          ):
-            cx2 = cx1 * sc
-            if on_b:
-              gdr.ellipse((cx2 - 34, cy2 - 34, cx2 + 34, cy2 + 34), fill=(c_on[0], c_on[1], c_on[2], 140))
-            fdr.ellipse((cx2 - 28, cy2 - 28, cx2 + 28, cy2 + 28), fill=c_on if on_b else c_off, outline=(90, 108, 134, 180), width=2)
-            if is_arr:
-              ac = (6, 16, 20, 255) if on_b else (100, 116, 139, 195)
-              fdr.polygon([(cx2 - 16, cy2), (cx2 - 2, cy2 - 13), (cx2 - 2, cy2 - 5), (cx2 + 15, cy2 - 5),
-                           (cx2 + 15, cy2 + 5), (cx2 - 2, cy2 + 5), (cx2 - 2, cy2 + 13)], fill=ac)
-          gl = gl.filter(ImageFilter.GaussianBlur(radius=6))
-          return Image.alpha_composite(gl, fg).resize((lw, lh), Image.Resampling.LANCZOS)
-        lamps_spr = self._sprite(lamp_key, _mk_lamps)
-        overlay.alpha_composite(lamps_spr, (ts_x0 + 10, ts_y0 + (ts_h - lamps_spr.height) // 2))
-        cy_l = ts_y0 + ts_h // 2
         rem_s = max(st.ts_green_s if st.ts_green else 0, st.ts_left_s if st.ts_left else 0, st.ts_red_s if st.ts_red else 0)
-        ts_title = (f"좌회전 {rem_s}초" if st.ts_left else (f"직진 {rem_s}초" if st.ts_green else f"정지 {rem_s}초")) if rem_s > 0 else ("좌회전" if st.ts_left else ("직진" if st.ts_green else "적색 신호"))
-        ts_sub = f"{st.ts_distance}m 앞 교차로"
-        f_ts1, _ = self._smart_font(ts_title, 19, bold=True)
-        f_ts2, _ = self._smart_font(ts_sub, 14, bold=True)
-        od.text((ts_x0 + 140, cy_l - 10), ts_title, fill=(248, 250, 252, 255), font=f_ts1, anchor="lm")
-        od.text((ts_x0 + 140, cy_l + 13), ts_sub, fill=(134, 239, 172, 255) if (st.ts_left or st.ts_green) else (252, 165, 165, 255), font=f_ts2, anchor="lm")
+        cits_key = (bool(st.ts_red), bool(st.ts_left), bool(st.ts_green), int(rem_s), int(st.ts_distance), bool(tbt_show))
+        if self._ar_cits_card_cache is not None and self._ar_cits_card_cache[0] == cits_key:
+          (ts_x0, ts_y0), ts_card = self._ar_cits_card_cache[1], self._ar_cits_card_cache[2]
+        else:
+          ts_bd = (24, 220, 150, 200) if (st.ts_left or st.ts_green) else (244, 67, 102, 200)
+          ts_bg = self._sprite(
+            ("ar_pill", ts_w, ts_h, 20, (9, 15, 28, 224), ts_bd, 2),
+            lambda _w=ts_w, _h=ts_h, _bd=ts_bd: self._make_ar_glass_pill_sprite(_w, _h, 20, (9, 15, 28, 224), _bd, 2),
+          )
+          ts_card = ts_bg.copy()
+          lamp_key = ("ar_cits_lamps", bool(st.ts_red), bool(st.ts_left), bool(st.ts_green))
+          def _mk_lamps(_r=bool(st.ts_red), _l=bool(st.ts_left), _g=bool(st.ts_green)) -> Image.Image:
+            lw, lh, sc = 122, 40, 2
+            gl = Image.new("RGBA", (lw * sc, lh * sc), (0, 0, 0, 0))
+            fg = Image.new("RGBA", (lw * sc, lh * sc), (0, 0, 0, 0))
+            gdr, fdr = ImageDraw.Draw(gl), ImageDraw.Draw(fg)
+            cy2 = lh
+            for cx1, on_b, c_on, c_off, is_arr in (
+              (20, _r, (244, 67, 102, 255), (45, 20, 28, 220), False),
+              (61, _l, (24, 220, 150, 255), (20, 42, 36, 220), True),
+              (102, _g, (24, 220, 150, 255), (20, 42, 36, 220), False),
+            ):
+              cx2 = cx1 * sc
+              if on_b:
+                gdr.ellipse((cx2 - 34, cy2 - 34, cx2 + 34, cy2 + 34), fill=(c_on[0], c_on[1], c_on[2], 140))
+              fdr.ellipse((cx2 - 28, cy2 - 28, cx2 + 28, cy2 + 28), fill=c_on if on_b else c_off, outline=(90, 108, 134, 180), width=2)
+              if is_arr:
+                ac = (6, 16, 20, 255) if on_b else (100, 116, 139, 195)
+                fdr.polygon([(cx2 - 16, cy2), (cx2 - 2, cy2 - 13), (cx2 - 2, cy2 - 5), (cx2 + 15, cy2 - 5),
+                             (cx2 + 15, cy2 + 5), (cx2 - 2, cy2 + 5), (cx2 - 2, cy2 + 13)], fill=ac)
+            gl = gl.filter(ImageFilter.GaussianBlur(radius=6))
+            return Image.alpha_composite(gl, fg).resize((lw, lh), Image.Resampling.LANCZOS)
+          lamps_spr = self._sprite(lamp_key, _mk_lamps)
+          ts_card.alpha_composite(lamps_spr, (10, (ts_h - lamps_spr.height) // 2))
+          cdr = ImageDraw.Draw(ts_card)
+          cy_l = ts_h // 2
+          ts_title = (f"좌회전 {rem_s}초" if st.ts_left else (f"직진 {rem_s}초" if st.ts_green else f"정지 {rem_s}초")) if rem_s > 0 else ("좌회전" if st.ts_left else ("직진" if st.ts_green else "적색 신호"))
+          ts_sub = f"{st.ts_distance}m 앞 교차로"
+          f_ts1, _ = self._smart_font(ts_title, 19, bold=True)
+          f_ts2, _ = self._smart_font(ts_sub, 14, bold=True)
+          cdr.text((140, cy_l - 10), ts_title, fill=(248, 250, 252, 255), font=f_ts1, anchor="lm")
+          cdr.text((140, cy_l + 13), ts_sub, fill=(134, 239, 172, 255) if (st.ts_left or st.ts_green) else (252, 165, 165, 255), font=f_ts2, anchor="lm")
+          self._ar_cits_card_cache = (cits_key, (ts_x0, ts_y0), ts_card)
+        ui_overlays.append((ts_card, ts_x0, ts_y0))
 
       if st.atc_hud_badge:
         atc_txt = str(st.atc_hud_badge)[:34]
@@ -5414,33 +5451,50 @@ class TurzxHudRenderer:
         od.ellipse((tx0 + 11, 18, tx0 + 21, 28), fill=(244, 67, 102, 255))
         od.text((tx0 + 27, 23), live_tag, fill=(224, 242, 254, 255), font=f_lt, anchor="lm")
 
-    # 7) Bottom Floating Glass GAP / Lane / Steer Capsule (2x AA glass pill)
+    # 7) Bottom Floating Glass GAP / Lane / Steer Capsule (cached static base + live steer angle)
     cap_x0, cap_y0, cap_w, cap_h = 76, ch - 56, cw - 152, 46
     cap_x1 = cap_x0 + cap_w
-    cap_bg = self._sprite(
-      ("ar_pill", cap_w, cap_h, 23, (9, 14, 24, 218), (58, 78, 110, 185), 1),
-      lambda _w=cap_w, _h=cap_h: self._make_ar_glass_pill_sprite(_w, _h, 23, (9, 14, 24, 218), (58, 78, 110, 185), 1),
-    )
-    overlay.alpha_composite(cap_bg, (cap_x0, cap_y0))
-    cap_cy = cap_y0 + cap_h // 2
-    f_cap, _ = self._smart_font("GAP 2 · 차로", 18, bold=True)
-    od.text((cap_x0 + 22, cap_cy), f"GAP {st.gap_bars}", fill=(203, 213, 225, 255), font=f_cap, anchor="lm")
-    for gi in range(4):
-      gx = cap_x0 + 92 + gi * 28
-      od.rounded_rectangle((gx, cap_cy - 4, gx + 22, cap_cy + 4), radius=4, fill=(56, 189, 248, 255) if gi < st.gap_bars else (51, 65, 85, 190))
     tbt_src_lbl = (
       "Carrot v2 TBT" if st.tbt_source == "carrotnavi_v2"
       else ("nMirror TBT" if st.tbt_source == "nmirror"
       else ("외부네비 TBT" if st.tbt_source == "carrotlink" else "순정내비 TBT"))
     )
     mid_s = (f"{lane_badge} · {tbt_src_lbl}" if (lane_badge and tbt_show) else (f"{lane_badge} · 카메라 AR" if lane_badge else "실차 카메라 AR"))
-    mid_col = (249, 168, 212, 255) if tbt_turn_mode in (-2, -1, 1, 2) else (134, 239, 172, 255)
-    od.text((cw // 2, cap_cy), mid_s, fill=mid_col, font=f_cap, anchor="mm")
-    act_ang_s = _finite(st.act_angle_deg, 0.0)
-    od.text((cap_x1 - 24, cap_cy), f"{act_ang_s:+.1f}°", fill=(245, 166, 35, 255) if st.steer_pressed else (241, 245, 249, 255), font=f_cap, anchor="rm")
+    is_tbt_pink = tbt_turn_mode in (-2, -1, 1, 2)
+    cap_key = (int(st.gap_bars), mid_s, is_tbt_pink)
+    f_cap, _ = self._smart_font("GAP 2 · 차로", 18, bold=True)
+    if self._ar_cap_base_cache is not None and self._ar_cap_base_cache[0] == cap_key:
+      cap_base = self._ar_cap_base_cache[1]
+    else:
+      cap_bg = self._sprite(
+        ("ar_pill", cap_w, cap_h, 23, (9, 14, 24, 218), (58, 78, 110, 185), 1),
+        lambda _w=cap_w, _h=cap_h: self._make_ar_glass_pill_sprite(_w, _h, 23, (9, 14, 24, 218), (58, 78, 110, 185), 1),
+      )
+      cap_base = cap_bg.copy()
+      bdr = ImageDraw.Draw(cap_base)
+      bcy = cap_h // 2
+      bdr.text((22, bcy), f"GAP {st.gap_bars}", fill=(203, 213, 225, 255), font=f_cap, anchor="lm")
+      for gi in range(4):
+        gx = 92 + gi * 28
+        bdr.rounded_rectangle((gx, bcy - 4, gx + 22, bcy + 4), radius=4, fill=(56, 189, 248, 255) if gi < st.gap_bars else (51, 65, 85, 190))
+      mid_col = (249, 168, 212, 255) if is_tbt_pink else (134, 239, 172, 255)
+      bdr.text((cap_w // 2, bcy), mid_s, fill=mid_col, font=f_cap, anchor="mm")
+      self._ar_cap_base_cache = (cap_key, cap_base)
 
-    comp = Image.alpha_composite(cam_rgba, overlay).convert("RGB")
-    im.paste(comp, (AR_CAM_WIN_X0, AR_CAM_WIN_Y0))
+    # Composite overlay + cached UI cards directly onto opaque RGB target im (zero extra RGBA conversions!)
+    im.paste(overlay, (AR_CAM_WIN_X0, AR_CAM_WIN_Y0), overlay)
+    for spr_u, ux_u, uy_u in ui_overlays:
+      im.paste(spr_u, (AR_CAM_WIN_X0 + ux_u, AR_CAM_WIN_Y0 + uy_u), spr_u)
+    im.paste(cap_base, (AR_CAM_WIN_X0 + cap_x0, AR_CAM_WIN_Y0 + cap_y0), cap_base)
+    act_ang_s = _finite(st.act_angle_deg, 0.0)
+    im_dr = ImageDraw.Draw(im)
+    im_dr.text(
+      (AR_CAM_WIN_X0 + cap_x1 - 24, AR_CAM_WIN_Y0 + cap_y0 + cap_h // 2),
+      f"{act_ang_s:+.1f}°",
+      fill=(245, 166, 35) if st.steer_pressed else (241, 245, 249),
+      font=f_cap,
+      anchor="rm",
+    )
 
   # ------------------------------------------------------------------
   # PAGE 1: Real-time Driving HUD (Borderless 3-Zone Kia EV4 Cluster)

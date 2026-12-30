@@ -26,13 +26,35 @@ except Exception:
 _C_SOURCE = r"""
 #include <stdint.h>
 
-static inline uint8_t clamp_u8(int32_t v) {
-  if (v < 0) return 0;
-  if (v > 255) return 255;
-  return (uint8_t)v;
+static int32_t Y_LUT[256];
+static int32_t RV_LUT[256];
+static int32_t GU_LUT[256];
+static int32_t GV_LUT[256];
+static int32_t BU_LUT[256];
+static uint8_t CLAMP_LUT[1024];
+static int _LUTS_INIT = 0;
+
+static void init_luts(void) {
+  if (_LUTS_INIT) return;
+  for (int i = 0; i < 256; ++i) {
+    int32_t ys = i - 16;
+    int32_t cs = i - 128;
+    Y_LUT[i]  = 298 * ys + 128;
+    RV_LUT[i] = 409 * cs;
+    GU_LUT[i] = -100 * cs;
+    GV_LUT[i] = -208 * cs;
+    BU_LUT[i] = 516 * cs;
+  }
+  for (int i = 0; i < 1024; ++i) {
+    int v = i - 384;
+    if (v < 0) v = 0;
+    else if (v > 255) v = 255;
+    CLAMP_LUT[i] = (uint8_t)v;
+  }
+  _LUTS_INIT = 1;
 }
 
-/* Single-pass BT.601 limited-range NV12 crop+scale -> packed RGB24.
+/* Single-pass branchless LUT BT.601 limited-range NV12 crop+scale -> packed RGB24.
  * Supports arbitrary row strides and element steps (e.g. interleaved UV step=2) with zero copies.
  */
 void nv12_crop_scale_bt601_rgb(
@@ -45,50 +67,63 @@ void nv12_crop_scale_bt601_rgb(
   if (out_w <= 0 || out_h <= 0 || out_w > 2048 || src_w <= 0 || src_h <= 0 || uv_w <= 0 || uv_h <= 0) {
     return;
   }
-  int32_t col_x[2048];
-  int32_t u_off[2048];
-  int32_t v_off[2048];
+  init_luts();
 
   const int32_t max_x = src_w - 1;
   const int32_t max_ux = uv_w - 1;
-  const int32_t denom_x = (out_w > 1) ? (out_w - 1) : 1;
-  for (int32_t ox = 0; ox < out_w; ++ox) {
-    int32_t sx = (int32_t)(((int64_t)ox * max_x + (denom_x / 2)) / denom_x);
-    if (sx < 0) sx = 0;
-    if (sx > max_x) sx = max_x;
-    col_x[ox] = sx;
-    int32_t ux = sx >> 1;
-    if (ux > max_ux) ux = max_ux;
-    u_off[ox] = ux * u_step;
-    v_off[ox] = ux * v_step;
-  }
+  const uint32_t denom_x = (uint32_t)((out_w > 1) ? (out_w - 1) : 1);
+  const uint32_t dx_fp = (uint32_t)((((uint64_t)(uint32_t)max_x) << 16) / denom_x);
 
   const int32_t max_y = src_h - 1;
   const int32_t span_y = (max_y > cy0) ? (max_y - cy0) : 0;
   const int32_t max_uy = uv_h - 1;
   const int32_t denom_y = (out_h > 1) ? (out_h - 1) : 1;
+  const int fast_nv12 = (u_step == 2 && v_step == 2);
 
   for (int32_t oy = 0; oy < out_h; ++oy) {
     int32_t sy = cy0 + (int32_t)(((int64_t)oy * span_y + (denom_y / 2)) / denom_y);
     if (sy < 0) sy = 0;
-    if (sy > max_y) sy = max_y;
+    else if (sy > max_y) sy = max_y;
     int32_t uy = sy >> 1;
     if (uy > max_uy) uy = max_uy;
 
-    const uint8_t *y_row = y_ptr + (int64_t)sy * y_stride;
-    const uint8_t *u_row = u_ptr + (int64_t)uy * u_stride;
-    const uint8_t *v_row = v_ptr + (int64_t)uy * v_stride;
-    uint8_t *dst = out_rgb + (int64_t)oy * out_w * 3;
+    const uint8_t * __restrict y_row = y_ptr + (int64_t)sy * y_stride;
+    const uint8_t * __restrict u_row = u_ptr + (int64_t)uy * u_stride;
+    const uint8_t * __restrict v_row = v_ptr + (int64_t)uy * v_stride;
+    uint8_t * __restrict dst = out_rgb + (int64_t)oy * out_w * 3;
+    uint32_t fx = 32768u;
 
-    for (int32_t ox = 0; ox < out_w; ++ox) {
-      int32_t y_s = (int32_t)y_row[col_x[ox]] - 16;
-      int32_t u_s = (int32_t)u_row[u_off[ox]] - 128;
-      int32_t v_s = (int32_t)v_row[v_off[ox]] - 128;
-      int32_t y298 = 298 * y_s + 128;
-      dst[0] = clamp_u8((y298 + 409 * v_s) >> 8);
-      dst[1] = clamp_u8((y298 - 100 * u_s - 208 * v_s) >> 8);
-      dst[2] = clamp_u8((y298 + 516 * u_s) >> 8);
-      dst += 3;
+    if (fast_nv12) {
+      for (int32_t ox = 0; ox < out_w; ++ox) {
+        int32_t sx = (int32_t)(fx >> 16);
+        if (sx > max_x) sx = max_x;
+        int32_t ux = sx >> 1;
+        if (ux > max_ux) ux = max_ux;
+        int32_t uo = ux << 1;
+        int32_t yv = Y_LUT[y_row[sx]];
+        uint8_t ub = u_row[uo];
+        uint8_t vb = v_row[uo];
+        dst[0] = CLAMP_LUT[((yv + RV_LUT[vb]) >> 8) + 384];
+        dst[1] = CLAMP_LUT[((yv + GU_LUT[ub] + GV_LUT[vb]) >> 8) + 384];
+        dst[2] = CLAMP_LUT[((yv + BU_LUT[ub]) >> 8) + 384];
+        dst += 3;
+        fx += dx_fp;
+      }
+    } else {
+      for (int32_t ox = 0; ox < out_w; ++ox) {
+        int32_t sx = (int32_t)(fx >> 16);
+        if (sx > max_x) sx = max_x;
+        int32_t ux = sx >> 1;
+        if (ux > max_ux) ux = max_ux;
+        int32_t yv = Y_LUT[y_row[sx]];
+        uint8_t ub = u_row[ux * u_step];
+        uint8_t vb = v_row[ux * v_step];
+        dst[0] = CLAMP_LUT[((yv + RV_LUT[vb]) >> 8) + 384];
+        dst[1] = CLAMP_LUT[((yv + GU_LUT[ub] + GV_LUT[vb]) >> 8) + 384];
+        dst[2] = CLAMP_LUT[((yv + BU_LUT[ub]) >> 8) + 384];
+        dst += 3;
+        fx += dx_fp;
+      }
     }
   }
 }
