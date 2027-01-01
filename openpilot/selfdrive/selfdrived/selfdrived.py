@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
+import math
 import os
 import time
 import threading
+from collections import deque
 
 import openpilot.cereal.messaging as messaging
 
@@ -18,7 +20,16 @@ from openpilot.common.gps import get_gps_location_service
 
 from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
-from openpilot.selfdrive.selfdrived.events import Events, ET
+from openpilot.selfdrive.selfdrived.events import (
+  Alert,
+  AlertSize,
+  AlertStatus,
+  AudibleAlert,
+  ET,
+  Events,
+  Priority as AlertPriority,
+  VisualAlert,
+)
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
 from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroad_alert
@@ -51,6 +62,82 @@ MonitoringPolicy = log.DriverMonitoringState.MonitoringPolicy
 
 IGNORED_SAFETY_MODES = (SafetyModel.silent, SafetyModel.noOutput)
 AVG_FREQ_IGNORED_SERVICES = ['deviceState', 'managerState']
+
+DASHCAM_TOGGLE_PRESSES = 5
+DASHCAM_TOGGLE_WINDOW_S = 2.5
+DASHCAM_TOGGLE_DEBOUNCE_S = 0.06
+DASHCAM_TOGGLE_COOLDOWN_S = 10.0
+DASHCAM_TOGGLE_BLOCKED_COOLDOWN_S = 2.0
+DASHCAM_TOGGLE_MAX_SPEED_MS = 0.5
+
+
+class DashcamButtonToggle:
+  """Toggle true dashcam mode (OpenpilotEnabledToggle + OnroadCycleRequested) on 5x CANCEL press while stopped."""
+
+  def __init__(self) -> None:
+    self._press_times: deque[float] = deque(maxlen=DASHCAM_TOGGLE_PRESSES)
+    self._last_trigger_t: float = -1e9
+    self._last_blocked_t: float = -1e9
+
+  def update(
+    self,
+    button_events,
+    *,
+    now: float,
+    v_ego: float,
+    standstill: bool,
+    engaged: bool,
+    long_active: bool,
+    cruise_enabled: bool,
+    passive: bool,
+    dashcam_only: bool,
+  ) -> tuple[str | None, bool | None]:
+    if (now - self._last_trigger_t) < DASHCAM_TOGGLE_COOLDOWN_S:
+      self._press_times.clear()
+      return None, None
+
+    if button_events:
+      for be in button_events:
+        if not getattr(be, "pressed", False):
+          continue
+        btype = getattr(be, "type", None)
+        if btype == ButtonType.cancel:
+          if self._press_times and (now - self._press_times[-1]) < DASHCAM_TOGGLE_DEBOUNCE_S:
+            continue
+          self._press_times.append(now)
+          cutoff = now - DASHCAM_TOGGLE_WINDOW_S
+          while self._press_times and self._press_times[0] < cutoff:
+            self._press_times.popleft()
+        elif btype not in (ButtonType.leftBlinker, ButtonType.rightBlinker, ButtonType.unknown):
+          self._press_times.clear()
+
+    if len(self._press_times) < DASHCAM_TOGGLE_PRESSES:
+      return None, None
+
+    self._press_times.clear()
+    if dashcam_only:
+      return "blocked_unsupported", None
+
+    v_ok = math.isfinite(v_ego) and abs(v_ego) <= DASHCAM_TOGGLE_MAX_SPEED_MS
+    stopped = bool(v_ok)
+    cruise_off = (not cruise_enabled) and (not long_active)
+    if (not stopped) or (not cruise_off):
+      if (now - self._last_blocked_t) >= DASHCAM_TOGGLE_BLOCKED_COOLDOWN_S:
+        self._last_blocked_t = now
+        return "blocked_moving", None
+      return None, None
+
+    self._last_trigger_t = now
+    # passive=False -> switch to Dashcam Mode (OpenpilotEnabledToggle=False)
+    # passive=True  -> return to Openpilot Mode (OpenpilotEnabledToggle=True)
+    return "toggle", bool(passive)
+
+
+def _make_dashcam_toggle_alert(title: str, subtitle: str, *, status, priority, sound, duration: float) -> Alert:
+  alert = Alert(title, subtitle, status, AlertSize.mid, priority, VisualAlert.none, sound, duration)
+  alert.alert_type = "dashcamButtonToggle"
+  alert.event_type = ET.PERMANENT
+  return alert
 
 
 def _collect_comm_issue_logs(sm) -> dict[str, list[str]]:
@@ -153,6 +240,10 @@ class SelfdriveD:
     self.startup_cruise_checked = False
     self.dm_lockout_set = False
     self.dm_uncertain_alerted = False
+    self.dashcam_button_toggle = DashcamButtonToggle()
+    self._dashcam_toggle_lock = threading.Lock()
+    self._dashcam_toggle_pending: bool | None = None
+    self._custom_alerts: list[Alert] = []
     self.state_machine = StateMachine()
     self.rk = Ratekeeper(100, print_delay_threshold=None)
 
@@ -226,6 +317,58 @@ class SelfdriveD:
       prime_type = self.params.get("PrimeType")
       paired = prime_type is not None and int(prime_type) >= 0
       self.events.add(EventName.userBookmark if paired else EventName.userBookmarkNotPaired)
+
+    # EV4 / Hyundai steering-wheel CANCEL 5x (within 2.5s while stopped) toggles true Dashcam Mode
+    # (OpenpilotEnabledToggle + OnroadCycleRequested -> Panda NO_OUTPUT stock ADAS pass-through).
+    # Evaluated BEFORE `if self.CP.passive: return` so the same 5x press also restores Openpilot mode.
+    if not self.CP.notCar and CS.canValid:
+      cc_live = self.sm['carControl'] if self.sm.seen['carControl'] else None
+      long_active_live = bool(cc_live.longActive) if cc_live is not None else False
+      toggle_action, toggle_target = self.dashcam_button_toggle.update(
+        CS.buttonEvents,
+        now=time.monotonic(),
+        v_ego=float(CS.vEgo),
+        standstill=bool(CS.standstill),
+        engaged=bool(self.enabled),
+        long_active=long_active_live,
+        cruise_enabled=bool(CS.cruiseState.enabled),
+        passive=bool(self.CP.passive),
+        dashcam_only=bool(self.CP.dashcamOnly),
+      )
+      if toggle_action == "toggle" and toggle_target is not None:
+        if self.enabled:
+          self.events.add(EventName.buttonCancel)
+        if not REPLAY:
+          with self._dashcam_toggle_lock:
+            self._dashcam_toggle_pending = bool(toggle_target)
+        cloudlog.warning(f"dashcam_button_toggle: OpenpilotEnabledToggle -> {toggle_target} (OnroadCycleRequested)")
+        if toggle_target:
+          self._custom_alerts.append(_make_dashcam_toggle_alert(
+            "오픈파일럿 모드 복귀",
+            "제어 모드로 재시작",
+            status=AlertStatus.normal,
+            priority=AlertPriority.HIGH,
+            sound=AudibleAlert.engage,
+            duration=3.0,
+          ))
+        else:
+          self._custom_alerts.append(_make_dashcam_toggle_alert(
+            "대시캠 모드 전환",
+            "순정 ADAS 패스스루 재시작",
+            status=AlertStatus.userPrompt,
+            priority=AlertPriority.HIGH,
+            sound=AudibleAlert.disengage,
+            duration=3.0,
+          ))
+      elif toggle_action == "blocked_moving":
+        self._custom_alerts.append(_make_dashcam_toggle_alert(
+          "대시캠 전환 대기",
+          "정차 후 CANCEL 5회",
+          status=AlertStatus.normal,
+          priority=AlertPriority.MID,
+          sound=AudibleAlert.prompt,
+          duration=2.5,
+        ))
 
     # Don't add any more events while in dashcam mode
     if self.CP.passive:
@@ -591,6 +734,9 @@ class SelfdriveD:
     pers = LONGITUDINAL_PERSONALITY_MAP[self.personality]
     alerts = self.events.create_alerts(self.state_machine.current_alert_types, [self.CP, CS, self.sm, self.is_metric,
                                                                                 self.state_machine.soft_disable_timer, pers])
+    if self._custom_alerts:
+      alerts.extend(self._custom_alerts)
+      self._custom_alerts.clear()
     self.AM.add_many(self.sm.frame, alerts)
     self.AM.process_alerts(self.sm.frame, clear_event_types)
 
@@ -646,6 +792,17 @@ class SelfdriveD:
       personality = self.params.get("LongitudinalPersonality", return_default=True)
       if personality != self._personality_param:
         self.personality = self._personality_param = personality
+      pending_toggle: bool | None = None
+      with self._dashcam_toggle_lock:
+        if self._dashcam_toggle_pending is not None:
+          pending_toggle = self._dashcam_toggle_pending
+          self._dashcam_toggle_pending = None
+      if pending_toggle is not None:
+        try:
+          self.params.put_bool("OpenpilotEnabledToggle", pending_toggle, block=True)
+          self.params.put_bool("OnroadCycleRequested", True, block=True)
+        except Exception:
+          cloudlog.exception("dashcam_button_toggle.params_write_failed")
       time.sleep(0.1)
 
   def run(self):
