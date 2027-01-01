@@ -416,9 +416,11 @@ class TestEv4SignalsAndMpc(unittest.TestCase):
     with tempfile.TemporaryDirectory() as td:
       orig_sync = build_time.LAST_SYNC
       orig_net = build_time.NETWORK_SYNC
+      orig_a21 = build_time.AGNOS21_TIMESYNC_SUPERVISE
       try:
         build_time.LAST_SYNC = Path(td) / "last_synced_epoch"
         build_time.NETWORK_SYNC = Path(td) / "nonexistent_sync"
+        build_time.AGNOS21_TIMESYNC_SUPERVISE = Path(td) / "nonexistent_a21"
         self.assertEqual(build_time.saved_epoch(), 0)
         build_time.remember_epoch(1798774152)
         self.assertEqual(build_time.saved_epoch(), 1798774152)
@@ -444,6 +446,7 @@ class TestEv4SignalsAndMpc(unittest.TestCase):
       finally:
         build_time.LAST_SYNC = orig_sync
         build_time.NETWORK_SYNC = orig_net
+        build_time.AGNOS21_TIMESYNC_SUPERVISE = orig_a21
 
   def test_ev4_ccnc_cluster_corner_radar_slot_fill(self) -> None:
     # 1) Multi-radar corner track eligibility (moving adjacent vehicle, streak>=3, 5<d<=60, 2<=|y|<=5)

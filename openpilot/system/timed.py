@@ -33,10 +33,7 @@ class ClockSync:
     self.next_save: float = 0.0
 
   def update(self, wall: float, boot: float, gps_epoch: float | None) -> bool:
-    try:
-      marker = build_time.NETWORK_SYNC.stat().st_mtime_ns
-    except OSError:
-      marker = 0
+    marker = build_time.network_sync_marker_ns()
     # /run is reset at boot. Do not reuse the same marker after an
     # unexplained clock step, even if the new date is in range.
     network = marker > 0 and marker != self.marker and -2 <= wall - marker / 1e9 <= boot + 2

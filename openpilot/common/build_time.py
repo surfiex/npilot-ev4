@@ -1,5 +1,6 @@
 """Offline clock floor for device startup, before any native build imports."""
 from datetime import UTC, datetime
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -9,6 +10,30 @@ import time
 # Keep the offline floor outside both Git and the restorable Params store.
 LAST_SYNC = Path("/data/community/last_synced_epoch")
 NETWORK_SYNC = Path("/run/systemd/timesync/synchronized")
+AGNOS21_TIMESYNC_SUPERVISE = Path("/run/service/timesync/supervise")
+
+
+def network_sync_marker_ns() -> int:
+  """Return monotonic-boot NTP sync marker mtime_ns on systemd (AGNOS<=20) or runit (AGNOS 21+), else 0."""
+  try:
+    return NETWORK_SYNC.stat().st_mtime_ns
+  except OSError:
+    pass
+  try:
+    mt_ns = AGNOS21_TIMESYNC_SUPERVISE.stat().st_mtime_ns
+    if not (1767225600_000_000_000 <= mt_ns < 2051222400_000_000_000):
+      return 0
+    for pid in os.listdir("/proc"):
+      if not pid.isdigit():
+        continue
+      try:
+        if b"timesync.py" in Path(f"/proc/{pid}/cmdline").read_bytes():
+          return 0
+      except OSError:
+        continue
+    return mt_ns
+  except OSError:
+    return 0
 
 
 def saved_epoch() -> int:
@@ -47,13 +72,14 @@ def ensure_build_time(repo: Path) -> None:
   now = time.time()  # noqa: TID251
   print(f'[build-time] device={_utc(now)} HEAD={commit_utc}', flush=True)
   # An offline estimate must never override this boot's network synchronization.
-  floor = commit_time if NETWORK_SYNC.exists() else max(commit_time, saved_epoch())
+  net_synced = network_sync_marker_ns() > 0
+  floor = commit_time if net_synced else max(commit_time, saved_epoch())
   if now >= floor:
     print('[build-time] Clock already meets startup floor; unchanged.', flush=True)
     return
 
   # Recheck immediately before setting: NTP may have caught up during Git I/O.
-  if time.time() >= floor or (floor > commit_time and NETWORK_SYNC.exists()):  # noqa: TID251
+  if time.time() >= floor or (floor > commit_time and network_sync_marker_ns() > 0):  # noqa: TID251
     print('[build-time] Clock caught up; unchanged.', flush=True)
     return
   target = floor + 1
@@ -62,7 +88,7 @@ def ensure_build_time(repo: Path) -> None:
                  check=True, capture_output=True, text=True, timeout=10)
   after = time.time()  # noqa: TID251
   print(f'[build-time] After correction: {_utc(after)}', flush=True)
-  if after < floor and not NETWORK_SYNC.exists():
+  if after < floor and network_sync_marker_ns() == 0:
     raise RuntimeError('System clock is still older than the startup floor after correction')
 
 
