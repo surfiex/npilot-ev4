@@ -595,12 +595,12 @@ function patchHudLiveMetrics() {
   }
 
   const visMap = {
-    active: '3Hz 동작 중 (CPU)',
+    active: '2Hz 동작 중 (코어 0·5 격리)',
     toll_hipass_cam: '톨게이트 하이패스 감지 중',
     highway_sleep: '고속 슬립 (>70km/h)',
     sleep_speed: '고속 슬립 (>70km/h)',
-    thermal_paused: '과열 차단 (≥72°C)',
-    sleep_temp: '과열 차단 (≥72°C)',
+    thermal_paused: '발열 차단 (≥68°C)',
+    sleep_temp: '발열 차단 (≥68°C)',
     disabled: '꺼짐',
     idle: '대기',
   };
@@ -749,7 +749,7 @@ function renderDriveHud(root) {
   addSwitchRow('auto_dim', '자동 밝기 디밍 (야간·터널)', '조도·터널 상태에 따라 USB 백라이트를 부드럽게 조절합니다.', cfg.auto_dim ?? true);
   addSwitchRow('tpms_always', 'TPMS 타이어 수치 상시 표시', '끄면 평상시 수치를 숨기고 저압·과열 시에만 자동으로 강조 표시합니다.', cfg.tpms_always ?? true);
   addSwitchRow('ffsd_osm_map', '오프라인 한국 OSM 미니맵 · 횡단보도', '전국 주요도로 SQLite DB로 우측 2.5D 실제 도로망과 횡단보도를 표시합니다 (CPU <0.5%).', cfg.ffsd_osm_map ?? true);
-  addSwitchRow('ffsd_vision', '보행자 · 트럭 카메라 비전 (CPU 전용)', '시내 <65km/h 저속에서만 4Hz 동작, GPU 0%·고속도로 슬립·72°C 자동 차단.', cfg.ffsd_vision ?? true);
+  addSwitchRow('ffsd_vision', '보행자 · 트럭 카메라 비전 (CPU 전용)', '시내 ≤62km/h 저속 2Hz(정차 1.5Hz) · 코어 0·5 엄격 격리 · GPU 0% · 고속 슬립 · 68°C 자동 차단.', cfg.ffsd_vision ?? true);
   addSwitchRow('ffsd_telemetry_dock', 'FFSD 하단 TPMS · 콤마4 수치 도크', '우측 미니맵 하단에 4륜 TPMS 공기압과 콤마4 CPU·온도·RAM·12V 수치를 상시 표시합니다.', cfg.ffsd_telemetry_dock ?? true);
   addSwitchRow('rotate_180', '화면 180° 회전', '거치 방향에 맞춰 상하 반전 출력', cfg.rotate_180);
 

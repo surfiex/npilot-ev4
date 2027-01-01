@@ -46,15 +46,29 @@ MODEL_CANDIDATE_PATHS: tuple[str, ...] = (
   os.path.join(os.path.dirname(os.path.abspath(__file__)), "hud_assets", "ffsd_yolo11n.onnx"),
 )
 
-# Safety thresholds (hysteresis prevents chattering)
-THERMAL_PAUSE_C = 72.0
-THERMAL_RESUME_C = 67.0
+# Safety thresholds (hysteresis prevents chattering; synced with turzx_hud 68C 1st thermal step)
+THERMAL_PAUSE_C = 68.0
+THERMAL_RESUME_C = 63.0
+HARD_THERMAL_PAUSE_C = 74.0
 HIGHWAY_SLEEP_KPH = 70.0
 HIGHWAY_RESUME_KPH = 62.0
-TARGET_HZ = 3.0
+TARGET_HZ = 2.0
+STANDSTILL_HZ = 1.5
 MIN_CONF = 0.38
 NMS_IOU = 0.48
-TRACK_HOLD_S = 0.52
+TRACK_HOLD_S = 0.85
+
+# Strict comma 4 (SDM845) core isolation:
+#   Protected real-time cores (NEVER touched):
+#     Core 1: encoderd + msm_vidc IRQ
+#     Core 2: sensord
+#     Core 3: pandad (CAN/SPI) + hardwared
+#     Core 4: card / controlsd / selfdrived
+#     Core 6: camerad / plannerd / radard
+#     Core 7: modeld
+#   Allowed spare cores ONLY: Core 0 (Little) + Core 5 (Big UI/HUD spare)
+SAFE_CORES_ONROAD: tuple[int, ...] = (0, 5)
+SAFE_CORES_FALLBACK: tuple[int, ...] = (0,)
 
 # COCO class id -> FFSD 3D object kind
 COCO_TO_FFSD_KIND: dict[int, str] = {
@@ -521,6 +535,46 @@ def _publish_status(
   _atomic_write_json(shm_path, payload)
 
 
+def _pin_safe_cores(*, enabled: bool = True) -> set[int]:
+  """Demote ALL threads (including ONNX Runtime worker pool) to nice 19 + SCHED_OTHER on safe cores {0, 5} ONLY.
+
+  Strictly isolates ffsd_perceptiond away from Core 1 (encoderd), Core 3 (pandad/CAN),
+  Core 4 (card/controlsd/selfdrived), Core 6 (camerad/plannerd/radard), and Core 7 (modeld).
+  """
+  if not enabled or sys.platform != "linux":
+    return set()
+  online_safe: set[int] = set()
+  for c in SAFE_CORES_ONROAD:
+    if c == 0:
+      online_safe.add(0)
+      continue
+    try:
+      with open(f"/sys/devices/system/cpu/cpu{c}/online", "r", encoding="utf-8") as f:
+        if f.read().strip() == "1":
+          online_safe.add(c)
+    except OSError:
+      pass
+  target_cores = online_safe if online_safe else set(SAFE_CORES_FALLBACK)
+  try:
+    tids = [int(name) for name in os.listdir("/proc/self/task") if name.isdigit()]
+  except OSError:
+    tids = [os.getpid()]
+  for tid in tids:
+    try:
+      if os.sched_getscheduler(tid) != os.SCHED_OTHER:
+        os.sched_setscheduler(tid, os.SCHED_OTHER, os.sched_param(0))
+      if os.getpriority(os.PRIO_PROCESS, tid) != 19:
+        os.setpriority(os.PRIO_PROCESS, tid, 19)
+      if os.sched_getaffinity(tid) != target_cores:
+        try:
+          os.sched_setaffinity(tid, target_cores)
+        except OSError:
+          os.sched_setaffinity(tid, set(SAFE_CORES_FALLBACK))
+    except Exception:
+      pass
+  return target_cores
+
+
 def run_daemon() -> None:
   """Main comma 4 daemon loop with strict CPU/thermal/highway safety guards."""
   stop_flag = False
@@ -532,18 +586,17 @@ def run_daemon() -> None:
   signal.signal(signal.SIGINT, _handle_sig)
   signal.signal(signal.SIGTERM, _handle_sig)
 
-  # Lowest CPU scheduling priority BEFORE starting any work
+  # Lowest CPU scheduling priority + strict safe-core [0, 5] isolation BEFORE starting any work
   try:
     os.nice(19)
   except Exception:
     pass
   try:
-    from openpilot.common.display_scheduling import DisplayScheduler
     from openpilot.common.hardware import COMMA_HARDWARE
-    sched = DisplayScheduler(onroad_core=6, extra_onroad_cores=(7,), enabled=COMMA_HARDWARE, include_little=True)
-    sched.update(onroad=True, force=True)
+    pin_enabled = bool(COMMA_HARDWARE)
   except Exception:
-    sched = None
+    pin_enabled = False
+  _pin_safe_cores(enabled=pin_enabled)
 
   from openpilot.cereal import messaging
   from openpilot.selfdrive.controls.neokii.turzx_hud import VisionIpcCameraReader
@@ -556,16 +609,18 @@ def run_daemon() -> None:
   detector: YoloCpuDetector | None = None
   detector_err = ""
   last_model_probe = 0.0
-  thermal_paused = False
+  last_pin_mono = 0.0
+  yolo_thermal_paused = False
+  hard_thermal_paused = False
   highway_sleeping = False
-  period_s = 1.0 / TARGET_HZ
   rpy_calib = (0.0, -0.039, 0.009)
   cam_h = 1.22
 
   while not stop_flag:
     t_loop = time.monotonic()
-    if sched is not None:
-      sched.update(onroad=True)
+    if pin_enabled and (t_loop - last_pin_mono) >= 2.0:
+      _pin_safe_cores(enabled=True)
+      last_pin_mono = t_loop
 
     # 1) Check user toggle from HUD config
     if not _read_ffsd_vision_enabled():
@@ -593,18 +648,24 @@ def run_daemon() -> None:
     if not toll_near:
       hp_tracker.reset()
 
-    # 3) Thermal protection gate (72C pause -> 67C resume)
+    # 3) Early stepped thermal protection gate:
+    #    >= 68.0C pauses heavy YOLO immediately (resumes <= 63.0C); >= 74.0C pauses everything.
     if temp_c >= THERMAL_PAUSE_C:
-      thermal_paused = True
+      yolo_thermal_paused = True
     elif temp_c <= THERMAL_RESUME_C:
-      thermal_paused = False
-    if thermal_paused:
+      yolo_thermal_paused = False
+    if temp_c >= HARD_THERMAL_PAUSE_C:
+      hard_thermal_paused = True
+    elif temp_c <= THERMAL_PAUSE_C:
+      hard_thermal_paused = False
+
+    if hard_thermal_paused or (yolo_thermal_paused and not toll_near):
       hp_tracker.reset()
       _publish_status("thermal_paused", [], temp_c=temp_c, v_kph=v_kph, model_name=os.path.basename(detector.model_path) if detector else "")
       time.sleep(1.5)
       continue
 
-    # 4) Lazy-load CPU-only ONNX detector if model is installed
+    # 4) Lazy-load CPU-only ONNX detector if model is installed (then immediately pin newly spawned ORT workers!)
     if detector is None and (t_loop - last_model_probe) >= 6.0:
       last_model_probe = t_loop
       mpath = resolve_vision_model_path()
@@ -614,6 +675,8 @@ def run_daemon() -> None:
         try:
           detector = YoloCpuDetector(mpath, num_threads=2)
           detector_err = ""
+          _pin_safe_cores(enabled=pin_enabled)
+          last_pin_mono = t_loop
         except Exception as exc:
           detector_err = f"load_err:{type(exc).__name__}"
 
@@ -625,7 +688,7 @@ def run_daemon() -> None:
     elif v_kph <= HIGHWAY_RESUME_KPH:
       highway_sleeping = False
 
-    run_yolo = bool(detector is not None and not highway_sleeping)
+    run_yolo = bool(detector is not None and not highway_sleeping and not yolo_thermal_paused)
     if not run_yolo and not toll_near:
       st_lbl = "highway_sleep" if detector is not None else (detector_err or "waiting_model")
       _publish_status(st_lbl, [], temp_c=temp_c, v_kph=v_kph, model_name=os.path.basename(detector.model_path) if detector else "")
@@ -683,9 +746,11 @@ def run_daemon() -> None:
       hipass_cam=hipass_res,
     )
 
+    eff_hz = STANDSTILL_HZ if (run_yolo and v_kph < 1.0 and not toll_near) else TARGET_HZ
+    eff_period_s = 1.0 / max(0.5, eff_hz)
     elapsed = time.monotonic() - t_loop
-    if elapsed < period_s:
-      time.sleep(period_s - elapsed)
+    if elapsed < eff_period_s:
+      time.sleep(eff_period_s - elapsed)
 
 
 def main() -> None:

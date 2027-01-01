@@ -78,7 +78,7 @@ def _project_3d(x_fwd: float, y_right: float, z_up: float = 0.0) -> tuple[float,
   return sx, sy, depth
 
 
-def read_ffsd_perception_shm(path: str = FFSD_PERCEPTION_SHM_PATH, *, max_age_s: float = 0.9) -> dict[str, Any] | None:
+def read_ffsd_perception_shm(path: str = FFSD_PERCEPTION_SHM_PATH, *, max_age_s: float = 1.45) -> dict[str, Any] | None:
   """Read optional lightweight vision/HD-map perception SHM for 3D pedestrians, crosswalks & markings."""
   if not path or not os.path.exists(path):
     return None

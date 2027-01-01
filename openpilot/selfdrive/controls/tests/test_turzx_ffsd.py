@@ -187,7 +187,7 @@ class TestTurzxFfsdHud(unittest.TestCase):
 
     # 1) Safety guard hysteresis invariants
     self.assertGreater(THERMAL_PAUSE_C, THERMAL_RESUME_C)
-    self.assertEqual(THERMAL_PAUSE_C, 72.0)
+    self.assertEqual(THERMAL_PAUSE_C, 68.0)
     self.assertGreater(HIGHWAY_SLEEP_KPH, HIGHWAY_RESUME_KPH)
 
     # 2) CarrotNavi v2 TMAP turn_info bitmask -> real 3D pavement arrows
@@ -1155,6 +1155,16 @@ class TestTurzxFfsdHud(unittest.TestCase):
       hp_ev = next(e for e in evs if e["kind"] == "hipass_toll")
       self.assertEqual(hp_ev["data"]["tmap_etc_hex"], ["0x84", "0x84", "0x00"])
       self.assertTrue(Path(log_p).is_file())
+
+    # 4) Strict comma 4 driving-control core isolation & 68C early thermal guard checks
+    from openpilot.selfdrive.controls.neokii import ffsd_perceptiond as fpd
+    protected_cores = {1, 2, 3, 4, 6, 7}
+    self.assertTrue(set(fpd.SAFE_CORES_ONROAD).isdisjoint(protected_cores))
+    self.assertTrue(set(fpd.SAFE_CORES_FALLBACK).isdisjoint(protected_cores))
+    self.assertLessEqual(fpd.THERMAL_PAUSE_C, 68.0)
+    self.assertLessEqual(fpd.TARGET_HZ, 2.0)
+    self.assertLessEqual(fpd.STANDSTILL_HZ, 1.5)
+    self.assertGreaterEqual(fpd.TRACK_HOLD_S, 0.75)
 
 
 if __name__ == "__main__":
