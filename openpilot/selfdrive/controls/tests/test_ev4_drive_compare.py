@@ -216,6 +216,34 @@ class TestEv4DriveCompare(unittest.TestCase):
     self.assertTrue(any("직진 차로 위치" in s for s in rep["dev_insights"]))
     self.assertTrue(any("앞차 차간시간" in s for s in rep["dev_insights"]))
 
+  def test_hard_brake_transition_not_double_counted_and_resets_at_standstill(self) -> None:
+    acc = DriveCompareAccumulator(started_ts=1798781000.0, car="KIA_EV4")
+    # Hard brake starts in engaged_ai, then driver presses brake -> transitions to manual_shadow while still < -2.5
+    acc.feed(
+      0.1,
+      car_state=_mk_cs(v_ego=15.0, a_ego=-3.0, brake_pressed=False),
+      car_control=SimpleNamespace(latActive=True, longActive=True),
+    )
+    acc.feed(
+      0.1,
+      car_state=_mk_cs(v_ego=14.0, a_ego=-3.1, brake_pressed=True),
+      car_control=SimpleNamespace(latActive=True, longActive=False),
+    )
+    # Come to standstill (resets _prev_hard_brake), then a fresh hard brake later in manual_shadow counts once
+    acc.feed(
+      0.1,
+      car_state=_mk_cs(v_ego=0.0, a_ego=-3.0, brake_pressed=True),
+      car_control=SimpleNamespace(latActive=False, longActive=False),
+    )
+    acc.feed(
+      0.1,
+      car_state=_mk_cs(v_ego=10.0, a_ego=-2.9, brake_pressed=True),
+      car_control=SimpleNamespace(latActive=False, longActive=False),
+    )
+    rep = acc.to_dict(ended_ts=1798781001.0, live=False)
+    self.assertEqual(rep["longitudinal_compare"]["engaged_ai"]["hard_brake_count"], 1)
+    self.assertEqual(rep["longitudinal_compare"]["manual_shadow"]["hard_brake_count"], 1)
+
   def test_storage_validation_pruning_aggregation_and_web_api(self) -> None:
     with tempfile.TemporaryDirectory() as td:
       cdir = get_compare_dir(td)

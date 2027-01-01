@@ -488,7 +488,7 @@ class DriveCompareAccumulator:
     self._steer_ovr: dict[str, Any] | None = None
     self._gas_ovr: dict[str, Any] | None = None
     self._prev_brake: bool = False
-    self._prev_hard_brake: dict[str, bool] = {"engaged_ai": False, "override": False, "manual_shadow": False}
+    self._prev_hard_brake: bool = False
     self._prev_ai_decel_lead: bool = False
     self._last_long_active_t: float = -99.0
     self._last_brake_disengage_t: float = -99.0
@@ -696,9 +696,9 @@ class DriveCompareAccumulator:
       gb.a_ego_stats.add(a_ego, dt)
 
       is_hard_brk = a_ego < -2.5
-      if is_hard_brk and not self._prev_hard_brake[long_mode]:
+      if is_hard_brk and not self._prev_hard_brake:
         gb.hard_brake_count += 1
-      self._prev_hard_brake[long_mode] = is_hard_brk
+      self._prev_hard_brake = is_hard_brk
 
       if ai_accel is not None:
         a_diff = a_ego - ai_accel
@@ -879,6 +879,8 @@ class DriveCompareAccumulator:
     else:
       self._finalize_steer_override()
       self._finalize_gas_override()
+      self._prev_hard_brake = False
+      self._prev_ai_decel_lead = False
       for k in self._div_accum:
         self._div_accum[k] = 0.0
 
@@ -1104,15 +1106,25 @@ def replay_route_to_compare(route_glob: str, *, car: str = "", git_commit: str =
   }
   prev_t: float | None = None
   last_sample_t: float | None = None
+  first_mono_s: float | None = None
+  clocks_start_ts: float | None = None
   for seg in segs:
     for msg in LogReader(seg):
       w = msg.which()
       if w == "initData" and not acc.git_commit:
         acc.git_commit = str(getattr(msg.initData, "gitCommit", "") or "")[:12]
+      elif w == "clocks" and getattr(msg, "valid", False):
+        wall_s = _finite(getattr(msg.clocks, "wallTimeNanos", 0), 0.0) / 1e9
+        mono_s = msg.logMonoTime / 1e9
+        if 1704067200.0 <= wall_s < 2051222400.0:
+          ref_mono = first_mono_s if first_mono_s is not None else mono_s
+          clocks_start_ts = max(0.0, wall_s - max(0.0, mono_s - ref_mono))
       elif w in latest:
         latest[w] = getattr(msg, w)
       elif w == "carState":
         t = msg.logMonoTime / 1e9
+        if first_mono_s is None:
+          first_mono_s = t
         if last_sample_t is not None and (t - last_sample_t) < 0.095:
           continue
         dt = (t - prev_t) if prev_t is not None else 0.1
@@ -1129,6 +1141,15 @@ def replay_route_to_compare(route_glob: str, *, car: str = "", git_commit: str =
             radar_state=latest["radarState"],
             navi_data=latest["naviData"],
           )
+  if clocks_start_ts is not None:
+    started_ts = clocks_start_ts
+  elif len(segs) > 1:
+    end_mtime = os.path.getmtime(segs[-1])
+    if end_mtime - started_ts > max(acc.duration_s + 3600.0, 7200.0):
+      started_ts = max(0.0, end_mtime - acc.duration_s)
+  acc.started_ts = started_ts
+  acc.filename = datetime.fromtimestamp(started_ts).strftime("compare_%Y%m%d_%H%M%S.json")
+  acc.id = os.path.splitext(acc.filename)[0]
   return acc.to_dict(ended_ts=started_ts + acc.duration_s, live=False)
 
 

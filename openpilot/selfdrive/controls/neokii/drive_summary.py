@@ -1867,40 +1867,43 @@ class DriveSummaryCollector:
 
   def _flush_session(self, *, clear: bool, min_duration_s: float) -> tuple[str, dict[str, Any]] | None:
     old_path_to_unlink: str | None = None
-    with self._lock:
-      sess = self._session
-      if sess is None or sess.duration_s < min_duration_s:
+    result: tuple[str, dict[str, Any]] | None = None
+    try:
+      with self._lock:
+        sess = self._session
+        if sess is None or sess.duration_s < min_duration_s:
+          if clear:
+            self._session = None
+          return None
+        now_ts = time.time()
+        if now_ts > 1_700_000_000 and (now_ts - sess.started_ts) > max(sess.duration_s + 3600.0, 7200.0):
+          old_name = sess.filename
+          sess.started_ts = max(0.0, now_ts - sess.duration_s)
+          new_name = self._unique_filename(sess.started_ts)
+          if new_name != old_name:
+            old_path_to_unlink = _safe_summary_path(self.summary_dir, old_name)
+            sess.filename = new_name
+            sess.id = os.path.splitext(new_name)[0]
+        payload = sess.to_dict(ended_ts=now_ts, live=not clear)
+        name = sess.filename
+        path = _safe_summary_path(self.summary_dir, name)
         if clear:
           self._session = None
-          self._compare_session = None
-        return None
-      now_ts = time.time()
-      if now_ts > 1_700_000_000 and (now_ts - sess.started_ts) > max(sess.duration_s + 3600.0, 7200.0):
-        old_name = sess.filename
-        sess.started_ts = max(0.0, now_ts - sess.duration_s)
-        new_name = self._unique_filename(sess.started_ts)
-        if new_name != old_name:
-          old_path_to_unlink = _safe_summary_path(self.summary_dir, old_name)
-          sess.filename = new_name
-          sess.id = os.path.splitext(new_name)[0]
-      payload = sess.to_dict(ended_ts=now_ts, live=not clear)
-      name = sess.filename
-      path = _safe_summary_path(self.summary_dir, name)
-      if clear:
-        self._session = None
 
-    _atomic_write_summary(path, payload)
-    if old_path_to_unlink is not None and old_path_to_unlink != path and os.path.isfile(old_path_to_unlink):
+      _atomic_write_summary(path, payload)
+      if old_path_to_unlink is not None and old_path_to_unlink != path and os.path.isfile(old_path_to_unlink):
+        try:
+          os.unlink(old_path_to_unlink)
+        except OSError:
+          pass
+      prune_summaries(self.summary_dir, MAX_SAVED_SUMMARIES)
+      result = (name, payload)
+    finally:
       try:
-        os.unlink(old_path_to_unlink)
-      except OSError:
-        pass
-    prune_summaries(self.summary_dir, MAX_SAVED_SUMMARIES)
-    try:
-      self._flush_compare_session(clear=clear, min_duration_s=min_duration_s)
-    except Exception:
-      cloudlog.exception("drive_compare flush error")
-    return name, payload
+        self._flush_compare_session(clear=clear, min_duration_s=min_duration_s)
+      except Exception:
+        cloudlog.exception("drive_compare flush error")
+    return result
 
   def _flush_compare_session(self, *, clear: bool, min_duration_s: float) -> tuple[str, dict[str, Any]] | None:
     old_path_to_unlink: str | None = None

@@ -218,6 +218,7 @@ class SelfdriveD:
       self.params.remove("AlphaLongitudinalEnabled")
 
     self.CS_prev = car.CarState.new_message()
+    self._cs_fresh = False
     self.AM = AlertManager()
     self.events = Events()
 
@@ -325,7 +326,7 @@ class SelfdriveD:
       cc_live = self.sm['carControl'] if self.sm.seen['carControl'] else None
       long_active_live = bool(cc_live.longActive) if cc_live is not None else False
       toggle_action, toggle_target = self.dashcam_button_toggle.update(
-        CS.buttonEvents,
+        CS.buttonEvents if self._cs_fresh else (),
         now=time.monotonic(),
         v_ego=float(CS.vEgo),
         standstill=bool(CS.standstill),
@@ -336,8 +337,8 @@ class SelfdriveD:
         dashcam_only=bool(self.CP.dashcamOnly),
       )
       if toggle_action == "toggle" and toggle_target is not None:
-        if self.enabled:
-          self.events.add(EventName.buttonCancel)
+        if self.enabled and EventName.pcmDisable not in self.events.names:
+          self.events.add(EventName.pcmDisable)
         if not REPLAY:
           with self._dashcam_toggle_lock:
             self._dashcam_toggle_pending = bool(toggle_target)
@@ -673,6 +674,7 @@ class SelfdriveD:
 
   def data_sample(self):
     _car_state = messaging.recv_one(self.car_state_sock)
+    self._cs_fresh = _car_state is not None
     CS = _car_state.carState if _car_state else self.CS_prev
 
     self.sm.update(0)
