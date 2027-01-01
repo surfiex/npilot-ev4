@@ -98,3 +98,7 @@ build/
 .context/
 PLAN.md
 TASK.md
+
+# FFSD external HUD large offline assets (deployed via SCP to /data/media/0/)
+openpilot/selfdrive/controls/neokii/hud_assets/*.sqlite
+openpilot/selfdrive/controls/neokii/hud_assets/*.onnx

@@ -148,6 +148,10 @@ HUD_CONFIG_DEFAULTS: dict[str, Any] = {
   "tpms_always": True,
   "auto_dim": True,
   "center_mode": "bev",
+  "hud_style": "ffsd",
+  "ffsd_osm_map": True,
+  "ffsd_vision": True,
+  "ffsd_telemetry_dock": True,
 }
 
 HUD_SERVICES = [
@@ -165,6 +169,8 @@ HUD_SERVICES = [
   "drivingModelData",
   "modelV2",
   "extrinsicsCalibration",
+  "gpsLocationExternal",
+  "gpsLocation",
 ]
 
 _GEAR_MAP = {
@@ -334,6 +340,36 @@ def normalize_hud_config(raw: dict[str, Any], base: dict[str, Any] | None = None
       out["center_mode"] = "bev"
     else:
       raise ValueError("center_mode must be 'bev' or 'camera_ar'")
+  if "hud_style" in raw:
+    hs = str(raw["hud_style"]).strip().lower()
+    if hs in ("ffsd", "classic"):
+      out["hud_style"] = hs
+    elif not strict and hs in ("minimal", "tesla", "modern", "new"):
+      out["hud_style"] = "ffsd"
+    elif not strict and hs in ("legacy", "ev4", "old"):
+      out["hud_style"] = "classic"
+    elif not strict:
+      out["hud_style"] = "ffsd"
+    else:
+      raise ValueError("hud_style must be 'ffsd' or 'classic'")
+  if "ffsd_osm_map" in raw:
+    try:
+      out["ffsd_osm_map"] = _parse_bool(raw["ffsd_osm_map"])
+    except ValueError:
+      if strict:
+        raise
+  if "ffsd_vision" in raw:
+    try:
+      out["ffsd_vision"] = _parse_bool(raw["ffsd_vision"])
+    except ValueError:
+      if strict:
+        raise
+  if "ffsd_telemetry_dock" in raw:
+    try:
+      out["ffsd_telemetry_dock"] = _parse_bool(raw["ffsd_telemetry_dock"])
+    except ValueError:
+      if strict:
+        raise
   return out
 
 
@@ -925,6 +961,55 @@ class Ev4SideRadarTracker:
         })
     return out
 
+  def get_oncoming_vehicles(
+    self,
+    *,
+    v_ego_ms: float,
+    curvature: float,
+    now_mono: float,
+    max_count: int = 4,
+  ) -> list[dict[str, Any]]:
+    """Extract genuine opposite-direction oncoming vehicles from Bus 1 radars (0% stationary false positives)."""
+    stale_cut = now_mono - 0.45
+    cands: list[tuple[float, float, float, str]] = []
+
+    def _check(d_rel: float, y_rel: float, v_rel: float, qual: int, src: str) -> None:
+      if not (3.0 <= d_rel <= 68.0):
+        return
+      v_abs = v_ego_ms + v_rel
+      # Strictly opposite direction (<= -2.8 m/s ~ -10 km/h) -> completely ignores stationary guardrails/poles (v_abs ~ 0)!
+      if v_abs > -2.8:
+        return
+      if src == "corner" and qual < 30:
+        return
+      y_path = 0.5 * curvature * d_rel * d_rel
+      y_lane = y_rel - y_path  # + = left (oncoming corridor in Korea right-hand traffic)
+      if not (1.9 <= y_lane <= 12.5):
+        return
+      for prev_d, prev_y, _pv, _ps in cands:
+        if abs(d_rel - prev_d) < 5.5 and abs(y_lane - prev_y) < 2.2:
+          return
+      cands.append((d_rel, y_lane, abs(v_abs) * 3.6, src))
+
+    for d_rel, y_rel, v_rel, qual, ts in self._slots_235.values():
+      if ts >= stale_cut:
+        _check(d_rel, y_rel, v_rel, qual, "corner")
+    for d_rel, y_rel, v_rel, vcnt, ts in self._slots_3a5.values():
+      if ts >= stale_cut:
+        _check(d_rel, y_rel, v_rel, vcnt, "front")
+
+    cands.sort(key=lambda item: item[0])
+    out: list[dict[str, Any]] = []
+    for d_rel, y_lane, v_kph, src in cands[:max_count]:
+      out.append({
+        "d_rel": round(d_rel, 2),
+        "y_right": round(-y_lane, 2),
+        "v_kph": round(v_kph, 1),
+        "kind": "oncoming_car",
+        "source": src,
+      })
+    return out
+
 
 class Ev4BatteryMonitor:
   """Bridge between Ev4BatteryDecoder (CAN-FD + /dev/shm IPC) and TURZX HUD telemetry."""
@@ -1174,6 +1259,7 @@ class HudTelemetryState:
     self._bsd_left_until = 0.0
     self._bsd_right_until = 0.0
     self.side_vehicles: list[dict[str, Any]] = []
+    self.oncoming_vehicles: list[dict[str, Any]] = []
 
     self.des_angle_deg = 0.0
     self.act_angle_deg = 0.0
@@ -1211,6 +1297,9 @@ class HudTelemetryState:
     self.tpms_rl = 0.0
     self.tpms_rr = 0.0
     self.max_temp_c = 0.0
+    self.cpu_pct = 0.0
+    self.mem_pct = 0.0
+    self.gpu_pct = 0.0
     self.device_ip = ""
     self.scc_bus: int = 0
 
@@ -1397,6 +1486,7 @@ class HudTelemetryState:
     self.alert_status: int = 0   # 0=normal/info, 1=userPrompt/caution, 2=critical/danger
     self.alert_size: int = 0     # 0=none, 1=small, 2=mid, 3=full
     self.lead_two_present: bool = False
+    self.lead_two_radar: bool = False
     self.lead_two_d_rel: float = 0.0
     self.lead_two_v_kph: float = 0.0
     self.lead_y_rel: float = 0.0
@@ -1415,6 +1505,38 @@ class HudTelemetryState:
     self.ar_cam_src_size: tuple[int, int] = (1344, 760)
     self.ar_pos_xyz: tuple[list[float], list[float], list[float]] | None = None
     self.ar_lanes_xyz: list[tuple[list[float], list[float], list[float]]] = []
+    self.ar_road_edges_xyz: list[tuple[list[float], list[float], list[float]]] = []
+    self.route_remain_dist_m: int = 0
+    self.route_remain_time_s: int = 0
+    self.route_coords: list[tuple[float, float]] = []
+    self.route_traffic_segments: list[tuple[float, str]] = []
+    # Rich 3D perception & road-marking objects (fed by /dev/shm/ffsd_perception.json or C-ITS/Navi fusion)
+    self.ffsd_objects: list[dict[str, Any]] = []
+    self.ffsd_crosswalks: list[dict[str, Any]] = []
+    self.ffsd_road_arrows: list[dict[str, Any]] = []
+    self.ffsd_yellow_hatch: dict[str, Any] | None = None
+    self.ffsd_double_yellow_left: bool = False
+    self.tmap_turn_info: list[int] = []
+    self.tmap_direction_lanes: dict[str, list[int]] = {}
+    self.osm_roads: list[dict[str, Any]] = []
+    self.osm_water: list[dict[str, Any]] = []
+    self.osm_parks: list[dict[str, Any]] = []
+    self.osm_buildings: list[dict[str, Any]] = []
+    self.osm_labels: list[dict[str, Any]] = []
+    self.osm_crosswalks: list[dict[str, Any]] = []
+    self.osm_map_loaded: bool = False
+    self.osm_snap_pose: tuple[float, float, float] | None = None
+    self.osm_match_mode: str = "idle"
+    self.osm_match_source: str = "none"
+    self.osm_match_road_name: str = ""
+    self.osm_match_dist_m: float = 0.0
+    self.osm_match_dr_m: float = 0.0
+    self.ffsd_vision_state: str = "idle"
+    self.ffsd_hipass_cam: dict[str, Any] = {}
+    self.tmap_etc_info: list[int] = []
+    self.tmap_current_lane: int = 0
+    self.tmap_hipass_lanes: list[int] = []
+    self.bus_lane_zone: bool = False
 
     self.tbt_active: bool = False
     self.tbt_label: str = ""
@@ -1449,9 +1571,17 @@ class HudTelemetryState:
     self.atc_shyness_offset_m: float = 0.0
     self.atc_target_lane: int = 0
     self.gps_valid: bool = False
+    self.gps_frozen: bool = False
     self.gps_lat: float = 0.0
     self.gps_lon: float = 0.0
     self.gps_heading_deg: float = 0.0
+    self.ext_gps_valid: bool = False
+    self.ext_gps_lat: float = 0.0
+    self.ext_gps_lon: float = 0.0
+    self.ext_gps_heading_deg: float | None = None
+    self.ext_gps_accuracy_m: float = 99.0
+    self.ext_gps_source: str = "ublox_ext"
+    self._ext_gps_mono: float = 0.0
 
     # 10s rolling buffers (sampled ~10 Hz -> 100 pts)
     self.trace_des_angle: deque[float] = deque(maxlen=100)
@@ -1750,9 +1880,11 @@ class HudTelemetryState:
 
     gps = data.get("gps") if isinstance(data.get("gps"), dict) else {}
     self.gps_valid = bool(gps.get("valid", False))
+    self.gps_frozen = bool(gps.get("frozen", False))
     self.gps_lat = _finite(gps.get("lat", 0.0), 0.0)
     self.gps_lon = _finite(gps.get("lon", 0.0), 0.0)
-    self.gps_heading_deg = _finite(gps.get("heading_deg", 0.0), 0.0)
+    raw_gh = gps.get("heading_deg")
+    self.gps_heading_deg = _finite(raw_gh, self.gps_heading_deg) if raw_gh is not None else self.gps_heading_deg
 
   def apply_navi_tbt(self, nda_status: dict[str, Any] | None) -> None:
     """Apply 1st-priority external TBT (CarrotNavi v2 TCP 7714, nMirrorOS TCP 2845, or CarrotLink UDP 7706) over stock 0x2A3 TBT."""
@@ -1761,15 +1893,52 @@ class HudTelemetryState:
     lg = nda_status.get("lane_guidance")
     if isinstance(lg, dict) and bool(lg.get("active", False)):
       self.tmap_lane_count = max(0, int(_finite(lg.get("count", 0), 0)))
+      self.tmap_current_lane = max(0, int(_finite(lg.get("tmap_current_lane", 0), 0)))
       self.tmap_rec_lanes = [int(x) for x in (lg.get("recommended_lanes") or ()) if int(x) > 0]
+      self.tmap_hipass_lanes = [int(x) for x in (lg.get("hipass_lanes") or ()) if int(x) > 0]
+      raw_ti = lg.get("turn_info")
+      self.tmap_turn_info = [int(_finite(x, 0)) for x in raw_ti[:16]] if isinstance(raw_ti, list) else []
+      raw_ei = lg.get("etc_info")
+      self.tmap_etc_info = [int(_finite(x, 0)) for x in raw_ei[:16]] if isinstance(raw_ei, list) else []
+      raw_dl = lg.get("direction_lanes")
+      self.tmap_direction_lanes = (
+        {str(k): [int(i) for i in v if int(i) > 0] for k, v in raw_dl.items() if isinstance(v, list)}
+        if isinstance(raw_dl, dict) else {}
+      )
     else:
       self.tmap_lane_count = 0
+      self.tmap_current_lane = 0
       self.tmap_rec_lanes = []
+      self.tmap_hipass_lanes = []
+      self.tmap_turn_info = []
+      self.tmap_etc_info = []
+      self.tmap_direction_lanes = {}
+    lz = nda_status.get("law_zones")
+    self.bus_lane_zone = bool(isinstance(lz, dict) and lz.get("bus_lane_zone", False))
     rc = nda_status.get("route_curve")
     if isinstance(rc, dict) and bool(rc.get("active", False)):
       self.route_curve_kph = max(0.0, _finite(rc.get("target_speed_kph", 0.0), 0.0))
     else:
       self.route_curve_kph = 0.0
+    rp = nda_status.get("route_preview")
+    if isinstance(rp, dict) and bool(rp.get("active", False)):
+      self.route_remain_dist_m = max(0, int(_finite(rp.get("remain_dist_m", 0), 0)))
+      self.route_remain_time_s = max(0, int(_finite(rp.get("remain_time_s", 0), 0)))
+      raw_pts = rp.get("coords")
+      parsed_pts: list[tuple[float, float]] = []
+      if isinstance(raw_pts, list):
+        for pt in raw_pts[:48]:
+          if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            parsed_pts.append((_finite(pt[0], 0.0), _finite(pt[1], 0.0)))
+          elif isinstance(pt, dict) and "latitude" in pt and "longitude" in pt:
+            parsed_pts.append((_finite(pt["latitude"], 0.0), _finite(pt["longitude"], 0.0)))
+      self.route_coords = parsed_pts
+    elif isinstance(rc, dict):
+      rem_d = max(0, int(_finite(rc.get("remain_dist_m", 0), 0)))
+      rem_t = max(0, int(_finite(rc.get("remain_time_s", 0), 0)))
+      if rem_d > 0 or rem_t > 0:
+        self.route_remain_dist_m = rem_d
+        self.route_remain_time_s = rem_t
 
     tbt = nda_status.get("tbt")
     if isinstance(tbt, dict) and bool(tbt.get("active", False)):
@@ -1915,6 +2084,8 @@ class HudTelemetryState:
     driving_model: Any = None,
     model_v2: Any = None,
     extrinsics_calib: Any = None,
+    gps_ext: Any = None,
+    gps_int: Any = None,
     now_mono: float | None = None,
   ) -> None:
     now = now_mono if now_mono is not None else time.monotonic()
@@ -2126,6 +2297,25 @@ class HudTelemetryState:
 
     if device_state is not None:
       self.max_temp_c = _finite(getattr(device_state, "maxTempC", 0.0), 0.0)
+      mp = _finite(getattr(device_state, "memoryUsagePercent", -1.0), -1.0)
+      if 0.0 <= mp <= 100.0:
+        self.mem_pct = mp
+      gp = _finite(getattr(device_state, "gpuUsagePercent", -1.0), -1.0)
+      if 0.0 <= gp <= 100.0:
+        self.gpu_pct = gp
+      cpu_raw = getattr(device_state, "cpuUsagePercent", None)
+      if isinstance(cpu_raw, (int, float)):
+        cv = _finite(cpu_raw, -1.0)
+        if 0.0 <= cv <= 100.0:
+          self.cpu_pct = cv
+      elif cpu_raw is not None:
+        try:
+          vals = [_finite(v, -1.0) for v in cpu_raw]
+          vals = [v for v in vals if 0.0 <= v <= 100.0]
+          if vals:
+            self.cpu_pct = sum(vals) / len(vals)
+        except TypeError:
+          pass
       sb = _finite_or_none(getattr(device_state, "screenBrightnessPercent", None))
       if sb is not None and 0.0 <= sb <= 100.0:
         self.screen_brightness_pct = int(round(sb))
@@ -2240,6 +2430,13 @@ class HudTelemetryState:
               self.road_edge_right_m = raw_r if self.road_edge_right_m <= 0.1 else (self.road_edge_right_m + (raw_r - self.road_edge_right_m) * alpha_r)
             self.road_edge_left_std = std_l
             self.road_edge_right_std = std_r
+          ar_edges: list[tuple[list[float], list[float], list[float]]] = []
+          for idx_re in range(2):
+            xs_re = list(getattr(re[idx_re], "x", ()) or ())[::2]
+            ys_re = list(getattr(re[idx_re], "y", ()) or ())[::2]
+            zs_re = list(getattr(re[idx_re], "z", ()) or ())[::2]
+            ar_edges.append(([_finite(v, 0.0) for v in xs_re], [_finite(v, 0.0) for v in ys_re], [_finite(v, 0.0) for v in zs_re]))
+          self.ar_road_edges_xyz = ar_edges
       except Exception:
         pass
 
@@ -2278,6 +2475,38 @@ class HudTelemetryState:
       except Exception:
         pass
 
+    # Stage 1 GNSS fallback: comma 4 u-blox gpsLocationExternal (10 Hz) -> gpsLocation (1 Hz)
+    g_src_obj = None
+    g_src_tag = "ublox_ext"
+    if gps_ext is not None:
+      g_src_obj = gps_ext
+      g_src_tag = "ublox_ext"
+    elif gps_int is not None:
+      g_src_obj = gps_int
+      g_src_tag = "ublox"
+    if g_src_obj is not None:
+      try:
+        g_lat = _finite(getattr(g_src_obj, "latitude", 0.0), 0.0)
+        g_lon = _finite(getattr(g_src_obj, "longitude", 0.0), 0.0)
+        g_acc = _finite(getattr(g_src_obj, "horizontalAccuracy", 99.0), 99.0)
+        g_flags = int(_finite(getattr(g_src_obj, "flags", 0), 0))
+        g_fix = bool(getattr(g_src_obj, "hasFix", False) or (g_flags % 2 == 1))
+        if g_fix and abs(g_lat) > 1.0 and -85.0 <= g_lat <= 85.0 and -180.0 <= g_lon <= 180.0:
+          self.ext_gps_valid = True
+          self.ext_gps_lat = g_lat
+          self.ext_gps_lon = g_lon
+          g_brg = _finite_or_none(getattr(g_src_obj, "bearingDeg", None))
+          self.ext_gps_heading_deg = (g_brg % 360.0) if g_brg is not None else None
+          self.ext_gps_accuracy_m = max(1.0, g_acc) if g_acc > 0.0 else 12.0
+          self.ext_gps_source = g_src_tag
+          self._ext_gps_mono = now
+        elif (now - self._ext_gps_mono) > 2.5:
+          self.ext_gps_valid = False
+      except Exception:
+        pass
+    elif self._ext_gps_mono > 0.0 and (now - self._ext_gps_mono) > 2.5:
+      self.ext_gps_valid = False
+
     if radar_state is not None:
       l1 = getattr(radar_state, "leadOne", None)
       if l1 is not None and bool(getattr(l1, "present", False)):
@@ -2315,10 +2544,12 @@ class HudTelemetryState:
       l2 = getattr(radar_state, "leadTwo", None)
       if l2 is not None and bool(getattr(l2, "present", False)):
         self.lead_two_present = True
+        self.lead_two_radar = bool(getattr(l2, "radar", False))
         self.lead_two_d_rel = max(0.0, _finite(getattr(l2, "dRel", 0.0), 0.0))
         self.lead_two_v_kph = max(0.0, _finite(getattr(l2, "vLead", 0.0), 0.0) * 3.6)
       else:
         self.lead_two_present = False
+        self.lead_two_radar = False
         self.lead_two_d_rel = 0.0
         self.lead_two_v_kph = 0.0
 
@@ -4793,7 +5024,20 @@ class TurzxHudRenderer:
     auto_theme_mode = theme_cfg not in ("dark", "light")
     tpms_always = bool(config.get("tpms_always", True))
     center_mode = str(config.get("center_mode", "bev")).strip().lower()
+    hud_style = str(config.get("hud_style", "ffsd")).strip().lower()
     use_cam_frame = camera_frame if (center_mode == "camera_ar" and camera_frame is not None) else None
+    if hud_style == "ffsd" and use_cam_frame is None:
+      from openpilot.selfdrive.controls.neokii.turzx_ffsd import render_page1_ffsd
+      return render_page1_ffsd(
+        self,
+        st,
+        pal,
+        theme,
+        stock_backup_enabled=stock_backup_enabled,
+        camera_tsr_enabled=camera_tsr_enabled,
+        show_telemetry_dock=bool(config.get("ffsd_telemetry_dock", True)),
+        tpms_always=tpms_always,
+      )
     return self._render_page1(
       st, pal, theme,
       stock_backup_enabled=stock_backup_enabled,
@@ -12588,6 +12832,114 @@ class TurzxHudController:
       self._display_sched = DisplayScheduler(onroad_core=5, enabled=COMMA_HARDWARE, include_little=True)
     except Exception:
       self._display_sched = None
+    self._osm_reader = None
+    self._map_matcher = None
+    self._ffsd_blackbox = None
+    try:
+      from openpilot.selfdrive.controls.neokii.ffsd_osm_map import FfsdOsmMapReader, RealCarMapMatcher
+      self._osm_reader = FfsdOsmMapReader()
+      self._map_matcher = RealCarMapMatcher(self._osm_reader)
+    except Exception:
+      self._osm_reader = None
+      self._map_matcher = None
+    try:
+      from openpilot.selfdrive.controls.neokii.turzx_ffsd import FfsdBlackboxLogger
+      self._ffsd_blackbox = FfsdBlackboxLogger()
+    except Exception:
+      self._ffsd_blackbox = None
+
+  def _update_osm_map_matched(self, cfg: dict[str, Any], now_mono: float) -> None:
+    """Run 5-stage real-car GPS road matching (EV4 CAN -> u-blox -> Tunnel DR) and query OSM v2 layers."""
+    if self._osm_reader is None or not bool(cfg.get("ffsd_osm_map", True)):
+      self.telemetry.osm_roads = []
+      self.telemetry.osm_water = []
+      self.telemetry.osm_parks = []
+      self.telemetry.osm_buildings = []
+      self.telemetry.osm_labels = []
+      self.telemetry.osm_crosswalks = []
+      self.telemetry.osm_snap_pose = None
+      self.telemetry.osm_match_mode = "disabled"
+      return
+    try:
+      curv_live = self.telemetry.curvature if abs(self.telemetry.curvature) > 1e-5 else self.telemetry.desired_curvature
+      if self._map_matcher is not None:
+        m = self._map_matcher.update(
+          now_mono=now_mono,
+          v_kph=self.telemetry.v_kph,
+          curvature=curv_live,
+          ev4_gps_valid=self.telemetry.gps_valid,
+          ev4_gps_frozen=self.telemetry.gps_frozen,
+          ev4_lat=self.telemetry.gps_lat,
+          ev4_lon=self.telemetry.gps_lon,
+          ev4_hdg_deg=self.telemetry.gps_heading_deg,
+          ext_gps_valid=self.telemetry.ext_gps_valid,
+          ext_lat=self.telemetry.ext_gps_lat,
+          ext_lon=self.telemetry.ext_gps_lon,
+          ext_hdg_deg=self.telemetry.ext_gps_heading_deg,
+          ext_accuracy_m=self.telemetry.ext_gps_accuracy_m,
+          ext_source=self.telemetry.ext_gps_source,
+          route_coords=self.telemetry.route_coords,
+          adasis_road_type=self.telemetry.adasis_road_type,
+          adasis_tunnel_active=self.telemetry.adasis_tunnel_active,
+        )
+        self.telemetry.osm_match_mode = str(m.get("mode", "idle"))
+        self.telemetry.osm_match_source = str(m.get("source", "none"))
+        self.telemetry.osm_match_road_name = str(m.get("road_name", ""))
+        self.telemetry.osm_match_dist_m = float(m.get("dist_m", 0.0))
+        self.telemetry.osm_match_dr_m = float(m.get("dr_m", 0.0))
+        if m.get("mode") in ("idle", "lost"):
+          self.telemetry.osm_roads = []
+          self.telemetry.osm_water = []
+          self.telemetry.osm_parks = []
+          self.telemetry.osm_buildings = []
+          self.telemetry.osm_labels = []
+          self.telemetry.osm_crosswalks = []
+          self.telemetry.osm_snap_pose = None
+          return
+        q_lat, q_lon, q_hdg = float(m["lat"]), float(m["lon"]), float(m["hdg_deg"])
+        _osm = self._osm_reader.query_local(q_lat, q_lon, q_hdg, v_kph=self.telemetry.v_kph, snap=False)
+        self.telemetry.osm_map_loaded = bool(_osm.get("loaded", False))
+        self.telemetry.osm_roads = _osm.get("roads") or []
+        self.telemetry.osm_water = _osm.get("water") or []
+        self.telemetry.osm_parks = _osm.get("parks") or []
+        self.telemetry.osm_buildings = _osm.get("buildings") or []
+        self.telemetry.osm_labels = _osm.get("labels") or []
+        self.telemetry.osm_crosswalks = _osm.get("crosswalks") or []
+        self.telemetry.osm_snap_pose = (q_lat, q_lon, q_hdg)
+        # Keep GPS valid True during active DR so minimap & route polyline continue smoothly in tunnels!
+        if not self.telemetry.gps_valid:
+          self.telemetry.gps_lat = q_lat
+          self.telemetry.gps_lon = q_lon
+          self.telemetry.gps_heading_deg = q_hdg
+        # Fallback Korean road name when no active navigation supplies one
+        if not str(self.telemetry.road_name or "").strip() and self.telemetry.osm_match_road_name:
+          self.telemetry.road_name = self.telemetry.osm_match_road_name
+        if self._ffsd_blackbox is not None:
+          self._ffsd_blackbox.observe(self.telemetry, now_mono)
+      elif self.telemetry.gps_valid:
+        _osm = self._osm_reader.query_local(
+          self.telemetry.gps_lat, self.telemetry.gps_lon, self.telemetry.gps_heading_deg,
+          v_kph=self.telemetry.v_kph,
+        )
+        self.telemetry.osm_map_loaded = bool(_osm.get("loaded", False))
+        self.telemetry.osm_roads = _osm.get("roads") or []
+        self.telemetry.osm_water = _osm.get("water") or []
+        self.telemetry.osm_parks = _osm.get("parks") or []
+        self.telemetry.osm_buildings = _osm.get("buildings") or []
+        self.telemetry.osm_labels = _osm.get("labels") or []
+        self.telemetry.osm_crosswalks = _osm.get("crosswalks") or []
+        self.telemetry.osm_snap_pose = (
+          (float(_osm["snap_lat"]), float(_osm["snap_lon"]), float(_osm["snap_hdg"]))
+          if _osm.get("snapped") else None
+        )
+    except Exception:
+      self.telemetry.osm_roads = []
+      self.telemetry.osm_water = []
+      self.telemetry.osm_parks = []
+      self.telemetry.osm_buildings = []
+      self.telemetry.osm_labels = []
+      self.telemetry.osm_crosswalks = []
+      self.telemetry.osm_snap_pose = None
 
   def _read_car_name(self) -> str:
     try:
@@ -12842,6 +13194,60 @@ class TurzxHudController:
       "ext_road_name": str(nda_diag.get("ext_road_name") or st.road_name or ""),
     }
 
+  def _build_ffsd_status(self) -> dict[str, Any]:
+    st = self.telemetry
+    cfg = self._config
+    reader = getattr(self, "_osm_reader", None)
+    osm_loaded = bool(reader is not None and reader.is_loaded)
+    db_p = str(reader.db_path or "") if osm_loaded else ""
+    db_mb = 0.0
+    if db_p:
+      cached = getattr(self, "_osm_db_size_cache", None)
+      if cached is not None and cached[0] == db_p:
+        db_mb = float(cached[1])
+      else:
+        try:
+          db_mb = round(os.path.getsize(db_p) / (1024.0 * 1024.0), 1)
+        except Exception:
+          db_mb = 0.0
+        self._osm_db_size_cache = (db_p, db_mb)
+    hp_diag: dict[str, Any] = {"active": False, "state": "none", "sources": [], "tmap_etc_hex": []}
+    try:
+      from openpilot.selfdrive.controls.neokii.turzx_ffsd import resolve_hipass_lane_status
+      hp_res = resolve_hipass_lane_status(st)
+      hp_diag = {
+        "active": bool(hp_res.get("active", False)),
+        "state": str(hp_res.get("state", "none")),
+        "sources": list(hp_res.get("sources") or ()),
+        "carpet_offsets": list(hp_res.get("carpet_offsets") or ()),
+        "tmap_etc_hex": [f"0x{int(v):02X}" for v in (st.tmap_etc_info or ())[:10]],
+      }
+    except Exception:
+      pass
+    return {
+      "hud_style": str(cfg.get("hud_style", "ffsd") or "ffsd"),
+      "osm_enabled": bool(cfg.get("ffsd_osm_map", True)),
+      "osm_loaded": osm_loaded,
+      "osm_db_name": os.path.basename(db_p) if db_p else "",
+      "osm_db_mb": db_mb,
+      "osm_schema": str((reader.meta or {}).get("schema") or "") if osm_loaded else "",
+      "osm_roads_cnt": len(st.osm_roads or ()),
+      "osm_buildings_cnt": len(st.osm_buildings or ()),
+      "osm_labels_cnt": len(st.osm_labels or ()),
+      "gps_match_mode": str(st.osm_match_mode or "idle"),
+      "gps_match_source": str(st.osm_match_source or "none"),
+      "gps_match_road": str(st.osm_match_road_name or st.road_name or ""),
+      "gps_match_dist_m": round(float(st.osm_match_dist_m or 0.0), 1),
+      "gps_match_dr_m": round(float(st.osm_match_dr_m or 0.0), 0),
+      "vision_enabled": bool(cfg.get("ffsd_vision", True)),
+      "vision_state": str(st.ffsd_vision_state or "idle"),
+      "vision_objects_cnt": len(st.ffsd_objects or ()),
+      "lead_source": ("R" if st.lead_radar else "V") if st.lead_present else "",
+      "hipass": hp_diag,
+      "diag_events": self._ffsd_blackbox.recent(12) if self._ffsd_blackbox is not None else [],
+      "diag_log_path": str(getattr(self._ffsd_blackbox, "log_path", "") or ""),
+    }
+
   def get_status(self) -> dict[str, Any]:
     with self._lock:
       self._batt_monitor.sync_from_shm(min_interval=0.4)
@@ -12865,6 +13271,7 @@ class TurzxHudController:
         "ev4_batt": self._batt_monitor.get_debug_dict(self.telemetry.aux_12v),
         "ev4_adas": adas_data,
         "navi_source": self._build_navi_source_status(adas_data),
+        "ffsd": self._build_ffsd_status(),
         "stream_clients": sc,
         "camera_ar_active": bool(self._camera_ar_active),
         "camera_ar_fallback_reason": str(self._camera_ar_fallback_reason or ""),
@@ -12903,6 +13310,22 @@ class TurzxHudController:
       self.telemetry.apply_navi_tbt(read_navi_nda_status_shm())
       self.telemetry.apply_cits_stop_status(read_cits_stop_status_shm())
       self.telemetry.apply_ev4_atc_status(read_ev4_atc_status_shm())
+      try:
+        from openpilot.selfdrive.controls.neokii.turzx_ffsd import apply_ffsd_perception_to_state, read_ffsd_perception_shm
+        if bool(cfg.get("ffsd_vision", True)):
+          _fp = read_ffsd_perception_shm()
+          if _fp is not None:
+            apply_ffsd_perception_to_state(self.telemetry, _fp)
+            self.telemetry.ffsd_vision_state = str(_fp.get("state") or "active")
+          else:
+            self.telemetry.ffsd_objects = []
+            self.telemetry.ffsd_vision_state = "idle"
+        else:
+          self.telemetry.ffsd_objects = []
+          self.telemetry.ffsd_vision_state = "disabled"
+      except Exception:
+        pass
+      self._update_osm_map_matched(cfg, time.monotonic())
       telemetry = self.telemetry
       show_park = bool(cfg.get("auto_park_summary", True)) and telemetry.gear == "P" and telemetry.onroad
       renderer = self._get_renderer()
@@ -13326,6 +13749,8 @@ class TurzxHudController:
             driving_model=sm["drivingModelData"] if sm.alive["drivingModelData"] else None,
             model_v2=sm["modelV2"] if sm.alive["modelV2"] else None,
             extrinsics_calib=sm["extrinsicsCalibration"] if ("extrinsicsCalibration" in sm.alive and sm.alive["extrinsicsCalibration"]) else None,
+            gps_ext=sm["gpsLocationExternal"] if ("gpsLocationExternal" in sm.alive and sm.alive["gpsLocationExternal"]) else None,
+            gps_int=sm["gpsLocation"] if ("gpsLocation" in sm.alive and sm.alive["gpsLocation"]) else None,
             now_mono=now,
           )
           show_park = in_park_grace or (bool(cfg["auto_park_summary"]) and self.telemetry.gear == "P" and not offroad)
@@ -13353,6 +13778,22 @@ class TurzxHudController:
           self.telemetry.apply_navi_tbt(read_navi_nda_status_shm())
           self.telemetry.apply_cits_stop_status(read_cits_stop_status_shm())
           self.telemetry.apply_ev4_atc_status(read_ev4_atc_status_shm())
+          try:
+            from openpilot.selfdrive.controls.neokii.turzx_ffsd import apply_ffsd_perception_to_state, read_ffsd_perception_shm
+            if bool(cfg.get("ffsd_vision", True)):
+              _fp = read_ffsd_perception_shm()
+              if _fp is not None:
+                apply_ffsd_perception_to_state(self.telemetry, _fp)
+                self.telemetry.ffsd_vision_state = str(_fp.get("state") or "active")
+              else:
+                self.telemetry.ffsd_objects = []
+                self.telemetry.ffsd_vision_state = "idle"
+            else:
+              self.telemetry.ffsd_objects = []
+              self.telemetry.ffsd_vision_state = "disabled"
+          except Exception:
+            pass
+          self._update_osm_map_matched(cfg, now)
           if decode_side_radar:
             curv_live = self.telemetry.curvature if abs(self.telemetry.curvature) > 1e-5 else self.telemetry.desired_curvature
             self.telemetry.side_vehicles = self._side_tracker.get_side_vehicles(
@@ -13361,6 +13802,11 @@ class TurzxHudController:
               lead_present=self.telemetry.lead_present,
               lead_d_rel=self.telemetry.lead_d_rel,
               lead_v_ms=self.telemetry.lead_v_kph / 3.6,
+              now_mono=now,
+            )
+            self.telemetry.oncoming_vehicles = self._side_tracker.get_oncoming_vehicles(
+              v_ego_ms=self.telemetry.v_kph / 3.6,
+              curvature=curv_live,
               now_mono=now,
             )
 

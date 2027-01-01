@@ -113,6 +113,9 @@ TMAP_LANE_BIT_FORK_RIGHT = 0x10
 TMAP_LANE_BIT_RIGHT = 0x20
 TMAP_LANE_ALL_BITS = 0x3F
 TMAP_LANE_ETC_RECOMMENDED_BIT = 0x80
+# TMAP RGData laneEtcInfo special lane flags (bit 0x04 / 0x08 / 0x10 / 0x20: Hi-Pass / Toll / Bus):
+# CarrotNavi v2 also passes raw `etc_info` ints + optional explicit `hipass_lanes` list when present.
+TMAP_LANE_ETC_HIPASS_BITS = 0x04 | 0x08
 
 POINT_CAM_TYPES = frozenset({0, 1, 2, 7, 8, 75, 76, 86, 87, 88, 89})
 REAR_CAMERA_TYPES = frozenset({75, 76, 86, 87, 88, 89})
@@ -418,6 +421,7 @@ def extract_v2_lane_guidance(
     "tmap_current_lane": 0,
     "recommended_lanes": [],
     "available_lanes": [],
+    "hipass_lanes": [],
     "direction_lanes": {},
     "turn_info": [],
     "etc_info": [],
@@ -456,6 +460,12 @@ def extract_v2_lane_guidance(
 
   recommended_lanes: list[int] = []
   available_lanes: list[int] = []
+  hipass_lanes: list[int] = []
+  raw_hp_explicit = selected.get("hipass_lanes") if isinstance(selected.get("hipass_lanes"), list) else []
+  for h_idx in raw_hp_explicit:
+    hi = _safe_int(h_idx, 0)
+    if 1 <= hi <= count and hi not in hipass_lanes:
+      hipass_lanes.append(hi)
   dir_lanes: dict[str, list[int]] = {
     "uturn": [],
     "left": [],
@@ -491,12 +501,14 @@ def extract_v2_lane_guidance(
       for bit, dname in bit_to_dir:
         if a_val & bit:
           dir_lanes[dname].append(lane_1b)
+    if 0 < e_val <= 0xFF and (e_val & TMAP_LANE_ETC_HIPASS_BITS) and lane_1b not in hipass_lanes:
+      hipass_lanes.append(lane_1b)
 
   # Compact non-empty direction sets only
   dir_lanes_compact = {k: v for k, v in dir_lanes.items() if v}
 
   return {
-    "active": bool(available_lanes or recommended_lanes),
+    "active": bool(available_lanes or recommended_lanes or hipass_lanes),
     "count": count,
     "distance_m": max(0, _safe_int(selected.get("distance_m"), 0)),
     "road_category": road_category,
@@ -504,6 +516,7 @@ def extract_v2_lane_guidance(
     "tmap_current_lane": max(0, min(count, _safe_int(selected.get("current_lane"), 0))),
     "recommended_lanes": recommended_lanes,
     "available_lanes": available_lanes,
+    "hipass_lanes": hipass_lanes,
     "direction_lanes": dir_lanes_compact,
     "turn_info": turn_info,
     "etc_info": etc_info,

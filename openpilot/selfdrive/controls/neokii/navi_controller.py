@@ -2302,6 +2302,16 @@ def publish_thread(server):
         "law_zones": extract_korea_law_zones(rl_diag),
         "lane_guidance": v2_lane_guidance if v2_connected else {"active": False, "count": 0, "recommended_lanes": [], "available_lanes": []},
         "route_curve": v2_route_curve if v2_connected else {"active": False, "target_speed_kph": 0.0, "points_count": 0},
+        "route_preview": {
+          "active": bool(v2_connected and (v2_route_coords or int(v2_route_curve.get("remain_dist_m", 0) or 0) > 0)),
+          "remain_dist_m": int(v2_route_curve.get("remain_dist_m", 0) or 0) if v2_connected else 0,
+          "remain_time_s": int(v2_route_curve.get("remain_time_s", 0) or 0) if v2_connected else 0,
+          "coords": [
+            [round(float(pt["latitude"]), 6), round(float(pt["longitude"]), 6)]
+            for pt in (v2_route_coords[:48] if v2_connected else ())
+            if isinstance(pt, dict) and "latitude" in pt and "longitude" in pt
+          ],
+        },
         "tbt": active_tbt if isinstance(active_tbt, dict) else {"active": False, "dir": "none", "dist_m": 0, "label": ""},
       })
 

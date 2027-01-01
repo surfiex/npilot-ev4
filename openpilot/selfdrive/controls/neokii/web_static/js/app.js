@@ -561,8 +561,74 @@ function patchHudLiveMetrics() {
   setT('hm-mode', st.pacing_mode || (st.connected ? 'LOCKSTEP' : '대기'));
   const arLabel = cfg.center_mode === 'camera_ar'
     ? (st.camera_ar_active ? '실차 카메라 AR 동작중' : (st.camera_ar_fallback_reason || '카메라 AR (주행 시 활성)'))
-    : 'BEV 3D';
+    : ((cfg.hud_style || 'ffsd') === 'ffsd' ? 'FFSD 3D (2× SSAA)' : '클래식 BEV 3D');
   setT('hm-err', st.last_error || arLabel);
+
+  const ff = st.ffsd || {};
+  if (ff.osm_enabled === false) {
+    setT('hm-osm', '꺼짐 (합성맵)');
+  } else if (ff.osm_loaded) {
+    const mb = Number(ff.osm_db_mb || 0) > 0 ? `${Number(ff.osm_db_mb).toFixed(0)}MB` : 'OSM';
+    const rc = Number(ff.osm_roads_cnt || 0);
+    const bc = Number(ff.osm_buildings_cnt || 0);
+    setT('hm-osm', (rc > 0 || bc > 0) ? `${mb} · 도로 ${rc} · 건물 ${bc}` : `${mb} 로드됨 (주행 대기)`);
+  } else {
+    setT('hm-osm', 'DB 미설치 (합성맵)');
+  }
+
+  const srcMap = { ev4_can: 'EV4 CAN', ublox_ext: 'u-blox 10Hz', ublox: 'u-blox', dr: '터널 DR' };
+  const gMode = String(ff.gps_match_mode || 'idle');
+  const gSrc = srcMap[ff.gps_match_source] || 'GPS';
+  const gRoad = String(ff.gps_match_road || '').trim();
+  if (gMode === 'gps_lock') {
+    setT('hm-gps', `${gSrc} · LOCK${gRoad ? ' ' + gRoad : ''} (${Number(ff.gps_match_dist_m || 0).toFixed(1)}m)`);
+  } else if (gMode === 'dr_tunnel') {
+    setT('hm-gps', `터널 DR · ${Math.round(Number(ff.gps_match_dr_m || 0))}m${gRoad ? ' (' + gRoad + ')' : ''}`);
+  } else if (gMode === 'dr_interp') {
+    setT('hm-gps', `보간 DR · ${Math.round(Number(ff.gps_match_dr_m || 0))}m`);
+  } else if (gMode === 'disabled') {
+    setT('hm-gps', '꺼짐');
+  } else if (gMode === 'lost') {
+    setT('hm-gps', '신호 탐색 중');
+  } else {
+    setT('hm-gps', 'GPS 대기');
+  }
+
+  const visMap = {
+    active: '4Hz 동작 중 (CPU)',
+    toll_hipass_cam: '톨게이트 하이패스 감지 중',
+    highway_sleep: '고속 슬립 (>70km/h)',
+    sleep_speed: '고속 슬립 (>70km/h)',
+    thermal_paused: '과열 차단 (≥72°C)',
+    sleep_temp: '과열 차단 (≥72°C)',
+    disabled: '꺼짐',
+    idle: '대기',
+  };
+  let vTxt = ff.vision_enabled === false ? '꺼짐' : (visMap[ff.vision_state] || String(ff.vision_state || '대기'));
+  if (Number(ff.vision_objects_cnt || 0) > 0) vTxt += ` · 객체 ${ff.vision_objects_cnt}`;
+  if (ff.lead_source) vTxt += ` · 앞차[${ff.lead_source}]`;
+  const hp = ff.hipass || {};
+  if (hp.active) {
+    const hpMap = { ego: '하이패스 차로', left: '좌측 하이패스', right: '우측 하이패스', approach: '톨게이트 접근' };
+    const hpSrc = Array.isArray(hp.sources) && hp.sources.length ? `[${hp.sources.join('·')}]` : '';
+    vTxt += ` · ${hpMap[hp.state] || hp.state}${hpSrc}`;
+  }
+  setT('hm-vis', vTxt);
+
+  const diagBox = document.getElementById('hud-diag-log');
+  if (diagBox) {
+    const evs = Array.isArray(ff.diag_events) ? ff.diag_events : [];
+    if (evs.length > 0) {
+      diagBox.style.display = 'block';
+      diagBox.innerHTML = `<div style="font-size:11px;font-weight:700;color:var(--fg-muted);margin-bottom:4px;">실차 블랙박스 진단 (최근 ${evs.length}건 · 이벤트 전용)</div>` +
+        evs.slice().reverse().slice(0, 6).map((e) => (
+          `<div style="font-size:11px;font-family:var(--font-mono,monospace);color:var(--fg);padding:2px 0;border-top:1px solid var(--border,rgba(148,163,184,0.16));">` +
+          `<span style="color:var(--fg-muted);margin-right:6px;">${escapeHtml(e.ts || '')}</span>${escapeHtml(e.msg || '')}</div>`
+        )).join('');
+    } else {
+      diagBox.style.display = 'none';
+    }
+  }
 
   if (!S.pendingSaves.has('hud:brightness')) {
     const sl = document.getElementById('hud-br-slider');
@@ -577,7 +643,7 @@ function renderDriveHud(root) {
   const cfg = S.hud?.config || {
     enabled: true, page: 1, theme: 'auto', brightness: 80, fps: 15,
     rotate_180: false, tpms_always: true, auto_dim: true, auto_park_summary: true,
-    center_mode: 'bev',
+    center_mode: 'bev', hud_style: 'ffsd', ffsd_osm_map: true, ffsd_vision: true, ffsd_telemetry_dock: true,
   };
 
   root.innerHTML = `
@@ -617,7 +683,11 @@ function renderDriveHud(root) {
         <div class="hud-meta-line">USB 전송<strong id="hm-usb">—</strong></div>
         <div class="hud-meta-line">페이싱<strong id="hm-mode">—</strong></div>
         <div class="hud-meta-line">진단 메시지<strong id="hm-err">정상</strong></div>
+        <div class="hud-meta-line">전국 OSM DB<strong id="hm-osm">—</strong></div>
+        <div class="hud-meta-line">5단계 GPS 매칭<strong id="hm-gps">—</strong></div>
+        <div class="hud-meta-line">비전 · 감지<strong id="hm-vis">—</strong></div>
       </div>
+      <div id="hud-diag-log" style="display:none;margin-top:10px;padding:8px 10px;border-radius:10px;background:rgba(15,23,42,0.06);"></div>
     </section>
 
     <section class="np-card">
@@ -678,6 +748,9 @@ function renderDriveHud(root) {
   addSwitchRow('enabled', '외장 HUD 출력', 'USB 연결 시 TURZX 9.2" 화면 자동 구동', cfg.enabled);
   addSwitchRow('auto_dim', '자동 밝기 디밍 (야간·터널)', '조도·터널 상태에 따라 USB 백라이트를 부드럽게 조절합니다.', cfg.auto_dim ?? true);
   addSwitchRow('tpms_always', 'TPMS 타이어 수치 상시 표시', '끄면 평상시 수치를 숨기고 저압·과열 시에만 자동으로 강조 표시합니다.', cfg.tpms_always ?? true);
+  addSwitchRow('ffsd_osm_map', '오프라인 한국 OSM 미니맵 · 횡단보도', '전국 주요도로 SQLite DB로 우측 2.5D 실제 도로망과 횡단보도를 표시합니다 (CPU <0.5%).', cfg.ffsd_osm_map ?? true);
+  addSwitchRow('ffsd_vision', '보행자 · 트럭 카메라 비전 (CPU 전용)', '시내 <65km/h 저속에서만 4Hz 동작, GPU 0%·고속도로 슬립·72°C 자동 차단.', cfg.ffsd_vision ?? true);
+  addSwitchRow('ffsd_telemetry_dock', 'FFSD 하단 TPMS · 콤마4 수치 도크', '우측 미니맵 하단에 4륜 TPMS 공기압과 콤마4 CPU·온도·RAM·12V 수치를 상시 표시합니다.', cfg.ffsd_telemetry_dock ?? true);
   addSwitchRow('rotate_180', '화면 180° 회전', '거치 방향에 맞춰 상하 반전 출력', cfg.rotate_180);
 
   // Brightness slider row
@@ -727,6 +800,10 @@ function renderDriveHud(root) {
     li.appendChild(end);
     list.appendChild(li);
   };
+  addSelectRow('hud_style', 'HUD 디자인 스타일', cfg.hud_style || 'ffsd', [
+    ['ffsd', 'FFSD 미니멀 3D (기본)'],
+    ['classic', '클래식 EV4 계기판'],
+  ]);
   addSelectRow('center_mode', '주행 중앙 화면 (75°C↑ 자동 BEV)', cfg.center_mode || 'bev', [
     ['bev', 'BEV 3D (기본)'],
     ['camera_ar', '실차 카메라 AR (레이더·BSD·TBT)'],

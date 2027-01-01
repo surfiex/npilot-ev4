@@ -48,6 +48,7 @@
     <button type="button" class="b" data-page="5">5 배터리</button>
     <button type="button" class="b" data-page="6">6 93S셀</button>
     <span class="sep"></span>
+    <button type="button" class="b" id="btn-style" title="FFSD 미니멀 / 클래식 스타일 전환">FFSD</button>
     <button type="button" class="b" id="btn-ar" title="BEV 3D / 실차 카메라 AR 전환">BEV</button>
     <button type="button" class="b" id="btn-fps">10 FPS</button>
     <button type="button" class="b" id="btn-fs">전체화면</button>
@@ -58,13 +59,23 @@
       const img = document.getElementById('hud-img');
       const bar = document.getElementById('kiosk-bar');
       const dot = document.getElementById('dot');
+      const btnStyle = document.getElementById('btn-style');
       const btnAr = document.getElementById('btn-ar');
       const btnFps = document.getElementById('btn-fps');
       const btnFs = document.getElementById('btn-fs');
       let fps = 10;
       let curPage = 1;
       let curCenterMode = 'bev';
+      let curHudStyle = 'ffsd';
       let idleTimer = null;
+
+      function markHudStyle(style) {
+        curHudStyle = style === 'classic' ? 'classic' : 'ffsd';
+        if (btnStyle) {
+          btnStyle.textContent = curHudStyle === 'ffsd' ? 'FFSD' : '클래식';
+          btnStyle.classList.toggle('on', curHudStyle === 'ffsd');
+        }
+      }
 
       function markCenterMode(mode) {
         curCenterMode = mode === 'camera_ar' ? 'camera_ar' : 'bev';
@@ -115,6 +126,18 @@
         });
       });
 
+      btnStyle?.addEventListener('click', async () => {
+        const nextStyle = curHudStyle === 'ffsd' ? 'classic' : 'ffsd';
+        markHudStyle(nextStyle);
+        try {
+          await fetch('/api/hud', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ hud_style: nextStyle }),
+          });
+        } catch {}
+      });
+
       btnAr?.addEventListener('click', async () => {
         const nextMode = curCenterMode === 'camera_ar' ? 'bev' : 'camera_ar';
         markCenterMode(nextMode);
@@ -155,6 +178,7 @@
         .then((d) => {
           if (d && d.config) {
             markActivePage(d.config.page);
+            markHudStyle(d.config.hud_style);
             markCenterMode(d.config.center_mode);
           }
         })
