@@ -11,10 +11,13 @@ import time
 LAST_SYNC = Path("/data/community/last_synced_epoch")
 NETWORK_SYNC = Path("/run/systemd/timesync/synchronized")
 AGNOS21_TIMESYNC_SUPERVISE = Path("/run/service/timesync/supervise")
+AGNOS21_TIMESYNC_CGROUP_PROCS = Path("/sys/fs/cgroup/background/timesync/cgroup.procs")
+_AGNOS21_CONFIRMED_MTIME_NS: int = 0
 
 
 def network_sync_marker_ns() -> int:
   """Return monotonic-boot NTP sync marker mtime_ns on systemd (AGNOS<=20) or runit (AGNOS 21+), else 0."""
+  global _AGNOS21_CONFIRMED_MTIME_NS
   try:
     return NETWORK_SYNC.stat().st_mtime_ns
   except OSError:
@@ -23,6 +26,19 @@ def network_sync_marker_ns() -> int:
     mt_ns = AGNOS21_TIMESYNC_SUPERVISE.stat().st_mtime_ns
     if not (1767225600_000_000_000 <= mt_ns < 2051222400_000_000_000):
       return 0
+    # Require >=2s settle after supervise mtime update so a 1s runsv crash-restart gap never false-triggers.
+    if (time.time() - mt_ns / 1e9) < 2.0:  # noqa: TID251
+      return 0
+    try:
+      # AGNOS 21 services.sh places timesync.py in this cgroup and calls `sv down timesync` only on CODE==0.
+      if AGNOS21_TIMESYNC_CGROUP_PROCS.read_bytes().strip():
+        return 0
+      _AGNOS21_CONFIRMED_MTIME_NS = mt_ns
+      return mt_ns
+    except OSError:
+      pass
+    if _AGNOS21_CONFIRMED_MTIME_NS == mt_ns:
+      return mt_ns
     for pid in os.listdir("/proc"):
       if not pid.isdigit():
         continue
@@ -31,6 +47,7 @@ def network_sync_marker_ns() -> int:
           return 0
       except OSError:
         continue
+    _AGNOS21_CONFIRMED_MTIME_NS = mt_ns
     return mt_ns
   except OSError:
     return 0

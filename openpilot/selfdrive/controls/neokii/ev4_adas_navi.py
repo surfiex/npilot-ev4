@@ -2572,10 +2572,21 @@ class Ev4MultiRadarTracker:
     front_lead_y_m: float | None = None,
   ) -> dict[str, tuple[float, float]]:
     """Read-only display helper: return closest eligible Bus-1 0x235..0x248 corner tracks for empty LF/RF cluster slots."""
-    if self._last_rx_mono <= 0.0 or (now - self._last_rx_mono) > 0.25:
+    if self._last_rx_mono <= 0.0 or not (0.0 <= (now - self._last_rx_mono) <= 0.25):
       return {}
-    curv = (math.radians(yaw_rate_dps) / max(v_ego_ms, 5.0)) if v_ego_ms >= 5.0 else 0.0
-    curv_comp = curv if abs(curv) <= 0.0045 else 0.0
+    if not math.isfinite(v_ego_ms):
+      return {}
+    yaw_dps = yaw_rate_dps if math.isfinite(yaw_rate_dps) else 0.0
+    curv = (math.radians(yaw_dps) / max(v_ego_ms, 5.0)) if v_ego_ms >= 5.0 else 0.0
+    # Skip corner slot fill on sharp curves/ramps (R < ~222m) where parabolic lane sagitta is inaccurate.
+    if abs(curv) > 0.0045:
+      return {}
+    front_d_ok = front_lead_d_m if (front_lead_d_m is not None and math.isfinite(front_lead_d_m)) else None
+    front_y_ok = (
+      float(front_lead_y_m)
+      if (front_lead_y_m is not None and math.isfinite(front_lead_y_m) and abs(front_lead_y_m) <= 6.0)
+      else 0.0
+    )
     best: dict[str, tuple[float, float]] = {}
     for rec in self._tracks.values():
       d_rel, y_rel, v_rel, _qual, _vlat, streak, ts_mono, src_tag = rec[:8]
@@ -2592,13 +2603,13 @@ class Ev4MultiRadarTracker:
       abs_y = abs(y_rel)
       if not (2.0 <= abs_y <= 5.0):
         continue
-      y_lane = y_rel - (0.5 * curv_comp * d_rel * d_rel)
+      y_lane = y_rel - (0.5 * curv * d_rel * d_rel)
       if (y_rel * y_lane) <= 0.0 or not (1.8 <= abs(y_lane) < 3.5):
         continue
       if (
-        front_lead_d_m is not None
-        and abs(d_rel - front_lead_d_m) <= 4.0
-        and abs(y_rel - (0.0 if front_lead_y_m is None else front_lead_y_m)) <= 1.5
+        front_d_ok is not None
+        and abs(d_rel - front_d_ok) <= 4.0
+        and abs(y_rel - front_y_ok) <= 1.5
       ):
         continue
       side = "LF" if y_rel > 0.0 else "RF"

@@ -643,22 +643,53 @@ def _encode_ccnc_0x161_curvature(steering_angle_deg: float, lat_active: bool, de
   return mag - 2  # raw = 16..30 -> (1 << 4) | (mag - 1)
 
 
-def _fresh_cluster_template(CS, addr: int, raw: bytes | None, mono: float, now_mono: float, max_age_s: float = 0.12) -> bool:
-  if raw is None or len(raw) != 32 or mono <= 0.0 or not (0.0 <= (now_mono - mono) <= max_age_s):
+def _fresh_cluster_template(
+  CS,
+  addr: int,
+  template: Mapping[str, Any] | None,
+  raw: bytes | None,
+  mono: float,
+  now_mono: float,
+  *,
+  cam_bus: int | None = None,
+  max_age_s: float = 0.12,
+) -> bool:
+  if template is None or raw is None or len(raw) != 32 or mono <= 0.0 or not (0.0 <= (now_mono - mono) <= max_age_s):
     return False
   cp_cam = getattr(CS, "cp_cam", None)
   if cp_cam is not None:
+    if cam_bus is not None and hasattr(cp_cam, "bus") and cp_cam.bus != cam_bus:
+      return False
     if getattr(cp_cam, "bus_timeout", False):
+      return False
+    vl = getattr(cp_cam, "vl", None)
+    if isinstance(vl, dict) and addr in vl and template is not vl[addr]:
       return False
     msg_states = getattr(cp_cam, "message_states", None)
     if isinstance(msg_states, dict):
       st = msg_states.get(addr)
-      if st is not None and (getattr(st, "ignore_checksum", False) or getattr(st, "ignore_counter", False)):
+      if st is None or getattr(st, "ignore_checksum", False) or getattr(st, "ignore_counter", False):
         return False
+      ts = getattr(st, "timestamps", None)
+      if ts is not None:
+        if not ts:
+          return False
+        stamp = ts[-1]
+        last_upd = getattr(cp_cam, "_last_update_nanos", stamp)
+        if stamp <= 0 or last_upd < stamp or stamp != max(ts) or ts.count(stamp) != 1:
+          return False
   return True
 
 
-def _ev4_cluster_corner_leads(CP, CS, display_lead, model_v2, now_mono: float | None = None) -> dict[str, tuple[float, float]]:
+def _ev4_cluster_corner_leads(
+  CP,
+  CS,
+  display_lead,
+  model_v2=None,
+  *,
+  cam_bus: int | None = None,
+  now_mono: float | None = None,
+) -> dict[str, tuple[float, float]]:
   """Read-only display helper: fill empty EV4 ccNC 0x162/0x1EA LF/RF slots from verified Bus-1 0x235..0x248 corner radar."""
   if (
     getattr(CP, "carFingerprint", None) != CAR.KIA_EV4
@@ -688,15 +719,29 @@ def _ev4_cluster_corner_leads(CP, CS, display_lead, model_v2, now_mono: float | 
 
   now = time.monotonic() if now_mono is None else float(now_mono)
   if not (
-    _fresh_cluster_template(CS, 0x162, getattr(CS, "ccnc_0x162_raw", None), float(getattr(CS, "ccnc_0x162_mono", 0.0) or 0.0), now)
-    and _fresh_cluster_template(CS, 0x1EA, getattr(CS, "adrv_0x1ea_raw", None), float(getattr(CS, "adrv_0x1ea_mono", 0.0) or 0.0), now)
+    _fresh_cluster_template(
+      CS, 0x162, CS.ccnc_0x162, getattr(CS, "ccnc_0x162_raw", None),
+      float(getattr(CS, "ccnc_0x162_mono", 0.0) or 0.0), now, cam_bus=cam_bus,
+    )
+    and _fresh_cluster_template(
+      CS, 0x1EA, CS.adrv_0x1ea, getattr(CS, "adrv_0x1ea_raw", None),
+      float(getattr(CS, "adrv_0x1ea_mono", 0.0) or 0.0), now, cam_bus=cam_bus,
+    )
   ):
     return {}
 
   chassis = getattr(mgr, "chassis", None)
-  yaw_dps = float(getattr(chassis, "_yaw_rate_dps", 0.0) or 0.0) if chassis is not None else 0.0
-  front_d = float(display_lead.dRel) if display_lead is not None else None
-  front_y = float(_display_lead_lateral(display_lead, model_v2)) if display_lead is not None else None
+  yaw_dps = 0.0
+  if chassis is not None:
+    ts_04a = float(getattr(chassis, "_ts_04a", 0.0) or 0.0)
+    if ts_04a > 0.0 and 0.0 <= (now - ts_04a) <= 1.0:
+      raw_yaw = float(getattr(chassis, "yaw_rate_dps", 0.0) or 0.0)
+      if math.isfinite(raw_yaw):
+        yaw_dps = raw_yaw
+  front_d = float(display_lead.dRel) if (display_lead is not None and math.isfinite(display_lead.dRel)) else None
+  # Ev4MultiRadarTracker y_rel and radarState lead.yRel share the +LEFT/-RIGHT body frame
+  # (unlike _display_lead_lateral which negates yRel to Hyundai +RIGHT display sign).
+  front_y = float(display_lead.yRel) if (display_lead is not None and math.isfinite(display_lead.yRel)) else None
   candidates = multi.get_cluster_front_side_corners(
     now,
     v_ego_ms=float(getattr(CS.out, "vEgo", 0.0) or 0.0),
@@ -897,7 +942,7 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
       u200 = {"TauGapSet": int(np.clip(hud_control.leadDistanceBars, 1, 4))}
       ret.append(pack_from_rx_template(packer, "ADRV_0x200", CAN.ECAN, CS.adrv_0x200_raw, u200))
 
-    ev4_corner_fills = _ev4_cluster_corner_leads(CP, CS, display_lead, model_v2)
+    ev4_corner_fills = _ev4_cluster_corner_leads(CP, CS, display_lead, model_v2, cam_bus=CAN.CAM)
 
     if CS.adrv_0x1ea is not None:
       stock_1ea = CS.adrv_0x1ea

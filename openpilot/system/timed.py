@@ -70,6 +70,7 @@ def main() -> NoReturn:
   sm = messaging.SubMaster([gps_location_service])
   sync = ClockSync()
   while True:
+    loop_start = time.monotonic()
     sm.update(1000)
 
     gps = sm[gps_location_service]
@@ -90,6 +91,13 @@ def main() -> NoReturn:
     msg.valid = system_time_valid() and sync.update(wall / 1e9, msg.logMonoTime / 1e9, gps_epoch)
     msg.clocks.wallTimeNanos = wall
     pm.send('clocks', msg)
+
+    if gps_epoch is not None:
+      time.sleep(10)
+    else:
+      rem = 1.0 - (time.monotonic() - loop_start)
+      if rem > 0.0:
+        time.sleep(rem)
 
 
 if __name__ == "__main__":

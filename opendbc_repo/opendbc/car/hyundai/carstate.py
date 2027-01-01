@@ -369,11 +369,12 @@ class CarState(CarStateBase):
     self.cp_cam = cp_cam
     cam_dat = cp_cam.dat
     cam_vl = cp_cam.vl
+    cam_updated = cp_cam.last_updated_addrs or ()
     now_tmpl = time.monotonic()
     for name, attr, raw_attr, addr, size in _CANFD_CAMERA_TX_TEMPLATES_EX:
       raw = cam_dat.get(addr)
       if raw is not None and len(raw) == size:
-        if getattr(self, raw_attr) is not raw:
+        if getattr(self, raw_attr) is not raw or addr in cam_updated:
           setattr(self, attr, cam_vl[name])
           setattr(self, raw_attr, raw)
           if addr == 0x162:

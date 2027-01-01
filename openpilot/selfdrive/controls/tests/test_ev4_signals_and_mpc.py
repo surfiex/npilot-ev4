@@ -409,24 +409,47 @@ class TestEv4SignalsAndMpc(unittest.TestCase):
     self.assertEqual(dec_toll.target_speed_kph, 0.0)
 
   def test_build_time_and_clock_sync_offline_floor(self) -> None:
+    import os
     from pathlib import Path
     import tempfile
+    import time
     from openpilot.common import build_time
 
     with tempfile.TemporaryDirectory() as td:
       orig_sync = build_time.LAST_SYNC
       orig_net = build_time.NETWORK_SYNC
       orig_a21 = build_time.AGNOS21_TIMESYNC_SUPERVISE
+      orig_cg = build_time.AGNOS21_TIMESYNC_CGROUP_PROCS
+      orig_cache = build_time._AGNOS21_CONFIRMED_MTIME_NS
       try:
         build_time.LAST_SYNC = Path(td) / "last_synced_epoch"
         build_time.NETWORK_SYNC = Path(td) / "nonexistent_sync"
-        build_time.AGNOS21_TIMESYNC_SUPERVISE = Path(td) / "nonexistent_a21"
+        build_time.AGNOS21_TIMESYNC_SUPERVISE = Path(td) / "supervise"
+        build_time.AGNOS21_TIMESYNC_CGROUP_PROCS = Path(td) / "cgroup.procs"
+        build_time._AGNOS21_CONFIRMED_MTIME_NS = 0
         self.assertEqual(build_time.saved_epoch(), 0)
         build_time.remember_epoch(1798774152)
         self.assertEqual(build_time.saved_epoch(), 1798774152)
         # Invalid out-of-range epoch ignored
         build_time.remember_epoch(100)
         self.assertEqual(build_time.saved_epoch(), 1798774152)
+
+        # AGNOS 21 runit detection: running cgroup -> 0; empty cgroup but <2s settle -> 0; settled >=2s -> mtime_ns
+        build_time.AGNOS21_TIMESYNC_SUPERVISE.mkdir()
+        settled_s = time.time() - 5.0
+        if 1767225600 <= settled_s < 2051222400:
+          os.utime(build_time.AGNOS21_TIMESYNC_SUPERVISE, (settled_s, settled_s))
+          build_time.AGNOS21_TIMESYNC_CGROUP_PROCS.write_text("1234\n")
+          self.assertEqual(build_time.network_sync_marker_ns(), 0)
+          build_time.AGNOS21_TIMESYNC_CGROUP_PROCS.write_text("")
+          self.assertGreater(build_time.network_sync_marker_ns(), 0)
+          fresh_s = time.time() - 0.5
+          os.utime(build_time.AGNOS21_TIMESYNC_SUPERVISE, (fresh_s, fresh_s))
+          self.assertEqual(build_time.network_sync_marker_ns(), 0)
+
+        # Reset AGNOS 21 mock to nonexistent before testing offline ClockSync
+        build_time.AGNOS21_TIMESYNC_SUPERVISE = Path(td) / "nonexistent_a21"
+        build_time._AGNOS21_CONFIRMED_MTIME_NS = 0
 
         try:
           from openpilot.system.timed import ClockSync
@@ -447,6 +470,8 @@ class TestEv4SignalsAndMpc(unittest.TestCase):
         build_time.LAST_SYNC = orig_sync
         build_time.NETWORK_SYNC = orig_net
         build_time.AGNOS21_TIMESYNC_SUPERVISE = orig_a21
+        build_time.AGNOS21_TIMESYNC_CGROUP_PROCS = orig_cg
+        build_time._AGNOS21_CONFIRMED_MTIME_NS = orig_cache
 
   def test_ev4_ccnc_cluster_corner_radar_slot_fill(self) -> None:
     # 1) Multi-radar corner track eligibility (moving adjacent vehicle, streak>=3, 5<d<=60, 2<=|y|<=5)
@@ -462,6 +487,13 @@ class TestEv4SignalsAndMpc(unittest.TestCase):
 
     corners = tr.get_cluster_front_side_corners(100.20, v_ego_ms=25.0)
     self.assertEqual(corners, {"LF": (24.0, 3.1), "RF": (18.5, 2.9)})
+
+    # Sharp curve (curv > 0.0045 -> yaw ~8 deg/s at 25 m/s) skips corner fill instead of zeroing curve comp
+    self.assertEqual(tr.get_cluster_front_side_corners(100.20, v_ego_ms=25.0, yaw_rate_dps=8.0), {})
+
+    # Same-side front lead deduplication uses +LEFT yRel sign (dedups LF at +3.1, preserves RF at -2.9)
+    dedup = tr.get_cluster_front_side_corners(100.20, v_ego_ms=25.0, front_lead_d_m=23.5, front_lead_y_m=+2.0)
+    self.assertEqual(dedup, {"RF": (18.5, 2.9)})
 
     # Stale (>200ms) returns empty
     self.assertEqual(tr.get_cluster_front_side_corners(100.50, v_ego_ms=25.0), {})
@@ -493,11 +525,20 @@ class TestEv4SignalsAndMpc(unittest.TestCase):
       adrv_0x1ea_mono=100.18,
       cp_cam=None,
       radar_state=None,
-      _ev4_adas_navi=SimpleNamespace(multi_radar=tr, chassis=SimpleNamespace(_yaw_rate_dps=0.0)),
+      _ev4_adas_navi=SimpleNamespace(multi_radar=tr, chassis=SimpleNamespace(yaw_rate_dps=0.0, _ts_04a=100.19)),
     )
     # Both LF and RF empty -> both filled
     filled = _ev4_cluster_corner_leads(cp, cs, None, None, now_mono=100.20)
     self.assertEqual(filled, {"LF": (24.0, 3.1), "RF": (18.5, 2.9)})
+
+    # Live chassis.yaw_rate_dps (not _yaw_rate_dps) suppresses corner fill on sharp curve
+    cs._ev4_adas_navi.chassis.yaw_rate_dps = 8.0
+    self.assertEqual(_ev4_cluster_corner_leads(cp, cs, None, None, now_mono=100.20), {})
+    cs._ev4_adas_navi.chassis.yaw_rate_dps = 0.0
+
+    # Front lead at (+2.0m left, 23.5m) deduplicates LF (+3.1m) without suppressing RF (-2.9m)
+    lead_left = SimpleNamespace(dRel=23.5, yRel=+2.0, vRel=0.0, present=True)
+    self.assertEqual(_ev4_cluster_corner_leads(cp, cs, lead_left, None, now_mono=100.20), {"RF": (18.5, 2.9)})
 
     # If stock 0x1EA already has LF, never overwrite LF (only RF filled)
     cs.adrv_0x1ea["LF_DETECT"] = 1
