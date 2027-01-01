@@ -26,6 +26,14 @@ from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
 from openpilot.common.realtime import set_core_affinity
 from openpilot.common.swaglog import cloudlog
+from openpilot.selfdrive.controls.neokii.drive_compare import (
+  aggregate_compare_logs,
+  delete_compare_log,
+  get_compare_dir,
+  list_compare_logs,
+  read_compare_log,
+  validate_compare_name,
+)
 from openpilot.selfdrive.controls.neokii.drive_summary import (
   DriveSummaryCollector,
   build_tuning_advisor,
@@ -1802,6 +1810,7 @@ class NTuneWebServer(ThreadingHTTPServer):
     self.write_lock = threading.Lock()
     self.action_lock = threading.Lock()
     self.summary_dir = get_summary_dir(self.conf_path)
+    self.compare_dir = get_compare_dir(self.conf_path)
     self.summary_collector = DriveSummaryCollector(
       conf_path=self.conf_path,
       params=self.params,
@@ -2118,6 +2127,21 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       name = (query.get("name") or [""])[0]
       self._handle_drive_summary_item(name)
       return
+    if path == "/api/drive_compare":
+      live = self.server.summary_collector.get_live_compare()
+      logs = list_compare_logs(self.server.compare_dir)
+      self._send_json(200, {"ok": True, "live_active": live is not None, "live": live, "logs": logs})
+      return
+    if path == "/api/drive_compare/latest":
+      self._handle_drive_compare_latest()
+      return
+    if path == "/api/drive_compare/item":
+      name = (query.get("name") or [""])[0]
+      self._handle_drive_compare_item(name)
+      return
+    if path == "/api/drive_compare/aggregate":
+      self._handle_drive_compare_aggregate(query)
+      return
     if path == "/api/tune_advisor":
       self._handle_tune_advisor(query)
       return
@@ -2290,6 +2314,12 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       return
     if path == "/api/drive_summary/delete":
       self._handle_drive_summary_delete(body)
+      return
+    if path == "/api/drive_compare/snapshot":
+      self._handle_drive_compare_snapshot()
+      return
+    if path == "/api/drive_compare/delete":
+      self._handle_drive_compare_delete(body)
       return
     if path == "/api/hud":
       self._handle_hud_update(body)
@@ -2713,6 +2743,74 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       removed = delete_summary(self.server.summary_dir, valid)
     if not removed:
       self._send_json(404, {"ok": False, "error": "Summary not found"})
+      return
+    self._send_json(200, {"ok": True, "deleted": valid})
+
+  def _handle_drive_compare_latest(self) -> None:
+    logs = list_compare_logs(self.server.compare_dir)
+    if logs:
+      try:
+        data = read_compare_log(self.server.compare_dir, logs[0]["name"])
+        self._send_json(200, data)
+        return
+      except Exception as exc:
+        self._send_json(500, {"ok": False, "error": str(exc)})
+        return
+    live = self.server.summary_collector.get_live_compare()
+    if live is not None:
+      self._send_json(200, live)
+      return
+    self._send_json(404, {"ok": False, "error": "저장된 주행 비교 로그가 아직 없습니다."})
+
+  def _handle_drive_compare_item(self, name: str) -> None:
+    try:
+      valid = validate_compare_name(name)
+      data = read_compare_log(self.server.compare_dir, valid)
+    except ValueError as exc:
+      self._send_json(400, {"ok": False, "error": str(exc)})
+      return
+    except FileNotFoundError:
+      self._send_json(404, {"ok": False, "error": "Compare log not found"})
+      return
+    except Exception as exc:
+      self._send_json(500, {"ok": False, "error": str(exc)})
+      return
+    self._send_json(200, data)
+
+  def _handle_drive_compare_aggregate(self, query: dict[str, list[str]]) -> None:
+    try:
+      max_trips = max(1, min(100, int((query.get("max_trips") or ["10"])[0])))
+    except (TypeError, ValueError):
+      max_trips = 10
+    live = self.server.summary_collector.get_live_compare()
+    loaded: list[dict[str, Any]] = []
+    for item in list_compare_logs(self.server.compare_dir)[: max_trips + 2]:
+      try:
+        loaded.append(read_compare_log(self.server.compare_dir, item["name"]))
+      except Exception:
+        continue
+    agg = aggregate_compare_logs(loaded, live_log=live, max_trips=max_trips)
+    self._send_json(200, {"ok": True, **agg})
+
+  def _handle_drive_compare_snapshot(self) -> None:
+    snap = self.server.summary_collector.save_current_compare_snapshot()
+    if snap is None:
+      self._send_json(409, {"ok": False, "error": "현재 기록 중인 주행 비교 세션이 없습니다."})
+      return
+    name, compare_log = snap
+    self._send_json(200, {"ok": True, "name": name, "compare": compare_log})
+
+  def _handle_drive_compare_delete(self, body: dict[str, Any]) -> None:
+    name = body.get("name")
+    try:
+      valid = validate_compare_name(name)
+    except ValueError as exc:
+      self._send_json(400, {"ok": False, "error": str(exc)})
+      return
+    with self.server.write_lock:
+      removed = delete_compare_log(self.server.compare_dir, valid)
+    if not removed:
+      self._send_json(404, {"ok": False, "error": "Compare log not found"})
       return
     self._send_json(200, {"ok": True, "deleted": valid})
 

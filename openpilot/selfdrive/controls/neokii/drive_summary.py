@@ -14,6 +14,14 @@ from typing import Any
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.controls.ntune import CONF_PATH, NTUNE_GROUPS, NTUNE_SCHEMA, ntune_read_group
+from openpilot.selfdrive.controls.neokii.drive_compare import (
+  DriveCompareAccumulator,
+  MAX_SAVED_COMPARES,
+  _safe_compare_path,
+  atomic_write_compare_log,
+  get_compare_dir,
+  prune_compare_logs,
+)
 
 try:
   from openpilot.selfdrive.controls.neokii.ev4_battery import read_ev4_battery_shm, read_ev4_battery_with_fallback
@@ -84,6 +92,7 @@ COLLECTOR_SERVICES = [
   "radarState",
   "carControl",
   "carOutput",
+  "modelV2",
   "onroadEvents",
   "vehicleParameters",
   "deviceState",
@@ -1731,6 +1740,7 @@ class DriveSummaryCollector:
   ) -> None:
     self.conf_path = conf_path
     self.summary_dir = get_summary_dir(conf_path)
+    self.compare_dir = get_compare_dir(conf_path)
     self.params = params if params is not None else Params()
     self.repo_path = repo_path or ""
     self.git_info_fn = git_info_fn
@@ -1739,6 +1749,7 @@ class DriveSummaryCollector:
     self._stop_event = threading.Event()
     self._thread: threading.Thread | None = None
     self._session: DriveSessionAccumulator | None = None
+    self._compare_session: DriveCompareAccumulator | None = None
     self._last_checkpoint_mono = 0.0
     self._live_vehicle: dict[str, Any] = {
       "onroad": False,
@@ -1779,6 +1790,25 @@ class DriveSummaryCollector:
       if not os.path.exists(os.path.join(self.summary_dir, cand)):
         return cand
     return base_name
+
+  def _unique_compare_filename(self, started_ts: float) -> str:
+    stem = datetime.fromtimestamp(started_ts).strftime("compare_%Y%m%d_%H%M%S")
+    base_name = f"{stem}.json"
+    if not os.path.exists(os.path.join(self.compare_dir, base_name)):
+      return base_name
+    for idx in range(1, 100):
+      cand = f"{stem}_{idx:02d}.json"
+      if not os.path.exists(os.path.join(self.compare_dir, cand)):
+        return cand
+    return base_name
+
+  def _new_compare_session(self, *, started_ts: float, car: str, git_commit: str) -> DriveCompareAccumulator:
+    return DriveCompareAccumulator(
+      started_ts=started_ts,
+      car=car,
+      git_commit=git_commit,
+      filename=self._unique_compare_filename(started_ts),
+    )
 
   def _read_param_int(self, key: str, default: int) -> int:
     try:
@@ -1842,6 +1872,7 @@ class DriveSummaryCollector:
       if sess is None or sess.duration_s < min_duration_s:
         if clear:
           self._session = None
+          self._compare_session = None
         return None
       now_ts = time.time()
       if now_ts > 1_700_000_000 and (now_ts - sess.started_ts) > max(sess.duration_s + 3600.0, 7200.0):
@@ -1865,6 +1896,42 @@ class DriveSummaryCollector:
       except OSError:
         pass
     prune_summaries(self.summary_dir, MAX_SAVED_SUMMARIES)
+    try:
+      self._flush_compare_session(clear=clear, min_duration_s=min_duration_s)
+    except Exception:
+      cloudlog.exception("drive_compare flush error")
+    return name, payload
+
+  def _flush_compare_session(self, *, clear: bool, min_duration_s: float) -> tuple[str, dict[str, Any]] | None:
+    old_path_to_unlink: str | None = None
+    with self._lock:
+      comp = self._compare_session
+      if comp is None or comp.duration_s < min_duration_s:
+        if clear:
+          self._compare_session = None
+        return None
+      now_ts = time.time()
+      if now_ts > 1_700_000_000 and (now_ts - comp.started_ts) > max(comp.duration_s + 3600.0, 7200.0):
+        old_name = comp.filename
+        comp.started_ts = max(0.0, now_ts - comp.duration_s)
+        new_name = self._unique_compare_filename(comp.started_ts)
+        if new_name != old_name:
+          old_path_to_unlink = _safe_compare_path(self.compare_dir, old_name)
+          comp.filename = new_name
+          comp.id = os.path.splitext(new_name)[0]
+      payload = comp.to_dict(ended_ts=now_ts, live=not clear)
+      name = comp.filename
+      path = _safe_compare_path(self.compare_dir, name)
+      if clear:
+        self._compare_session = None
+
+    atomic_write_compare_log(path, payload)
+    if old_path_to_unlink is not None and old_path_to_unlink != path and os.path.isfile(old_path_to_unlink):
+      try:
+        os.unlink(old_path_to_unlink)
+      except OSError:
+        pass
+    prune_compare_logs(self.compare_dir, MAX_SAVED_COMPARES)
     return name, payload
 
   def get_live_summary(self) -> dict[str, Any] | None:
@@ -1873,12 +1940,25 @@ class DriveSummaryCollector:
         return None
       return self._session.to_dict(ended_ts=time.time(), live=True)
 
+  def get_live_compare(self) -> dict[str, Any] | None:
+    with self._lock:
+      if self._compare_session is None:
+        return None
+      return self._compare_session.to_dict(ended_ts=time.time(), live=True)
+
   def save_current_snapshot(self, min_duration_s: float = 1.0) -> tuple[str, dict[str, Any]] | None:
     return self._flush_session(clear=False, min_duration_s=min_duration_s)
+
+  def save_current_compare_snapshot(self, min_duration_s: float = 1.0) -> tuple[str, dict[str, Any]] | None:
+    return self._flush_compare_session(clear=False, min_duration_s=min_duration_s)
 
   def attach_session_for_test(self, session: DriveSessionAccumulator | None) -> None:
     with self._lock:
       self._session = session
+
+  def attach_compare_for_test(self, compare_session: DriveCompareAccumulator | None) -> None:
+    with self._lock:
+      self._compare_session = compare_session
 
   def get_live_vehicle_state(self) -> dict[str, Any]:
     with self._lock:
@@ -1920,7 +2000,7 @@ class DriveSummaryCollector:
     while not self._stop_event.is_set():
       try:
         if self._is_offroad():
-          if self._session is not None:
+          if self._session is not None or self._compare_session is not None:
             self._flush_session(clear=True, min_duration_s=MIN_SAVE_DURATION_S)
           with self._lock:
             self._live_vehicle = {
@@ -1944,8 +2024,14 @@ class DriveSummaryCollector:
 
         if self._session is None:
           new_sess = self._new_session()
+          new_comp = self._new_compare_session(
+            started_ts=new_sess.started_ts,
+            car=new_sess.car,
+            git_commit=new_sess.git_commit,
+          )
           with self._lock:
             self._session = new_sess
+            self._compare_session = new_comp
           last_mono = time.monotonic()
           self._last_checkpoint_mono = last_mono
 
@@ -1989,6 +2075,17 @@ class DriveSummaryCollector:
                 peripheral_state=sm["peripheralState"] if sm.alive["peripheralState"] else None,
                 navi_data=sm["naviData"] if sm.alive["naviData"] else None,
                 nda_status=read_navi_nda_status_shm(),
+              )
+            if self._compare_session is not None:
+              self._compare_session.feed(
+                dt,
+                car_state=cs,
+                controls_state=sm["controlsState"] if sm.alive["controlsState"] else None,
+                car_control=cc,
+                model_v2=sm["modelV2"] if sm.alive["modelV2"] else None,
+                long_plan=sm["longitudinalPlan"] if sm.alive["longitudinalPlan"] else None,
+                radar_state=sm["radarState"] if sm.alive["radarState"] else None,
+                navi_data=sm["naviData"] if sm.alive["naviData"] else None,
               )
         else:
           with self._lock:
