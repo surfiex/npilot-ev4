@@ -643,6 +643,90 @@ def _encode_ccnc_0x161_curvature(steering_angle_deg: float, lat_active: bool, de
   return mag - 2  # raw = 16..30 -> (1 << 4) | (mag - 1)
 
 
+def _fresh_cluster_template(CS, addr: int, raw: bytes | None, mono: float, now_mono: float, max_age_s: float = 0.12) -> bool:
+  if raw is None or len(raw) != 32 or mono <= 0.0 or not (0.0 <= (now_mono - mono) <= max_age_s):
+    return False
+  cp_cam = getattr(CS, "cp_cam", None)
+  if cp_cam is not None:
+    if getattr(cp_cam, "bus_timeout", False):
+      return False
+    msg_states = getattr(cp_cam, "message_states", None)
+    if isinstance(msg_states, dict):
+      st = msg_states.get(addr)
+      if st is not None and (getattr(st, "ignore_checksum", False) or getattr(st, "ignore_counter", False)):
+        return False
+  return True
+
+
+def _ev4_cluster_corner_leads(CP, CS, display_lead, model_v2, now_mono: float | None = None) -> dict[str, tuple[float, float]]:
+  """Read-only display helper: fill empty EV4 ccNC 0x162/0x1EA LF/RF slots from verified Bus-1 0x235..0x248 corner radar."""
+  if (
+    getattr(CP, "carFingerprint", None) != CAR.KIA_EV4
+    or not getattr(CP, "openpilotLongitudinalControl", False)
+    or getattr(CP, "notCar", False)
+    or not bool(getattr(CS.out, "canValid", False))
+    or getattr(CS.out, "gearShifter", None) != structs.CarState.GearShifter.drive
+  ):
+    return {}
+  if CS.ccnc_0x162 is None or CS.adrv_0x1ea is None:
+    return {}
+  mgr = getattr(CS, "_ev4_adas_navi", None)
+  multi = getattr(mgr, "multi_radar", None) if mgr is not None else None
+  if multi is None or not hasattr(multi, "get_cluster_front_side_corners"):
+    return {}
+
+  radar = getattr(CS, "radar_state", None)
+  if radar is not None:
+    errs = getattr(radar, "radarErrors", None)
+    if errs is not None and (
+      getattr(errs, "canError", False)
+      or getattr(errs, "radarFault", False)
+      or getattr(errs, "wrongConfig", False)
+      or getattr(errs, "radarUnavailableTemporary", False)
+    ):
+      return {}
+
+  now = time.monotonic() if now_mono is None else float(now_mono)
+  if not (
+    _fresh_cluster_template(CS, 0x162, getattr(CS, "ccnc_0x162_raw", None), float(getattr(CS, "ccnc_0x162_mono", 0.0) or 0.0), now)
+    and _fresh_cluster_template(CS, 0x1EA, getattr(CS, "adrv_0x1ea_raw", None), float(getattr(CS, "adrv_0x1ea_mono", 0.0) or 0.0), now)
+  ):
+    return {}
+
+  chassis = getattr(mgr, "chassis", None)
+  yaw_dps = float(getattr(chassis, "_yaw_rate_dps", 0.0) or 0.0) if chassis is not None else 0.0
+  front_d = float(display_lead.dRel) if display_lead is not None else None
+  front_y = float(_display_lead_lateral(display_lead, model_v2)) if display_lead is not None else None
+  candidates = multi.get_cluster_front_side_corners(
+    now,
+    v_ego_ms=float(getattr(CS.out, "vEgo", 0.0) or 0.0),
+    yaw_rate_dps=yaw_dps,
+    front_lead_d_m=front_d,
+    front_lead_y_m=front_y,
+  )
+  if not candidates:
+    return {}
+
+  stock_162 = CS.ccnc_0x162
+  stock_1ea = CS.adrv_0x1ea
+  filled: dict[str, tuple[float, float]] = {}
+  for side, k162_st, k162_d, k162_lat in (
+    ("LF", "LEAD_LEFT", "LEAD_LEFT_DISTANCE", "LEAD_LEFT_LATERAL"),
+    ("RF", "LEAD_RIGHT", "LEAD_RIGHT_DISTANCE", "LEAD_RIGHT_LATERAL"),
+  ):
+    cand = candidates.get(side)
+    if cand is None:
+      continue
+    # Require the side slot to be completely empty in BOTH paired stock templates (never overwrite stock tracks)
+    if (
+      stock_162.get(k162_st, 0) or stock_162.get(k162_d, 0) or stock_162.get(k162_lat, 0)
+      or stock_1ea.get(f"{side}_DETECT", 0) or stock_1ea.get(f"{side}_DETECT_DISTANCE", 0) or stock_1ea.get(f"{side}_DETECT_LATERAL", 0)
+    ):
+      continue
+    filled[side] = cand
+  return filled
+
+
 def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_warning, right_lane_warning, stopping,
                          long_engaged=None, reverse_hazard: bool = False):
   ret = []
@@ -813,6 +897,8 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
       u200 = {"TauGapSet": int(np.clip(hud_control.leadDistanceBars, 1, 4))}
       ret.append(pack_from_rx_template(packer, "ADRV_0x200", CAN.ECAN, CS.adrv_0x200_raw, u200))
 
+    ev4_corner_fills = _ev4_cluster_corner_leads(CP, CS, display_lead, model_v2)
+
     if CS.adrv_0x1ea is not None:
       stock_1ea = CS.adrv_0x1ea
       hold = _blink_hold_change(model_v2, desire, create_ccnc_messages.__dict__.setdefault("_blink_hold", {}))
@@ -832,6 +918,10 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
       for side in ("LF", "RF", "LR", "RR"):
         if stock_1ea.get(f"{side}_DETECT_DISTANCE", 0) != 0 and stock_1ea.get(f"{side}_DETECT", 0) >= 4:
           u1ea[f"{side}_DETECT"] = 1
+      for side, (dist_m, lat_m) in ev4_corner_fills.items():
+        u1ea[f"{side}_DETECT"] = 1
+        u1ea[f"{side}_DETECT_DISTANCE"] = float(np.clip(dist_m, 0.1, 204.5))
+        u1ea[f"{side}_DETECT_LATERAL"] = float(np.clip(lat_m, 0.0, 12.6))
       msg_1ea = pack_from_rx_template(packer, "ADRV_0x1ea", CAN.ECAN, CS.adrv_0x1ea_raw, u1ea)
       if reverse_hazard:
         msg_1ea = _set_canfd_raw_bit(msg_1ea, HAZARD_REQUEST_BIT_1EA, 1)
@@ -849,6 +939,15 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
       ):
         if stock_162.get(dist_k, 0) != 0 or stock_162.get(status_k, 0) in (1, 2):
           u162[status_k] = 3
+      for side, st_k, d_k, lat_k in (
+        ("LF", "LEAD_LEFT", "LEAD_LEFT_DISTANCE", "LEAD_LEFT_LATERAL"),
+        ("RF", "LEAD_RIGHT", "LEAD_RIGHT_DISTANCE", "LEAD_RIGHT_LATERAL"),
+      ):
+        fill = ev4_corner_fills.get(side)
+        if fill is not None:
+          u162[st_k] = 3
+          u162[d_k] = float(np.clip(fill[0], 0.1, 204.5))
+          u162[lat_k] = float(np.clip(fill[1], 0.0, 12.6))
 
       # Front lead object on 0x162
       if display_lead is None:

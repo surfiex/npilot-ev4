@@ -408,6 +408,103 @@ class TestEv4SignalsAndMpc(unittest.TestCase):
     )
     self.assertEqual(dec_toll.target_speed_kph, 0.0)
 
+  def test_build_time_and_clock_sync_offline_floor(self) -> None:
+    from pathlib import Path
+    import tempfile
+    from openpilot.common import build_time
+
+    with tempfile.TemporaryDirectory() as td:
+      orig_sync = build_time.LAST_SYNC
+      orig_net = build_time.NETWORK_SYNC
+      try:
+        build_time.LAST_SYNC = Path(td) / "last_synced_epoch"
+        build_time.NETWORK_SYNC = Path(td) / "nonexistent_sync"
+        self.assertEqual(build_time.saved_epoch(), 0)
+        build_time.remember_epoch(1798774152)
+        self.assertEqual(build_time.saved_epoch(), 1798774152)
+        # Invalid out-of-range epoch ignored
+        build_time.remember_epoch(100)
+        self.assertEqual(build_time.saved_epoch(), 1798774152)
+
+        try:
+          from openpilot.system.timed import ClockSync
+        except Exception as exc:
+          self.skipTest(f"timed unavailable in this env: {exc}")
+
+        cs = ClockSync()
+        # Offline boot with no network marker and no GPS -> not confirmed synced
+        self.assertFalse(cs.update(1798774200.0, 20.0, None))
+        # GPS fix confirms clock and persists epoch
+        self.assertTrue(cs.update(1798774500.0, 30.0, 1798774501.0))
+        self.assertEqual(build_time.saved_epoch(), 1798774500)
+        # Subsequent tick within 10s drift stays synced
+        self.assertTrue(cs.update(1798774505.0, 35.0, None))
+        # Unexplained >10s clock jump invalidates until resynced
+        self.assertFalse(cs.update(1798774600.0, 40.0, None))
+      finally:
+        build_time.LAST_SYNC = orig_sync
+        build_time.NETWORK_SYNC = orig_net
+
+  def test_ev4_ccnc_cluster_corner_radar_slot_fill(self) -> None:
+    # 1) Multi-radar corner track eligibility (moving adjacent vehicle, streak>=3, 5<d<=60, 2<=|y|<=5)
+    tr = Ev4MultiRadarTracker()
+    lf_pkt = _make_235(24.0, +3.1, +1.0, qual=65, age=12, track_id=9)
+    rf_pkt = _make_235(18.5, -2.9, -2.0, qual=65, age=12, track_id=10)
+    static_pkt = _make_235(15.0, +3.0, -25.0, qual=65, age=12, track_id=11)  # v_abs == 0 -> clutter
+    for i in range(4):
+      t = 100.0 + i * 0.05
+      tr.feed_frame(1, 0x235, lf_pkt, now=t)
+      tr.feed_frame(1, 0x236, rf_pkt, now=t)
+      tr.feed_frame(1, 0x237, static_pkt, now=t)
+
+    corners = tr.get_cluster_front_side_corners(100.20, v_ego_ms=25.0)
+    self.assertEqual(corners, {"LF": (24.0, 3.1), "RF": (18.5, 2.9)})
+
+    # Stale (>200ms) returns empty
+    self.assertEqual(tr.get_cluster_front_side_corners(100.50, v_ego_ms=25.0), {})
+
+    # 2) Paired stock 0x162 + 0x1EA guard in hyundaicanfd._ev4_cluster_corner_leads
+    try:
+      from opendbc.car import structs
+      from opendbc.car.hyundai.hyundaicanfd import _ev4_cluster_corner_leads
+      from opendbc.car.hyundai.values import CAR
+    except Exception as exc:
+      self.skipTest(f"opendbc hyundaicanfd unavailable in this env: {exc}")
+
+    cp = SimpleNamespace(carFingerprint=CAR.KIA_EV4, openpilotLongitudinalControl=True, notCar=False)
+    empty_162 = {
+      "LEAD_LEFT": 0, "LEAD_LEFT_DISTANCE": 0.0, "LEAD_LEFT_LATERAL": 0.0,
+      "LEAD_RIGHT": 0, "LEAD_RIGHT_DISTANCE": 0.0, "LEAD_RIGHT_LATERAL": 0.0,
+    }
+    empty_1ea = {
+      "LF_DETECT": 0, "LF_DETECT_DISTANCE": 0.0, "LF_DETECT_LATERAL": 0.0,
+      "RF_DETECT": 0, "RF_DETECT_DISTANCE": 0.0, "RF_DETECT_LATERAL": 0.0,
+    }
+    cs = SimpleNamespace(
+      out=SimpleNamespace(canValid=True, gearShifter=structs.CarState.GearShifter.drive, vEgo=25.0),
+      ccnc_0x162=dict(empty_162),
+      ccnc_0x162_raw=bytes(32),
+      ccnc_0x162_mono=100.18,
+      adrv_0x1ea=dict(empty_1ea),
+      adrv_0x1ea_raw=bytes(32),
+      adrv_0x1ea_mono=100.18,
+      cp_cam=None,
+      radar_state=None,
+      _ev4_adas_navi=SimpleNamespace(multi_radar=tr, chassis=SimpleNamespace(_yaw_rate_dps=0.0)),
+    )
+    # Both LF and RF empty -> both filled
+    filled = _ev4_cluster_corner_leads(cp, cs, None, None, now_mono=100.20)
+    self.assertEqual(filled, {"LF": (24.0, 3.1), "RF": (18.5, 2.9)})
+
+    # If stock 0x1EA already has LF, never overwrite LF (only RF filled)
+    cs.adrv_0x1ea["LF_DETECT"] = 1
+    filled_rf = _ev4_cluster_corner_leads(cp, cs, None, None, now_mono=100.20)
+    self.assertEqual(filled_rf, {"RF": (18.5, 2.9)})
+
+    # Stale 0x162 (>120ms) -> fill nothing
+    cs.ccnc_0x162_mono = 99.90
+    self.assertEqual(_ev4_cluster_corner_leads(cp, cs, None, None, now_mono=100.20), {})
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -2562,6 +2562,51 @@ class Ev4MultiRadarTracker:
     self._cutin_latch_data: dict[str, Any] | None = None
     self._cutin_latch_addr: int | None = None
 
+  def get_cluster_front_side_corners(
+    self,
+    now: float,
+    *,
+    v_ego_ms: float,
+    yaw_rate_dps: float = 0.0,
+    front_lead_d_m: float | None = None,
+    front_lead_y_m: float | None = None,
+  ) -> dict[str, tuple[float, float]]:
+    """Read-only display helper: return closest eligible Bus-1 0x235..0x248 corner tracks for empty LF/RF cluster slots."""
+    if self._last_rx_mono <= 0.0 or (now - self._last_rx_mono) > 0.25:
+      return {}
+    curv = (math.radians(yaw_rate_dps) / max(v_ego_ms, 5.0)) if v_ego_ms >= 5.0 else 0.0
+    curv_comp = curv if abs(curv) <= 0.0045 else 0.0
+    best: dict[str, tuple[float, float]] = {}
+    for rec in self._tracks.values():
+      d_rel, y_rel, v_rel, _qual, _vlat, streak, ts_mono, src_tag = rec[:8]
+      if src_tag != "corner":
+        continue
+      if not (0.0 <= (now - ts_mono) <= 0.20):
+        continue
+      if streak < 3:
+        continue
+      if not (5.0 < d_rel <= 60.0):
+        continue
+      if not (math.isfinite(v_rel) and (v_ego_ms + v_rel) > 2.0):
+        continue
+      abs_y = abs(y_rel)
+      if not (2.0 <= abs_y <= 5.0):
+        continue
+      y_lane = y_rel - (0.5 * curv_comp * d_rel * d_rel)
+      if (y_rel * y_lane) <= 0.0 or not (1.8 <= abs(y_lane) < 3.5):
+        continue
+      if (
+        front_lead_d_m is not None
+        and abs(d_rel - front_lead_d_m) <= 4.0
+        and abs(y_rel - (0.0 if front_lead_y_m is None else front_lead_y_m)) <= 1.5
+      ):
+        continue
+      side = "LF" if y_rel > 0.0 else "RF"
+      prev = best.get(side)
+      if prev is None or d_rel < prev[0]:
+        best[side] = (round(d_rel, 1), round(abs_y, 1))
+    return best
+
   def has_cutin_activity(self, now: float) -> bool:
     if self._cutin_latch_data is not None and now <= self._cutin_latch_until:
       return True

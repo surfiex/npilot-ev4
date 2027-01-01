@@ -310,12 +310,15 @@ class CarState(CarStateBase):
     self.ccnc_0x161_raw = None
     self.ccnc_0x162 = None
     self.ccnc_0x162_raw = None
+    self.ccnc_0x162_mono: float = 0.0
     self.lfahda_cluster = None
     self.lfahda_cluster_raw = None
     self.adrv_0x1ea = None
     self.adrv_0x1ea_raw = None
+    self.adrv_0x1ea_mono: float = 0.0
     self.adrv_0x200 = None
     self.adrv_0x200_raw = None
+    self.cp_cam = None
 
     self.MainMode_ACC = False
     self.ACCMode = 0
@@ -363,14 +366,20 @@ class CarState(CarStateBase):
         if addr in seen_cam and addr not in cam_addrs:
           cp_cam._add_message(name, math.nan)
 
+    self.cp_cam = cp_cam
     cam_dat = cp_cam.dat
     cam_vl = cp_cam.vl
+    now_tmpl = time.monotonic()
     for name, attr, raw_attr, addr, size in _CANFD_CAMERA_TX_TEMPLATES_EX:
       raw = cam_dat.get(addr)
       if raw is not None and len(raw) == size:
         if getattr(self, raw_attr) is not raw:
           setattr(self, attr, cam_vl[name])
           setattr(self, raw_attr, raw)
+          if addr == 0x162:
+            self.ccnc_0x162_mono = now_tmpl
+          elif addr == 0x1EA:
+            self.adrv_0x1ea_mono = now_tmpl
 
   def update(self, can_parsers) -> structs.CarState:
     cp = can_parsers[Bus.pt]
