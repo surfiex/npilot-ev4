@@ -595,7 +595,7 @@ function patchHudLiveMetrics() {
   }
 
   const visMap = {
-    active: '4Hz 동작 중 (CPU)',
+    active: '3Hz 동작 중 (CPU)',
     toll_hipass_cam: '톨게이트 하이패스 감지 중',
     highway_sleep: '고속 슬립 (>70km/h)',
     sleep_speed: '고속 슬립 (>70km/h)',
