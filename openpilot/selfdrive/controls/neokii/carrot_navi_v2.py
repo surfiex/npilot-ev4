@@ -41,6 +41,8 @@ CONTROL_SOCKET_TIMEOUT_S = 5.0
 CONTROL_PING_INTERVAL_S = 15.0
 CONTROL_IDLE_TIMEOUT_S = 35.0
 ITEM_SOCKET_TIMEOUT_S = 10.0
+JSON_ITEM_STALE_TIMEOUT_S = 10.0
+TRAFFIC_SIGNAL_STALE_TIMEOUT_S = 3.5
 
 JSON_NAMES: tuple[str, ...] = (
   "vehicle",
@@ -230,10 +232,35 @@ def _select_cam_or_bump(cam_speed: int, cam_dist: float, bump_dist: float, is_hi
 # ---------------------------------------------------------------------------
 # 1. Manifest builder (exact 28-item CarrotV2Protocol catalog)
 # ---------------------------------------------------------------------------
+import ipaddress
+
+
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def is_lan_peer(host: str) -> bool:
+  """Allow RFC1918 private LAN and loopback (for tests); block public IPs, 0.0.0.0, and Tailscale 100.64.0.0/10."""
+  try:
+    addr = ipaddress.ip_address(str(host).split("%", 1)[0])
+  except ValueError:
+    return False
+  if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+    addr = addr.ipv4_mapped
+  if addr.is_unspecified:
+    return False
+  if addr.is_loopback:
+    return True
+  if isinstance(addr, ipaddress.IPv6Address):
+    return addr.is_private
+  if addr in _CGNAT_NET:
+    return False
+  return addr.is_private
+
+
 def _default_stream_params(kind: str, name: str) -> dict[str, Any]:
   if kind == "json":
     return {
-      "delivery_mode": "on_change",
+      "delivery_mode": "on_change_with_heartbeat",
       "interval_ms": 1000,
       "stale_timeout_ms": 10000,
     }
@@ -1007,6 +1034,7 @@ class CarrotNaviV2State:
     self.rx_packets: int = 0
     self.rx_errors: int = 0
     self.last_rx_mono: float = 0.0
+    self.last_item_rx_mono: float = 0.0
     self.last_valid_mono: float = 0.0
     self.last_error: str = ""
     self.last_raw_keys: list[str] = []
@@ -1016,6 +1044,7 @@ class CarrotNaviV2State:
     self.last_tbt_updated_mono: float = 0.0
 
     self._control_sock: socket.socket | None = None
+    self._item_socks: dict[str, socket.socket] = {}
     self._items: dict[str, dict[str, Any]] = {}
     self._item_seq: dict[tuple[str, str], int] = {}
 
@@ -1028,6 +1057,63 @@ class CarrotNaviV2State:
     self.route_coords: list[dict[str, float]] = []
     self.off_route: bool = False
     self.guidance_active: bool = False
+
+  def is_session_busy(self, requester_ip: str = "", busy_timeout_s: float = 25.0) -> bool:
+    """Return True if a different active control client has communicated recently."""
+    now = time.monotonic()
+    with self.lock:
+      if not self.connected or self._control_sock is None:
+        return False
+      if (now - self.last_rx_mono) > busy_timeout_s:
+        return False
+      if requester_ip and self.remote_ip and str(requester_ip) == str(self.remote_ip):
+        return False
+      return True
+
+  def try_start_session(
+    self,
+    control_sock: socket.socket,
+    app_version: str,
+    client_ip: str,
+    *,
+    busy_timeout_s: float = 25.0,
+  ) -> tuple[str, int] | None:
+    """Atomically check busy ownership and install a new control session under one lock."""
+    now = time.monotonic()
+    old_sock: socket.socket | None = None
+    with self.lock:
+      if (
+        self.connected
+        and self._control_sock is not None
+        and self._control_sock is not control_sock
+        and (now - self.last_rx_mono) <= busy_timeout_s
+        and not (client_ip and self.remote_ip and str(client_ip) == str(self.remote_ip))
+      ):
+        return None
+      old_sock = self._control_sock
+      self._control_sock = control_sock
+      self.session_id = secrets.token_hex(8)
+      self.manifest_revision = 1
+      self.connected = True
+      self.app_version = str(app_version or "")[:48]
+      if client_ip:
+        self.remote_ip = str(client_ip)
+      self.last_rx_mono = now
+      self.last_item_rx_mono = 0.0
+      self.last_valid_mono = 0.0
+      self.last_error = ""
+      self._item_socks.clear()
+      self._items.clear()
+      self._item_seq.clear()
+      self._recompute_locked(now, updated_item="")
+      sid, rev = self.session_id, self.manifest_revision
+    if old_sock is not None and old_sock is not control_sock:
+      try:
+        old_sock.close()
+      except OSError:
+        pass
+    self._notify()
+    return sid, rev
 
   def start_session(self, control_sock: socket.socket, app_version: str, client_ip: str) -> tuple[str, int]:
     now = time.monotonic()
@@ -1042,7 +1128,10 @@ class CarrotNaviV2State:
       if client_ip:
         self.remote_ip = str(client_ip)
       self.last_rx_mono = now
+      self.last_item_rx_mono = 0.0
+      self.last_valid_mono = 0.0
       self.last_error = ""
+      self._item_socks.clear()
       self._items.clear()
       self._item_seq.clear()
       self._recompute_locked(now, updated_item="")
@@ -1055,8 +1144,30 @@ class CarrotNaviV2State:
     self._notify()
     return sid, rev
 
-  def touch_control(self, client_ip: str = "") -> None:
+  def register_item_socket(self, session_id: str, name: str, item_sock: socket.socket) -> bool:
     with self.lock:
+      if not self.connected or self.session_id != session_id:
+        return False
+      self._item_socks[name] = item_sock
+      return True
+
+  def on_item_closed(self, session_id: str, name: str, item_sock: socket.socket) -> None:
+    changed = False
+    with self.lock:
+      if self.connected and self.session_id == session_id and self._item_socks.get(name) is item_sock:
+        self._item_socks.pop(name, None)
+        had_item = self._items.pop(name, None) is not None
+        self._item_seq.pop(("json", name), None)
+        if had_item:
+          self._recompute_locked(time.monotonic(), updated_item=name, refresh_valid=False)
+          changed = True
+    if changed:
+      self._notify()
+
+  def touch_control(self, client_ip: str = "", session_id: str = "") -> None:
+    with self.lock:
+      if session_id and self.session_id != session_id:
+        return
       self.last_rx_mono = time.monotonic()
       if client_ip:
         self.remote_ip = str(client_ip)
@@ -1069,6 +1180,9 @@ class CarrotNaviV2State:
         self._control_sock = None
         self.session_id = ""
         self.manifest_revision = 0
+        self.last_item_rx_mono = 0.0
+        self.last_valid_mono = 0.0
+        self._item_socks.clear()
         self._items.clear()
         self._item_seq.clear()
         self._recompute_locked(time.monotonic(), updated_item="")
@@ -1140,15 +1254,40 @@ class CarrotNaviV2State:
 
       self.rx_packets += 1
       self.last_rx_mono = now
+      self.last_item_rx_mono = now
       if client_ip:
         self.remote_ip = str(client_ip)
       self.last_error = ""
       self.last_raw_keys = sorted(self._items.keys())[:12]
       self.last_raw_preview = f"v2:{name} seq={seq} present={present}"
+      self._expire_stale_locked(now)
       self._recompute_locked(now, updated_item=name)
 
     self._notify()
     return True
+
+  def _expire_stale_locked(self, now: float) -> bool:
+    expired: list[str] = []
+    for name, rec in list(self._items.items()):
+      if not isinstance(rec, dict):
+        continue
+      upd = float(rec.get("updated_mono", 0.0) or 0.0)
+      max_age = TRAFFIC_SIGNAL_STALE_TIMEOUT_S if name == "traffic_signal" else JSON_ITEM_STALE_TIMEOUT_S
+      if upd > 0.0 and (now - upd) > max_age:
+        self._items.pop(name, None)
+        expired.append(name)
+    if expired:
+      self._recompute_locked(now, updated_item="", refresh_valid=False)
+      return True
+    return False
+
+  def expire_stale_items(self, now: float | None = None) -> bool:
+    now_t = time.monotonic() if now is None else float(now)
+    with self.lock:
+      expired = self._expire_stale_locked(now_t)
+    if expired:
+      self._notify()
+    return expired
 
   def _item_val(self, name: str) -> Any:
     rec = self._items.get(name)
@@ -1156,7 +1295,7 @@ class CarrotNaviV2State:
       return None
     return rec.get("value")
 
-  def _recompute_locked(self, now: float, updated_item: str) -> None:
+  def _recompute_locked(self, now: float, updated_item: str, *, refresh_valid: bool = True) -> None:
     nav_status = self._item_val("navigation_status")
     vehicle = self._item_val("vehicle")
     g_cur = self._item_val("guidance_current")
@@ -1172,15 +1311,17 @@ class CarrotNaviV2State:
 
     self.lane_guidance = extract_v2_lane_guidance(lane_cur, lane_ahead, nav_status)
     self.road_limit = convert_v2_speed_to_nda(speed, self.lane_guidance, vehicle, nav_status)
-    if self.road_limit is not None:
-      if updated_item == "speed" or self.last_speed_updated_mono <= 0.0:
-        self.last_speed_updated_mono = now
+    if isinstance(speed, dict):
+      spd_rec = self._items.get("speed")
+      spd_upd = float(spd_rec.get("updated_mono", 0.0) or 0.0) if isinstance(spd_rec, dict) else 0.0
+      self.last_speed_updated_mono = spd_upd if spd_upd > 0.0 else now
     else:
       self.last_speed_updated_mono = 0.0
     new_ts = convert_v2_traffic_signal_to_nda(ts)
     if new_ts is not None:
-      if updated_item == "traffic_signal" or self.traffic_signal is None:
-        self.last_ts_updated_mono = now
+      ts_rec = self._items.get("traffic_signal")
+      ts_upd = float(ts_rec.get("updated_mono", 0.0) or 0.0) if isinstance(ts_rec, dict) else 0.0
+      self.last_ts_updated_mono = ts_upd if ts_upd > 0.0 else now
       self.traffic_signal = new_ts
     else:
       self.traffic_signal = None
@@ -1189,8 +1330,9 @@ class CarrotNaviV2State:
     tbt = extract_v2_tbt(g_cur, g_next, nav_status)
     if tbt.get("active"):
       self.tbt = tbt
-      if updated_item in ("guidance_current", "guidance_next", "navigation_status") or self.last_tbt_updated_mono <= 0.0:
-        self.last_tbt_updated_mono = now
+      g_cur_rec = self._items.get("guidance_current")
+      g_cur_upd = float(g_cur_rec.get("updated_mono", 0.0) or 0.0) if isinstance(g_cur_rec, dict) else 0.0
+      self.last_tbt_updated_mono = g_cur_upd if g_cur_upd > 0.0 else now
     else:
       self.tbt = None
       self.last_tbt_updated_mono = 0.0
@@ -1210,12 +1352,14 @@ class CarrotNaviV2State:
       or bool(self.lane_guidance.get("active"))
       or bool(self.route_coords)
     )
-    if has_meaningful:
+    if has_meaningful and refresh_valid:
       self.last_valid_mono = now
 
-  def snapshot(self) -> dict[str, Any]:
+  def snapshot(self, now: float | None = None, *, notify_on_expire: bool = True) -> dict[str, Any]:
+    now_t = time.monotonic() if now is None else float(now)
     with self.lock:
-      return {
+      expired = self._expire_stale_locked(now_t)
+      snap = {
         "listening": self.listening,
         "connected": self.connected,
         "session_id": self.session_id,
@@ -1225,6 +1369,7 @@ class CarrotNaviV2State:
         "rx_packets": self.rx_packets,
         "rx_errors": self.rx_errors,
         "last_rx_mono": self.last_rx_mono,
+        "last_item_rx_mono": self.last_item_rx_mono,
         "last_valid_mono": self.last_valid_mono,
         "last_speed_updated_mono": self.last_speed_updated_mono,
         "last_ts_updated_mono": self.last_ts_updated_mono,
@@ -1242,6 +1387,9 @@ class CarrotNaviV2State:
         "route_curve": dict(self.route_curve),
         "route_coords": list(self.route_coords),
       }
+    if expired and notify_on_expire:
+      self._notify()
+    return snap
 
   def _notify(self) -> None:
     if self._on_update is not None:
@@ -1414,6 +1562,10 @@ class CarrotNaviV2Handler(socketserver.BaseRequestHandler):
     except Exception:
       return
 
+    if not is_lan_peer(client_ip):
+      self._send_http_error(403, "Forbidden: LAN peer required")
+      return
+
     ws_key = headers.get("sec-websocket-key")
     if not ws_key or headers.get("upgrade", "").lower() != "websocket":
       self._send_http_error(400, "Bad Request")
@@ -1486,11 +1638,11 @@ class CarrotNaviV2Handler(socketserver.BaseRequestHandler):
         if opcode == 0x09:  # Ping -> Pong
           self._send_ws(0x0A, payload[:125])
           if session_id:
-            state.touch_control(client_ip)
+            state.touch_control(client_ip, session_id)
           continue
         if opcode == 0x0A:  # Pong
           if session_id:
-            state.touch_control(client_ip)
+            state.touch_control(client_ip, session_id)
           continue
         if opcode != 0x01:
           continue
@@ -1512,7 +1664,13 @@ class CarrotNaviV2Handler(socketserver.BaseRequestHandler):
             state.record_error("unsupported_catalog_revision")
             continue
           ver = str(msg.get("app_version") or app_version or "")
-          session_id, rev = state.start_session(self.request, ver, client_ip)
+          started = state.try_start_session(self.request, ver, client_ip)
+          if started is None:
+            state.record_error("receiver_busy")
+            # WS Close frame code 1013 (Try Again Later)
+            self._send_ws(0x08, (1013).to_bytes(2, "big") + b"receiver_busy")
+            break
+          session_id, rev = started
           manifest = build_v2_manifest(
             session_id=session_id,
             revision=rev,
@@ -1527,7 +1685,7 @@ class CarrotNaviV2Handler(socketserver.BaseRequestHandler):
           state.record_error(f"proto_err:{msg.get('code', '')}:{msg.get('message', '')}")
         else:
           if session_id:
-            state.touch_control(client_ip)
+            state.touch_control(client_ip, session_id)
     except (EOFError, OSError):
       pass
     except Exception as exc:
@@ -1546,6 +1704,10 @@ class CarrotNaviV2Handler(socketserver.BaseRequestHandler):
     client_ip: str,
   ) -> None:
     self.request.settimeout(ITEM_SOCKET_TIMEOUT_S)
+    last_item_activity = time.monotonic()
+    if path_kind == "json":
+      if not state.register_item_socket(path_sid, path_name, self.request):
+        return
     try:
       while not srv.stop_event.is_set():
         with state.lock:
@@ -1555,7 +1717,11 @@ class CarrotNaviV2Handler(socketserver.BaseRequestHandler):
         try:
           opcode, payload = ws_read_message(self.request)
         except socket.timeout:
+          if (time.monotonic() - last_item_activity) > CONTROL_IDLE_TIMEOUT_S:
+            break
           continue
+
+        last_item_activity = time.monotonic()
 
         if opcode == 0x08:  # Close
           self._send_ws(0x08, b"")
@@ -1587,6 +1753,9 @@ class CarrotNaviV2Handler(socketserver.BaseRequestHandler):
       pass
     except Exception as exc:
       state.record_error(f"item:{path_name}:{exc}")
+    finally:
+      if path_kind == "json":
+        state.on_item_closed(path_sid, path_name, self.request)
 
 
 def start_carrot_navi_v2_server(

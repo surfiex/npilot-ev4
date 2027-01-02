@@ -41,12 +41,17 @@ const S = {
   obd: null,             // /api/obd/status payload
   ssh: null,             // /api/ssh_keys payload
   term: null,            // /api/terminal/state payload
-  termLastCount: 0,
+  termLastSeq: 0,
   termHistory: [],
   termHistIdx: -1,
   hudLiveStream: false,
   hudPreviewTs: 0,
+  hudBrightnessDragging: false,
+  stateEpoch: 0,
+  hudEpoch: 0,
   pendingSaves: new Set(),
+  pendingSaveCounts: new Map(),
+  pendingOriginals: new Map(),
   deferredPwaPrompt: null,
   alerts: [],
 };
@@ -73,28 +78,29 @@ const PRESETS = [
     id: 'balanced',
     name: '순정 균형',
     desc: 'EV4 기본 추천 튜닝 균형값',
-    changes: { scc_v3: { sccV3CurveSpeedFactor: 1.0, sccV3StopDistance: 4.0 } },
+    changes: { scc_v3: { curveSpeedFactor: 1.0, stopDistance: 5.0 } },
   },
   {
     id: 'comfort',
     name: '부드러운 승차감',
-    desc: '여유로운 차간거리와 완만한 커브 감속',
-    changes: { scc_v3: { sccV3CurveSpeedFactor: 0.92, sccV3StopDistance: 4.5 } },
+    desc: '여유로운 정차거리와 미리 감속하는 완만한 커브',
+    changes: { scc_v3: { curveSpeedFactor: 1.15, stopDistance: 5.5 } },
   },
   {
     id: 'highway',
     name: '고속 안정',
-    desc: '고속도로 추종 안정성 강화',
-    changes: { scc_v3: { sccV3CurveSpeedFactor: 1.05, sccV3StopDistance: 3.8 } },
+    desc: '밀착 정차거리와 경쾌한 고속 커브 추종',
+    changes: { scc_v3: { curveSpeedFactor: 0.95, stopDistance: 4.5 } },
   },
 ];
 
 const SOUND_PREVIEWS = [
-  { id: 'engage', label: '오토파일럿 활성화' },
-  { id: 'disengage', label: '오토파일럿 해제' },
-  { id: 'warning', label: '주의 경고음' },
-  { id: 'prompt', label: '안내 프롬프트' },
-  { id: 'cam', label: '단속카메라 알림' },
+  { id: 'hkmc_cutin_left', label: '끼어들기 (ccNC 톤)' },
+  { id: 'chime_cutin_left', label: '끼어들기 (차임음)' },
+  { id: 'chime_atc_left', label: 'ATC 차선변경·회전' },
+  { id: 'chime_overtake_start', label: '스마트 추월 안내' },
+  { id: 'chime_cits_red', label: 'C-ITS 적신호 정지' },
+  { id: 'chime_speed_bump', label: '과속방지턱 알림' },
 ];
 
 const poll = new PollManager({
@@ -165,8 +171,9 @@ function computeAlerts() {
   if (!st) return alerts;
   const git = st.system?.git || {};
   const gu = st.system?.git_updater || {};
-  if ((gu.behind || 0) > 0 || (git.behind || 0) > 0) {
-    const cnt = gu.behind || git.behind || 1;
+  const guBehind = Number(gu.status?.behind ?? gu.behind ?? git.behind ?? 0);
+  if (guBehind > 0) {
+    const cnt = guBehind;
     alerts.push({
       id: 'update',
       kind: 'accent',
@@ -415,6 +422,7 @@ function buildSearchItems() {
         action: () => {
           S.tab = 'settings';
           S.settingsCat = classifySettingCategory(gid, f.key);
+          S.settingsFilter = 'all';
           S.settingsQuery = f.label || f.key;
           renderCurrentView();
         },
@@ -431,6 +439,7 @@ function buildSearchItems() {
       action: () => {
         S.tab = 'settings';
         S.settingsCat = classifyParamCategory(p);
+        S.settingsFilter = 'all';
         S.settingsQuery = p.label || p.key;
         renderCurrentView();
       },
@@ -442,57 +451,328 @@ function buildSearchItems() {
 // ============================================================================
 // Data Mutations (nTune, Params, HUD) with History & Optimistic UI
 // ============================================================================
+const _saveQueues = new Map();
+
+function hasPendingStateSave() {
+  for (const id of S.pendingSaves) {
+    if (!id.startsWith('hud:')) return true;
+  }
+  return false;
+}
+
+function hasPendingHudSave() {
+  for (const id of S.pendingSaves) {
+    if (id.startsWith('hud:')) return true;
+  }
+  return false;
+}
+
+function hasOtherPendingStateSave(excludeSaveId = null) {
+  for (const id of S.pendingSaves) {
+    if (id.startsWith('hud:')) continue;
+    if (excludeSaveId && id === excludeSaveId) continue;
+    return true;
+  }
+  return false;
+}
+
+function hasPendingSettingSave() {
+  for (const id of S.pendingSaves) {
+    if (id.startsWith('ntune:') || id.startsWith('param:') || id.startsWith('param_cancel:')) return true;
+  }
+  return false;
+}
+
+function _mergePendingRebootParams(serverMap, ownedKeys, epBefore, saveId) {
+  if (!S.state || !serverMap || typeof serverMap !== 'object') return;
+  if (S.stateEpoch === epBefore && !hasOtherPendingStateSave(saveId)) {
+    S.state.pending_reboot_params = serverMap;
+    return;
+  }
+  if (!S.state.pending_reboot_params || typeof S.state.pending_reboot_params !== 'object') {
+    S.state.pending_reboot_params = {};
+  }
+  for (const k of ownedKeys) {
+    if (k in serverMap) S.state.pending_reboot_params[k] = serverMap[k];
+    else delete S.state.pending_reboot_params[k];
+  }
+}
+
+async function _refreshStateGuarded() {
+  const ep = S.stateEpoch;
+  const fresh = await apiGet('/api/state');
+  if (S.stateEpoch === ep && !hasPendingStateSave()) {
+    S.state = fresh;
+    return true;
+  }
+  return false;
+}
+
+function _beginPendingSave(saveId, originalVal) {
+  if (saveId.startsWith('hud:')) S.hudEpoch += 1;
+  else S.stateEpoch += 1;
+  const prevCount = S.pendingSaveCounts.get(saveId) || 0;
+  if (prevCount === 0 && originalVal !== undefined) {
+    S.pendingOriginals.set(saveId, originalVal);
+  }
+  S.pendingSaveCounts.set(saveId, prevCount + 1);
+  S.pendingSaves.add(saveId);
+}
+
+function _endPendingSave(saveId) {
+  const cur = S.pendingSaveCounts.get(saveId) || 0;
+  if (cur <= 1) {
+    S.pendingSaveCounts.delete(saveId);
+    S.pendingSaves.delete(saveId);
+    S.pendingOriginals.delete(saveId);
+  } else {
+    S.pendingSaveCounts.set(saveId, cur - 1);
+  }
+  if (saveId.startsWith('hud:')) S.hudEpoch += 1;
+  else S.stateEpoch += 1;
+}
+
+function _enqueueSave(queueKey, task) {
+  const prev = _saveQueues.get(queueKey) || Promise.resolve();
+  const run = prev.catch(() => {}).then(task);
+  const cleanup = run.finally(() => {
+    if (_saveQueues.get(queueKey) === run) _saveQueues.delete(queueKey);
+  });
+  _saveQueues.set(queueKey, run);
+  cleanup.catch(() => {});
+  return run;
+}
+
 async function saveNtuneValue(group, key, value, label = key) {
   const saveId = `ntune:${group}:${key}`;
-  S.pendingSaves.add(saveId);
-  const prev = S.state?.ntune?.[group]?.[key];
+  const currentVal = S.state?.ntune?.[group]?.[key];
+  _beginPendingSave(saveId, currentVal);
   if (S.state?.ntune?.[group]) S.state.ntune[group][key] = value;
-  try {
-    const res = await apiPost('/api/ntune', { group, values: { [key]: value } });
-    if (res.values && S.state?.ntune) S.state.ntune[group] = res.values;
-    LocalStore.pushHistory({ id: `${group}.${key}`, label, before: prev, after: value, kind: 'ntune', group, key });
-    showToast(`${label} 저장됨`, 'ok', 1600);
-  } catch (e) {
-    if (S.state?.ntune?.[group] && prev !== undefined) S.state.ntune[group][key] = prev;
-    showToast(`저장 실패: ${e.message}`, 'danger', 3200);
-    throw e;
-  } finally {
-    S.pendingSaves.delete(saveId);
-  }
+  return _enqueueSave(`ntune:${group}`, async () => {
+    try {
+      const epBefore = S.stateEpoch;
+      const res = await apiPost('/api/ntune', { group, values: { [key]: value } });
+      const hasNewerForKey = (S.pendingSaveCounts.get(saveId) || 0) > 1;
+      const committedBefore = S.pendingOriginals.get(saveId);
+      if (res.values && S.state?.ntune) {
+        if (!S.state.ntune[group]) S.state.ntune[group] = {};
+        for (const [rk, rv] of Object.entries(res.values)) {
+          if (rk === key && hasNewerForKey) continue;
+          if (rk !== key && S.pendingSaves.has(`ntune:${group}:${rk}`)) continue;
+          S.state.ntune[group][rk] = rv;
+        }
+        if (key in res.values) S.pendingOriginals.set(saveId, res.values[key]);
+      } else {
+        S.pendingOriginals.set(saveId, value);
+      }
+      if (res.pending_reboot_params) {
+        const ownedPending = (group === 'scc_v3' && key === 'sccBusMode') ? ['SccOnBus2'] : [];
+        _mergePendingRebootParams(res.pending_reboot_params, ownedPending, epBefore, saveId);
+      }
+      if (res.params_patch && S.state?.params) {
+        for (const [pk, pv] of Object.entries(res.params_patch)) {
+          if (S.pendingSaves.has(`param:${pk}`)) continue;
+          S.state.params[pk] = pv;
+        }
+      }
+      LocalStore.pushHistory({ id: `${group}.${key}`, label, before: committedBefore, after: value, kind: 'ntune', group, key });
+      showToast(`${label} 저장됨`, 'ok', 1600);
+    } catch (e) {
+      const hasNewer = () => (S.pendingSaveCounts.get(saveId) || 0) > 1;
+      const rollbackVal = S.pendingOriginals.get(saveId);
+      const isNetworkOr5xx = (!e.status || e.status >= 500 || e.name === 'TypeError');
+      if (isNetworkOr5xx) {
+        // Outcome uncertain: reconcile authoritative state without clobbering concurrent saves
+        const sy = window.scrollY;
+        let reconciled = false;
+        let skippedByNewer = hasNewer();
+        if (!skippedByNewer) {
+          const ep = S.stateEpoch;
+          try {
+            const fresh = await apiGet('/api/state');
+            if (hasNewer()) {
+              skippedByNewer = true;
+            } else if (fresh?.ntune) {
+              if (S.stateEpoch === ep && !hasOtherPendingStateSave(saveId)) {
+                S.state = fresh;
+              } else if (S.state?.ntune?.[group]) {
+                const fv = fresh.ntune?.[group]?.[key];
+                if (fv !== undefined) S.state.ntune[group][key] = fv;
+                else if (rollbackVal !== undefined) S.state.ntune[group][key] = rollbackVal;
+                if (group === 'common' && (key === 'screenMode' || key === 'screenOffOnroad')) {
+                  const partner = key === 'screenMode' ? 'screenOffOnroad' : 'screenMode';
+                  if (!S.pendingSaves.has(`ntune:common:${partner}`)) {
+                    const pfv = fresh.ntune?.common?.[partner];
+                    if (pfv !== undefined) S.state.ntune.common[partner] = pfv;
+                  }
+                }
+                if (
+                  group === 'scc_v3' && key === 'sccBusMode'
+                  && !S.pendingSaves.has('param:SccOnBus2')
+                  && !S.pendingSaves.has('param_cancel:SccOnBus2')
+                ) {
+                  if (S.state.params && fresh.params && 'SccOnBus2' in fresh.params) {
+                    S.state.params.SccOnBus2 = fresh.params.SccOnBus2;
+                  }
+                  if (S.state.pending_reboot_params) {
+                    if (fresh.pending_reboot_params && 'SccOnBus2' in fresh.pending_reboot_params) {
+                      S.state.pending_reboot_params.SccOnBus2 = fresh.pending_reboot_params.SccOnBus2;
+                    } else {
+                      delete S.state.pending_reboot_params.SccOnBus2;
+                    }
+                  }
+                }
+              }
+              reconciled = true;
+            }
+          } catch (_) {
+            if (hasNewer()) skippedByNewer = true;
+            else if (S.state?.ntune?.[group] && rollbackVal !== undefined) S.state.ntune[group][key] = rollbackVal;
+          }
+        }
+        if (!skippedByNewer) {
+          showToast(
+            reconciled
+              ? `통신 불안정: 서버 상태 재확인됨 (${e.message})`
+              : `통신 끊김: 변경이 반영되지 않았을 수 있어 복원됨 (${e.message})`,
+            'warn', 3200
+          );
+          if (S.tab === 'settings') window.scrollTo({ top: sy });
+        }
+      } else {
+        if (!hasNewer() && S.state?.ntune?.[group] && rollbackVal !== undefined) {
+          S.state.ntune[group][key] = rollbackVal;
+        }
+        showToast(`저장 거절: ${e.message}`, 'danger', 3200);
+      }
+      throw e;
+    } finally {
+      _endPendingSave(saveId);
+    }
+  });
 }
 
 async function saveParamValue(key, value, label = key) {
   const saveId = `param:${key}`;
-  S.pendingSaves.add(saveId);
-  const prev = S.state?.params?.[key];
+  const currentVal = S.state?.params?.[key];
+  _beginPendingSave(saveId, currentVal);
   if (S.state?.params) S.state.params[key] = value;
-  try {
-    const res = await apiPost('/api/params', { key, value });
-    if (S.state?.params && 'value' in res) S.state.params[key] = res.value;
-    LocalStore.pushHistory({ id: `param.${key}`, label, before: prev, after: value, kind: 'param', key });
-    showToast(res.requires_reboot ? `${label} 저장됨 (재부팅 시 반영)` : `${label} 저장됨`, 'ok', 1800);
-  } catch (e) {
-    if (S.state?.params && prev !== undefined) S.state.params[key] = prev;
-    showToast(`변경 실패: ${e.message}`, 'danger', 3200);
-    throw e;
-  } finally {
-    S.pendingSaves.delete(saveId);
-  }
+  return _enqueueSave(`param:${key}`, async () => {
+    try {
+      const epBefore = S.stateEpoch;
+      const res = await apiPost('/api/params', { key, value });
+      const hasNewerForKey = (S.pendingSaveCounts.get(saveId) || 0) > 1;
+      const committedBefore = S.pendingOriginals.get(saveId);
+      if (res.pending_reboot_params) {
+        _mergePendingRebootParams(res.pending_reboot_params, [key], epBefore, saveId);
+      }
+      if (res.queued) {
+        if (!hasNewerForKey && S.state?.params && committedBefore !== undefined) S.state.params[key] = committedBefore;
+        showToast(`${label} → 다음 재부팅 시 적용 예약됨`, 'ok', 2600);
+      } else if (res.unchanged) {
+        if ('value' in res) {
+          S.pendingOriginals.set(saveId, res.value);
+          if (!hasNewerForKey && S.state?.params) S.state.params[key] = res.value;
+        }
+        showToast(
+          res.cancelled ? `${label} 현재 적용값과 동일해 재부팅 예약 취소됨` : `${label} 이미 현재 적용값과 동일함`,
+          'ok', 2000
+        );
+      } else {
+        const appliedVal = ('value' in res) ? res.value : value;
+        S.pendingOriginals.set(saveId, appliedVal);
+        if (!hasNewerForKey && S.state?.params) S.state.params[key] = appliedVal;
+        LocalStore.pushHistory({ id: `param.${key}`, label, before: committedBefore, after: appliedVal, kind: 'param', key });
+        showToast(res.requires_reboot ? `${label} 저장됨 (재부팅 시 반영)` : `${label} 저장됨`, 'ok', 1800);
+      }
+    } catch (e) {
+      const hasNewer = () => (S.pendingSaveCounts.get(saveId) || 0) > 1;
+      const rollbackVal = S.pendingOriginals.get(saveId);
+      const isNetworkOr5xx = (!e.status || e.status >= 500 || e.name === 'TypeError');
+      if (isNetworkOr5xx) {
+        const sy = window.scrollY;
+        let reconciled = false;
+        let skippedByNewer = hasNewer();
+        if (!skippedByNewer) {
+          const ep = S.stateEpoch;
+          try {
+            const fresh = await apiGet('/api/state');
+            if (hasNewer()) {
+              skippedByNewer = true;
+            } else if (fresh?.params) {
+              if (S.stateEpoch === ep && !hasOtherPendingStateSave(saveId)) {
+                S.state = fresh;
+              } else if (S.state?.params) {
+                if (key in fresh.params) S.state.params[key] = fresh.params[key];
+                else if (rollbackVal !== undefined) S.state.params[key] = rollbackVal;
+                if (S.state.pending_reboot_params) {
+                  if (fresh.pending_reboot_params && key in fresh.pending_reboot_params) {
+                    S.state.pending_reboot_params[key] = fresh.pending_reboot_params[key];
+                  } else {
+                    delete S.state.pending_reboot_params[key];
+                  }
+                }
+              }
+              reconciled = true;
+            }
+          } catch (_) {
+            if (hasNewer()) skippedByNewer = true;
+            else if (S.state?.params && rollbackVal !== undefined) S.state.params[key] = rollbackVal;
+          }
+        }
+        if (!skippedByNewer) {
+          showToast(
+            reconciled
+              ? `통신 불안정: 서버 상태 재확인됨 (${e.message})`
+              : `통신 끊김: 변경이 반영되지 않았을 수 있어 복원됨 (${e.message})`,
+            'warn', 3200
+          );
+          if (S.tab === 'settings') window.scrollTo({ top: sy });
+        }
+      } else {
+        if (!hasNewer() && S.state?.params && rollbackVal !== undefined) S.state.params[key] = rollbackVal;
+        showToast(`변경 거절: ${e.message}`, 'danger', 3200);
+      }
+      throw e;
+    } finally {
+      _endPendingSave(saveId);
+    }
+  });
+}
+
+async function cancelPendingRebootParam(key, label = key) {
+  const saveId = `param_cancel:${key}`;
+  _beginPendingSave(saveId);
+  return _enqueueSave(`param:${key}`, async () => {
+    try {
+      const epBefore = S.stateEpoch;
+      const res = await apiPost('/api/params/pending/cancel', { key });
+      _mergePendingRebootParams(res.pending_reboot_params || {}, [key], epBefore, saveId);
+      showToast(`${label} 재부팅 예약 취소됨`, 'ok', 1800);
+    } catch (e) {
+      showToast(`예약 취소 실패: ${e.message}`, 'danger', 2800);
+    } finally {
+      _endPendingSave(saveId);
+    }
+  });
 }
 
 async function saveHudConfig(patch, toastLabel = '') {
   const keys = Object.keys(patch);
-  keys.forEach((k) => S.pendingSaves.add(`hud:${k}`));
-  try {
-    const res = await apiPost('/api/hud', patch);
-    S.hud = { config: res.config, status: res.status };
-    if (toastLabel) showToast(toastLabel, 'ok', 1500);
-    refreshHudPreviewImage();
-  } catch (e) {
-    showToast(`HUD 설정 오류: ${e.message}`, 'danger', 3000);
-  } finally {
-    keys.forEach((k) => S.pendingSaves.delete(`hud:${k}`));
-  }
+  keys.forEach((k) => _beginPendingSave(`hud:${k}`));
+  return _enqueueSave('hud', async () => {
+    try {
+      const res = await apiPost('/api/hud', patch);
+      S.hud = { config: res.config, status: res.status };
+      if (toastLabel) showToast(toastLabel, 'ok', 1500);
+      refreshHudPreviewImage();
+    } catch (e) {
+      showToast(`HUD 설정 오류: ${e.message}`, 'danger', 3000);
+    } finally {
+      keys.forEach((k) => _endPendingSave(`hud:${k}`));
+      patchHudLiveMetrics();
+    }
+  });
 }
 
 function dashcamBadgeMeta(dc, onroad) {
@@ -547,9 +827,10 @@ function patchDashcamAndSccLive() {
 
 async function toggleDashcamMode(nextEnabled, swBtn) {
   if (S.pendingSaves.has('dashcam')) return;
-  S.pendingSaves.add('dashcam');
+  _beginPendingSave('dashcam');
   if (swBtn) swBtn.disabled = true;
   try {
+    const epBefore = S.stateEpoch;
     const res = await apiPost('/api/dashcam', { enabled: Boolean(nextEnabled) });
     if (S.state?.device) {
       S.state.device.dashcam = res.dashcam || {
@@ -560,6 +841,9 @@ async function toggleDashcamMode(nextEnabled, swBtn) {
     if (S.state?.params) {
       S.state.params.OpenpilotEnabledToggle = !Boolean(res.dashcam_mode);
     }
+    if (res.pending_reboot_params) {
+      _mergePendingRebootParams(res.pending_reboot_params, ['OpenpilotEnabledToggle'], epBefore, 'dashcam');
+    }
     updateTopbarStatus();
     showToast(res.message || (res.dashcam_mode ? '대시캠 모드 ON' : '대시캠 모드 OFF'), 'ok', 2800);
   } catch (e) {
@@ -569,7 +853,7 @@ async function toggleDashcamMode(nextEnabled, swBtn) {
     }
     showToast(`전환 실패: ${e.message}`, 'danger', 3400);
   } finally {
-    S.pendingSaves.delete('dashcam');
+    _endPendingSave('dashcam');
     patchDashcamAndSccLive();
   }
 }
@@ -712,12 +996,32 @@ function patchHudLiveMetrics() {
     }
   }
 
-  if (!S.pendingSaves.has('hud:brightness')) {
+  if (!S.hudBrightnessDragging && !S.pendingSaves.has('hud:brightness')) {
     const sl = document.getElementById('hud-br-slider');
     const lbl = document.getElementById('hud-br-val');
     if (sl && Number(sl.value) !== Number(cfg.brightness)) sl.value = String(cfg.brightness ?? 78);
     if (lbl) lbl.textContent = `${cfg.brightness ?? 78}%`;
   }
+  if (!S.pendingSaves.has('hud:page') && cfg.page != null) {
+    document.querySelectorAll('[data-hud-page]').forEach((b) => {
+      const on = Number(b.dataset.hudPage) === Number(cfg.page);
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', String(on));
+    });
+  }
+  document.querySelectorAll('#hud-ctrl-list [role="switch"][data-hud-key]').forEach((sw) => {
+    const k = sw.dataset.hudKey;
+    if (!k || S.pendingSaves.has(`hud:${k}`) || !(k in cfg)) return;
+    const want = Boolean(cfg[k]);
+    if (typeof sw.setChecked === 'function') sw.setChecked(want);
+    else sw.setAttribute('aria-checked', String(want));
+  });
+  document.querySelectorAll('#hud-ctrl-list select[data-hud-key]').forEach((sel) => {
+    const k = sel.dataset.hudKey;
+    if (!k || S.pendingSaves.has(`hud:${k}`) || !(k in cfg)) return;
+    const want = String(cfg[k]);
+    if (sel.value !== want) sel.value = want;
+  });
 }
 
 function renderDriveHud(root) {
@@ -823,6 +1127,7 @@ function renderDriveHud(root) {
       checked: Boolean(val),
       onChange: (next) => saveHudConfig({ [key]: next }, `${title}: ${next ? '켜짐' : '꺼짐'}`),
     });
+    sw.dataset.hudKey = key;
     li.appendChild(sw);
     list.appendChild(li);
   };
@@ -849,11 +1154,20 @@ function renderDriveHud(root) {
   `;
   const brSlider = liBr.querySelector('#hud-br-slider');
   const brVal = liBr.querySelector('#hud-br-val');
+  const endBrDrag = () => { S.hudBrightnessDragging = false; };
   brSlider.addEventListener('input', () => {
-    S.pendingSaves.add('hud:brightness');
+    S.hudBrightnessDragging = true;
     brVal.textContent = `${brSlider.value}%`;
   });
-  brSlider.addEventListener('change', () => saveHudConfig({ brightness: Number(brSlider.value) }, `밝기 ${brSlider.value}%`));
+  brSlider.addEventListener('pointerup', endBrDrag);
+  brSlider.addEventListener('pointercancel', endBrDrag);
+  brSlider.addEventListener('touchend', endBrDrag);
+  brSlider.addEventListener('touchcancel', endBrDrag);
+  brSlider.addEventListener('blur', endBrDrag);
+  brSlider.addEventListener('change', () => {
+    S.hudBrightnessDragging = false;
+    saveHudConfig({ brightness: Number(brSlider.value) }, `밝기 ${brSlider.value}%`);
+  });
   list.appendChild(liBr);
 
   // Theme & FPS select rows
@@ -866,6 +1180,7 @@ function renderDriveHud(root) {
     const sel = document.createElement('select');
     sel.className = 'np-select';
     sel.style.width = '164px';
+    sel.dataset.hudKey = key;
     sel.setAttribute('aria-label', title);
     opts.forEach(([v, lbl]) => {
       const o = document.createElement('option');
@@ -1027,8 +1342,8 @@ function renderDriveLive(root) {
       <div class="np-metrics-grid">
         <div class="np-metric-box"><div class="np-metric-lbl">현재 속도</div><div class="np-metric-val" id="lv-spd">${Math.round(dev.v_kph || 0)} km/h</div></div>
         <div class="np-metric-box"><div class="np-metric-lbl">기어 · 제어</div><div class="np-metric-val" id="lv-gear">${escapeHtml(dev.gear || 'P')} · ${dev.engaged ? 'ON' : 'OFF'}</div></div>
-        <div class="np-metric-box"><div class="np-metric-lbl">장치 온도</div><div class="np-metric-val" id="lv-temp">${health.max_temp_c ?? '—'}°C</div></div>
-        <div class="np-metric-box"><div class="np-metric-lbl">메모리 사용</div><div class="np-metric-val" id="lv-mem">${health.mem_used_pct ?? '—'}%</div></div>
+        <div class="np-metric-box"><div class="np-metric-lbl">장치 온도</div><div class="np-metric-val" id="lv-temp">${(health.cpu_temp_c ?? health.max_temp_c) ?? '—'}°C</div></div>
+        <div class="np-metric-box"><div class="np-metric-lbl">메모리 사용</div><div class="np-metric-val" id="lv-mem">${(health.mem?.used_pct ?? health.mem_used_pct) ?? '—'}%</div></div>
       </div>
     </section>
     <section class="np-card">
@@ -1080,13 +1395,18 @@ function renderDriveLive(root) {
     lvSw.id = 'lv-dc-sw';
     lvDcHost.appendChild(lvSw);
   }
-  root.querySelector('#btn-navi-ref')?.addEventListener('click', async () => {
+  root.querySelector('#btn-navi-ref')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
     try {
-      S.hud = await apiGet('/api/hud');
-      renderDriveLive(root);
+      const ep = S.hudEpoch;
+      const fresh = await apiGet('/api/hud');
+      if (S.hudEpoch === ep && !hasPendingHudSave()) S.hud = fresh;
+      if (S.tab === 'drive' && S.driveSub === 'live' && btn.isConnected) {
+        renderDriveLive(root);
+      }
       showToast('내비·TBT 수신 상태를 갱신했습니다.', 'ok');
-    } catch (e) {
-      showToast(`갱신 실패: ${e.message}`, 'danger');
+    } catch (err) {
+      showToast(`갱신 실패: ${err.message}`, 'danger');
     }
   });
 }
@@ -1094,6 +1414,8 @@ function renderDriveLive(root) {
 // ============================================================================
 // TAB 2: 로그 (Logs — Tuning Advisor & Saved Trips)
 // ============================================================================
+let _advisorReqSeq = 0;
+
 async function renderLogsTab(root) {
   if (S.tripDetail) {
     renderTripDetail(root, S.tripDetail);
@@ -1116,30 +1438,38 @@ async function renderLogsTab(root) {
       renderLogsTab(root);
     });
   });
-  root.querySelector('#btn-snap-trip')?.addEventListener('click', async () => {
+  root.querySelector('#btn-snap-trip')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
     try {
       await apiPost('/api/drive_summary/snapshot', {});
       showToast('현재 주행 세션을 저장했습니다.', 'ok');
       S.summaries = await apiGet('/api/drive_summary');
-      renderLogsTab(root);
-    } catch (e) {
-      showToast(e.message, 'warn');
+      if (S.tab === 'logs' && !S.tripDetail && btn.isConnected) renderLogsTab(root);
+    } catch (err) {
+      showToast(err.message, 'warn');
     }
   });
 
   const host = root.querySelector('#logs-body');
   if (S.logsSub === 'advisor') {
+    const reqSeq = ++_advisorReqSeq;
     try {
-      S.advisor = await apiGet(`/api/tune_advisor?scope=${S.advisorScope}&max_trips=5`);
+      const adv = await apiGet(`/api/tune_advisor?scope=${S.advisorScope}&max_trips=5`);
+      if (reqSeq !== _advisorReqSeq || S.tab !== 'logs' || S.logsSub !== 'advisor' || !host.isConnected) return;
+      S.advisor = adv;
       renderAdvisorBody(host);
     } catch (e) {
+      if (reqSeq !== _advisorReqSeq || S.tab !== 'logs' || S.logsSub !== 'advisor' || !host.isConnected) return;
       host.innerHTML = `<div class="np-card np-card-pad" style="color:var(--danger);">어드바이저 로드 실패: ${escapeHtml(e.message)}</div>`;
     }
   } else {
     try {
-      S.summaries = await apiGet('/api/drive_summary');
+      const sums = await apiGet('/api/drive_summary');
+      if (!host.isConnected) return;
+      S.summaries = sums;
       renderTripsBody(host);
     } catch (e) {
+      if (!host.isConnected) return;
       host.innerHTML = `<div class="np-card np-card-pad" style="color:var(--danger);">주행 기록 로드 실패: ${escapeHtml(e.message)}</div>`;
     }
   }
@@ -1148,12 +1478,16 @@ async function renderLogsTab(root) {
 function renderAdvisorBody(host) {
   const adv = S.advisor || {};
   const recs = Array.isArray(adv.recommendations) ? adv.recommendations : [];
+  const readyObj = (adv.readiness && typeof adv.readiness === 'object') ? adv.readiness : null;
+  const isReady = Boolean(adv.ready || readyObj?.level === 'ready');
+  const subtitle = adv.summary || readyObj?.label || adv.readiness_reason || '최근 주행 데이터를 종합 분석합니다.';
+  const tripsAnalyzed = adv.trips_analyzed ?? adv.trip_count ?? 0;
   host.innerHTML = `
     <section class="np-card np-card-pad">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
         <div>
           <strong style="font-size:var(--text-base);">데이터 기반 튜닝 진단</strong>
-          <div style="font-size:var(--text-xs);color:var(--fg-muted);">${escapeHtml(adv.summary || adv.readiness_reason || '최근 주행 데이터를 종합 분석합니다.')}</div>
+          <div style="font-size:var(--text-xs);color:var(--fg-muted);">${escapeHtml(subtitle)}</div>
         </div>
         <div class="np-seg">
           <button type="button" class="np-seg-btn ${S.advisorScope === 'multi' ? 'active' : ''}" data-sc="multi">최근 5주행</button>
@@ -1161,8 +1495,8 @@ function renderAdvisorBody(host) {
         </div>
       </div>
       <div class="np-chips" style="margin-bottom:0;">
-        <span class="np-badge ${adv.ready ? 'np-badge-ok' : 'np-badge-warn'}">${adv.ready ? '분석 준비 완료' : '데이터 수집 중'}</span>
-        <span class="np-badge">분석 주행 ${adv.trip_count ?? 0}건</span>
+        <span class="np-badge ${isReady ? 'np-badge-ok' : 'np-badge-warn'}">${isReady ? '분석 준비 완료' : '데이터 수집 중'}</span>
+        <span class="np-badge">분석 주행 ${tripsAnalyzed}건</span>
         <span class="np-badge">추천 항목 ${recs.length}개</span>
       </div>
     </section>
@@ -1171,36 +1505,58 @@ function renderAdvisorBody(host) {
       <h2 class="np-card-title">추천 조정 항목</h2>
       ${recs.length ? `
         <ul class="np-list">
-          ${recs.map((r, i) => `
+          ${recs.map((r, i) => {
+            const recVal = r.recommended ?? r.suggested;
+            return `
             <li class="np-row np-setting-row">
               <div class="np-row-main">
                 <div class="np-row-label">${escapeHtml(r.title || r.key || '추천 항목')}</div>
                 <div class="np-row-desc">${escapeHtml(r.reason || r.detail || '')}</div>
-                ${r.current != null && r.suggested != null ? `<div class="np-row-key" style="display:block;">${escapeHtml(r.group || '')}.${escapeHtml(r.key || '')}: ${r.current} → <strong style="color:var(--accent);">${r.suggested}</strong></div>` : ''}
+                ${r.current != null && recVal != null ? `<div class="np-row-key" style="display:block;">${escapeHtml(r.group || '')}.${escapeHtml(r.key || '')}: ${r.current} → <strong style="color:var(--accent);">${recVal}</strong></div>` : ''}
               </div>
               <div class="np-row-end">
-                ${r.group && r.key && r.suggested != null ? `<button type="button" class="np-btn np-btn-sm np-btn-primary" data-rec-apply="${i}">적용</button>` : ''}
+                ${r.group && r.key && recVal != null ? `<button type="button" class="np-btn np-btn-sm np-btn-primary" data-rec-apply="${i}">적용</button>` : ''}
               </div>
             </li>
-          `).join('')}
+          `;
+          }).join('')}
         </ul>
       ` : '<div class="np-card-pad" style="color:var(--fg-muted);font-size:var(--text-sm);">현재 파라미터 상태가 양호합니다. 추가 조정이 필요하지 않습니다.</div>'}
     </section>
   `;
   host.querySelectorAll('[data-sc]').forEach((b) => {
     b.addEventListener('click', async () => {
-      S.advisorScope = b.dataset.sc;
-      S.advisor = await apiGet(`/api/tune_advisor?scope=${S.advisorScope}&max_trips=5`);
-      renderAdvisorBody(host);
+      const reqSeq = ++_advisorReqSeq;
+      const prevScope = S.advisorScope;
+      const nextScope = b.dataset.sc;
+      S.advisorScope = nextScope;
+      host.querySelectorAll('[data-sc]').forEach((btn) => btn.classList.toggle('active', btn.dataset.sc === nextScope));
+      try {
+        const adv = await apiGet(`/api/tune_advisor?scope=${nextScope}&max_trips=5`);
+        if (reqSeq !== _advisorReqSeq || S.tab !== 'logs' || S.logsSub !== 'advisor' || !host.isConnected) return;
+        S.advisor = adv;
+        renderAdvisorBody(host);
+      } catch (e) {
+        if (reqSeq !== _advisorReqSeq) return;
+        S.advisorScope = prevScope;
+        if (S.tab === 'logs' && S.logsSub === 'advisor' && host.isConnected) renderAdvisorBody(host);
+        showToast(`어드바이저 조회 실패: ${e.message}`, 'danger');
+      }
     });
   });
   host.querySelectorAll('[data-rec-apply]').forEach((b) => {
     b.addEventListener('click', async () => {
       const r = recs[Number(b.dataset.recApply)];
       if (!r) return;
-      await saveNtuneValue(r.group, r.key, r.suggested, r.title || r.key);
-      b.textContent = '적용됨';
+      const recVal = r.recommended ?? r.suggested;
+      if (recVal == null) return;
       b.disabled = true;
+      try {
+        await saveNtuneValue(r.group, r.key, recVal, r.title || r.key);
+        if (b.isConnected) b.textContent = '적용됨';
+      } catch (_) {
+        if (b.isConnected) b.disabled = false;
+      }
     });
   });
 }
@@ -1215,17 +1571,22 @@ function renderTripsBody(host) {
     <section class="np-card">
       <h2 class="np-card-title">저장된 주행 기록 (${list.length})</h2>
       <ul class="np-list">
-        ${list.map((t) => `
+        ${list.map((t) => {
+          const engPct = t.engaged_pct != null
+            ? Number(t.engaged_pct)
+            : (t.engaged_ratio != null ? Number(t.engaged_ratio) * 100 : null);
+          return `
           <li>
             <button type="button" class="np-row" data-trip="${escapeHtml(t.name)}">
               <div class="np-row-main">
                 <div class="np-row-label">${escapeHtml(t.started_at || t.name)}</div>
-                <div class="np-row-desc">${t.distance_km != null ? `${Number(t.distance_km).toFixed(1)} km` : ''} · ${(t.duration_s != null ? `${Math.round(t.duration_s / 60)}분` : (t.duration_min != null ? `${Math.round(t.duration_min)}분` : '—'))} · 오토파일럿 ${t.engaged_pct != null ? `${Math.round(t.engaged_pct)}%` : '—'}</div>
+                <div class="np-row-desc">${t.distance_km != null ? `${Number(t.distance_km).toFixed(1)} km` : ''} · ${(t.duration_s != null ? `${Math.round(t.duration_s / 60)}분` : (t.duration_min != null ? `${Math.round(t.duration_min)}분` : '—'))} · 오토파일럿 ${engPct != null ? `${Math.round(engPct)}%` : '—'}</div>
               </div>
               <span class="np-row-end"><span class="np-row-chevron">${icon('chevronRight', 18)}</span></span>
             </button>
           </li>
-        `).join('')}
+        `;
+        }).join('')}
       </ul>
     </section>
   `;
@@ -1233,6 +1594,7 @@ function renderTripsBody(host) {
     b.addEventListener('click', async () => {
       try {
         const data = await apiGet(`/api/drive_summary/item?name=${encodeURIComponent(b.dataset.trip)}`);
+        if (S.tab !== 'logs' || !b.isConnected) return;
         S.tripDetail = { name: b.dataset.trip, data };
         renderLogsTab(document.getElementById('view-root'));
       } catch (e) {
@@ -1270,7 +1632,8 @@ function renderTripDetail(root, trip) {
     </section>
   `;
   root.querySelector('#btn-trip-back')?.addEventListener('click', () => { S.tripDetail = null; renderLogsTab(root); });
-  root.querySelector('#btn-trip-del')?.addEventListener('click', async () => {
+  root.querySelector('#btn-trip-del')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
     const ok = await confirmAction({
       title: '주행 리포트 삭제',
       message: `${trip.name} 기록을 삭제하시겠습니까?`,
@@ -1278,10 +1641,14 @@ function renderTripDetail(root, trip) {
       danger: true,
     });
     if (!ok) return;
-    await apiPost('/api/drive_summary/delete', { name: trip.name });
-    showToast('리포트를 삭제했습니다.', 'ok');
-    S.tripDetail = null;
-    renderLogsTab(root);
+    try {
+      await apiPost('/api/drive_summary/delete', { name: trip.name });
+      showToast('리포트를 삭제했습니다.', 'ok');
+      S.tripDetail = null;
+      if (S.tab === 'logs' && btn.isConnected) renderLogsTab(root);
+    } catch (err) {
+      showToast(`삭제 실패: ${err.message}`, 'danger');
+    }
   });
 }
 
@@ -1363,10 +1730,11 @@ function collectAllSettings() {
       defaultVal: p.default,
       paramKind: p.kind,
       choices: p.choices || null,
-      choiceLabels: p.choice_labels || null,
+      choiceLabels: Array.isArray(p.labels) ? p.labels : (p.choice_labels || null),
       min: Number(p.min ?? 0),
       max: Number(p.max ?? 100),
-      step: 1,
+      step: Number(p.step ?? 1),
+      unit: p.unit || '',
       requiresReboot: Boolean(p.requires_reboot),
       modified: p.default != null && String(val) !== String(p.default),
       cat: classifyParamCategory(p),
@@ -1381,6 +1749,16 @@ function formatSettingValue(item, rawVal) {
     if (idx >= 0 && Array.isArray(item.choiceLabels) && item.choiceLabels[idx] != null) {
       return `${item.choiceLabels[idx]} (${rawVal})`;
     }
+  }
+  if (item.kind === 'param' && item.paramKind === 'car_select' && (rawVal === '' || rawVal == null)) {
+    return '자동 인식 (기본)';
+  }
+  if (item.kind === 'param' && item.paramKind === 'choice_int' && Array.isArray(item.choices)) {
+    const idx = item.choices.findIndex((c) => Number(c) === Number(rawVal));
+    const lbl = Array.isArray(item.choiceLabels)
+      ? (idx >= 0 ? item.choiceLabels[idx] : null)
+      : (item.choiceLabels?.[String(rawVal)] ?? null);
+    if (lbl != null) return `${lbl} (${rawVal})`;
   }
   return String(rawVal ?? '—');
 }
@@ -1423,9 +1801,13 @@ function openSettingDetailDialog(item, onUpdated) {
       ...(item.defaultVal != null ? [{
         label: '기본값 복원',
         onClick: async () => {
-          if (item.kind === 'ntune') await saveNtuneValue(item.group, item.key, item.defaultVal, item.label);
-          else await saveParamValue(item.key, item.defaultVal, item.label);
-          onUpdated();
+          try {
+            if (item.kind === 'ntune') await saveNtuneValue(item.group, item.key, item.defaultVal, item.label);
+            else await saveParamValue(item.key, item.defaultVal, item.label);
+          } catch (_) {
+            // toast already shown by saveNtuneValue / saveParamValue
+          }
+          if (!hasPendingSettingSave()) onUpdated();
         },
       }] : []),
       { label: '닫기', variant: 'primary' },
@@ -1435,10 +1817,15 @@ function openSettingDetailDialog(item, onUpdated) {
         b.addEventListener('click', async () => {
           const h = hist[Number(b.dataset.undoIdx)];
           if (!h) return;
-          if (h.kind === 'ntune') await saveNtuneValue(h.group, h.key, h.before, h.label);
-          else await saveParamValue(h.key, h.before, h.label);
+          b.disabled = true;
+          try {
+            if (h.kind === 'ntune') await saveNtuneValue(h.group, h.key, h.before, h.label);
+            else await saveParamValue(h.key, h.before, h.label);
+          } catch (_) {
+            // toast already shown by saveNtuneValue / saveParamValue
+          }
           close();
-          onUpdated();
+          if (!hasPendingSettingSave()) onUpdated();
         });
       });
     },
@@ -1481,11 +1868,17 @@ function openProfilesDialog() {
       b.addEventListener('click', async () => {
         const p = profiles[Number(b.dataset.pa)];
         if (!p) return;
-        await apiPost('/api/ntune/import', { ntune: p.ntune });
-        S.state = await apiGet('/api/state');
-        showToast(`프로필 "${p.name}" 적용 완료`, 'ok');
-        close();
-        renderCurrentView();
+        try {
+          await apiPost('/api/ntune/import', { ntune: p.ntune });
+          S.stateEpoch += 1;
+          await _refreshStateGuarded().catch(() => {});
+          updateTopbarStatus();
+          showToast(`프로필 "${p.name}" 적용 완료`, 'ok');
+          close();
+          if (!hasPendingStateSave()) renderCurrentView();
+        } catch (err) {
+          showToast(`프로필 적용 실패: ${err.message}`, 'danger');
+        }
       });
     });
     host.querySelectorAll('[data-pd]').forEach((b) => {
@@ -1506,6 +1899,260 @@ function openProfilesDialog() {
   });
 }
 
+const SETTINGS_ALIASES = {
+  '핸들': '조향',
+  '조향': '핸들',
+  '깜빡이': '방향지시등',
+  '방향지시등': '깜빡이',
+  '차선': '차로',
+  '차로': '차선',
+  '브레이크': '감속',
+  '감속': '브레이크',
+  '신호': '초록불',
+  '초록불': '신호',
+  '구간': '평균속도',
+  '밝기': '화면',
+  '회생': '감속',
+  '크루즈': 'scc',
+};
+
+function matchesSettingQuery(it, rawQ) {
+  const q = String(rawQ || '').normalize('NFKC').trim().toLowerCase();
+  if (!q) return true;
+  const hay = `${it.label} ${it.desc} ${it.key}`.normalize('NFKC').toLowerCase();
+  if (hay.includes(q)) return true;
+  for (const [k, v] of Object.entries(SETTINGS_ALIASES)) {
+    if (q.includes(k) && hay.includes(q.replaceAll(k, v))) return true;
+  }
+  return false;
+}
+
+function _refreshSettingsView(root) {
+  if (S.tab !== 'settings') return;
+  const ul = root.querySelector('#set-items-list');
+  if (ul) {
+    const qNow = S.settingsQuery.trim().toLowerCase();
+    const all = collectAllSettings();
+    const favs = LocalStore.getFavorites();
+    const filtered = all.filter((it) => {
+      if (S.settingsCat && it.cat !== S.settingsCat) return false;
+      if (S.settingsFilter === 'fav' && !favs.has(it.id)) return false;
+      if (S.settingsFilter === 'mod' && !it.modified) return false;
+      if (qNow && !matchesSettingQuery(it, qNow)) return false;
+      return true;
+    });
+    const meta = root.querySelector('.np-subhead-meta');
+    if (meta) meta.textContent = `${filtered.length}개`;
+    _renderSettingsRows(ul, filtered, favs, qNow, root);
+    return;
+  }
+  renderSettingsTab(root);
+}
+
+function _renderSettingsRows(ul, filtered, favs, q, root) {
+  ul.innerHTML = '';
+  if (!filtered.length) {
+    ul.innerHTML = '<li class="np-row"><div class="np-row-desc">표시할 설정 항목이 없습니다.</div></li>';
+    return;
+  }
+  const runSave = async (fn) => {
+    const sy = window.scrollY;
+    try {
+      await fn();
+    } catch (_) {
+      // toast already shown by saveNtuneValue / saveParamValue
+    }
+    if (!hasPendingSettingSave()) {
+      _refreshSettingsView(root);
+      if (S.tab === 'settings') window.scrollTo({ top: sy });
+    }
+  };
+  const onroad = Boolean(S.state?.device?.onroad);
+  const pendingReboot = S.state?.pending_reboot_params || {};
+  filtered.forEach((it) => {
+    const li = document.createElement('li');
+    li.className = 'np-row np-setting-row';
+    li.dataset.settingId = it.id;
+    const isFav = favs.has(it.id);
+    const locked = Boolean(it.requiresReboot && onroad);
+    const queuedEntry = (it.kind === 'param') ? pendingReboot[it.key] : null;
+    const queuedValText = queuedEntry
+      ? ((it.paramKind === 'car_select' && (queuedEntry.value === '' || queuedEntry.value == null))
+          ? '자동 인식'
+          : formatSettingValue(it, queuedEntry.value))
+      : '';
+    const queuedLabel = queuedEntry ? `재부팅 예약됨 (${escapeHtml(queuedValText)})` : '';
+
+    const main = document.createElement('div');
+    main.className = 'np-row-main';
+    main.innerHTML = `
+      <div class="np-row-label">
+        <button type="button" class="np-icon-btn" data-fav-btn style="min-width:30px;min-height:30px;color:${isFav ? 'var(--accent)' : 'var(--fg-subtle)'};" aria-label="즐겨찾기 토글">
+          ${icon(isFav ? 'starFilled' : 'star', 16)}
+        </button>
+        <button type="button" data-detail-btn style="border:none;background:none;padding:0;text-align:left;cursor:pointer;font-weight:650;color:var(--fg);">
+          ${escapeHtml(it.label)}
+        </button>
+        ${it.modified ? '<span class="np-badge np-badge-accent">수정</span>' : ''}
+        ${queuedEntry ? `<span class="np-badge np-badge-accent">${queuedLabel}</span>` : (locked ? '<span class="np-badge np-badge-warn">재부팅 예약</span>' : '')}
+        ${(!S.settingsCat && q && it.cat) ? `<button type="button" class="np-chip" data-jump-cat="${escapeHtml(it.cat)}" style="font-size:11px;padding:1px 6px;">→ 원래 위치</button>` : ''}
+        ${queuedEntry ? `<button type="button" class="np-chip" data-cancel-pending="${escapeHtml(it.key)}" style="font-size:11px;padding:1px 6px;">예약 취소</button>` : ''}
+      </div>
+      ${it.desc ? `<div class="np-row-desc">${escapeHtml(it.desc)}</div>` : ''}
+      <div class="np-row-key">${escapeHtml(it.id)}</div>
+    `;
+    main.querySelector('[data-jump-cat]')?.addEventListener('click', () => {
+      S.settingsCat = it.cat;
+      S.settingsFilter = 'all';
+      S.settingsQuery = '';
+      renderSettingsTab(root);
+      const targetRow = root.querySelector(`[data-setting-id="${CSS.escape(it.id)}"]`);
+      targetRow?.scrollIntoView({ block: 'center' });
+    });
+    main.querySelector('[data-cancel-pending]')?.addEventListener('click', () => {
+      runSave(() => cancelPendingRebootParam(it.key, it.label));
+    });
+    main.querySelector('[data-fav-btn]')?.addEventListener('click', () => {
+      LocalStore.toggleFavorite(it.id);
+      renderSettingsTab(root);
+    });
+    main.querySelector('[data-detail-btn]')?.addEventListener('click', () => {
+      openSettingDetailDialog(it, () => _refreshSettingsView(root));
+    });
+
+    const end = document.createElement('div');
+    end.className = 'np-row-end';
+    if (it.kind === 'ntune' && it.isBool) {
+      end.appendChild(createSwitch({
+        label: it.label,
+        checked: Number(it.value) >= 0.5,
+        onChange: (next) => runSave(() => saveNtuneValue(it.group, it.key, next ? 1 : 0, it.label)),
+      }));
+    } else if (it.kind === 'ntune' && it.ntuneKind === 'choice' && Array.isArray(it.choices) && it.choices.length) {
+      const sel = document.createElement('select');
+      sel.className = 'np-select';
+      sel.style.width = '190px';
+      sel.setAttribute('aria-label', it.label);
+      it.choices.forEach((cVal, idx) => {
+        const o = document.createElement('option');
+        o.value = String(cVal);
+        o.textContent = (Array.isArray(it.choiceLabels) && it.choiceLabels[idx] != null) ? it.choiceLabels[idx] : String(cVal);
+        if (Math.abs(Number(it.value) - Number(cVal)) < 1e-6) o.selected = true;
+        sel.appendChild(o);
+      });
+      sel.addEventListener('change', () => {
+        runSave(() => saveNtuneValue(it.group, it.key, Number(sel.value), it.label));
+      });
+      end.appendChild(sel);
+    } else if (it.kind === 'ntune') {
+      end.appendChild(createNumberField({
+        label: it.label,
+        value: it.value,
+        min: it.min,
+        max: it.max,
+        step: it.step,
+        unit: it.unit,
+        defaultVal: it.defaultVal,
+        onChange: (next) => runSave(() => saveNtuneValue(it.group, it.key, next, it.label)),
+      }));
+    } else if (it.paramKind === 'bool') {
+      end.appendChild(createSwitch({
+        label: it.label,
+        checked: Boolean(it.value),
+        onChange: (next) => runSave(() => saveParamValue(it.key, next, it.label)),
+      }));
+    } else if (it.paramKind === 'choice_int' || it.paramKind === 'car_select') {
+      const sel = document.createElement('select');
+      sel.className = 'np-select';
+      sel.style.width = '180px';
+      sel.setAttribute('aria-label', it.label);
+      const opts = it.paramKind === 'car_select'
+        ? [['', '자동 인식 (기본)'], ...(S.state?.car_options || []).filter((c) => String(c) !== '').map((c) => [c, c])]
+        : (it.choices || []).map((c, idx) => [
+            c,
+            Array.isArray(it.choiceLabels)
+              ? (it.choiceLabels[idx] ?? String(c))
+              : (it.choiceLabels?.[String(c)] ?? String(c)),
+          ]);
+      opts.forEach(([v, lbl]) => {
+        const o = document.createElement('option');
+        o.value = String(v);
+        o.textContent = lbl;
+        if (String(it.value ?? '') === String(v)) o.selected = true;
+        sel.appendChild(o);
+      });
+      sel.addEventListener('change', () => {
+        const next = it.paramKind === 'choice_int' ? Number(sel.value) : sel.value;
+        runSave(() => saveParamValue(it.key, next, it.label));
+      });
+      end.appendChild(sel);
+    } else {
+      end.appendChild(createNumberField({
+        label: it.label,
+        value: Number(it.value ?? it.min),
+        min: it.min,
+        max: it.max,
+        step: it.step,
+        unit: it.unit,
+        defaultVal: it.defaultVal,
+        onChange: (next) => runSave(() => saveParamValue(it.key, next, it.label)),
+      }));
+    }
+
+    li.append(main, end);
+    ul.appendChild(li);
+  });
+}
+
+function attachImeSafeSearch(inp, root) {
+  if (!inp) return;
+  let composing = false;
+  const apply = () => {
+    if (S.tab !== 'settings' || !inp.isConnected) return;
+    S.settingsQuery = inp.value;
+    const ul = root.querySelector('#set-items-list');
+    const qNow = S.settingsQuery.trim().toLowerCase();
+    // Keep #set-search-in mounted when already inside L1 list view so continuous Korean IME is never disrupted
+    if (ul && (S.settingsCat || S.settingsFilter !== 'all' || qNow)) {
+      const all = collectAllSettings();
+      const favs = LocalStore.getFavorites();
+      const filtered = all.filter((it) => {
+        if (S.settingsCat && it.cat !== S.settingsCat) return false;
+        if (S.settingsFilter === 'fav' && !favs.has(it.id)) return false;
+        if (S.settingsFilter === 'mod' && !it.modified) return false;
+        if (qNow && !matchesSettingQuery(it, qNow)) return false;
+        return true;
+      });
+      const meta = root.querySelector('.np-subhead-meta');
+      if (meta) meta.textContent = `${filtered.length}개`;
+      _renderSettingsRows(ul, filtered, favs, qNow, root);
+      return;
+    }
+    const pos = inp.selectionStart ?? inp.value.length;
+    renderSettingsTab(root);
+    const nextInp = document.getElementById('set-search-in');
+    if (nextInp) {
+      nextInp.focus();
+      try { nextInp.setSelectionRange(pos, pos); } catch (_) {}
+    }
+  };
+  inp.addEventListener('compositionstart', () => { composing = true; });
+  inp.addEventListener('compositionend', () => { composing = false; apply(); });
+  inp.addEventListener('input', (e) => {
+    if (composing || e.isComposing) {
+      S.settingsQuery = inp.value;
+      return;
+    }
+    apply();
+  });
+  inp.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && inp.value) {
+      inp.value = '';
+      apply();
+    }
+  });
+}
+
 function renderSettingsTab(root) {
   const all = collectAllSettings();
   const favs = LocalStore.getFavorites();
@@ -1514,7 +2161,7 @@ function renderSettingsTab(root) {
     if (S.settingsCat && it.cat !== S.settingsCat) return false;
     if (S.settingsFilter === 'fav' && !favs.has(it.id)) return false;
     if (S.settingsFilter === 'mod' && !it.modified) return false;
-    if (q && !`${it.label} ${it.desc} ${it.key}`.toLowerCase().includes(q)) return false;
+    if (q && !matchesSettingQuery(it, q)) return false;
     return true;
   });
 
@@ -1576,12 +2223,7 @@ function renderSettingsTab(root) {
     `;
 
     root.querySelector('#btn-open-profiles')?.addEventListener('click', openProfilesDialog);
-    root.querySelector('#set-search-in')?.addEventListener('input', (e) => {
-      S.settingsQuery = e.target.value;
-      renderSettingsTab(root);
-      const inp = document.getElementById('set-search-in');
-      if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
-    });
+    attachImeSafeSearch(root.querySelector('#set-search-in'), root);
     root.querySelectorAll('[data-sflt]').forEach((b) => {
       b.addEventListener('click', () => { S.settingsFilter = b.dataset.sflt; renderSettingsTab(root); });
     });
@@ -1597,13 +2239,27 @@ function renderSettingsTab(root) {
           confirmLabel: '적용',
         });
         if (!ok) return;
-        for (const [grp, vals] of Object.entries(pr.changes)) {
-          for (const [k, v] of Object.entries(vals)) {
-            await saveNtuneValue(grp, k, v, `${pr.name} · ${k}`);
+        b.disabled = true;
+        let failed = false;
+        try {
+          for (const [grp, vals] of Object.entries(pr.changes)) {
+            for (const [k, v] of Object.entries(vals)) {
+              await saveNtuneValue(grp, k, v, `${pr.name} · ${k}`);
+            }
           }
+        } catch (_) {
+          failed = true;
+        } finally {
+          if (b.isConnected) b.disabled = false;
         }
-        showToast(`"${pr.name}" 프리셋을 적용했습니다.`, 'ok');
-        renderSettingsTab(root);
+        if (!failed) {
+          showToast(`"${pr.name}" 프리셋을 적용했습니다.`, 'ok');
+        }
+        if (S.tab === 'settings' && !hasPendingSettingSave()) {
+          const sy = window.scrollY;
+          _refreshSettingsView(root);
+          window.scrollTo(0, sy);
+        }
       });
     });
     return;
@@ -1652,16 +2308,11 @@ function renderSettingsTab(root) {
     S.settingsQuery = '';
     renderSettingsTab(root);
   });
-  root.querySelector('#set-search-in')?.addEventListener('input', (e) => {
-    S.settingsQuery = e.target.value;
-    renderSettingsTab(root);
-    const inp = document.getElementById('set-search-in');
-    if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
-  });
+  attachImeSafeSearch(root.querySelector('#set-search-in'), root);
   root.querySelectorAll('[data-snd]').forEach((b) => {
     b.addEventListener('click', async () => {
       try {
-        await apiPost('/api/sound/preview', { kind: b.dataset.snd });
+        await apiPost('/api/sound/preview', { keys: [b.dataset.snd] });
         showToast(`소리 미리듣기: ${b.textContent}`, 'ok', 1500);
       } catch (e) {
         showToast(`미리듣기 오류: ${e.message}`, 'warn');
@@ -1670,121 +2321,7 @@ function renderSettingsTab(root) {
   });
 
   const ul = root.querySelector('#set-items-list');
-  if (!filtered.length) {
-    ul.innerHTML = '<li class="np-row"><div class="np-row-desc">표시할 설정 항목이 없습니다.</div></li>';
-    return;
-  }
-
-  const onroad = Boolean(S.state?.device?.onroad);
-  filtered.forEach((it) => {
-    const li = document.createElement('li');
-    li.className = 'np-row np-setting-row';
-    const isFav = favs.has(it.id);
-    const locked = Boolean(it.requiresReboot && onroad);
-
-    const main = document.createElement('div');
-    main.className = 'np-row-main';
-    main.innerHTML = `
-      <div class="np-row-label">
-        <button type="button" class="np-icon-btn" data-fav-btn style="min-width:30px;min-height:30px;color:${isFav ? 'var(--accent)' : 'var(--fg-subtle)'};" aria-label="즐겨찾기 토글">
-          ${icon(isFav ? 'starFilled' : 'star', 16)}
-        </button>
-        <button type="button" data-detail-btn style="border:none;background:none;padding:0;text-align:left;cursor:pointer;font-weight:650;color:var(--fg);">
-          ${escapeHtml(it.label)}
-        </button>
-        ${it.modified ? '<span class="np-badge np-badge-accent">수정</span>' : ''}
-        ${locked ? '<span class="np-badge np-badge-warn">주행 잠금</span>' : ''}
-      </div>
-      ${it.desc ? `<div class="np-row-desc">${escapeHtml(it.desc)}</div>` : ''}
-      <div class="np-row-key">${escapeHtml(it.id)}</div>
-    `;
-    main.querySelector('[data-fav-btn]')?.addEventListener('click', () => {
-      LocalStore.toggleFavorite(it.id);
-      renderSettingsTab(root);
-    });
-    main.querySelector('[data-detail-btn]')?.addEventListener('click', () => {
-      openSettingDetailDialog(it, () => renderSettingsTab(root));
-    });
-
-    const end = document.createElement('div');
-    end.className = 'np-row-end';
-    if (it.kind === 'ntune' && it.isBool) {
-      end.appendChild(createSwitch({
-        label: it.label,
-        checked: Number(it.value) >= 0.5,
-        onChange: (next) => saveNtuneValue(it.group, it.key, next ? 1 : 0, it.label),
-      }));
-    } else if (it.kind === 'ntune' && it.ntuneKind === 'choice' && Array.isArray(it.choices) && it.choices.length) {
-      const sel = document.createElement('select');
-      sel.className = 'np-select';
-      sel.style.width = '190px';
-      sel.setAttribute('aria-label', it.label);
-      it.choices.forEach((cVal, idx) => {
-        const o = document.createElement('option');
-        o.value = String(cVal);
-        o.textContent = (Array.isArray(it.choiceLabels) && it.choiceLabels[idx] != null) ? it.choiceLabels[idx] : String(cVal);
-        if (Math.abs(Number(it.value) - Number(cVal)) < 1e-6) o.selected = true;
-        sel.appendChild(o);
-      });
-      sel.addEventListener('change', () => {
-        saveNtuneValue(it.group, it.key, Number(sel.value), it.label);
-      });
-      end.appendChild(sel);
-    } else if (it.kind === 'ntune') {
-      end.appendChild(createNumberField({
-        label: it.label,
-        value: it.value,
-        min: it.min,
-        max: it.max,
-        step: it.step,
-        unit: it.unit,
-        defaultVal: it.defaultVal,
-        onChange: (next) => saveNtuneValue(it.group, it.key, next, it.label),
-      }));
-    } else if (it.paramKind === 'bool') {
-      end.appendChild(createSwitch({
-        label: it.label,
-        checked: Boolean(it.value),
-        disabled: locked,
-        onChange: (next) => saveParamValue(it.key, next, it.label),
-      }));
-    } else if (it.paramKind === 'choice_int' || it.paramKind === 'car_select') {
-      const sel = document.createElement('select');
-      sel.className = 'np-select';
-      sel.style.width = '180px';
-      sel.disabled = locked;
-      sel.setAttribute('aria-label', it.label);
-      const opts = it.paramKind === 'car_select'
-        ? (S.state?.car_options || []).map((c) => [c, c])
-        : (it.choices || []).map((c) => [c, it.choiceLabels?.[String(c)] ?? String(c)]);
-      opts.forEach(([v, lbl]) => {
-        const o = document.createElement('option');
-        o.value = String(v);
-        o.textContent = lbl;
-        if (String(it.value) === String(v)) o.selected = true;
-        sel.appendChild(o);
-      });
-      sel.addEventListener('change', () => {
-        const next = it.paramKind === 'choice_int' ? Number(sel.value) : sel.value;
-        saveParamValue(it.key, next, it.label);
-      });
-      end.appendChild(sel);
-    } else {
-      end.appendChild(createNumberField({
-        label: it.label,
-        value: Number(it.value ?? it.min),
-        min: it.min,
-        max: it.max,
-        step: 1,
-        defaultVal: it.defaultVal,
-        disabled: locked,
-        onChange: (next) => saveParamValue(it.key, next, it.label),
-      }));
-    }
-
-    li.append(main, end);
-    ul.appendChild(li);
-  });
+  _renderSettingsRows(ul, filtered, favs, q, root);
 }
 
 // ============================================================================
@@ -1845,7 +2382,7 @@ function renderSystemTab(root) {
         </li>
         <li class="np-row np-kv-row">
           <div class="np-row-main"><div class="np-row-label">장치 상태</div></div>
-          <span class="np-row-value tnum">${health.max_temp_c ?? '—'}°C · RAM ${health.mem_used_pct ?? '—'}%</span>
+          <span class="np-row-value tnum">${(health.cpu_temp_c ?? health.max_temp_c) ?? '—'}°C · RAM ${(health.mem?.used_pct ?? health.mem_used_pct) ?? '—'}%</span>
         </li>
       </ul>
     </section>
@@ -2007,8 +2544,10 @@ async function runDangerousAction(action, title, message, typedPhrase = '') {
   try {
     const res = await apiPost('/api/action', { action });
     showToast(res.message || '작업을 완료했습니다.', 'ok', 3200);
-    S.state = await apiGet('/api/state');
-    renderCurrentView();
+    S.stateEpoch += 1;
+    await _refreshStateGuarded().catch(() => {});
+    updateTopbarStatus();
+    if (!hasPendingStateSave()) renderCurrentView();
   } catch (e) {
     showToast(e.message, 'danger', 3600);
   }
@@ -2021,7 +2560,7 @@ function renderSystemUpdate(root) {
   const cfg = gu.config || gu;
   const commitShort = (git.commit || '—').slice(0, 8);
   const branch = git.branch || 'hkg_mici';
-  const behind = Number(gu.behind ?? git.behind ?? 0);
+  const behind = Number(gu.status?.behind ?? gu.behind ?? git.behind ?? 0);
 
   root.innerHTML = `
     <div class="np-subhead">
@@ -2079,50 +2618,97 @@ function renderSystemUpdate(root) {
   root.querySelector('#btn-sys-back')?.addEventListener('click', () => { S.systemView = null; renderSystemTab(root); });
   const swAuto = createSwitch({
     label: '자동 업데이트',
-    checked: Boolean(cfg.enabled),
-    onChange: async (next) => {
+    checked: Boolean(cfg.auto_pull ?? cfg.enabled),
+    onChange: async (next, btn) => {
+      if (btn) btn.disabled = true;
+      S.stateEpoch += 1;
       try {
-        await apiPost('/api/git_updater', { enabled: next });
-        S.state = await apiGet('/api/state');
+        const r = await apiPost('/api/git_updater', { auto_pull: next });
+        if (S.state?.system && r?.git_updater) S.state.system.git_updater = r.git_updater;
+        S.stateEpoch += 1;
+        updateTopbarStatus();
         showToast(next ? '자동 업데이트 켜짐' : '자동 업데이트 꺼짐', 'ok');
-      } catch (e) { showToast(e.message, 'danger'); }
+      } catch (e) {
+        if (btn?.setChecked) btn.setChecked(!next);
+        showToast(e.message, 'danger');
+      } finally {
+        if (btn && btn.isConnected) btn.disabled = false;
+      }
     },
   });
   root.querySelector('#row-auto-upd')?.appendChild(swAuto);
 
   root.querySelector('#sel-auto-reboot')?.addEventListener('change', async (e) => {
+    const sel = e.target;
+    const nextVal = sel.value === '1';
+    const prevVal = nextVal ? '0' : '1';
+    sel.disabled = true;
+    S.stateEpoch += 1;
     try {
-      await apiPost('/api/git_updater', { auto_reboot_park: e.target.value === '1' });
-      S.state = await apiGet('/api/state');
+      const r = await apiPost('/api/git_updater', { auto_reboot_park: nextVal });
+      if (S.state?.system && r?.git_updater) S.state.system.git_updater = r.git_updater;
+      S.stateEpoch += 1;
+      updateTopbarStatus();
       showToast('재부팅 정책을 저장했습니다.', 'ok');
-    } catch (err) { showToast(err.message, 'danger'); }
+    } catch (err) {
+      sel.value = prevVal;
+      showToast(err.message, 'danger');
+    } finally {
+      if (sel.isConnected) sel.disabled = false;
+    }
   });
 
   const out = root.querySelector('#git-out');
   root.querySelector('#btn-git-check')?.addEventListener('click', async (e) => {
-    e.target.disabled = true;
-    out.textContent = '원격 저장소 확인 중...';
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    if (out && out.isConnected) out.textContent = '원격 저장소 확인 중...';
     try {
       const r = await apiPost('/api/action', { action: 'git_check' });
-      out.textContent = r.message || (r.behind ? `${r.behind}개 새 커밋 발견` : '이미 최신 버전입니다.');
-      S.state = await apiGet('/api/state');
-    } catch (err) { out.textContent = `확인 실패: ${err.message}`; }
-    finally { e.target.disabled = false; }
+      const msg = r.message || (r.behind ? `${r.behind}개 새 커밋 발견` : '이미 최신 버전입니다.');
+      S.stateEpoch += 1;
+      const ep = S.stateEpoch;
+      const fresh = await apiGet('/api/state');
+      if (S.stateEpoch === ep && !hasPendingStateSave()) S.state = fresh;
+      updateTopbarStatus();
+      if (S.tab === 'system' && S.systemView === 'update' && btn.isConnected) {
+        renderSystemUpdate(root);
+        const freshOut = root.querySelector('#git-out');
+        if (freshOut) freshOut.textContent = msg;
+      }
+    } catch (err) {
+      if (S.tab === 'system' && S.systemView === 'update' && out && out.isConnected) {
+        out.textContent = `확인 실패: ${err.message}`;
+      }
+    } finally {
+      if (btn.isConnected) btn.disabled = false;
+    }
   });
   root.querySelector('#btn-git-pull')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
     const ok = await confirmAction({ title: '최신 버전 업데이트', message: '원격 브랜치의 최신 커밋을 가져옵니다. 계속하시겠습니까?', confirmLabel: '업데이트' });
     if (!ok) return;
-    e.target.disabled = true;
-    out.textContent = 'Git Pull 진행 중...';
+    btn.disabled = true;
+    if (out && out.isConnected) out.textContent = 'Git Pull 진행 중...';
     try {
       const r = await apiPost('/api/action', { action: 'git_pull' });
-      out.textContent = r.message || '업데이트 완료';
+      const msg = r.message || '업데이트 완료';
       showToast('업데이트 완료', 'ok');
-      S.state = await apiGet('/api/state');
-      renderSystemUpdate(root);
+      S.stateEpoch += 1;
+      await _refreshStateGuarded().catch(() => {});
+      updateTopbarStatus();
+      if (S.tab === 'system' && S.systemView === 'update' && btn.isConnected) {
+        renderSystemUpdate(root);
+        const freshOut = root.querySelector('#git-out');
+        if (freshOut) freshOut.textContent = msg;
+      }
     } catch (err) {
-      out.textContent = `업데이트 실패: ${err.message}`;
-      e.target.disabled = false;
+      if (S.tab === 'system' && S.systemView === 'update' && out && out.isConnected) {
+        out.textContent = `업데이트 실패: ${err.message}`;
+      }
+      showToast(`업데이트 실패: ${err.message}`, 'danger');
+    } finally {
+      if (btn.isConnected) btn.disabled = false;
     }
   });
 }
@@ -2244,10 +2830,21 @@ function renderSystemCalibration(root) {
   `;
 
   root.querySelector('#btn-sys-back')?.addEventListener('click', () => { S.systemView = null; renderSystemTab(root); });
-  root.querySelector('#btn-cal-refresh')?.addEventListener('click', async () => {
-    S.state = await apiGet('/api/state');
-    renderSystemCalibration(root);
-    showToast('설치 각도를 갱신했습니다.', 'ok', 1400);
+  root.querySelector('#btn-cal-refresh')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      await _refreshStateGuarded();
+      updateTopbarStatus();
+      if (S.tab === 'system' && S.systemView === 'calibration' && btn.isConnected) {
+        renderSystemCalibration(root);
+      }
+      showToast('설치 각도를 갱신했습니다.', 'ok', 1400);
+    } catch (err) {
+      showToast(`갱신 실패: ${err.message}`, 'danger');
+    } finally {
+      if (btn.isConnected) btn.disabled = false;
+    }
   });
   root.querySelector('#btn-cal-reset')?.addEventListener('click', () => {
     runDangerousAction('reset_calibration', '설치 각도 보정 초기화', '현재 카메라 보정값을 삭제하고 다시 보정을 시작합니다. 오프로드에서만 실행됩니다.');
@@ -2263,7 +2860,9 @@ async function renderSystemStorage(root) {
   root.querySelector('#btn-sys-back')?.addEventListener('click', () => { S.systemView = null; renderSystemTab(root); });
   const host = root.querySelector('#sto-body');
   try {
-    S.storage = await apiGet('/api/storage/breakdown');
+    const stoData = await apiGet('/api/storage/breakdown');
+    if (!host.isConnected) return;
+    S.storage = stoData;
     const items = S.storage.items || [];
     const sto = S.state?.system?.storage || {};
     host.innerHTML = `
@@ -2280,18 +2879,23 @@ async function renderSystemStorage(root) {
       <section class="np-card">
         <h2 class="np-card-title">항목별 사용량</h2>
         <ul class="np-list">
-          ${items.map((it) => `
+          ${items.map((it) => {
+            const gb = it.gb ?? it.size_gb;
+            const mb = it.mb ?? it.size_mb;
+            return `
             <li class="np-row np-kv-row">
               <div class="np-row-main"><div class="np-row-label">${escapeHtml(it.label || it.id)}</div></div>
-              <span class="np-row-value mono">${it.size_gb != null && it.size_gb >= 0.5 ? `${Number(it.size_gb).toFixed(2)} GB` : `${Number(it.size_mb || 0).toFixed(1)} MB`}</span>
+              <span class="np-row-value mono">${gb != null && gb >= 0.5 ? `${Number(gb).toFixed(2)} GB` : `${Number(mb || 0).toFixed(1)} MB`}</span>
             </li>
-          `).join('')}
+          `;
+          }).join('')}
         </ul>
       </section>
     `;
     host.querySelector('#btn-clean-cache')?.addEventListener('click', () => runDangerousAction('cleanup_caches', '캐시·로그 정리', '임시 캐시와 오래된 에러 로그를 정리합니다. 주행 중에도 안전합니다.'));
     host.querySelector('#btn-clean-routes')?.addEventListener('click', () => runDangerousAction('cleanup_old_routes', '오래된 주행 영상 정리', '최근 40개 세그먼트를 제외한 오래된 주행 영상을 삭제합니다 (오프로드 전용).'));
   } catch (e) {
+    if (!host.isConnected) return;
     host.innerHTML = `<div class="np-card np-card-pad" style="color:var(--danger);">로드 실패: ${escapeHtml(e.message)}</div>`;
   }
 }
@@ -2325,11 +2929,16 @@ function renderSystemBackup(root) {
   root.querySelector('#inp-imp-json')?.addEventListener('change', async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    S.stateEpoch += 1;
     try {
       const parsed = JSON.parse(await file.text());
       const payload = parsed.ntune ? { ntune: parsed.ntune } : { ntune: parsed };
       await apiPost('/api/ntune/import', payload);
-      S.state = await apiGet('/api/state');
+      S.stateEpoch += 1;
+      const ep = S.stateEpoch;
+      const fresh = await apiGet('/api/state');
+      if (S.stateEpoch === ep && !hasPendingStateSave()) S.state = fresh;
+      updateTopbarStatus();
       showToast('백업 설정을 성공적으로 복원했습니다.', 'ok');
     } catch (err) {
       showToast(`복원 실패: ${err.message}`, 'danger');
@@ -2347,6 +2956,7 @@ async function renderSystemObd(root) {
   const host = root.querySelector('#obd-body');
   try {
     S.obd = await apiGet('/api/obd/status');
+    if (S.tab !== 'system' || S.systemView !== 'obd' || !host.isConnected) return;
     const st = S.obd || {};
     host.innerHTML = `
       <section class="np-card np-card-pad">
@@ -2357,15 +2967,39 @@ async function renderSystemObd(root) {
         <pre class="mono" style="margin:0;font-size:12px;color:var(--fg-muted);overflow:auto;max-height:360px;">${escapeHtml(JSON.stringify(st, null, 2))}</pre>
       </section>
     `;
-    host.querySelector('#btn-obd-poll')?.addEventListener('click', async () => {
-      try { await apiPost('/api/obd/poll', {}); showToast('OBD 수동 조회 요청 완료', 'ok'); renderSystemObd(root); }
-      catch (e) { showToast(e.message, 'danger'); }
+    host.querySelector('#btn-obd-poll')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        const res = await apiPost('/api/obd/poll', {});
+        if (res?.ok === false) showToast(res.error || 'OBD 조회 불가', 'warn', 3000);
+        else showToast('OBD 수동 조회 요청 완료', 'ok');
+        if (S.tab === 'system' && S.systemView === 'obd' && host.isConnected) renderSystemObd(root);
+      } catch (err) {
+        showToast(err.message, 'danger');
+      } finally {
+        if (btn.isConnected) btn.disabled = false;
+      }
     });
-    host.querySelector('#btn-obd-ref')?.addEventListener('click', async () => {
-      try { S.obd = await apiGet('/api/obd/status?refresh=1'); showToast('OBD 빠른 폴링 트리거됨', 'ok'); renderSystemObd(root); }
-      catch (e) { showToast(e.message, 'danger'); }
+    host.querySelector('#btn-obd-ref')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        const refreshed = await apiGet('/api/obd/status?refresh=1');
+        if (refreshed?.poll_result?.ok === false) showToast(refreshed.poll_result.error || 'OBD 갱신 불가', 'warn', 3000);
+        else showToast('OBD 빠른 폴링 트리거됨', 'ok');
+        if (S.tab !== 'system' || S.systemView !== 'obd' || !host.isConnected) return;
+        S.obd = refreshed;
+        const pre = host.querySelector('pre');
+        if (pre) pre.textContent = JSON.stringify(refreshed || {}, null, 2);
+      } catch (err) {
+        showToast(err.message, 'danger');
+      } finally {
+        if (btn.isConnected) btn.disabled = false;
+      }
     });
   } catch (e) {
+    if (S.tab !== 'system' || S.systemView !== 'obd' || !host.isConnected) return;
     host.innerHTML = `<div class="np-card np-card-pad" style="color:var(--danger);">OBD 조회 실패: ${escapeHtml(e.message)}</div>`;
   }
 }
@@ -2377,6 +3011,9 @@ async function renderSystemCanAgy(root) {
     <div class="np-subhead"><div class="np-subhead-left"><button type="button" class="np-back-btn" id="btn-sys-back">${icon('chevronLeft', 22)} CAN 분석 · AGY</button></div></div>
     <section class="np-card np-card-pad">
       <h2 style="margin:0 0 10px;font-size:var(--text-base);font-weight:700;">AGY 라이브 튜닝 브릿지</h2>
+      <div id="row-agy-en" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <span style="font-size:var(--text-sm);font-weight:600;">AGY 실시간 연동 활성화</span>
+      </div>
       <div style="display:flex;gap:8px;margin-bottom:10px;">
         <input id="agy-url-in" class="np-input mono" type="url" value="${escapeHtml(agy.server_url || '')}" placeholder="http://100.x.x.x:8090">
         <button type="button" id="btn-agy-save" class="np-btn np-btn-primary">저장</button>
@@ -2390,10 +3027,33 @@ async function renderSystemCanAgy(root) {
   `;
   root.querySelector('#btn-sys-back')?.addEventListener('click', () => { S.systemView = null; renderSystemTab(root); });
   const out = root.querySelector('#can-agy-out');
+  root.querySelector('#row-agy-en')?.appendChild(createSwitch({
+    label: 'AGY 실시간 연동 활성화',
+    checked: Boolean(agy.enabled),
+    onChange: async (next, btn) => {
+      if (btn) btn.disabled = true;
+      S.stateEpoch += 1;
+      try {
+        const r = await apiPost('/api/agy/config', { enabled: next, server_url: root.querySelector('#agy-url-in')?.value?.trim() || '' });
+        if (S.state?.system) S.state.system.agy_live = r.config || { ...agy, enabled: next };
+        S.stateEpoch += 1;
+        if (out && out.isConnected) out.textContent = JSON.stringify(r, null, 2);
+        showToast(next ? 'AGY 연동 활성화됨' : 'AGY 연동 비활성화됨', 'ok');
+      } catch (e) {
+        if (btn?.setChecked) btn.setChecked(!next);
+        showToast(e.message, 'danger');
+      } finally {
+        if (btn && btn.isConnected) btn.disabled = false;
+      }
+    },
+  }));
   root.querySelector('#btn-agy-save')?.addEventListener('click', async () => {
+    S.stateEpoch += 1;
     try {
-      const r = await apiPost('/api/agy/config', { server_url: root.querySelector('#agy-url-in').value.trim() });
-      out.textContent = JSON.stringify(r, null, 2);
+      const r = await apiPost('/api/agy/config', { server_url: root.querySelector('#agy-url-in')?.value?.trim() || '' });
+      if (S.state?.system && r.config) S.state.system.agy_live = r.config;
+      S.stateEpoch += 1;
+      if (out && out.isConnected) out.textContent = JSON.stringify(r, null, 2);
       showToast('AGY 서버 설정 저장됨', 'ok');
     } catch (e) { showToast(e.message, 'danger'); }
   });
@@ -2416,7 +3076,9 @@ async function renderSystemSsh(root) {
   root.querySelector('#btn-sys-back')?.addEventListener('click', () => { S.systemView = null; renderSystemTab(root); });
   const host = root.querySelector('#ssh-body');
   try {
-    S.ssh = await apiGet('/api/ssh_keys');
+    const sshData = await apiGet('/api/ssh_keys');
+    if (!host.isConnected) return;
+    S.ssh = sshData;
     const sk = S.ssh || {};
     host.innerHTML = `
       <section class="np-card">
@@ -2442,8 +3104,13 @@ async function renderSystemSsh(root) {
       label: 'SSH 접속 허용',
       checked: Boolean(sk.ssh_enabled),
       onChange: async (next) => {
-        await apiPost('/api/ssh_keys', { action: 'toggle', enabled: next });
-        showToast(next ? 'SSH 활성화됨' : 'SSH 비활성화됨', 'ok');
+        try {
+          await apiPost('/api/ssh_keys', { action: 'toggle', enabled: next });
+          showToast(next ? 'SSH 활성화됨' : 'SSH 비활성화됨', 'ok');
+        } catch (err) {
+          showToast(err.message, 'danger');
+          if (S.tab === 'system' && S.systemView === 'ssh' && host.isConnected) renderSystemSsh(root);
+        }
       },
     }));
     host.querySelector('#btn-ssh-add')?.addEventListener('click', async () => {
@@ -2452,17 +3119,20 @@ async function renderSystemSsh(root) {
       try {
         await apiPost('/api/ssh_keys', { action: 'add', username: uname });
         showToast(`@${uname} SSH 키를 등록했습니다.`, 'ok');
-        renderSystemSsh(root);
+        if (S.tab === 'system' && S.systemView === 'ssh' && host.isConnected) renderSystemSsh(root);
       } catch (e) { showToast(e.message, 'danger'); }
     });
     host.querySelector('#btn-ssh-rm')?.addEventListener('click', async () => {
       const ok = await confirmAction({ title: 'SSH 키 삭제', message: '등록된 SSH 공개키를 모두 삭제하시겠습니까?', confirmLabel: '삭제', danger: true });
       if (!ok) return;
-      await apiPost('/api/ssh_keys', { action: 'remove' });
-      showToast('SSH 키가 삭제되었습니다.', 'ok');
-      renderSystemSsh(root);
+      try {
+        await apiPost('/api/ssh_keys', { action: 'remove' });
+        showToast('SSH 키가 삭제되었습니다.', 'ok');
+        if (S.tab === 'system' && S.systemView === 'ssh' && host.isConnected) renderSystemSsh(root);
+      } catch (e) { showToast(e.message, 'danger'); }
     });
   } catch (e) {
+    if (!host.isConnected) return;
     host.innerHTML = `<div class="np-card np-card-pad" style="color:var(--danger);">${escapeHtml(e.message)}</div>`;
   }
 }
@@ -2474,30 +3144,54 @@ function patchTerminalEntries(st) {
   const out = document.getElementById('term-out');
   if (!out || !st) return;
   const entries = Array.isArray(st.entries) ? st.entries : [];
-  if (entries.length < S.termLastCount) {
+  if (!entries.length) {
     out.innerHTML = '';
-    S.termLastCount = 0;
-  }
-  if (entries.length > S.termLastCount) {
-    const frag = document.createDocumentFragment();
-    for (let i = S.termLastCount; i < entries.length; i++) {
-      const e = entries[i];
-      const div = document.createElement('div');
-      div.className = 'np-term-line';
-      div.dataset.kind = e.kind || 'out';
-      div.textContent = e.text ?? '';
-      frag.appendChild(div);
+    S.termLastSeq = 0;
+  } else {
+    const firstSeq = Number(entries[0]?.seq ?? 1);
+    const lastSeq = Number(entries[entries.length - 1]?.seq ?? entries.length);
+    if (lastSeq !== S.termLastSeq) {
+      const fullReset = (
+        S.termLastSeq === 0
+        || lastSeq < S.termLastSeq
+        || firstSeq > S.termLastSeq + 1
+        || entries.length < out.childElementCount
+      );
+      const frag = document.createDocumentFragment();
+      if (fullReset) {
+        out.innerHTML = '';
+        entries.forEach((e) => {
+          const div = document.createElement('div');
+          div.className = 'np-term-line';
+          div.dataset.kind = e.kind || 'out';
+          div.textContent = e.text ?? '';
+          frag.appendChild(div);
+        });
+      } else {
+        entries.forEach((e, idx) => {
+          const seq = Number(e?.seq ?? (idx + 1));
+          if (seq <= S.termLastSeq) return;
+          const div = document.createElement('div');
+          div.className = 'np-term-line';
+          div.dataset.kind = e.kind || 'out';
+          div.textContent = e.text ?? '';
+          frag.appendChild(div);
+        });
+      }
+      out.appendChild(frag);
+      while (out.childElementCount > entries.length) {
+        out.removeChild(out.firstChild);
+      }
+      out.scrollTop = out.scrollHeight;
+      S.termLastSeq = lastSeq;
     }
-    out.appendChild(frag);
-    out.scrollTop = out.scrollHeight;
-    S.termLastCount = entries.length;
   }
   const guard = document.getElementById('term-onroad-guard');
   if (guard) guard.hidden = !st.is_onroad;
 }
 
 function renderTerminalTab(root) {
-  S.termLastCount = 0;
+  S.termLastSeq = 0;
   const quickCmds = ['help', 'status', 'disk', 'obd', 'logs', 'git'];
   root.innerHTML = `
     <h1 class="np-page-title">터미널</h1>
@@ -2590,7 +3284,11 @@ function configurePollsForCurrentTab() {
   poll.stopAllExcept(new Set(['state']));
   if (S.tab === 'drive' && S.driveSub === 'hud') {
     poll.register('hud', async () => {
-      S.hud = await apiGet('/api/hud');
+      if (hasPendingHudSave()) return;
+      const ep = S.hudEpoch;
+      const fresh = await apiGet('/api/hud');
+      if (S.hudEpoch !== ep || hasPendingHudSave()) return;
+      S.hud = fresh;
       patchHudLiveMetrics();
       if (!S.hudLiveStream) refreshHudPreviewImage();
     }, 1800);
@@ -2611,6 +3309,7 @@ function configurePollsForCurrentTab() {
 
 function renderCurrentView() {
   detachHudStreamImg();
+  S.hudBrightnessDragging = false;
   renderNav();
   renderDriveSubBar();
   const root = document.getElementById('view-root');
@@ -2695,7 +3394,24 @@ async function boot() {
 
   // Global background state poll (in-place topbar update ONLY — never re-renders active form!)
   poll.register('state', async () => {
-    S.state = await apiGet('/api/state');
+    if (hasPendingStateSave()) return;
+    const epoch = S.stateEpoch;
+    const fresh = await apiGet('/api/state');
+    if (S.stateEpoch !== epoch || hasPendingStateSave()) return;
+    const wasBootOffline = !S.state;
+    S.state = fresh;
+    if (wasBootOffline) {
+      const hudEp = S.hudEpoch;
+      const [hud, battery] = await Promise.all([
+        apiGet('/api/hud').catch(() => null),
+        apiGet('/api/battery').catch(() => null),
+      ]);
+      if (hud && S.hudEpoch === hudEp && !hasPendingHudSave()) S.hud = hud;
+      if (battery) S.battery = battery;
+      updateTopbarStatus();
+      renderCurrentView();
+      return;
+    }
     updateTopbarStatus();
     patchDashcamAndSccLive();
     if (S.tab === 'drive' && S.driveSub === 'live') {
@@ -2704,8 +3420,8 @@ async function boot() {
       const setT = (id, v) => { const n = document.getElementById(id); if (n) n.textContent = v; };
       setT('lv-spd', `${Math.round(dev.v_kph || 0)} km/h`);
       setT('lv-gear', `${dev.gear || 'P'} · ${dev.engaged ? 'ON' : 'OFF'}`);
-      setT('lv-temp', `${health.max_temp_c ?? '—'}°C`);
-      setT('lv-mem', `${health.mem_used_pct ?? '—'}%`);
+      setT('lv-temp', `${(health.cpu_temp_c ?? health.max_temp_c) ?? '—'}°C`);
+      setT('lv-mem', `${(health.mem?.used_pct ?? health.mem_used_pct) ?? '—'}%`);
     }
   }, 5000);
 
@@ -2714,19 +3430,43 @@ async function boot() {
   }
 }
 
+let _initialFetching = false;
 async function initialFetch() {
+  if (_initialFetching) return;
+  _initialFetching = true;
+  const ep = S.stateEpoch;
+  const hudEp = S.hudEpoch;
   try {
     const [state, hud, battery] = await Promise.all([
       apiGet('/api/state'),
       apiGet('/api/hud').catch(() => null),
       apiGet('/api/battery').catch(() => null),
     ]);
-    S.state = state;
-    if (hud) S.hud = hud;
+    const stillBootOffline = !S.state;
+    const stateApplied = stillBootOffline || (S.stateEpoch === ep && !hasPendingStateSave());
+    if (stateApplied) S.state = state;
+    if (hud && S.hudEpoch === hudEp && !hasPendingHudSave()) S.hud = hud;
     if (battery) S.battery = battery;
+    if (typeof poll._setOnline === 'function') poll._setOnline(true);
+    if (poll.jobs) {
+      poll.jobs.forEach((job) => {
+        if (job.active) {
+          job.fails = 0;
+          if (!job.running && typeof poll._schedule === 'function') {
+            poll._schedule(job, job.intervalMs);
+          }
+        }
+      });
+    }
     updateTopbarStatus();
-    renderCurrentView();
+    if (stillBootOffline || (stateApplied && S.hudEpoch === hudEp && !hasPendingStateSave() && !hasPendingHudSave() && !S.hudBrightnessDragging)) {
+      renderCurrentView();
+    }
   } catch (e) {
+    if (S.state !== null) {
+      showToast(`재연결 실패: ${e.message}`, 'danger', 3000);
+      return;
+    }
     const root = document.getElementById('view-root');
     if (root) {
       root.innerHTML = `
@@ -2740,6 +3480,8 @@ async function initialFetch() {
         </section>`;
       root.querySelector('#btn-boot-retry')?.addEventListener('click', initialFetch);
     }
+  } finally {
+    _initialFetching = false;
   }
 }
 

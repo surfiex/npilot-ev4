@@ -1,5 +1,34 @@
+import os
+import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
+
+import openpilot.selfdrive.controls.neokii.ev4_feature_diag as _diag_mod
+
+_DIAG_TMP = None
+_DIAG_ENV = None
+
+
+def setUpModule() -> None:
+  global _DIAG_TMP, _DIAG_ENV
+  _DIAG_TMP = tempfile.TemporaryDirectory()
+  _DIAG_ENV = patch.dict(os.environ, {"EV4_FEATURE_DIAG_DIR": _DIAG_TMP.name})
+  _DIAG_ENV.start()
+  _diag_mod._last_emit.clear()
+  _diag_mod._ensured_dir = None
+
+
+def tearDownModule() -> None:
+  global _DIAG_TMP, _DIAG_ENV
+  _diag_mod._last_emit.clear()
+  _diag_mod._ensured_dir = None
+  if _DIAG_ENV is not None:
+    _DIAG_ENV.stop()
+    _DIAG_ENV = None
+  if _DIAG_TMP is not None:
+    _DIAG_TMP.cleanup()
+    _DIAG_TMP = None
 
 from opendbc.car import structs
 from opendbc.car.hyundai import spas
@@ -1181,6 +1210,45 @@ class TestEv4AtcControllerAndDesireHelper(unittest.TestCase):
     self.assertTrue(dh._is_intersection_turn_context(
       LaneChangeDirection.left, 8.5, True, 0.0, {}, d_go2,
     ))
+
+  def test_consecutive_same_dir_urban_turn_after_zero_dist(self):
+    # Turn 1 completes at dist_m=0.0 (in_intersection=True), immediately followed by Turn 2
+    # in the same direction ("left") at dist_m=250.0 with no intermediate tbt_active=False tick.
+    atc = Ev4AtcController()
+    t = 700.0
+    ev_in_inter = _make_ev4_shm(tbt_dir="left", tbt_dist_m=0.0, current_lane=1, lane_count=2, link_class=5)
+    ev_in_inter["tbt"]["in_intersection"] = True
+    ev_in_inter["tbt"]["turn_source"] = 2
+
+    # Enter Turn 1 in-intersection and complete via peak steering -> straightened
+    t += 0.2
+    d1 = atc.update(_make_cs(v_ego=4.0, steering_angle_deg=110.0), True, now=t, ev4_shm=ev_in_inter, nda_shm={}, cits_shm={},
+                    atc_mode=ATC_MODE_FULL, publish_shm=False)
+    self.assertTrue(d1.active)
+    self.assertEqual(d1.action, "turn_left")
+    t += 0.2
+    d_done = atc.update(_make_cs(v_ego=5.0, steering_angle_deg=5.0), True, now=t, ev4_shm=ev_in_inter, nda_shm={}, cits_shm={},
+                        atc_mode=ATC_MODE_FULL, publish_shm=False)
+    self.assertFalse(d_done.active)
+    self.assertIn("회전완료", d_done.hud_badge)
+    ep1 = atc._tbt_epoch
+
+    # Immediately transition to Turn 2 (same direction "left", dist_m=250.0) without tbt_active=False gap
+    t += 0.2
+    ev_turn2_far = _make_ev4_shm(tbt_dir="left", tbt_dist_m=250.0, current_lane=1, lane_count=2, link_class=5)
+    atc.update(_make_cs(v_ego=8.0, steering_angle_deg=0.0), True, now=t, ev4_shm=ev_turn2_far, nda_shm={}, cits_shm={},
+               atc_mode=ATC_MODE_FULL, publish_shm=False)
+    self.assertGreater(atc._tbt_epoch, ep1)
+    self.assertIsNone(atc._atc_turn_done_key)
+
+    # Approach Turn 2 at dist_m=35.0 -> MUST activate Turn 2 cleanly (not stuck on Turn 1 done key)
+    t += 0.2
+    ev_turn2_near = _make_ev4_shm(tbt_dir="left", tbt_dist_m=35.0, current_lane=1, lane_count=2, link_class=5)
+    d2 = atc.update(_make_cs(v_ego=6.0, steering_angle_deg=0.0), True, now=t, ev4_shm=ev_turn2_near, nda_shm={}, cits_shm={},
+                    atc_mode=ATC_MODE_FULL, publish_shm=False)
+    self.assertTrue(d2.active)
+    self.assertEqual(d2.action, "turn_left")
+    self.assertEqual(d2.blinker_req, "left")
 
 
 if __name__ == "__main__":

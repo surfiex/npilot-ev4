@@ -961,6 +961,20 @@ class Ev4SideRadarTracker:
         })
     return out
 
+  def get_raw_tracks(self, now_mono: float, max_age_s: float = 0.45) -> list[dict[str, Any]]:
+    """Return fresh ego-frame Bus 1 radar slots with stable integer IDs for cross-traffic estimation."""
+    stale_cut = now_mono - max_age_s
+    tracks: list[dict[str, Any]] = []
+    for addr, rec in list(self._slots_235.items()):
+      if rec[4] < stale_cut:
+        continue
+      tracks.append({"id": int(addr), "d_rel": float(rec[0]), "y_rel": float(rec[1]), "ts": float(rec[4])})
+    for addr, rec in list(self._slots_3a5.items()):
+      if rec[4] < stale_cut:
+        continue
+      tracks.append({"id": int(addr) + 0x1000, "d_rel": float(rec[0]), "y_rel": float(rec[1]), "ts": float(rec[4])})
+    return tracks
+
   def get_oncoming_vehicles(
     self,
     *,
@@ -1208,6 +1222,12 @@ class HudTelemetryState:
     self.section_limit_kph = 0
     self.section_dist_m = 0
     self.section_avg_kph = 0
+    self.section_target_kph = 0.0
+    self.section_cannot_meet = False
+    self._section_fused_limit = False
+    self._section_fused_dist = False
+    self._section_fused_avg = False
+    self.yaw_rate_rad_s = 0.0
     self.section_left_s = 0
     self.road_limit_kph = 0
     self.car_nav_limit_kph = 0
@@ -1675,6 +1695,7 @@ class HudTelemetryState:
       self.front_right_dist_m = 0.0
       self.chassis_available = False
       self.chassis_imu_available = False
+      self.yaw_rate_rad_s = 0.0
       self.chassis_lat_g = 0.0
       self.chassis_long_g = 0.0
       self.chassis_brake_bar = 0.0
@@ -1830,6 +1851,7 @@ class HudTelemetryState:
     ch = data.get("chassis") if isinstance(data.get("chassis"), dict) else {}
     self.chassis_available = bool(ch.get("available", False))
     self.chassis_imu_available = bool(ch.get("imu_available", False))
+    self.yaw_rate_rad_s = math.radians(_finite(ch.get("yaw_rate_dps", 0.0), 0.0)) if self.chassis_imu_available else 0.0
     self.chassis_lat_g = _finite(ch.get("lat_g", 0.0), 0.0)
     self.chassis_long_g = _finite(ch.get("long_g", 0.0), 0.0)
     self.chassis_brake_bar = max(0.0, _finite(ch.get("brake_bar", 0.0), 0.0))
@@ -1886,9 +1908,23 @@ class HudTelemetryState:
     raw_gh = gps.get("heading_deg")
     self.gps_heading_deg = _finite(raw_gh, self.gps_heading_deg) if raw_gh is not None else self.gps_heading_deg
 
+  def _clear_fused_section_backfill(self) -> None:
+    self.section_target_kph = 0.0
+    self.section_cannot_meet = False
+    if self._section_fused_avg:
+      self.section_avg_kph = 0
+      self._section_fused_avg = False
+    if self._section_fused_limit:
+      self.section_limit_kph = 0
+      self._section_fused_limit = False
+    if self._section_fused_dist:
+      self.section_dist_m = 0
+      self._section_fused_dist = False
+
   def apply_navi_tbt(self, nda_status: dict[str, Any] | None) -> None:
     """Apply 1st-priority external TBT (CarrotNavi v2 TCP 7714, nMirrorOS TCP 2845, or CarrotLink UDP 7706) over stock 0x2A3 TBT."""
     if not isinstance(nda_status, dict):
+      self._clear_fused_section_backfill()
       return
     lg = nda_status.get("lane_guidance")
     if isinstance(lg, dict) and bool(lg.get("active", False)):
@@ -1915,6 +1951,33 @@ class HudTelemetryState:
       self.tmap_direction_lanes = {}
     lz = nda_status.get("law_zones")
     self.bus_lane_zone = bool(isinstance(lz, dict) and lz.get("bus_lane_zone", False))
+    sa = nda_status.get("section_avg")
+    if isinstance(sa, dict) and bool(sa.get("active", False)):
+      self.section_target_kph = float(_finite(sa.get("target_kph", 0.0) or 0.0, 0.0))
+      self.section_cannot_meet = bool(sa.get("cannot_meet", False))
+      if self.section_avg_kph <= 0 or self._section_fused_avg:
+        if sa.get("average_kph"):
+          self.section_avg_kph = max(0, int(round(_finite(sa.get("average_kph", 0.0), 0.0))))
+          self._section_fused_avg = True
+        elif self._section_fused_avg:
+          self.section_avg_kph = 0
+          self._section_fused_avg = False
+      if self.section_limit_kph <= 0 or self._section_fused_limit:
+        if sa.get("limit_kph"):
+          self.section_limit_kph = max(0, int(round(_finite(sa.get("limit_kph", 0), 0.0))))
+          self._section_fused_limit = True
+        elif self._section_fused_limit:
+          self.section_limit_kph = 0
+          self._section_fused_limit = False
+      if self.section_dist_m <= 0 or self._section_fused_dist:
+        if sa.get("remaining_m"):
+          self.section_dist_m = max(0, int(round(_finite(sa.get("remaining_m", 0), 0.0))))
+          self._section_fused_dist = True
+        elif self._section_fused_dist:
+          self.section_dist_m = 0
+          self._section_fused_dist = False
+    else:
+      self._clear_fused_section_backfill()
     rc = nda_status.get("route_curve")
     if isinstance(rc, dict) and bool(rc.get("active", False)):
       self.route_curve_kph = max(0.0, _finite(rc.get("target_speed_kph", 0.0), 0.0))
@@ -2218,6 +2281,9 @@ class HudTelemetryState:
         self.section_limit_kph = max(0, int(_finite(getattr(navi_data, "sectionLimitSpeed", 0), 0)))
         self.section_dist_m = max(0, int(_finite(getattr(navi_data, "sectionLeftDist", 0), 0)))
         self.section_avg_kph = max(0, int(_finite(getattr(navi_data, "sectionAvgSpeed", 0), 0)))
+        self._section_fused_limit = False
+        self._section_fused_dist = False
+        self._section_fused_avg = False
         self.section_left_s = max(0, int(_finite(getattr(navi_data, "sectionLeftTime", 0), 0)))
         self.road_limit_kph = max(0, int(_finite(getattr(navi_data, "roadLimitSpeed", 0), 0)))
         self.road_name = _decode_str(getattr(navi_data, "currentRoadName", ""))
@@ -2229,6 +2295,11 @@ class HudTelemetryState:
         self.section_limit_kph = 0
         self.section_dist_m = 0
         self.section_avg_kph = 0
+        self.section_target_kph = 0.0
+        self.section_cannot_meet = False
+        self._section_fused_limit = False
+        self._section_fused_dist = False
+        self._section_fused_avg = False
         self.section_left_s = 0
         self.road_limit_kph = max(0, int(_finite(getattr(navi_data, "roadLimitSpeed", 0), 0)))
         self.road_name = ""
@@ -2256,6 +2327,11 @@ class HudTelemetryState:
       self.section_limit_kph = 0
       self.section_dist_m = 0
       self.section_avg_kph = 0
+      self.section_target_kph = 0.0
+      self.section_cannot_meet = False
+      self._section_fused_limit = False
+      self._section_fused_dist = False
+      self._section_fused_avg = False
       self.section_left_s = 0
       self.road_limit_kph = 0
       self.road_name = ""
@@ -5865,7 +5941,7 @@ class TurzxHudRenderer:
 
       if st.adasis_section_kph > 0 and (st.adasis_section_dist_m > 0 or st.adasis_section_active):
         eff_sec_kph = st.adasis_section_kph
-        eff_sec_dist = st.adasis_section_dist_m
+        eff_sec_dist = st.adasis_section_dist_m if st.adasis_section_dist_m > 0 else st.section_dist_m
       else:
         eff_sec_kph = st.section_limit_kph
         eff_sec_dist = st.section_dist_m
@@ -5878,8 +5954,8 @@ class TurzxHudRenderer:
       eff_cam_kph = 0
       eff_cam_dist = 0
       eff_cam_type = 0
-      eff_sec_kph = 0
-      eff_sec_dist = 0
+      eff_sec_kph = st.section_limit_kph
+      eff_sec_dist = st.section_dist_m
       eff_road_lim = st.road_limit_kph if st.road_limit_kph > 0 else st.car_nav_limit_kph
 
     # Priority 3: EV4 Front Camera TSR (0x1FA / 0x162) fallback & school-zone override
@@ -5894,7 +5970,12 @@ class TurzxHudRenderer:
         use_tsr_backup = True
     tsr_aux_tag = st.tsr_aux_label or st.tsr_weather_label if (camera_tsr_enabled and st.tsr_available) else ""
     has_point_cam = (eff_cam_dist > 0) and (eff_cam_kph > 0 or eff_cam_type == 22)
-    has_section_cam = eff_sec_kph > 0 and (eff_sec_dist > 0 or (use_adasis_backup and st.adasis_section_active))
+    has_section_cam = eff_sec_kph > 0 and (
+      eff_sec_dist > 0
+      or (use_adasis_backup and st.adasis_section_active)
+      or st.section_target_kph > 0.0
+      or st.section_cannot_meet
+    )
     eff_sec_avg = st.section_avg_kph if st.section_avg_kph > 0 else st.adasis_section_avg_kph
     ego_lane_cur, ego_lane_tot, real_lanes_l, real_lanes_r, lane_layout_src = st.resolve_lane_layout()
     lane_badge = (
@@ -11388,7 +11469,16 @@ class TurzxHudRenderer:
         da.rounded_rectangle((sx1 - 98, sy0 + 12, sx1 - 14, sy0 + 44), radius=14, fill=(12, 45, 72, 255), outline=(56, 189, 248, 240), width=1)
         da.flush()
         self._pill(d, sx0 + 14, sy0 + 11, "구간단속 확인", "#0284C7", "#FFFFFF", None, size=19, pad_x=12, pad_y=3, radius=14, min_h=34)
-        s_txt = f"평균 {st.section_avg_kph} km/h · 잔여 {sec_dist_txt}" if (st.section_avg_kph > 0 and sec_dist_txt) else (f"제한 {eff_sec_kph or st.tsr_section_limit_kph} km/h · {sec_dist_txt}" if sec_dist_txt else f"제한 {eff_sec_kph or st.tsr_section_limit_kph} km/h 구간 주행")
+        eff_avg_pill = st.section_avg_kph if st.section_avg_kph > 0 else getattr(st, "adasis_section_avg_kph", 0)
+        eff_lim_pill = eff_sec_kph or st.tsr_section_limit_kph
+        if eff_avg_pill > 0 and sec_dist_txt:
+          s_txt = f"평균 {eff_avg_pill} km/h · 잔여 {sec_dist_txt}"
+        elif eff_avg_pill > 0:
+          s_txt = f"평균 {eff_avg_pill} / 제한 {eff_lim_pill} km/h"
+        elif sec_dist_txt:
+          s_txt = f"제한 {eff_lim_pill} km/h · {sec_dist_txt}"
+        else:
+          s_txt = f"제한 {eff_lim_pill} km/h 구간 주행"
         self._text(d, (sx0 + 160, (sy0 + sy1) // 2), s_txt, fill="#E0F2FE", size=22, bold=True, anchor="lm")
         self._text(d, (sx1 - 56, (sy0 + sy1) // 2), "0x380", fill="#7DD3FC", size=17, bold=True, anchor="mm", prefer_mono=True)
 
@@ -13713,7 +13803,8 @@ class TurzxHudController:
         if sm is None:
           if messaging_mod is None:
             import openpilot.cereal.messaging as messaging_mod
-          sm = messaging_mod.SubMaster(HUD_SERVICES)
+          from openpilot.selfdrive.controls.neokii.quiet_sub import make_quiet_submaster
+          sm = make_quiet_submaster(messaging_mod, HUD_SERVICES)
         if can_sock is None and messaging_mod is not None:
           try:
             can_sock = messaging_mod.sub_sock("can", conflate=False)
@@ -13814,6 +13905,40 @@ class TurzxHudController:
               curvature=curv_live,
               now_mono=now,
             )
+            # Pure-radar cross-traffic estimation (0 vision CPU) -> inject into ffsd_objects as cross_car
+            try:
+              ct_est = getattr(self, "_cross_traffic_est", None)
+              if ct_est is None:
+                from openpilot.selfdrive.controls.neokii.cross_traffic import CrossTrafficEstimator
+                ct_est = CrossTrafficEstimator()
+                self._cross_traffic_est = ct_est
+              raw_tracks = self._side_tracker.get_raw_tracks(now) if hasattr(self, "_side_tracker") and hasattr(self._side_tracker, "get_raw_tracks") else []
+              yaw_r = float(getattr(self.telemetry, "yaw_rate_rad_s", 0.0) or 0.0)
+              ct_hits = ct_est.update(
+                now_s=now,
+                v_ego=self.telemetry.v_kph / 3.6,
+                yaw_rate_rad_s=yaw_r,
+                steer_angle_deg=float(getattr(self.telemetry, "act_angle_deg", 0.0) or 0.0),
+                tracks=raw_tracks,
+              )
+              existing = [o for o in (self.telemetry.ffsd_objects or []) if not (isinstance(o, dict) and o.get("source") == "radar" and o.get("kind") == "cross_car")]
+              if ct_hits:
+                mapped_ct = [
+                  {
+                    "id": h["id"],
+                    "x": h["d_rel"],
+                    "y": round(-float(h["y_rel"]), 2),  # negate left-positive -> right-positive for turzx_ffsd
+                    "kind": h["kind"],
+                    "facing": h["facing"],
+                    "v_lat": h["v_lat"],
+                    "source": "radar",
+                  }
+                  for h in ct_hits
+                ]
+                existing.extend(mapped_ct)
+              self.telemetry.ffsd_objects = existing
+            except Exception:
+              pass
 
           # Camera AR acquisition with thermal auto-fallback hysteresis (75°C↑ -> BEV, <=70°C -> AR)
           want_cam_ar = (str(cfg.get("center_mode", "bev")) == "camera_ar") and int(cfg["page"]) == 1 and not show_park

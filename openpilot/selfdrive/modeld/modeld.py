@@ -379,6 +379,104 @@ def main(demo=False):
 
   DH = DesireHelper(enable_atc=True)
 
+  TURN_DESIRES = (int(log.Desire.turnLeft), int(log.Desire.turnRight))
+
+  class TurnDesireMemoryManager:
+    """N-2 repulse + turn-end zero-copy clearing for 1.0.1 .safetensors `state_desire_q`."""
+
+    def __init__(self) -> None:
+      self.active_dir = 0
+      self.active_frames = 0
+      self.last_model_id: int | None = None
+
+    @staticmethod
+    def _repulse_period(mdl: ModelState) -> int | None:
+      spec = mdl.input_shapes.get('state_desire_q')
+      if spec is None:
+        return None
+      shape, _ = spec
+      if len(shape) == 3 and shape[1] == 1 and shape[2] == ModelConstants.DESIRE_LEN and shape[0] > 2:
+        return int(shape[0]) - 2
+      return None
+
+    @staticmethod
+    def _clear(mdl: ModelState, reason: str) -> None:
+      t0 = time.perf_counter()
+      mdl.prev_desire[1:3] = 0.0
+      chestnut_skipped = bool(mdl.chestnut)
+      verified_zero = None
+      cleared_q = False
+      if not chestnut_skipped and 'state_desire_q' in mdl.input_queues:
+        try:
+          # Never cache buffer across frames: ModelState.run() swaps input_queues <-> outputs every tick.
+          t = mdl.input_queues['state_desire_q']
+          buf = t._buffer()
+          if buf._host_mv() is not None and t.dtype.fmt is not None and len(t.shape) >= 1 and t.shape[-1] >= 3:
+            mv = buf.as_memoryview(allow_zero_copy=True)
+            arr = np.frombuffer(mv, dtype=np.dtype(t.dtype.fmt)).reshape(t.shape)
+            arr[..., 1:3] = 0
+            cleared_q = True
+            verified_zero = bool(float(np.max(np.abs(arr[..., 1:3]))) == 0.0)
+        except Exception as exc:
+          cloudlog.warning(f"turn desire memory clear failed: {exc}")
+          verified_zero = False
+      elapsed_ms = (time.perf_counter() - t0) * 1000.0
+      try:
+        from openpilot.selfdrive.controls.neokii.ev4_feature_diag import log_feature_event
+        log_feature_event(
+          "desire_turn",
+          "memory_clear",
+          reason=reason,
+          cleared_q=cleared_q,
+          chestnut_skipped=chestnut_skipped,
+          verified_zero=verified_zero,
+          elapsed_ms=round(elapsed_ms, 3),
+        )
+      except Exception:
+        pass
+
+    def prepare_desire_vec(self, mdl: ModelState, desire_val: int, vec_desire: np.ndarray) -> np.ndarray:
+      mid = id(mdl)
+      if self.last_model_id is not None and mid != self.last_model_id:
+        self._clear(mdl, "model_switch")
+        self.active_dir = 0
+        self.active_frames = 0
+      self.last_model_id = mid
+
+      cur_dir = desire_val if desire_val in TURN_DESIRES else 0
+      if cur_dir == 0:
+        if self.active_dir != 0:
+          self._clear(mdl, "turn_end")
+          self.active_dir = 0
+          self.active_frames = 0
+        return vec_desire
+
+      if self.active_dir != cur_dir:
+        if self.active_dir != 0:
+          self._clear(mdl, "turn_flip")
+        self.active_dir = cur_dir
+        self.active_frames = 1
+        try:
+          from openpilot.selfdrive.controls.neokii.ev4_feature_diag import log_feature_event
+          log_feature_event("desire_turn", "turn_start", direction=cur_dir)
+        except Exception:
+          pass
+        return vec_desire
+
+      self.active_frames += 1
+      period = self._repulse_period(mdl)
+      if period is not None and period > 2 and (self.active_frames % period) == 0:
+        # Drop desire for 1 tick so ModelState.run() emits a fresh rising-edge pulse before memory expires
+        vec_desire[1:3] = 0.0
+        try:
+          from openpilot.selfdrive.controls.neokii.ev4_feature_diag import log_feature_event
+          log_feature_event("desire_turn", "repulse", direction=cur_dir, frame_count=self.active_frames, period=period)
+        except Exception:
+          pass
+      return vec_desire
+
+  turn_mem = TurnDesireMemoryManager()
+
   while True:
     pair = receive_camera_pair(vipc_client_main, vipc_client_extra if use_extra_client else None)
     if pair is None:
@@ -414,6 +512,7 @@ def main(demo=False):
     vec_desire = np.zeros(ModelConstants.DESIRE_LEN, dtype=np.float32)
     if desire >= 0 and desire < ModelConstants.DESIRE_LEN:
       vec_desire[desire] = 1
+    vec_desire = turn_mem.prepare_desire_vec(model, int(desire), vec_desire)
 
     # tracked dropped frames
     vipc_dropped_frames = max(0, meta_main.frame_id - last_vipc_frame_id - 1)

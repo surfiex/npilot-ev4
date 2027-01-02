@@ -1963,6 +1963,18 @@ def _get_dashcam_status(
   }
 
 
+def _pending_params_path(conf_path: str | None) -> str | None:
+  return os.path.join(conf_path, "pending_reboot_params.json") if conf_path else None
+
+
+def _safe_read_pending_reboot_params(conf_path: str | None = None) -> dict[str, Any]:
+  try:
+    from openpilot.selfdrive.controls.ntune import read_pending_reboot_params
+    return read_pending_reboot_params(path=_pending_params_path(conf_path))
+  except Exception:
+    return {}
+
+
 def _build_state_payload(server: "NTuneWebServer") -> dict[str, Any]:
   ip = get_local_ip()
   port = server.bind_port
@@ -2000,6 +2012,7 @@ def _build_state_payload(server: "NTuneWebServer") -> dict[str, Any]:
     "ntune": _read_all_ntune(server.conf_path),
     "params_schema": WEB_PARAMS_SCHEMA,
     "params": _read_web_params(server.params),
+    "pending_reboot_params": _safe_read_pending_reboot_params(server.conf_path),
   }
 
 
@@ -2363,6 +2376,14 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
     if path == "/api/tune_advisor":
       self._handle_tune_advisor(query)
       return
+    if path == "/api/diag/features":
+      try:
+        days = max(1, min(14, int((query.get("days") or ["3"])[0])))
+      except Exception:
+        days = 3
+      from openpilot.selfdrive.controls.neokii.analyze_ev4_diag import summarize_diag_logs
+      self._send_json(200, {"ok": True, **summarize_diag_logs(days=days)})
+      return
     if path == "/api/hud":
       self._send_json(
         200,
@@ -2383,12 +2404,16 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       self._send_json(200, {"ok": True, **self.server.hud_controller.get_battery_payload()})
       return
     if path == "/api/obd/status":
-      if (query.get("refresh") or [""])[0] in ("1", "true") and hasattr(self.server.obd_controller, "trigger_poll"):
+      poll_result = None
+      if (query.get("refresh") or [""])[0] in ("1", "true") and hasattr(self.server.obd_controller, "request_manual_poll"):
         try:
-          self.server.obd_controller.trigger_poll(mode="quick")
-        except Exception:
-          pass
-      self._send_json(200, {"ok": True, **self.server.obd_controller.get_status()})
+          poll_result = self.server.obd_controller.request_manual_poll()
+        except Exception as exc:
+          poll_result = {"ok": False, "error": str(exc)}
+      payload = {"ok": True, **self.server.obd_controller.get_status()}
+      if poll_result is not None:
+        payload["poll_result"] = poll_result
+      self._send_json(200, payload)
       return
     if path == "/api/obd/logs":
       self._send_json(200, {"ok": True, **self.server.obd_controller.list_logs()})
@@ -2553,6 +2578,9 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
     if path == "/api/params":
       self._handle_params_update(body)
       return
+    if path == "/api/params/pending/cancel":
+      self._handle_params_pending_cancel(body)
+      return
     if path == "/api/dashcam":
       self._handle_dashcam_toggle(body)
       return
@@ -2713,13 +2741,30 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
     if not isinstance(group, str) or not isinstance(values, dict):
       self._send_json(400, {"ok": False, "error": "group and values object required"})
       return
+    synced_params: dict[str, Any] = {}
+    pending_after: dict[str, Any] | None = None
     try:
       with self.server.write_lock:
         before = ntune_read_group(group, self.server.conf_path)
         updated = ntune_write_group(group, values, self.server.conf_path)
-        if group == GroupType.SCC and "sccBusMode" in updated and not _is_onroad(self.server.params):
+        if group == GroupType.SCC and "sccBusMode" in values:
           try:
-            self.server.params.put_bool("SccOnBus2", int(round(float(updated["sccBusMode"]))) == 2, block=True)
+            scc_val = int(round(float(updated["sccBusMode"]))) == 2
+            pending_p = _pending_params_path(self.server.conf_path)
+            if not _is_onroad(self.server.params):
+              self.server.params.put_bool("SccOnBus2", scc_val, block=True)
+              synced_params["SccOnBus2"] = scc_val
+              from openpilot.selfdrive.controls.ntune import cancel_pending_reboot_param
+              pending_after = cancel_pending_reboot_param("SccOnBus2", path=pending_p)
+            else:
+              from openpilot.selfdrive.controls.ntune import (
+                cancel_pending_reboot_param,
+                queue_pending_reboot_param,
+              )
+              if bool(self.server.params.get_bool("SccOnBus2")) == scc_val:
+                pending_after = cancel_pending_reboot_param("SccOnBus2", path=pending_p)
+              else:
+                pending_after = queue_pending_reboot_param("SccOnBus2", scc_val, spec_type="bool", path=pending_p)
           except Exception:
             pass
     except ValueError as exc:
@@ -2728,7 +2773,12 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
     for key in values:
       if key in updated and key in before:
         self.server.hud_controller.notify_param_change(group, key, before[key], updated[key])
-    self._send_json(200, {"ok": True, "group": group, "values": updated})
+    resp: dict[str, Any] = {"ok": True, "group": group, "values": updated}
+    if synced_params:
+      resp["params_patch"] = synced_params
+    if pending_after is not None:
+      resp["pending_reboot_params"] = pending_after
+    self._send_json(200, resp)
 
   def _handle_ntune_reset(self, body: dict[str, Any]) -> None:
     group = body.get("group")
@@ -2794,50 +2844,103 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       return
 
     with self.server.write_lock:
-      if spec["requires_reboot"] and _is_onroad(self.server.params):
-        self._send_json(
-          409,
-          {"ok": False, "error": "주행 중(Onroad)에는 변경할 수 없는 설정입니다. 오프로드 상태에서 변경하세요."},
-        )
-        return
-
       raw_val = body["value"]
       kind = spec["kind"]
       try:
         if kind == "bool":
           written: Any = _parse_bool_value(raw_val)
-          self.server.params.put_bool(key, written, block=True)
+          store_type = "bool"
         elif kind == "choice_int":
           if isinstance(raw_val, bool):
             raise ValueError("Invalid integer choice")
           written = int(raw_val)
           if written not in spec["choices"]:
             raise ValueError(f"Unsupported choice {written} for {key}")
-          self.server.params.put(key, written, block=True)
+          store_type = "int"
         elif kind == "range_int":
           if isinstance(raw_val, bool):
             raise ValueError("Invalid integer value")
           written = int(raw_val)
           if written < int(spec["min"]) or written > int(spec["max"]):
             raise ValueError(f"Value {written} out of range [{spec['min']}, {spec['max']}] for {key}")
-          self.server.params.put(key, written, block=True)
+          store_type = "int"
         elif kind == "car_select":
           if not isinstance(raw_val, str):
             raise ValueError("car_select value must be a string")
           written = raw_val.strip()
           if len(written) > 128 or any(ch in written for ch in ("\r", "\n", "\0")):
             raise ValueError("Invalid car selection string")
-          self.server.params.put(key, written, block=True)
+          store_type = "string"
         else:
           raise ValueError(f"Unsupported param kind: {kind}")
       except (TypeError, ValueError) as exc:
         self._send_json(400, {"ok": False, "error": str(exc)})
         return
 
+      pending_p = _pending_params_path(self.server.conf_path)
+      if spec["requires_reboot"] and _is_onroad(self.server.params):
+        live_val = _read_web_params(self.server.params).get(key)
+        if live_val == written:
+          from openpilot.selfdrive.controls.ntune import cancel_pending_reboot_param, read_pending_reboot_params
+          had_pending = key in read_pending_reboot_params(path=pending_p)
+          pending = cancel_pending_reboot_param(key, path=pending_p)
+          self._send_json(
+            200,
+            {
+              "ok": True,
+              "queued": False,
+              "unchanged": True,
+              "cancelled": had_pending,
+              "key": key,
+              "value": written,
+              "requires_reboot": True,
+              "pending_reboot_params": pending,
+            },
+          )
+          return
+        from openpilot.selfdrive.controls.ntune import queue_pending_reboot_param
+        pending = queue_pending_reboot_param(key, written, spec_type=store_type, path=pending_p)
+        self._send_json(
+          200,
+          {
+            "ok": True,
+            "queued": True,
+            "key": key,
+            "value": written,
+            "requires_reboot": True,
+            "pending_reboot_params": pending,
+          },
+        )
+        return
+
+      from openpilot.selfdrive.controls.ntune import put_verified, cancel_pending_reboot_param
+      ok = put_verified(self.server.params, key, written, is_bool=(store_type == "bool"), spec_type=store_type)
+      if not ok:
+        self._send_json(503, {"ok": False, "error": f"저장 검증 실패(readback mismatch): {key}"})
+        return
+      pending = cancel_pending_reboot_param(key, path=pending_p)
+
     self._send_json(
       200,
-      {"ok": True, "key": key, "value": written, "requires_reboot": bool(spec["requires_reboot"])},
+      {
+        "ok": True,
+        "queued": False,
+        "key": key,
+        "value": written,
+        "requires_reboot": bool(spec["requires_reboot"]),
+        "pending_reboot_params": pending,
+      },
     )
+
+  def _handle_params_pending_cancel(self, body: dict[str, Any]) -> None:
+    key = body.get("key")
+    if not isinstance(key, str) or not key.strip():
+      self._send_json(400, {"ok": False, "error": "key required"})
+      return
+    from openpilot.selfdrive.controls.ntune import cancel_pending_reboot_param
+    with self.server.write_lock:
+      pending = cancel_pending_reboot_param(key.strip(), path=_pending_params_path(self.server.conf_path))
+    self._send_json(200, {"ok": True, "pending_reboot_params": pending})
 
   def _handle_dashcam_toggle(self, body: dict[str, Any]) -> None:
     if "enabled" not in body:
@@ -2879,6 +2982,11 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
           return
         self.server.params.put_bool("OpenpilotEnabledToggle", not desired_dashcam, block=True)
         self.server.params.put_bool("OnroadCycleRequested", True, block=True)
+        try:
+          from openpilot.selfdrive.controls.ntune import cancel_pending_reboot_param
+          pending_after = cancel_pending_reboot_param("OpenpilotEnabledToggle", path=_pending_params_path(self.server.conf_path))
+        except Exception:
+          pending_after = _safe_read_pending_reboot_params(self.server.conf_path)
         self.server._last_dashcam_cycle_mono = now_mono
         dc_status = _get_dashcam_status(self.server.params, veh, cp_info)
         label = "대시캠 모드 ON" if desired_dashcam else "오픈파일럿 모드 복귀"
@@ -2891,12 +2999,18 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
             "onroad": True,
             "onroad_cycle_requested": True,
             "dashcam": dc_status,
+            "pending_reboot_params": pending_after,
             "message": f"{label} 요청됨 (~3초 후 재부팅 없이 자동 전환됩니다)",
           },
         )
         return
 
       self.server.params.put_bool("OpenpilotEnabledToggle", not desired_dashcam, block=True)
+      try:
+        from openpilot.selfdrive.controls.ntune import cancel_pending_reboot_param
+        pending_after = cancel_pending_reboot_param("OpenpilotEnabledToggle", path=_pending_params_path(self.server.conf_path))
+      except Exception:
+        pending_after = _safe_read_pending_reboot_params(self.server.conf_path)
       dc_status = _get_dashcam_status(self.server.params, veh, cp_info)
       label = "대시캠 모드 ON" if desired_dashcam else "대시캠 모드 OFF (오픈파일럿 활성)"
       self._send_json(
@@ -2908,6 +3022,7 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
           "onroad": False,
           "onroad_cycle_requested": False,
           "dashcam": dc_status,
+          "pending_reboot_params": pending_after,
           "message": f"{label} 저장됨 (다음 시동부터 바로 적용됩니다)",
         },
       )

@@ -33,6 +33,17 @@ def manager_init() -> None:
   params.clear_all(ParamKeyFlag.CLEAR_ON_ONROAD_TRANSITION)
   params.clear_all(ParamKeyFlag.CLEAR_ON_OFFROAD_TRANSITION)
   params.clear_all(ParamKeyFlag.CLEAR_ON_IGNITION_ON)
+
+  # Apply queued onroad reboot-required web parameter changes before locks, DEVELOPMENT_ONLY clearing, and defaults
+  try:
+    from openpilot.selfdrive.controls.ntune import apply_pending_reboot_params
+    from openpilot.selfdrive.controls.neokii.ev4_feature_diag import log_feature_event
+    _applied = apply_pending_reboot_params(params)
+    if _applied:
+      log_feature_event("system", "pending_reboot_params_applied", results=_applied)
+  except Exception:
+    pass
+
   if build_metadata.release_channel:
     params.clear_all(ParamKeyFlag.DEVELOPMENT_ONLY)
 

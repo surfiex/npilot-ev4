@@ -142,6 +142,7 @@ class UIState:
     self._params_thread: threading.Thread | None = None
 
     # Callbacks
+    self.screen_mode: int = 0
     self._offroad_transition_callbacks: list[Callable[[], None]] = []
     self._engaged_transition_callbacks: list[Callable[[], None]] = []
     self._on_body_changed_callbacks: list[Callable[[], None]] = []
@@ -391,6 +392,8 @@ class Device:
     self._prev_manual_brightness: float = 0.0
     self._screen_off_onroad: bool = False
     self._prev_screen_off_onroad: bool = False
+    self._screen_mode: int = 0
+    self._auto_dark: bool = False
     self._last_display_pref_ts: float = 0.0
     self._last_ev4_illum_ts: float = 0.0
     self._ev4_illum_raw: int | None = None
@@ -458,9 +461,17 @@ class Device:
       mb = float(ntune_common_get("screenBrightness"))
       self._manual_brightness = max(0.0, min(100.0, mb)) if np.isfinite(mb) else 0.0
       self._screen_off_onroad = bool(ntune_common_enabled("screenOffOnroad"))
+      self._auto_dark = bool(ntune_common_enabled("autoDarkBrightness"))
+      smode = int(round(float(ntune_common_get("screenMode"))))
+      # Legacy screenOffOnroad=1 maps to screenMode=2 (screen off) when screenMode==0
+      self._screen_mode = 2 if (smode == 2 or (smode == 0 and self._screen_off_onroad)) else max(0, min(2, smode))
+      ui_state.screen_mode = self._screen_mode
     except Exception:
       self._manual_brightness = 0.0
       self._screen_off_onroad = False
+      self._auto_dark = False
+      self._screen_mode = 0
+      ui_state.screen_mode = 0
 
   def _start_brightness_thread(self):
     if self._brightness_thread is None or not self._brightness_thread.is_alive():
@@ -497,16 +508,30 @@ class Device:
         else:
           clipped_brightness = ((clipped_brightness + 16.0) / 116.0) ** 3.0
 
-        clipped_brightness = float(np.interp(clipped_brightness, [0, 1], [BRIGHTNESS_MIN, 100]))
+        min_floor = 10.0 if getattr(self, "_auto_dark", False) else BRIGHTNESS_MIN
+        clipped_brightness = float(np.interp(clipped_brightness, [0, 1], [min_floor, 100]))
       if ui_state.started:
         ev4_illum = self._read_ev4_illumination()
         if ev4_illum is not None and ev4_illum <= 160:
-          ev4_cap = float(np.interp(float(ev4_illum), [50.0, 140.0, 160.0], [18.0, 42.0, 100.0]))
+          low_cap = 10.0 if getattr(self, "_auto_dark", False) else 18.0
+          ev4_cap = float(np.interp(float(ev4_illum), [50.0, 140.0, 160.0], [low_cap, 42.0, 100.0]))
           clipped_brightness = min(clipped_brightness, ev4_cap)
       if self._prev_manual_brightness > 0.0:
         self._brightness_filter.x = clipped_brightness
         self._brightness_filter.initialized = True
     self._prev_manual_brightness = self._manual_brightness
+
+    # Alert brightness lift: ensure active onroad alerts remain readable even when dim/fixed dark
+    alert_lift = False
+    if ui_state.started and ui_state.sm.alive.get("selfdriveState", False):
+      try:
+        alert_lift = ui_state.sm["selfdriveState"].alertSize != log.SelfdriveState.AlertSize.none
+      except Exception:
+        alert_lift = False
+    if alert_lift:
+      if float(self._brightness_filter.x) < 45.0:
+        self._brightness_filter.x = 45.0
+      clipped_brightness = max(clipped_brightness, max(45.0, float(self._brightness_filter.x)))
 
     brightness = self._brightness_filter.update(clipped_brightness)
     gui_app.set_dim(1 - brightness / BACKLIGHT_MIN)
@@ -524,11 +549,12 @@ class Device:
     ignition_just_turned_off = not ui_state.ignition and self._ignition
     self._ignition = ui_state.ignition
 
-    screen_off_just_enabled = self._screen_off_onroad and not self._prev_screen_off_onroad
-    self._prev_screen_off_onroad = self._screen_off_onroad
+    use_screen_off = (self._screen_mode == 2) or (self._screen_mode == 0 and self._screen_off_onroad)
+    screen_off_just_enabled = use_screen_off and not self._prev_screen_off_onroad
+    self._prev_screen_off_onroad = use_screen_off
 
     critical_alert = False
-    if self._screen_off_onroad and ui_state.started and ui_state.sm.alive.get("selfdriveState", False):
+    if use_screen_off and ui_state.started and ui_state.sm.alive.get("selfdriveState", False):
       try:
         critical_alert = ui_state.sm["selfdriveState"].alertStatus == log.SelfdriveState.AlertStatus.critical
       except Exception:
@@ -543,7 +569,7 @@ class Device:
         callback()
     self._prev_timed_out = interaction_timeout
 
-    if self._screen_off_onroad and ui_state.started:
+    if use_screen_off and ui_state.started:
       awake = (not interaction_timeout) or PC
     else:
       awake = ui_state.ignition or (not interaction_timeout) or PC

@@ -59,11 +59,22 @@ def main() -> None:
   do_exit = False
   signal.signal(signal.SIGINT, signal_handler)
 
-  # check health for lost heartbeat
+  # check health for lost heartbeat + log pre-reset panda state for wakeup diagnostics
+  KOVA_PRERESET_FIELDS = (
+    "uptime", "power_save_enabled", "safety_mode", "ignition_line", "ignition_can",
+    "heartbeat_lost", "som_reset_triggered", "fault_status", "faults",
+  )
   try:
     for s in Panda.list():
       with Panda(s) as p:
         health = p.health()
+        try:
+          prereset = {k: health[k] for k in KOVA_PRERESET_FIELDS if k in health}
+          cloudlog.event("kova_panda_prereset", **prereset)
+          from openpilot.selfdrive.controls.neokii.ev4_feature_diag import log_feature_event
+          log_feature_event("system", "panda_prereset", **prereset)
+        except Exception:
+          pass
         if p.is_internal() and health["heartbeat_lost"]:
           Params().put_bool("PandaHeartbeatLost", True, block=True)
           cloudlog.event("heartbeat lost", deviceState=health)

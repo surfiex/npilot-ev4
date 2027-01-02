@@ -7,6 +7,7 @@ from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.selfdrive.ui.mici.onroad import SIDE_PANEL_WIDTH
 from openpilot.selfdrive.ui.mici.onroad.alert_renderer import AlertRenderer
 from openpilot.selfdrive.ui.mici.onroad.driver_state import DriverStateRenderer
+from openpilot.selfdrive.ui.mici.onroad.clock_view import ClockView
 from openpilot.selfdrive.ui.mici.onroad.status import StatusFade
 from openpilot.selfdrive.ui.mici.onroad.hud_renderer import HudRenderer
 from openpilot.selfdrive.ui.mici.onroad.long_indicator import LongIndicator
@@ -179,6 +180,7 @@ class AugmentedRoadView(CameraView):
     self._navigation = NavigationPanel()
     self._model_renderer = ModelRenderer()
     self._hud_renderer = HudRenderer()
+    self._clock_view = ClockView()
     self._long_indicator = LongIndicator()
     self._alert_renderer = AlertRenderer()
     self._driver_state_renderer = DriverStateRenderer(background=False)
@@ -230,6 +232,13 @@ class AugmentedRoadView(CameraView):
       self._render_left_panel(False)
       return
 
+    in_reverse = (
+      ui_state.driver_camera_on_reverse
+      and ui_state.received_since_started("carState")
+      and ui_state.sm["carState"].gearShifter == car.CarState.GearShifter.reverse
+    )
+    if in_reverse and not self.available_streams:
+      self._ensure_connection()
     self._switch_stream_if_needed(ui_state.sm)
 
     # Update calibration before rendering
@@ -256,19 +265,38 @@ class AugmentedRoadView(CameraView):
       int(self._content_rect.height)
     )
 
-    # Render the base camera view
-    super()._render(self._content_rect)
+    # Clock mode (burn-in-safe KST OLED clock): skip camera & custom HUD rendering (preserve reverse cabin cam & alerts)
+    clock_mode = (
+      int(getattr(ui_state, "screen_mode", 0) or 0) == 1
+      and self.stream_type != CABIN_CAM
+      and not (in_reverse and self._target_stream_type == CABIN_CAM)
+    )
+    if clock_mode:
+      rl.draw_rectangle_rec(self._content_rect, rl.BLACK)
+      clock_rect = (
+        rl.Rectangle(
+          self._content_rect.x + LEFT_COLUMN_WIDTH,
+          self._content_rect.y,
+          max(0.0, self._content_rect.width - LEFT_COLUMN_WIDTH),
+          self._content_rect.height,
+        )
+        if show_navigation else self._content_rect
+      )
+      self._clock_view.render(clock_rect, hide=(alert_to_render is not None and not not_animating_out))
+    else:
+      # Render the base camera view
+      super()._render(self._content_rect)
 
-    # Draw all UI overlays (hide road AR path when reverse cabin camera is active)
-    if self.stream_type != CABIN_CAM:
-      self._model_renderer.render(self._content_rect)
+      # Draw all UI overlays (hide road AR path when reverse cabin camera is active)
+      if self.stream_type != CABIN_CAM:
+        self._model_renderer.render(self._content_rect)
 
-    # Fade out bottom of overlays for looks
-    rl.draw_texture_ex(self._fade_texture, rl.Vector2(self._content_rect.x, self._content_rect.y), 0.0, 1.0, rl.WHITE)
+      # Fade out bottom of overlays for looks
+      rl.draw_texture_ex(self._fade_texture, rl.Vector2(self._content_rect.x, self._content_rect.y), 0.0, 1.0, rl.WHITE)
 
-    self._hud_renderer.set_can_draw_top_icons(alert_to_render is None)
+    self._hud_renderer.set_can_draw_top_icons((not clock_mode) and alert_to_render is None)
     # critical alerts show a warning icon where the torque bar is
-    self._hud_renderer.set_torque_bar_hidden(alert_to_render is not None and alert_to_render.status == log.SelfdriveState.AlertStatus.critical)
+    self._hud_renderer.set_torque_bar_hidden(clock_mode or (alert_to_render is not None and alert_to_render.status == log.SelfdriveState.AlertStatus.critical))
     showing = alert_to_render is not None and not not_animating_out
     event = alert_to_render.alert_type.split('/')[0] if showing else ''
     warning = showing and event not in UNCOLORED_ALERTS and (alert_to_render.status != log.SelfdriveState.AlertStatus.normal or
@@ -276,10 +304,12 @@ class AugmentedRoadView(CameraView):
     self._hud_renderer.set_wheel_critical_icon(warning and event not in DM_ALERTS)
     self._driver_state_renderer.set_warning(warning and event in DM_ALERTS and (ui_state.status != UIStatus.DISENGAGED or ui_state.always_on_dm))
     self._alert_renderer.render(self._content_rect)
-    self._hud_renderer.render(self._content_rect)
+    if not clock_mode:
+      self._hud_renderer.render(self._content_rect)
 
-    self._confidence_ball.set_hidden(show_navigation or (alert_to_render is not None and not not_animating_out))
-    self._confidence_ball.render(self._content_rect)
+    self._confidence_ball.set_hidden(clock_mode or show_navigation or (alert_to_render is not None and not not_animating_out))
+    if not clock_mode:
+      self._confidence_ball.render(self._content_rect)
 
     # Draw fake rounded border
     rl.draw_rectangle_rounded_lines_ex(self._content_rect, 0.2 * 1.02, 10, 50, rl.BLACK)
@@ -287,7 +317,7 @@ class AugmentedRoadView(CameraView):
     # End clipping region
     rl.end_scissor_mode()
 
-    self._render_left_panel(show_navigation)
+    self._render_left_panel(show_navigation, clock_mode=clock_mode)
 
     # Custom UI extension point - add custom overlays here
     # Use self._content_rect for positioning within camera bounds
@@ -308,7 +338,7 @@ class AugmentedRoadView(CameraView):
     self._offroad_label.render(rl.Rectangle(rect.x, y, rect.width, label_h))
     self._offroad_sublabel.render(rl.Rectangle(rect.x, y + label_h + gap, rect.width, sub_h))
 
-  def _render_left_panel(self, show_navigation: bool):
+  def _render_left_panel(self, show_navigation: bool, clock_mode: bool = False):
     # DMoji, longitudinal indicator, and steering wheel are centered in the black side panel on the left,
     # or in a column along the left edge of the camera when navigation takes the side panel
     left_rect = rl.Rectangle(self._rect.x, self._rect.y, SIDE_PANEL_WIDTH, self._rect.height)
@@ -316,7 +346,7 @@ class AugmentedRoadView(CameraView):
       left_rect = rl.Rectangle(self._content_rect.x, self._content_rect.y, LEFT_COLUMN_WIDTH, self._content_rect.height)
 
     # Grey out DMoji when disengaged unless AlwaysOnDM is enabled. In the side panel nothing overlaps it, otherwise it hides under the set speed
-    self._driver_state_renderer.set_should_draw(not show_navigation or not self._hud_renderer.drawing_top_icons())
+    self._driver_state_renderer.set_should_draw(not show_navigation or clock_mode or not self._hud_renderer.drawing_top_icons())
     self._driver_state_renderer.set_dimmed(1.0 if not ui_state.started else 0.0 if ui_state.always_on_dm else self._status.weight(UIStatus.DISENGAGED))
     self._driver_state_renderer.set_show_under_alerts(not show_navigation)
     # the 52px cone is centered 36px from the top left (32px when custom 4-bar HUD is active)
@@ -324,8 +354,17 @@ class AugmentedRoadView(CameraView):
     dm_cy = 32 if (ui_state.show_custom_hud and not show_navigation) else 36
     self._driver_state_renderer.set_position(left_rect.x + (left_rect.width - dm_size) / 2, left_rect.y + dm_cy - dm_size / 2)
     self._driver_state_renderer.render()
-    self._long_indicator.set_should_draw(not show_navigation or not self._hud_renderer.drawing_top_icons())
-    self._long_indicator.set_has_lead(ui_state.started and self._model_renderer.has_lead)
+    self._long_indicator.set_should_draw(not show_navigation or clock_mode or not self._hud_renderer.drawing_top_icons())
+    if clock_mode and ui_state.started and ui_state.has_longitudinal_control:
+      sm = ui_state.sm
+      ss, cs = sm['selfdriveState'], sm['carState']
+      avail = ss.enabled or ss.engageable or cs.brakePressed
+      radar_lead = ui_state.received_since_started('radarState') and (sm['radarState'].leadOne.present or sm['radarState'].leadTwo.present)
+      e2e_lead = ui_state.received_since_started('modelV2') and len(sm['modelV2'].leadsV3) > 0 and sm['modelV2'].leadsV3[0].prob > 0.5
+      has_lead = bool(avail and (radar_lead or e2e_lead))
+    else:
+      has_lead = ui_state.started and self._model_renderer.has_lead
+    self._long_indicator.set_has_lead(has_lead)
     self._long_indicator.render(left_rect)
     self._hud_renderer.render_steering_wheel(left_rect)
 

@@ -26,6 +26,7 @@ from openpilot.selfdrive.selfdrived.events import (
   AlertStatus,
   AudibleAlert,
   ET,
+  EVENT_NAME,
   Events,
   Priority as AlertPriority,
   VisualAlert,
@@ -36,6 +37,17 @@ from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroa
 
 from openpilot.common.version import get_build_metadata
 from openpilot.common.hardware import HARDWARE
+from openpilot.selfdrive.controls.ntune import ntune_common_enabled, ntune_common_get
+from openpilot.selfdrive.controls.neokii.ev4_feature_diag import log_feature_event
+from openpilot.selfdrive.controls.neokii.ev4_long_enhancements import LEAD_DEPARTED_SHM_PATH
+from openpilot.selfdrive.controls.neokii.ev4_safety_guards import (
+  DriverConditionPolicy,
+  PandaFastCutTracker,
+  SoftFaultWindow,
+  SteerStopWarning,
+  TRANSIENT_SOFT_FAULT_NAMES,
+  is_angle_held_at_limit,
+)
 
 try:
   from opendbc.car.hyundai.spas import read_ev4_atc_status_shm
@@ -228,6 +240,15 @@ class SelfdriveD:
     self.mismatch_counter = 0
     self.cruise_mismatch_counter = 0
     self.last_steering_pressed_frame = 0
+    self._panda_fast_cut = PandaFastCutTracker()
+    self._soft_fault_window = SoftFaultWindow()
+    self._last_soft_fault_mono_s: float = 0.0
+    self._steer_stop_warning = SteerStopWarning()
+    self._prev_steer_stop_intentional = False
+    self._prev_steer_stop_high = False
+    self._lead_departed_init_mono = time.monotonic()
+    self._last_lead_departed_token: tuple[int, float] = (0, 0.0)
+    self._last_lead_departed_poll = 0.0
     self.distance_traveled = 0
     self.last_functional_fan_frame = 0
     self.events_prev = []
@@ -623,11 +644,149 @@ class SelfdriveD:
       self.events.add(EventName.sensorDataInvalid)
 
     if not REPLAY:
-      # Check for mismatch between openpilot and car's PCM
-      cruise_mismatch = CS.cruiseState.enabled and (not self.enabled or not self.CP.pcmCruise)
+      # Check for mismatch between openpilot and car's PCM (only flag when car cruise is active without openpilot)
+      cruise_mismatch = CS.cruiseState.enabled and (not self.enabled)
       self.cruise_mismatch_counter = self.cruise_mismatch_counter + 1 if cruise_mismatch else 0
       if self.cruise_mismatch_counter > int(6. / DT_CTRL):
         self.events.add(EventName.cruiseMismatch)
+
+    # Model lagging check before SoftFaultWindow so transient blips can be debounced
+    if not SIMULATION or REPLAY:
+      if self.sm['modelV2'].frameDropPerc > 1 and not big_model_settling:
+        self.events.add(EventName.modeldLagging)
+
+    # EV4 safety guards (toggleable live via common.ev4SafetyGuards)
+    try:
+      ev4_guards_on = bool(ntune_common_enabled("ev4SafetyGuards"))
+    except Exception:
+      ev4_guards_on = True
+
+    if ev4_guards_on:
+      now_boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, 'CLOCK_BOOTTIME') else time.monotonic_ns()
+      now_ns = time.monotonic_ns()
+      now_s = now_ns * 1e-9
+      # 1) Parked door/seatbelt while engaged: clean USER_DISABLE disengage instead of harsh SOFT_DISABLE
+      #    (keep ET.NO_ENTRY intact when disengaged so engaging while parked with door open / belt off stays blocked)
+      if self.enabled:
+        gear_name = str(CS.gearShifter)
+        for ev_nm in (EventName.doorOpen, EventName.seatbeltNotLatched):
+          if ev_nm in self.events.names:
+            ev_str = EVENT_NAME.get(ev_nm, "")
+            if DriverConditionPolicy.should_suppress_soft_disable(gear_name, float(CS.vEgo), ev_str):
+              self.events.events = [e for e in self.events.events if e != ev_nm]
+              if EventName.pcmDisable not in self.events.names:
+                self.events.add(EventName.pcmDisable)
+
+      # 2) Brief (<0.5s) gear shifter pass-through unknown tolerance while engaged
+      if self._panda_fast_cut.check_gear_unknown_pause(CS.gearShifter == car.CarState.GearShifter.unknown, now_ns):
+        if self.enabled and EventName.wrongGear in self.events.names:
+          self.events.events = [e for e in self.events.events if e != EventName.wrongGear]
+
+      # 3) ~300ms (3x 10 Hz pandaStates) fast longitudinal cut on fresh post-engage !controlsAllowed (CLOCK_BOOTTIME aligned)
+      if self._panda_fast_cut.update(
+        enabled=self.enabled,
+        now_mono_ns=now_boot_ns,
+        panda_states=self.sm['pandaStates'],
+        panda_log_mono_ns=int(self.sm.logMonoTime['pandaStates']),
+        ignored_safety_modes=IGNORED_SAFETY_MODES,
+      ):
+        if self.CP.openpilotLongitudinalControl and EventName.cruiseDisabled not in self.events.names:
+          self.events.add(EventName.cruiseDisabled)
+
+      # 4) SoftFaultWindow: absorb only explicit transient SOFT_DISABLE blips (<0.5s in 1.0s) while engaged
+      #    Use actual elapsed monotonic dt so <50 Hz loop lag / card hang still accumulates past 0.5s.
+      step_dt = (
+        min(max(now_s - self._last_soft_fault_mono_s, DT_CTRL), self._soft_fault_window.window_s)
+        if self._last_soft_fault_mono_s > 0.0
+        else DT_CTRL
+      )
+      self._last_soft_fault_mono_s = now_s
+      has_imm = self.events.contains(ET.IMMEDIATE_DISABLE) or self.events.contains(ET.USER_DISABLE)
+      transient_soft_evs = [e for e in self.events.events if EVENT_NAME.get(e, "") in TRANSIENT_SOFT_FAULT_NAMES]
+      if self.enabled and transient_soft_evs:
+        allow_soft = self._soft_fault_window.update(
+          now_s=now_s,
+          dt_s=step_dt,
+          soft_names=[EVENT_NAME.get(e, str(e)) for e in transient_soft_evs],
+          has_critical=has_imm,
+        )
+        if not allow_soft:
+          soft_set = set(transient_soft_evs)
+          self.events.events = [e for e in self.events.events if e not in soft_set]
+      else:
+        self._soft_fault_window.update(now_s=now_s, dt_s=step_dt, soft_names=[], has_critical=False)
+
+      # 5) SteerStopWarning: guarantee Priority.HIGH alert on any unwhitelisted latActive True -> False drop
+      mad_mode = (self.CP.brand == 'hyundai' and self.CP.pcmCruise)
+      lat_act = bool(self.sm['carControl'].latActive) if self.sm.alive['carControl'] else False
+      below_steer_speed = (not self.CP.steerAtStandstill) and (abs(float(CS.vEgo)) <= max(float(self.CP.minSteerSpeed), 0.3) + 0.15)
+      intentional_stop = (
+        bool(CS.standstill)
+        or below_steer_speed
+        or bool(CS.steeringPressed)
+        or (EventName.steerTempUnavailableSilent in self.events.names)
+        or CS.gearShifter in (car.CarState.GearShifter.park, car.CarState.GearShifter.reverse, car.CarState.GearShifter.neutral)
+        or not self.enabled
+        or self.events.contains(ET.USER_DISABLE)
+        or (bool(CS.brakePressed) and not mad_mode)
+      )
+      already_high = self.events.contains(ET.IMMEDIATE_DISABLE) or self.events.contains(ET.SOFT_DISABLE)
+      eff_intentional = intentional_stop or self._prev_steer_stop_intentional
+      eff_already_high = already_high or self._prev_steer_stop_high
+      self._prev_steer_stop_intentional = intentional_stop
+      self._prev_steer_stop_high = already_high
+      if self._steer_stop_warning.update(lat_active=lat_act, intentional_stop=eff_intentional, alert_already_high=eff_already_high):
+        al = Alert(
+          "핸들을 잡으세요",
+          "조향 보조 해제됨",
+          AlertStatus.critical,
+          AlertSize.mid,
+          AlertPriority.HIGH,
+          VisualAlert.steerRequired,
+          AudibleAlert.warningSoft,
+          2.0,
+        )
+        al.alert_type = "steerStopWarning/permanent"
+        al.event_type = ET.PERMANENT
+        self._custom_alerts.append(al)
+    else:
+      self._panda_fast_cut.update(enabled=False, now_mono_ns=0, panda_states=(), panda_log_mono_ns=0, ignored_safety_modes=IGNORED_SAFETY_MODES)
+      self._panda_fast_cut.check_gear_unknown_pause(False, 0)
+      self._soft_fault_window.reset()
+      self._last_soft_fault_mono_s = 0.0
+      self._steer_stop_warning.reset()
+      self._prev_steer_stop_intentional = False
+      self._prev_steer_stop_high = False
+
+    # 3s silent-wait LeadDepartedAlert (from longitudinal_planner LaunchEnhancer)
+    now_ld = time.monotonic()
+    if (now_ld - self._last_lead_departed_poll) >= 0.2:
+      self._last_lead_departed_poll = now_ld
+      try:
+        import json as _json
+        if os.path.exists(LEAD_DEPARTED_SHM_PATH):
+          with open(LEAD_DEPARTED_SHM_PATH, encoding="utf-8") as _f:
+            _ld = _json.load(_f)
+          if isinstance(_ld, dict) and bool(_ld.get("active", False)):
+            mono_ld = float(_ld.get("mono", 0.0) or 0.0)
+            tok = (int(_ld.get("seq", 0)), round(mono_ld, 3))
+            if mono_ld > self._lead_departed_init_mono and 0.0 <= (now_ld - mono_ld) < 5.0 and tok != self._last_lead_departed_token:
+              self._last_lead_departed_token = tok
+              al = Alert(
+                "앞차가 출발했습니다",
+                "주변 확인 후 출발하세요",
+                AlertStatus.normal,
+                AlertSize.mid,
+                AlertPriority.LOW,
+                VisualAlert.none,
+                AudibleAlert.prompt,
+                2.5,
+              )
+              al.alert_type = "leadDeparted/permanent"
+              al.event_type = ET.PERMANENT
+              self._custom_alerts.append(al)
+      except Exception:
+        pass
 
     # Send a "steering required alert" if saturation count has reached the limit
     if CS.steeringPressed:
@@ -641,9 +800,25 @@ class SelfdriveD:
       desired_lateral_accel = self.sm['modelV2'].action.desiredCurvature * (clipped_speed**2)
       undershooting = abs(desired_lateral_accel) / abs(1e-3 + actual_lateral_accel) > 1.2
       turning = abs(desired_lateral_accel) > 1.0
-      # TODO: lac.saturated includes speed and other checks, should be pulled out
-      if undershooting and turning and lac.saturated:
+      angle_held = False
+      if ev4_guards_on and self.CP.carFingerprint == "KIA_EV4" and self.CP.steerControlType == car.CarParams.SteerControlType.angle:
+        des_ang = float(getattr(lac, 'steeringAngleDesiredDeg', 0.0) or 0.0)
+        spas_wide = False
+        try:
+          spas_max = min(25.0, max(0.0, float(ntune_common_get("ev4SpasSteerMaxKph"))))
+          spas_wide = (
+            spas_max > 0.0
+            and CS.gearShifter == car.CarState.GearShifter.drive
+            and not CS.gasPressed
+            and (float(CS.vEgoRaw) * 3.6) <= (spas_max + 1.5)
+          )
+        except Exception:
+          pass
+        angle_held = is_angle_held_at_limit(des_ang, spas_wide_zone=spas_wide)
+      if (undershooting and turning and lac.saturated) or angle_held:
         self.events.add(EventName.steerSaturated)
+        if angle_held:
+          log_feature_event("safety_guard", "angle_saturation", held_at_limit=True, v_ego=round(CS.vEgo, 1), throttle_key="ang_sat", min_interval_s=2.0)
 
     # Check for FCW
     stock_long_is_braking = self.enabled and not self.CP.openpilotLongitudinalControl and CS.aEgo < -1.25
@@ -651,6 +826,10 @@ class SelfdriveD:
     planner_fcw = self.sm['longitudinalPlan'].fcw and self.enabled
     if (planner_fcw or model_fcw) and not self.CP.notCar:
       self.events.add(EventName.fcw)
+    # EV4 stock front-camera FCW (CCNC_0x161 ALERTS_1 1..5 -> CS.stockFcw) -> comma 'BRAKE!' chime (deduplicated)
+    if CS.stockFcw and CS.canValid and not self.CP.notCar and EventName.fcw not in self.events.names:
+      self.events.add(EventName.fcw)
+      log_feature_event("safety_guard", "stock_fcw_alert", v_ego=round(CS.vEgo, 1), throttle_key="stock_fcw", min_interval_s=1.0)
 
     # GPS checks
     gps_ok = self.sm.recv_frame[self.gps_location_service] > 0 and (self.sm.frame - self.sm.recv_frame[self.gps_location_service]) * DT_CTRL < 2.0
@@ -659,11 +838,6 @@ class SelfdriveD:
     if gps_ok:
       self.distance_traveled = 0
     self.distance_traveled += abs(CS.vEgo) * DT_CTRL
-
-    # TODO: fix simulator
-    if not SIMULATION or REPLAY:
-      if self.sm['modelV2'].frameDropPerc > 1 and not big_model_settling:
-        self.events.add(EventName.modeldLagging)
 
     # Decrement personality on distance button press (skip when Hyundai CruiseStateManager manages 1-4 gap bars)
     if self.CP.openpilotLongitudinalControl and not (self.CP.brand == 'hyundai' and self.CP.pcmCruise):
@@ -723,6 +897,8 @@ class SelfdriveD:
     if self.enabled and any(not ps.controlsAllowed for ps in self.sm['pandaStates']
            if ps.safetyModel not in IGNORED_SAFETY_MODES):
       self.mismatch_counter += 1
+    else:
+      self.mismatch_counter = 0
 
     return CS
 
@@ -802,6 +978,11 @@ class SelfdriveD:
       if pending_toggle is not None:
         try:
           self.params.put_bool("OpenpilotEnabledToggle", pending_toggle, block=True)
+          try:
+            from openpilot.selfdrive.controls.ntune import cancel_pending_reboot_param
+            cancel_pending_reboot_param("OpenpilotEnabledToggle")
+          except Exception:
+            pass
           self.params.put_bool("OnroadCycleRequested", True, block=True)
         except Exception:
           cloudlog.exception("dashcam_button_toggle.params_write_failed")

@@ -49,6 +49,9 @@ from openpilot.selfdrive.controls.neokii.carrot_navi_v2 import (
   CarrotNaviV2State,
   start_carrot_navi_v2_server,
 )
+from openpilot.selfdrive.controls.neokii.ev4_feature_diag import log_feature_event
+from openpilot.selfdrive.controls.neokii.ev4_long_enhancements import SpeedRamp
+from openpilot.selfdrive.controls.neokii.ev4_section_avg import Ev4FusedSectionAverage
 
 CAMERA_SPEED_FACTOR = 1.05
 ROAD_LIMIT_SERVICE = b'EON:ROAD_LIMIT_SERVICE:v2'
@@ -960,6 +963,13 @@ def _is_camera_tsr_enabled() -> bool:
     return True
 
 
+def _is_section_active_control_enabled() -> bool:
+  try:
+    return float(ntune_scc_get("sectionActiveControl")) >= 0.5
+  except Exception:
+    return True
+
+
 def _select_adasis_cam_or_bump(
   cam_speed: int,
   cam_dist: float,
@@ -1061,6 +1071,7 @@ class NaviServer:
     self.json_traffic_signal = None
     self.active = 0
     self.last_updated = 0.0
+    self.last_rl_updated = 0.0
     self.last_ts_updated = 0.0
     self.last_updated_active = 0.0
     self.last_valid_data_mono = 0.0
@@ -1075,6 +1086,7 @@ class NaviServer:
     self.carrot_tbt_updated = 0.0
     self.carrot_active = 0
     self.carrot_last_updated = 0.0
+    self.carrot_last_rl_updated = 0.0
     self.carrot_last_ts_updated = 0.0
     self.carrot_last_updated_active = 0.0
     self.carrot_last_valid_data_mono = 0.0
@@ -1109,12 +1121,14 @@ class NaviServer:
     self.nobsd_running = False
     self.v_ego = 0.0
     self.v_cruise_kph = 0.0
+    self.set_speed_kph = 0.0
     self.car_cruise_kph = 0.0
     self.controls_active = False
     self.is_onroad = False
     self.pub_cam_dist_m = 0
     self.car_nav_speed_limit = 0
     self._cits_rx_log_state = {}
+    self._unknown_nda_logged: set[str] = set()
     self.location = None
     try:
       ver = Params().get("Version")
@@ -1252,31 +1266,46 @@ class NaviServer:
                   sent_any = True
                 except OSError:
                   pass
-              # Safe periodic fallback scan every ~10s (handles /23 sibling block too if AP filters broadcast)
-              if frame % 10 == 0:
-                local_set = set(targets["local_ips"])
-                already = set(targets["gateways"]) | set(targets["neighbors"]) | local_set
-                for info in targets["ifaces"]:
-                  try:
-                    ip_bytes = bytearray(socket.inet_aton(info["ip"]))
-                  except OSError:
-                    continue
-                  if info.get("mask") == "255.255.254.0" and (scan_half % 2 == 1):
-                    ip_bytes[2] ^= 1
-                  prefix = bytes(ip_bytes[:-1])
-                  for host_i in range(1, 255):
-                    if terminate_flag.is_set():
-                      break
-                    cand = socket.inet_ntoa(prefix + bytes([host_i]))
-                    if cand in already:
-                      continue
+              # Paced periodic fallback scan: only after 10s unlinked, 5 hosts/loop through .1..254, >=60s between sweeps
+              carrot_v2_conn = bool(self.carrot_v2_state.snapshot().get("connected", False))
+              now_scan_m = time.monotonic()
+              if (not carrot_v2_conn) and frame >= 10:
+                next_sw = float(getattr(self, "_nmirror_next_sweep_mono", 0.0) or 0.0)
+                scan_idx = int(getattr(self, "_nmirror_scan_idx", 1) or 1)
+                if scan_idx > 254:
+                  if now_scan_m >= next_sw:
+                    scan_idx = 1
+                    self._nmirror_scan_idx = 1
+                    self._nmirror_scan_half = scan_half
+                    scan_half += 1
+                if 1 <= scan_idx <= 254:
+                  if not hasattr(self, "_nmirror_scan_half"):
+                    self._nmirror_scan_half = scan_half
+                    scan_half += 1
+                  local_set = set(targets["local_ips"])
+                  already = set(targets["gateways"]) | set(targets["neighbors"]) | local_set
+                  end_idx = min(255, scan_idx + 5)
+                  for info in targets["ifaces"]:
                     try:
-                      sock.sendto(msg, (cand, Port.BROADCAST_PORT))
+                      ip_bytes = bytearray(socket.inet_aton(info["ip"]))
                     except OSError:
-                      pass
-                    if host_i % 32 == 0:
-                      time.sleep(0.002)
-                scan_half += 1
+                      continue
+                    if info.get("mask") == "255.255.254.0" and (getattr(self, "_nmirror_scan_half", 0) % 2 == 1):
+                      ip_bytes[2] ^= 1
+                    prefix = bytes(ip_bytes[:-1])
+                    for host_i in range(scan_idx, end_idx):
+                      if terminate_flag.is_set():
+                        break
+                      cand = socket.inet_ntoa(prefix + bytes([host_i]))
+                      if cand in already:
+                        continue
+                      try:
+                        sock.sendto(msg, (cand, Port.BROADCAST_PORT))
+                      except OSError:
+                        pass
+                  self._nmirror_scan_idx = end_idx
+                  if end_idx > 254:
+                    self._nmirror_next_sweep_mono = now_scan_m + 60.0
               if sent_any:
                 with self.lock:
                   self.broadcast_count += 1
@@ -1378,10 +1407,22 @@ class NaviServer:
           v_cruise_kph = float(getattr(cs, 'vCruise', 0.0) or 0.0)
           if v_cruise_kph <= 0.0:
             v_cruise_kph = car_cruise_kph
+          # Uncapped driver set speed (excludes SpeedLimiter/curve/lead caps so section avg never ratchets downward)
           ctrl_active = bool(getattr(cs_cruise, 'enabled', False)) if cs_cruise is not None else False
+          raw_max_kph = float(getattr(getattr(cs, 'exState', None), 'cruiseMaxSpeed', 0.0) or 0.0)
+          raw_clu_kph = float(getattr(cs, 'vCruiseCluster', 0.0) or 0.0)
+          if 0.0 < raw_max_kph < 250.0:
+            set_speed_kph = raw_max_kph
+          elif 0.0 < raw_clu_kph < 250.0:
+            set_speed_kph = raw_clu_kph
+          elif ctrl_active and 0.0 < car_cruise_kph < 250.0:
+            set_speed_kph = car_cruise_kph
+          else:
+            set_speed_kph = 0.0
           with self.lock:
             self.v_ego = v_ego
             self.v_cruise_kph = v_cruise_kph
+            self.set_speed_kph = set_speed_kph
             self.car_cruise_kph = car_cruise_kph
             self.controls_active = ctrl_active
             self.car_nav_speed_limit = max(0, nav_lim)
@@ -1451,6 +1492,7 @@ class NaviServer:
             explicit_inactive = True
             self.json_road_limit = None
             self.json_traffic_signal = None
+            self.last_rl_updated = 0.0
             self.last_ts_updated = 0.0
             self.last_valid_data_mono = 0.0
           else:
@@ -1463,6 +1505,7 @@ class NaviServer:
       if road_limit_in is not None and not explicit_inactive:
         self.json_road_limit = road_limit_in
         self.last_updated = now_mono
+        self.last_rl_updated = now_mono
         self.last_updated_active = now_mono
 
       if traffic_signal_in is not None and not explicit_inactive:
@@ -1470,6 +1513,26 @@ class NaviServer:
         self.last_updated = now_mono
         self.last_ts_updated = now_mono
         self.last_updated_active = now_mono
+
+      # Log unseen nMirrorOS JSON key names (never values, capped at 64 keys) once per boot
+      unknown_logged = getattr(self, "_unknown_nda_logged", None)
+      if unknown_logged is None:
+        unknown_logged = set()
+        self._unknown_nda_logged = unknown_logged
+      if is_nda_pkt and isinstance(json_obj, dict) and len(unknown_logged) < 64:
+        known = {
+          "active", "road_limit", "roadLimit", "traffic_signal", "trafficSignal",
+          "request_gps", "echo", "road_limit_speed", "cam_limit_speed",
+          "cam_limit_speed_left_dist", "cam_type", "section_limit_speed",
+          "section_left_dist", "section_avg_speed", "section_left_time",
+          "section_adjust_speed", "is_highway", "is_nda2", "current_road_name",
+          "cam_speed_factor", "tbt", "direction", "distance", "turn_type",
+        }
+        new_keys = [str(k)[:40] for k in json_obj.keys() if str(k) not in known and str(k) not in unknown_logged]
+        if new_keys:
+          for k in new_keys[:64 - len(unknown_logged)]:
+            unknown_logged.add(k)
+          log_feature_event("navi", "nmirror_unknown_keys", keys=new_keys[:16])
 
       if not explicit_inactive and has_external_navi_data(self.json_road_limit, self.json_traffic_signal):
         if self.active <= 0:
@@ -1502,7 +1565,11 @@ class NaviServer:
     return ret
 
   def _maybe_log_cits_rx(self, src: str, ip: str, ts_dict, is_highway: bool, now_mono: float) -> None:
-    prev = self._cits_rx_log_state.get(src)
+    log_state = getattr(self, "_cits_rx_log_state", None)
+    if log_state is None:
+      log_state = {}
+      self._cits_rx_log_state = log_state
+    prev = log_state.get(src)
     has_sig = isinstance(ts_dict, dict) and (
       bool(ts_dict.get("isRedLightOn"))
       or bool(ts_dict.get("isGreenLightOn"))
@@ -1511,7 +1578,7 @@ class NaviServer:
     )
     if not has_sig:
       if prev is not None and prev[1] != (False, False, False):
-        self._cits_rx_log_state[src] = (now_mono, (False, False, False), 0)
+        log_state[src] = (now_mono, (False, False, False), 0)
         append_cits_diag_record({"src": src, "ev": "clear", "ip": ip})
       return
 
@@ -1526,7 +1593,7 @@ class NaviServer:
       dist_jump = dist > (prev_dist + 20)
       if lamps == prev_lamps and not dist_jump and (now_mono - prev_t) < 1.0:
         return
-    self._cits_rx_log_state[src] = (now_mono, lamps, dist)
+    log_state[src] = (now_mono, lamps, dist)
     append_cits_diag_record({
       "src": src,
       "ip": ip,
@@ -1565,6 +1632,7 @@ class NaviServer:
       if road_limit_in is not None:
         self.carrot_json_road_limit = road_limit_in
         self.carrot_last_updated = now_mono
+        self.carrot_last_rl_updated = now_mono
       if traffic_signal_in is not None:
         self.carrot_json_traffic_signal = traffic_signal_in
         self.carrot_last_updated = now_mono
@@ -1641,25 +1709,35 @@ class NaviServer:
   def check(self):
     now = time.monotonic()
     with self.lock:
-      if now - self.last_updated > NDA_TIMEOUT_S:
+      rl_upd = float(getattr(self, "last_rl_updated", self.last_updated) or 0.0)
+      if self.json_road_limit is not None and (now - rl_upd) > NDA_TIMEOUT_S:
         self.json_road_limit = None
+        self.last_rl_updated = 0.0
+
+      ts_upd = float(getattr(self, "last_ts_updated", 0.0) or 0.0)
+      if self.json_traffic_signal is not None and (now - ts_upd) > 3.5:
         self.json_traffic_signal = None
         self.last_ts_updated = 0.0
-      elif self.json_traffic_signal is not None and (now - self.last_ts_updated) > 3.5:
-        self.json_traffic_signal = None
 
       if now - self.last_updated_active > NDA_TIMEOUT_S:
         self.active = 0
         self.remote_addr = None
         self.last_valid_data_mono = 0.0
 
-      if now - self.carrot_last_updated > NDA_TIMEOUT_S:
+      c_rl_upd = float(getattr(self, "carrot_last_rl_updated", self.carrot_last_updated) or 0.0)
+      if self.carrot_json_road_limit is not None and (now - c_rl_upd) > NDA_TIMEOUT_S:
         self.carrot_json_road_limit = None
+        self.carrot_last_rl_updated = 0.0
+
+      c_ts_upd = float(getattr(self, "carrot_last_ts_updated", 0.0) or 0.0)
+      if self.carrot_json_traffic_signal is not None and (now - c_ts_upd) > 3.5:
         self.carrot_json_traffic_signal = None
         self.carrot_last_ts_updated = 0.0
+
+      c_tbt_upd = float(getattr(self, "carrot_tbt_updated", 0.0) or 0.0)
+      if getattr(self, "carrot_tbt", None) is not None and (now - c_tbt_upd) > NDA_TIMEOUT_S:
         self.carrot_tbt = None
-      elif self.carrot_json_traffic_signal is not None and (now - self.carrot_last_ts_updated) > 3.5:
-        self.carrot_json_traffic_signal = None
+        self.carrot_tbt_updated = 0.0
 
       if now - self.carrot_last_updated_active > NDA_TIMEOUT_S:
         self.carrot_active = 0
@@ -1668,7 +1746,9 @@ class NaviServer:
         self.carrot_tbt = None
         self.carrot_tbt_updated = 0.0
 
-      if self.nmirror_tbt is not None and (now - self.nmirror_tbt_updated) > NMIRROR_TBT_TIMEOUT_S:
+      n_tbt = getattr(self, "nmirror_tbt", None)
+      n_tbt_upd = float(getattr(self, "nmirror_tbt_updated", 0.0) or 0.0)
+      if n_tbt is not None and (now - n_tbt_upd) > NMIRROR_TBT_TIMEOUT_S:
         self.nmirror_tbt = None
         self.nmirror_tbt_updated = 0.0
 
@@ -1707,13 +1787,12 @@ class NaviServer:
 
   def _on_carrot_v2_update(self, v2_state: CarrotNaviV2State) -> None:
     """Bridge CarrotNavi v2 (TCP 7714) updates into C-ITS diagnostics and cereal navRoute."""
-    snap = v2_state.snapshot()
+    snap = v2_state.snapshot(notify_on_expire=False)
     now_mono = time.monotonic()
     rl = snap.get("road_limit")
     ts = snap.get("traffic_signal")
     is_hwy = bool(rl.get("is_highway", False)) if isinstance(rl, dict) else False
-    if ts is not None or not snap.get("connected", False):
-      self._maybe_log_cits_rx("rx_v2", str(snap.get("remote_ip") or ""), ts, is_hwy, now_mono)
+    self._maybe_log_cits_rx("rx_v2", str(snap.get("remote_ip") or ""), ts, is_hwy, now_mono)
 
     coords = snap.get("route_coords") or []
     sig = (
@@ -1874,6 +1953,10 @@ def publish_thread(server):
   rk = Ratekeeper(3.0, print_delay_threshold=None)
   v_ego_q = deque(maxlen=3)
   rear_motion = RearCameraMotion()
+  fused_section = Ev4FusedSectionAverage()
+  odo_m = 0.0
+  last_odo_mono = time.monotonic()
+  prev_v2_stale = False
   params = Params()
   last_param_mono = 0.0
   use_navi_auto_decel = True
@@ -1904,6 +1987,7 @@ def publish_thread(server):
       nda_ext_active = int(server.active)
       nda_last_updated = float(server.last_updated)
       nda_last_ts_updated = float(server.last_ts_updated)
+      nda_last_rl_updated = float(server.last_rl_updated)
       nda_last_valid_mono = float(server.last_valid_data_mono)
       nda_rx_packets = int(server.rx_packets)
       nda_rx_errors = int(server.rx_errors)
@@ -1933,6 +2017,7 @@ def publish_thread(server):
       carrot_ext_active = int(server.carrot_active)
       carrot_last_updated = float(server.carrot_last_updated)
       carrot_last_ts_updated = float(server.carrot_last_ts_updated)
+      carrot_last_rl_updated = float(server.carrot_last_rl_updated)
       carrot_last_valid_mono = float(server.carrot_last_valid_data_mono)
       carrot_rx_packets = int(server.carrot_rx_packets)
       carrot_rx_errors = int(server.carrot_rx_errors)
@@ -1942,13 +2027,14 @@ def publish_thread(server):
       carrot_broadcast_count = int(server.carrot_broadcast_count)
 
       v_ego_now = float(server.v_ego)
+      set_speed_snap = float(getattr(server, "set_speed_kph", 0.0) or 0.0)
       car_nav_limit = int(server.car_nav_speed_limit)
       broadcast_count = int(server.broadcast_count)
       broadcast_ifaces = list(server.broadcast_ifaces)
       broadcast_gateways = list(server.broadcast_gateways)
       broadcast_addrs = list(server.broadcast_addrs)
 
-    v2_snap = server.carrot_v2_state.snapshot()
+    v2_snap = server.carrot_v2_state.snapshot(now=now)
     v2_connected = bool(v2_snap.get("connected", False))
     v2_road_limit = v2_snap.get("road_limit")
     v2_traffic_signal = v2_snap.get("traffic_signal")
@@ -1959,27 +2045,34 @@ def publish_thread(server):
     v2_last_speed_upd = float(v2_snap.get("last_speed_updated_mono", 0.0) or 0.0)
     v2_last_ts_upd = float(v2_snap.get("last_ts_updated_mono", 0.0) or 0.0)
     v2_last_tbt_upd = float(v2_snap.get("last_tbt_updated_mono", 0.0) or 0.0)
+    if v2_traffic_signal is not None and (v2_last_ts_upd <= 0.0 or (now - v2_last_ts_upd) > 3.5):
+      v2_traffic_signal = None
     v2_last_valid_raw = float(v2_snap.get("last_valid_mono", 0.0) or 0.0)
-    # While the v2 control WebSocket is open and has produced valid data, `on_change` streams
-    # remain fresh indefinitely until a tombstone or control disconnect arrives.
-    v2_last_valid_eff = now if (v2_connected and v2_last_valid_raw > 0.0) else v2_last_valid_raw
+    # With heartbeat delivery_mode, require fresh item telemetry within 10s so silent app stalls fall back to stock ADASIS
+    v2_last_item_raw = float(v2_snap.get("last_item_rx_mono", 0.0) or v2_snap.get("last_rx_mono", 0.0) or 0.0)
+    v2_fresh = v2_connected and (v2_last_item_raw > 0.0) and ((now - v2_last_item_raw) <= 10.0)
+    v2_stale_now = v2_connected and (v2_last_valid_raw > 0.0) and (not v2_fresh)
+    if v2_stale_now and not prev_v2_stale:
+      log_feature_event("navi", "carrot_v2_stale", last_rx_age_s=round(now - v2_last_item_raw, 2))
+    prev_v2_stale = v2_stale_now
+    v2_last_valid_eff = 0.0 if v2_stale_now else v2_last_valid_raw
 
     ext_protocol, ext_active, road_limit, traffic_signal, last_updated, last_valid_data_mono = resolve_external_protocol(
       nda_active=nda_ext_active,
       nda_road_limit=nda_road_limit,
       nda_traffic_signal=nda_traffic_signal,
-      nda_last_updated=nda_last_updated,
+      nda_last_updated=nda_last_rl_updated,
       nda_last_valid_mono=nda_last_valid_mono,
       carrot_active=carrot_ext_active,
       carrot_road_limit=carrot_road_limit,
       carrot_traffic_signal=carrot_traffic_signal,
-      carrot_last_updated=carrot_last_updated,
+      carrot_last_updated=carrot_last_rl_updated,
       carrot_last_valid_mono=carrot_last_valid_mono,
       now=now,
-      v2_connected=v2_connected,
-      v2_road_limit=v2_road_limit,
-      v2_traffic_signal=v2_traffic_signal,
-      v2_last_updated=v2_last_speed_upd,
+      v2_connected=False if v2_stale_now else v2_connected,
+      v2_road_limit=None if v2_stale_now else v2_road_limit,
+      v2_traffic_signal=None if v2_stale_now else v2_traffic_signal,
+      v2_last_updated=0.0 if v2_stale_now else v2_last_speed_upd,
       v2_last_valid_mono=v2_last_valid_eff,
     )
 
@@ -2105,9 +2198,9 @@ def publish_thread(server):
       navi.camType = _safe_int(rl_d.get("cam_type", 0))
       navi.camLimitSpeed = _safe_int(rl_d.get("cam_limit_speed", 0))
       navi.sectionLimitSpeed = _safe_int(rl_d.get("section_limit_speed", 0))
-      navi.sectionLeftDist = _safe_int(rl_d.get("section_left_dist", 0))
+      raw_sec_dist = max(0, _safe_int(rl_d.get("section_left_dist", 0)))
       navi.sectionAvgSpeed = _safe_int(rl_d.get("section_avg_speed", 0))
-      navi.sectionLeftTime = _safe_int(rl_d.get("section_left_time", 0))
+      navi.sectionLeftTime = min(32767, max(0, _safe_int(rl_d.get("section_left_time", 0))))
       navi.sectionAdjustSpeed = bool(rl_d.get("section_adjust_speed", False))
       navi.camSpeedFactor = _safe_float(rl_d.get("cam_speed_factor", CAMERA_SPEED_FACTOR), CAMERA_SPEED_FACTOR)
       navi.currentRoadName = str(rl_d.get("current_road_name", "") or "")
@@ -2138,12 +2231,13 @@ def publish_thread(server):
 
       t = max(now - last_updated, 0.0) if last_updated > 0.0 else 0.0
       s = t * max(v_ego, 0.0)
-      navi.camLimitSpeedLeftDist, navi.camRearPassed = rear_motion.update(
+      cam_dist_raw, navi.camRearPassed = rear_motion.update(
         navi.camType, rl_d.get("cam_limit_speed_left_dist", 0),
         rl_d.get("cam_rear_hold_dist"), rl_d.get("cam_distance_id"),
         last_updated, now, rl_d.get("cam_distance_age", 0.), v_ego)
-      if navi.sectionLeftDist > 0:
-        navi.sectionLeftDist = int(max(navi.sectionLeftDist - s, 0))
+      navi.camLimitSpeedLeftDist = min(32767, max(0, _safe_int(cam_dist_raw, 0)))
+      # Cap'n Proto Int16 max is 32767 m; subtract elapsed travel BEFORE clamping
+      navi.sectionLeftDist = min(32767, max(0, int(raw_sec_dist - s))) if raw_sec_dist > 0 else 0
       s_obs = s if (source == "external" and navi.camType == 22 and navi.camLimitSpeedLeftDist > 0) else (
         s if (source == "external" and s > 0.0) else NOBSD_CLEAR_DIST
       )
@@ -2199,9 +2293,10 @@ def publish_thread(server):
     else:
       fb_reason = "waiting_udp_and_stock"
     # Resolve active Priority-1 external TBT (CarrotNavi v2 TCP 7714 > freshest between nMirrorOS TCP 2845 and CarrotLink UDP 7706)
+    v2_active_ok = v2_connected and (not v2_stale_now)
     active_tbt: dict | None = None
     active_tbt_ts = 0.0
-    v2_tbt_ok = v2_connected and isinstance(v2_tbt, dict) and bool(v2_tbt.get("active"))
+    v2_tbt_ok = v2_active_ok and isinstance(v2_tbt, dict) and bool(v2_tbt.get("active"))
     c_ok = isinstance(carrot_tbt, dict) and bool(carrot_tbt.get("active"))
     n_ok = isinstance(nmirror_tbt, dict) and bool(nmirror_tbt.get("active"))
     if v2_tbt_ok:
@@ -2219,9 +2314,48 @@ def publish_thread(server):
       if raw_d > 0:
         active_tbt["dist_m"] = max(0, int(round(raw_d - tbt_age * v_ego)))
 
-    eff_route_coords_count = len(v2_route_coords) if (v2_connected and v2_route_coords) else route_coords_count
-    v2_rec_lanes = tuple(v2_lane_guidance.get("recommended_lanes") or ()) if v2_connected else ()
-    v2_crv_kph = int(round(float(v2_route_curve.get("target_speed_kph", 0.0) or 0.0))) if (v2_connected and v2_route_curve.get("active")) else 0
+    eff_route_coords_count = len(v2_route_coords) if (v2_active_ok and v2_route_coords) else route_coords_count
+    v2_rec_lanes = tuple(v2_lane_guidance.get("recommended_lanes") or ()) if v2_active_ok else ()
+    v2_crv_kph = int(round(float(v2_route_curve.get("target_speed_kph", 0.0) or 0.0))) if (v2_active_ok and v2_route_curve.get("active")) else 0
+
+    dt_odo = max(0.0, min(2.0, now - last_odo_mono))
+    last_odo_mono = now
+    odo_m += max(0.0, v_ego_now) * dt_odo
+
+    if ext_protocol == "carrotnavi_v2":
+      rl_upd_mono = v2_last_speed_upd
+    elif ext_protocol == "carrotlink":
+      rl_upd_mono = carrot_last_rl_updated
+    else:
+      rl_upd_mono = nda_last_rl_updated
+    if _is_section_active_control_enabled():
+      raw_car_avg = (adasis or {}).get("car_section_avg_raw") if stock_backup_enabled else None
+      car_avg_parsed = _safe_int(raw_car_avg, -1) if raw_car_avg is not None else -1
+      car_avg_arg = car_avg_parsed if car_avg_parsed >= 0 else None
+      ext_app_active = (source == "external")
+      rl_fresh = bool(
+        ext_app_active
+        and isinstance(road_limit, dict)
+        and rl_upd_mono > 0.0
+        and (now - rl_upd_mono) <= max(float(NDA_EMPTY_GRACE_S), 10.0)
+      )
+      rl_diag_now = road_limit or {}
+      section_avg_snap = fused_section.update(
+        now_ns=int(now * 1e9),
+        odo_m=odo_m,
+        set_speed_kph=set_speed_snap if set_speed_snap > 0 else None,
+        car_avg_raw=car_avg_arg,
+        car_limit_kph=(_safe_int((adasis or {}).get("section_speed_kph", 0), 0) or _safe_int((adasis or {}).get("speed_limit_kph", 0), 0)) if stock_backup_enabled else None,
+        car_rem_m=_safe_float((adasis or {}).get("section_dist_m", 0.0), 0.0) if stock_backup_enabled else None,
+        app_limit_kph=_safe_int(rl_diag_now.get("section_limit_speed", 0), 0) if rl_fresh else None,
+        app_rem_m=_safe_float(rl_diag_now.get("section_left_dist", 0.0), 0.0) if rl_fresh else None,
+        app_report_ns=int(rl_upd_mono * 1e9) if rl_fresh else None,
+        app_present=rl_fresh,
+        car_early_exit=bool((adasis or {}).get("section_early_exit", False)) if stock_backup_enabled else False,
+      )
+    else:
+      fused_section.reset()
+      section_avg_snap = Ev4FusedSectionAverage._empty_snapshot()
 
     status_sig = (
       source, ext_protocol, eff_active, fb_reason, last_remote_ip,
@@ -2229,8 +2363,9 @@ def publish_thread(server):
       route_listening, route_rx_packets,
       bool(v2_snap.get("listening", False)), v2_connected, v2_rx_packets, v2_rec_lanes, v2_crv_kph,
       (active_tbt.get("source"), active_tbt.get("dir"), int(active_tbt.get("dist_m", 0) // 5)) if isinstance(active_tbt, dict) else None,
+      bool(section_avg_snap.get("active")), section_avg_snap.get("target_kph"), bool(section_avg_snap.get("cannot_meet")),
     )
-    shm_interval = 0.35 if ((isinstance(active_tbt, dict) and active_tbt.get("active")) or v2_connected) else 1.0
+    shm_interval = 0.35 if ((isinstance(active_tbt, dict) and active_tbt.get("active")) or v2_connected or section_avg_snap.get("active")) else 1.0
     if (now - last_status_shm_mono) >= shm_interval or status_sig != last_status_sig:
       last_status_shm_mono = now
       last_status_sig = status_sig
@@ -2300,19 +2435,20 @@ def publish_thread(server):
         "pub_cam_type": int(navi.camType),
         "is_highway": bool(navi.isHighway),
         "law_zones": extract_korea_law_zones(rl_diag),
-        "lane_guidance": v2_lane_guidance if v2_connected else {"active": False, "count": 0, "recommended_lanes": [], "available_lanes": []},
-        "route_curve": v2_route_curve if v2_connected else {"active": False, "target_speed_kph": 0.0, "points_count": 0},
+        "lane_guidance": v2_lane_guidance if v2_active_ok else {"active": False, "count": 0, "recommended_lanes": [], "available_lanes": []},
+        "route_curve": v2_route_curve if v2_active_ok else {"active": False, "target_speed_kph": 0.0, "points_count": 0},
         "route_preview": {
-          "active": bool(v2_connected and (v2_route_coords or int(v2_route_curve.get("remain_dist_m", 0) or 0) > 0)),
-          "remain_dist_m": int(v2_route_curve.get("remain_dist_m", 0) or 0) if v2_connected else 0,
-          "remain_time_s": int(v2_route_curve.get("remain_time_s", 0) or 0) if v2_connected else 0,
+          "active": bool(v2_active_ok and (v2_route_coords or int(v2_route_curve.get("remain_dist_m", 0) or 0) > 0)),
+          "remain_dist_m": int(v2_route_curve.get("remain_dist_m", 0) or 0) if v2_active_ok else 0,
+          "remain_time_s": int(v2_route_curve.get("remain_time_s", 0) or 0) if v2_active_ok else 0,
           "coords": [
             [round(float(pt["latitude"]), 6), round(float(pt["longitude"]), 6)]
-            for pt in (v2_route_coords[:48] if v2_connected else ())
+            for pt in (v2_route_coords[:48] if v2_active_ok else ())
             if isinstance(pt, dict) and "latitude" in pt and "longitude" in pt
           ],
         },
         "tbt": active_tbt if isinstance(active_tbt, dict) else {"active": False, "dir": "none", "dist_m": 0, "label": ""},
+        "section_avg": section_avg_snap,
       })
 
     rk.keep_time()
@@ -2491,6 +2627,59 @@ def main():
           pass
 
 
+class CameraEventTracker:
+  """Tracks cameras across updates, holds within 50m on transient loss, and suppresses passed ghost re-braking for 30s."""
+  LOST_HOLD_M = 50.0
+  LOST_HOLD_MAX_S = 5.0
+  PASSED_TTL_S = 30.0
+
+  def __init__(self) -> None:
+    self._active: tuple[int, int, float, float] | None = None
+    self._lost_since: float | None = None
+    self._passed: list[tuple[int, int, float]] = []
+
+  def reset(self) -> None:
+    self._active = None
+    self._lost_since = None
+    self._passed.clear()
+
+  def clear_active(self) -> None:
+    self._active = None
+    self._lost_since = None
+
+  def update(self, cam_type: int, limit: int, dist_m: float, v_ego_ms: float, now_mono: float) -> tuple[int, int, float]:
+    self._passed = [p for p in self._passed if (now_mono - p[2]) <= self.PASSED_TTL_S]
+    if limit > 0 and dist_m > 0:
+      already_tracking = (self._active is not None and self._active[0] == cam_type and self._active[1] == limit)
+      if cam_type != 22 and not already_tracking:
+        for pt, pl, p_t in self._passed:
+          if pt == cam_type and pl == limit and dist_m <= 60.0 and (now_mono - p_t) <= 8.0:
+            log_feature_event(
+              "navi", "passed_cam_suppressed", cam_type=cam_type, limit=limit, dist_m=round(dist_m, 1),
+              throttle_key=f"passed_{cam_type}_{limit}", min_interval_s=2.0,
+            )
+            return 0, 0, 0.0
+      if dist_m > 60.0 and self._passed:
+        self._passed = [p for p in self._passed if not (p[0] == cam_type and p[1] == limit)]
+      self._active = (cam_type, limit, dist_m, now_mono)
+      self._lost_since = None
+      return cam_type, limit, dist_m
+
+    if self._active is not None:
+      at, al, ad, am = self._active
+      if self._lost_since is None:
+        self._lost_since = am
+      est = ad - max(0.0, v_ego_ms) * max(0.0, now_mono - am)
+      if ad <= self.LOST_HOLD_M and est > 0.0 and (now_mono - self._lost_since) <= self.LOST_HOLD_MAX_S:
+        self._active = (at, al, est, now_mono)
+        return at, al, est
+      if ad <= self.LOST_HOLD_M and est <= 0.0 and (now_mono - self._lost_since) <= self.LOST_HOLD_MAX_S and at != 22:
+        self._passed.append((at, al, now_mono))
+      self._active = None
+      self._lost_since = None
+    return 0, 0, 0.0
+
+
 class SpeedLimiter:
   __instance = None
 
@@ -2521,12 +2710,15 @@ class SpeedLimiter:
     self.active_cam = False
     self.active_cam_time = time.monotonic()
     self.active_cam_end_time = 0
+    self._cam_tracker = CameraEventTracker()
+    self._speed_ramp = SpeedRamp(accel_mps2=1.2, jerk_mps3=0.8, recovery_accel_mps2=0.55)
 
   def reset_decel(self):
     self.slowing_down = False
     self.started_dist = 0
     self.last_limit_speed_left_dist = 0
     self.rear_passed = False
+    self._cam_tracker.reset()
 
   def recv(self):
     try:
@@ -2653,12 +2845,24 @@ class SpeedLimiter:
     sec_active = bool(adasis.get("section_active", False))
     sec_allow = float(adasis.get("section_allowance_kph") or 0.0)
 
+    eff_cam_speed = cam_speed
+    eff_cam_dist = cam_dist
+    if eff_cam_speed > 0 and eff_cam_dist > 0:
+      raw_cam_type = _adasis_cam_type(cam_kind, cam_is_rear)
+      if raw_cam_type in (7, 8):
+        try:
+          if float(ntune_scc_get("mobileCameraDecel")) < 0.5:
+            eff_cam_speed = 0
+            eff_cam_dist = 0.0
+        except Exception:
+          pass
+
     cam_type = 0
-    hazard_kind = _select_adasis_cam_or_bump(cam_speed, cam_dist, bump_dist, is_highway)
+    hazard_kind = _select_adasis_cam_or_bump(eff_cam_speed, eff_cam_dist, bump_dist, is_highway)
     if hazard_kind == "cam":
       cam_type = _adasis_cam_type(cam_kind, cam_is_rear)
-      limit_kph = cam_speed
-      left_dist = cam_dist
+      limit_kph = eff_cam_speed
+      left_dist = eff_cam_dist
       factor = CAMERA_SPEED_FACTOR
     elif hazard_kind == "bump":
       cam_type = 22
@@ -2672,12 +2876,28 @@ class SpeedLimiter:
         first_started = True
       else:
         first_started = False
+      use_fused = True
+      try:
+        use_fused = float(ntune_scc_get("sectionActiveControl")) >= 0.5
+      except Exception:
+        pass
+      if use_fused:
+        nda_st = read_navi_nda_status_shm(max_age_s=3.0)
+        sec_avg = nda_st.get("section_avg") if isinstance(nda_st, dict) else None
+        if isinstance(sec_avg, dict) and sec_avg.get("active") and sec_avg.get("target_kph") is not None:
+          tgt_kph = float(sec_avg["target_kph"])
+          lim_clu = sec_speed if is_metric else sec_speed * CV.KPH_TO_MPH
+          tgt_clu = tgt_kph if is_metric else tgt_kph * CV.KPH_TO_MPH
+          return tgt_clu, lim_clu, sec_dist, first_started, cam_type, "ADASIS_SEC"
       base_kph = sec_speed * CAMERA_SPEED_FACTOR
       target_kph = max(base_kph, sec_allow) if sec_allow > 0.0 else base_kph
       lim_clu = sec_speed if is_metric else sec_speed * CV.KPH_TO_MPH
       target_clu = target_kph if is_metric else target_kph * CV.KPH_TO_MPH
       return target_clu, lim_clu, sec_dist, first_started, cam_type, "ADASIS_SEC"
     else:
+      bridge = self._get_fused_bridge_speed(is_metric)
+      if bridge is not None:
+        return bridge
       self.slowing_down = False
       return 0, 0, 0, False, 0, ""
 
@@ -2706,15 +2926,41 @@ class SpeedLimiter:
     self.slowing_down = False
     return 0, limit_clu, left_dist, False, cam_type, "ADASIS"
 
+  def _get_fused_bridge_speed(self, is_metric):
+    use_fused = True
+    try:
+      use_fused = float(ntune_scc_get("sectionActiveControl")) >= 0.5
+    except Exception:
+      pass
+    if not use_fused:
+      return None
+    nda_st = read_navi_nda_status_shm(max_age_s=3.0)
+    sec_avg = nda_st.get("section_avg") if isinstance(nda_st, dict) else None
+    if isinstance(sec_avg, dict) and sec_avg.get("active") and sec_avg.get("target_kph") is not None and sec_avg.get("limit_kph"):
+      lim_kph = float(sec_avg["limit_kph"])
+      tgt_kph = float(sec_avg["target_kph"])
+      lim_clu = lim_kph if is_metric else lim_kph * CV.KPH_TO_MPH
+      tgt_clu = tgt_kph if is_metric else tgt_kph * CV.KPH_TO_MPH
+      rem_m = float(sec_avg.get("remaining_m") or 0.0)
+      first_started = not self.slowing_down
+      self.slowing_down = True
+      return tgt_clu, lim_clu, rem_m, first_started, 4, "FUSED_BRIDGE"
+    return None
+
   def get_max_speed(self, cluster_speed, is_metric):
     log = ""
     self.recv()
 
     if not self._is_external_active():
+      self._cam_tracker.clear_active()
+      self.rear_passed = False
       adasis = self._get_stock_adasis()
       if adasis is not None:
         return self._get_max_speed_from_adasis(adasis, cluster_speed, is_metric)
       if self.naviData is None or not _is_stock_adasis_enabled() or _safe_int(getattr(self.naviData, "active", 0), 0) != NAVI_ACTIVE_STOCK_ADASIS:
+        bridge = self._get_fused_bridge_speed(is_metric)
+        if bridge is not None:
+          return bridge
         self.slowing_down = False
         return 0, 0, 0, False, 0, ""
 
@@ -2727,6 +2973,8 @@ class SpeedLimiter:
       if self.rear_passed and not rear_passed:
         self.slowing_down = False
       self.rear_passed = rear_passed
+      if rear_passed:
+        self._cam_tracker.clear_active()
 
       section_limit_speed = self.naviData.sectionLimitSpeed
       section_left_dist = self.naviData.sectionLeftDist
@@ -2751,6 +2999,23 @@ class SpeedLimiter:
         if cam_limit_speed is None or cam_limit_speed <= 0:
           cam_limit_speed = 30
 
+      if cam_type in (7, 8):
+        try:
+          if float(ntune_scc_get("mobileCameraDecel")) < 0.5:
+            cam_limit_speed = 0
+            cam_limit_speed_left_dist = 0
+        except Exception:
+          pass
+
+      now_m = time.monotonic()
+      v_ego_est = cluster_speed * (CV.KPH_TO_MS if is_metric else CV.MPH_TO_MS)
+      if (not rear_passed) and cam_limit_speed is not None and cam_limit_speed_left_dist is not None:
+        t_ct, t_lim, t_dist = self._cam_tracker.update(int(cam_type or 0), int(cam_limit_speed or 0), float(cam_limit_speed_left_dist or 0.0), v_ego_est, now_m)
+        if t_lim > 0 or t_dist > 0 or not (section_left_dist and section_left_dist > 0):
+          cam_type, cam_limit_speed, cam_limit_speed_left_dist = t_ct, t_lim, t_dist
+        else:
+          cam_limit_speed, cam_limit_speed_left_dist = 0, 0
+
       if cam_limit_speed_left_dist is not None and cam_limit_speed is not None and cam_limit_speed_left_dist > 0:
         if rear_passed and MIN_LIMIT <= cam_limit_speed <= MAX_LIMIT:
           first_started = not self.slowing_down
@@ -2759,7 +3024,7 @@ class SpeedLimiter:
           return cam_limit_speed * camSpeedFactor, cam_limit_speed, cam_limit_speed_left_dist, \
                  first_started, cam_type, log
 
-        v_ego = cluster_speed * (CV.KPH_TO_MS if is_metric else CV.MPH_TO_MS)
+        v_ego = v_ego_est
         diff_speed = cluster_speed - (cam_limit_speed * camSpeedFactor)
 
         if cam_type == 22:
@@ -2783,12 +3048,25 @@ class SpeedLimiter:
           td = self.started_dist - safe_dist
           d = cam_limit_speed_left_dist - safe_dist
 
+          use_scurve = True
+          try:
+            use_scurve = float(ntune_scc_get("scurveCameraDecel")) >= 0.5
+          except Exception:
+            pass
+
+          self.last_limit_speed_left_dist = cam_limit_speed_left_dist
+          if use_scurve and d > 0. and diff_speed > 0. and (section_left_dist is None or section_left_dist < 10 or cam_type in (2, 86, 88)):
+            conv = CV.KPH_TO_MS if is_metric else CV.MPH_TO_MS
+            v_tgt_ms = max(0.0, cam_limit_speed * camSpeedFactor * conv)
+            v_out_ms = self._speed_ramp.speed_at_distance(float(d), v_tgt_ms, max(v_ego, v_tgt_ms))
+            out_clu = v_out_ms / conv
+            return out_clu, cam_limit_speed, cam_limit_speed_left_dist, first_started, cam_type, log
+
           if d > 0. and td > 0. and diff_speed > 0. and (section_left_dist is None or section_left_dist < 10 or cam_type in (2, 86, 88)):
             pp = (d / td) ** 0.6
           else:
             pp = 0
 
-          self.last_limit_speed_left_dist = cam_limit_speed_left_dist
           return cam_limit_speed * camSpeedFactor + int(pp * diff_speed), \
                  cam_limit_speed, cam_limit_speed_left_dist, first_started, cam_type, log
 
@@ -2803,15 +3081,34 @@ class SpeedLimiter:
           else:
             first_started = False
 
-          speed_diff = 0
-          if section_adjust_speed:
-            speed_diff = (section_limit_speed - section_avg_speed) / 2.
-            speed_diff *= interp(section_left_dist, [500, 1000], [0., 1.])
+          use_fused = True
+          try:
+            use_fused = float(ntune_scc_get("sectionActiveControl")) >= 0.5
+          except Exception:
+            pass
+          if use_fused:
+            nda_st = read_navi_nda_status_shm(max_age_s=3.0)
+            sec_avg = nda_st.get("section_avg") if isinstance(nda_st, dict) else None
+            if isinstance(sec_avg, dict) and sec_avg.get("active") and sec_avg.get("target_kph") is not None:
+              tgt_kph = float(sec_avg["target_kph"])
+              tgt_clu = tgt_kph if is_metric else tgt_kph * CV.KPH_TO_MPH
+              return tgt_clu, section_limit_speed, section_left_dist, first_started, cam_type, log
+
+          speed_diff = 0.0
+          if section_adjust_speed and section_avg_speed and section_avg_speed > 0:
+            speed_diff = (section_limit_speed - section_avg_speed) / 2.0
+            speed_diff *= interp(section_left_dist, [150, 1000], [0.5, 1.0])
+            speed_diff = max(-section_limit_speed * 0.2, min(20.0, speed_diff))
 
           return section_limit_speed * camSpeedFactor + speed_diff, section_limit_speed, section_left_dist, first_started, cam_type, log
 
         self.slowing_down = False
         return 0, section_limit_speed, section_left_dist, False, cam_type, log
+      else:
+        # 600s tunnel-bridge fallback: keep fused section speed control active when app drops section_left_dist to 0
+        bridge = self._get_fused_bridge_speed(is_metric)
+        if bridge is not None:
+          return bridge
 
     except Exception as e:
       log = "Ex: " + str(e)

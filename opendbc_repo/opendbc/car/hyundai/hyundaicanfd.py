@@ -772,6 +772,103 @@ def _ev4_cluster_corner_leads(
   return filled
 
 
+_LANE_VIS_STATE = {"left": True, "right": True}
+_ATC_BLOCK_CACHE = {"t": 0.0, "left": False, "right": False}
+
+
+def _lane_vis_hyst(side: str, model_v2) -> bool:
+  """0.5 show / 0.4 hide hysteresis to stop cluster lane line flicker."""
+  probs = getattr(model_v2, "laneLineProbs", None) if model_v2 is not None else None
+  if probs is None or len(probs) < 3:
+    _LANE_VIS_STATE[side] = True
+    return True
+  try:
+    p = float(probs[1] if side == "left" else probs[2])
+  except Exception:
+    return True
+  prev = _LANE_VIS_STATE.get(side, True)
+  if prev and p < 0.4:
+    prev = False
+  elif not prev and p >= 0.5:
+    prev = True
+  _LANE_VIS_STATE[side] = prev
+  return prev
+
+
+def _is_lane_change_starting(model_v2) -> bool:
+  """Illuminate cluster green target lane only during active laneChangeStarting."""
+  if model_v2 is None:
+    return True
+  meta = getattr(model_v2, "meta", None)
+  if meta is None or not hasattr(meta, "laneChangeState"):
+    return True
+  raw = meta.laneChangeState
+  st = str(raw)
+  if st in ("laneChangeStarting", "2"):
+    return True
+  if st in ("off", "preLaneChange", "laneChangeFinishing", "0", "1", "3"):
+    return False
+  try:
+    return int(raw) == 2
+  except (TypeError, ValueError):
+    return False
+
+
+def _atc_side_blocked_cached(side: str, CS=None) -> bool:
+  import time as _t
+  now = _t.monotonic()
+  if (now - _ATC_BLOCK_CACHE["t"]) >= 0.2:
+    _ATC_BLOCK_CACHE["t"] = now
+    left_blk = False
+    right_blk = False
+    try:
+      from opendbc.car.hyundai.spas import read_ev4_atc_status_shm
+      st = read_ev4_atc_status_shm(max_age_s=0.6)
+      if isinstance(st, dict):
+        manual_reason = str(st.get("manual_blocked_reason") or "")
+        atc_reason = str(st.get("blocked_reason") or "")
+        if manual_reason:
+          # Attribute manual lane-change block strictly to the driver's blinker side (never ATC's opposite side)
+          if CS is not None and hasattr(CS, "out") and (bool(getattr(CS.out, "leftBlinker", False)) or bool(getattr(CS.out, "rightBlinker", False))):
+            left_blk = bool(getattr(CS.out, "leftBlinker", False))
+            right_blk = bool(getattr(CS.out, "rightBlinker", False))
+          else:
+            br = str(st.get("blinker_req") or "")
+            if br == "left":
+              left_blk = True
+            elif br == "right":
+              right_blk = True
+            else:
+              left_blk = any(tok in manual_reason for tok in ("좌측", "좌차로", "좌회전", "(좌)"))
+              right_blk = any(tok in manual_reason for tok in ("우측", "우차로", "우회전", "(우)"))
+        elif atc_reason:
+          side_hint = ""
+          for key in ("action", "overtake_stage"):
+            val = str(st.get(key) or "")
+            if val.endswith("_left"):
+              side_hint = "left"
+              break
+            if val.endswith("_right") or (key == "overtake_stage" and val in ("returning_backoff", "manual_return")):
+              side_hint = "right"
+              break
+          if not side_hint:
+            br = str(st.get("blinker_req") or "")
+            if br in ("left", "right"):
+              side_hint = br
+          if side_hint == "left":
+            left_blk = True
+          elif side_hint == "right":
+            right_blk = True
+          else:
+            left_blk = any(tok in atc_reason for tok in ("좌측", "좌차로", "좌회전", "(좌)"))
+            right_blk = any(tok in atc_reason for tok in ("우측", "우차로", "우회전", "(우)"))
+    except Exception:
+      pass
+    _ATC_BLOCK_CACHE["left"] = left_blk
+    _ATC_BLOCK_CACHE["right"] = right_blk
+  return bool(_ATC_BLOCK_CACHE.get(side, False))
+
+
 def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_warning, right_lane_warning, stopping,
                          long_engaged=None, reverse_hazard: bool = False):
   ret = []
@@ -881,10 +978,14 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
         "LANELINE_CURVATURE": _encode_ccnc_0x161_curvature(CS.out.steeringAngleDeg, lat_active, desire),
         "LCA_LEFT_ARROW": 2 if CS.out.leftBlinker else 0,
         "LCA_RIGHT_ARROW": 2 if CS.out.rightBlinker else 0,
-        "LCA_LEFT_ICON": (1 if CS.out.leftBlindspot else 2) if lat_icon else 0,
-        "LCA_RIGHT_ICON": (1 if CS.out.rightBlindspot else 2) if lat_icon else 0,
-        "LANE_LEFT": 1 if desire in (1, 3) else 0,
-        "LANE_RIGHT": 1 if desire in (2, 4) else 0,
+        "LCA_LEFT_ICON": (
+          1 if (CS.out.leftBlindspot or _atc_side_blocked_cached("left", CS)) else 2
+        ) if lat_icon else 0,
+        "LCA_RIGHT_ICON": (
+          1 if (CS.out.rightBlindspot or _atc_side_blocked_cached("right", CS)) else 2
+        ) if lat_icon else 0,
+        "LANE_LEFT": 1 if (desire == 1 or (desire == 3 and _is_lane_change_starting(model_v2))) else 0,
+        "LANE_RIGHT": 1 if (desire == 2 or (desire == 4 and _is_lane_change_starting(model_v2))) else 0,
       }
 
       # Lane lines (orange on blindspot/depart, green when lane change available, white when visible)
@@ -903,12 +1004,12 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
       if hud_control.leftLaneDepart:
         u161["LANELINE_LEFT"] = 4 if (frame // 50) % 2 == 0 else 1
       else:
-        u161["LANELINE_LEFT"] = left_color if hud_control.leftLaneVisible else 0
+        u161["LANELINE_LEFT"] = left_color if (hud_control.leftLaneVisible and _lane_vis_hyst("left", model_v2)) else 0
 
       if hud_control.rightLaneDepart:
         u161["LANELINE_RIGHT"] = 4 if (frame // 50) % 2 == 0 else 1
       else:
-        u161["LANELINE_RIGHT"] = right_color if hud_control.rightLaneVisible else 0
+        u161["LANELINE_RIGHT"] = right_color if (hud_control.rightLaneVisible and _lane_vis_hyst("right", model_v2)) else 0
 
       if ev4_visual:
         if CS.out.steerFaultTemporary and CC.enabled:
@@ -930,7 +1031,7 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
       if stock_161.get("ALERTS_3", 0) in (3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 17, 19, 20, 26, 27, 28):
         u161["ALERTS_3"] = 0
         u161["SOUNDS_3"] = 0
-      if stock_161.get("ALERTS_5", 0) in (1, 2, 3, 4, 5, 11):
+      if stock_161.get("ALERTS_5", 0) in (1, 2, 3, 4, 5, 6, 11):
         u161["ALERTS_5"] = 0
 
       if getattr(CC, "driverMonitoringEscalation", False) and u161.get("ALERTS_2", stock_161.get("ALERTS_2", 0)) == 0:

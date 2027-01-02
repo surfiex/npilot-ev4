@@ -35,6 +35,12 @@ except Exception:
     return None
 
 try:
+  from openpilot.selfdrive.controls.neokii.navi_controller import read_navi_nda_status_shm
+except Exception:
+  def read_navi_nda_status_shm(*_args, **_kwargs):
+    return None
+
+try:
   from openpilot.selfdrive.controls.ntune import ntune_common_get
 except Exception:
   def ntune_common_get(_key: str) -> float:
@@ -447,6 +453,16 @@ class HudRenderer(Widget):
 
     active_limit = 0
     left_dist = 0
+    now_sec_m = time.monotonic()
+    if (now_sec_m - getattr(self, "_sec_shm_t", 0.0)) >= 0.4:
+      self._sec_shm_t = now_sec_m
+      try:
+        _ns = read_navi_nda_status_shm(max_age_s=2.5)
+        self._sec_avg_st = _ns.get("section_avg") if isinstance(_ns, dict) else None
+      except Exception:
+        self._sec_avg_st = None
+    _sa = getattr(self, "_sec_avg_st", None)
+
     is_section = False
     if cam_limit > 0 and cam_dist > 0:
       active_limit = cam_limit
@@ -458,13 +474,18 @@ class HudRenderer(Widget):
       active_limit = sec_limit
       left_dist = sec_dist
       is_section = True
+    elif isinstance(_sa, dict) and _sa.get("active") and _sa.get("limit_kph"):
+      # Keep section speed sign + sub-pill visible across 600s tunnel bridge / car-only 0x363 zones
+      active_limit = int(_sa["limit_kph"])
+      left_dist = int(round(_sa.get("remaining_m") or 0))
+      is_section = True
 
     sign_cx = z1_x + z1_w + (38.0 if full_width else 30.0)
     sign_cy = rect.y + 40.0
 
     if active_limit > 0:
       sign_r = 26.0 if full_width else 22.0
-      if cam_type == 22:
+      if cam_type == 22 and not is_section:
         # Speed bump icon
         self._draw_rounded_box(sign_cx - sign_r, sign_cy - sign_r, sign_r * 2, sign_r * 2, 12.0, _with_alpha(rl.Color(20, 22, 28, 210), alpha), _with_alpha(rl.Color(255, 200, 50, 220), alpha), 1.5)
         rl.draw_texture_ex(
@@ -489,7 +510,7 @@ class HudRenderer(Widget):
       )
       self._draw_text_aligned(self._font_bold, type_lbl, sign_cx, rect.y + 12.5, 8, _with_alpha(rl.WHITE, alpha))
 
-      # Bottom remaining distance pill
+      # Bottom remaining distance pill (+ fused section average / target / cannotMeet sub-pill)
       if left_dist > 0:
         dist_str = f"{left_dist}m" if left_dist < 1000 else f"{left_dist / 1000.0:.1f}km"
         self._draw_rounded_box(
@@ -497,6 +518,31 @@ class HudRenderer(Widget):
           _with_alpha(rl.Color(25, 10, 12, 220), alpha), _with_alpha(rl.Color(255, 110, 90, 225), alpha), 1.3
         )
         self._draw_text_aligned(self._font_display, dist_str, sign_cx, rect.y + 81.0, 11, _with_alpha(rl.Color(255, 215, 90, 255), alpha))
+      if is_section:
+        try:
+          if isinstance(_sa, dict) and _sa.get("active"):
+            avg_v = _sa.get("average_kph")
+            tgt_v = _sa.get("target_kph")
+            if bool(_sa.get("cannot_meet", False)):
+              sub_txt = f"초과불가 {int(tgt_v)}" if tgt_v is not None else "초과불가"
+              sub_col = rl.Color(255, 95, 95, 255)
+            elif avg_v is not None and tgt_v is not None:
+              sub_txt = f"{int(round(float(avg_v)))}·목{int(tgt_v)}"
+              sub_col = rl.Color(255, 215, 120, 255) if float(avg_v) > float(active_limit) else rl.Color(150, 240, 255, 255)
+            elif avg_v is not None:
+              sub_txt = f"평균 {int(round(float(avg_v)))}"
+              sub_col = rl.Color(255, 215, 120, 255) if float(avg_v) > float(active_limit) else rl.Color(150, 240, 255, 255)
+            else:
+              sub_txt = ""
+              sub_col = rl.WHITE
+            if sub_txt:
+              self._draw_rounded_box(
+                sign_cx - 32.0, rect.y + 94.0, 64.0, 17.0, 6.0,
+                _with_alpha(rl.Color(12, 16, 24, 215), alpha), _with_alpha(sub_col, alpha * 0.8), 1.0
+              )
+              self._draw_text_aligned(self._font_bold, sub_txt, sign_cx, rect.y + 102.5, 8, _with_alpha(sub_col, alpha))
+        except Exception:
+          pass
     elif 0 < road_limit < 200 and full_width:
       r_small = 22.0
       sc_y = rect.y + 36.0

@@ -11,6 +11,9 @@ WEBCAM = os.getenv("USE_WEBCAM") is not None
 def driverview(started: bool, params: Params, CP: car.CarParams) -> bool:
   return started or params.get_bool("IsDriverViewEnabled")
 
+def driver_monitoring_model(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return params.get_bool("IsDriverViewEnabled") or (started and not params.get_bool("DisableDM"))
+
 def notcar(started: bool, params: Params, CP: car.CarParams) -> bool:
   return started and CP.notCar
 
@@ -96,7 +99,7 @@ procs = [
   PythonProcess("modeld", "openpilot.selfdrive.modeld.modeld", only_onroad),
   PythonProcess("navd", "openpilot.selfdrive.navigation.navd", navigation),
   PythonProcess("mapsd", "openpilot.selfdrive.navigation.mapsd", navigation),
-  PythonProcess("dmonitoringmodeld", "openpilot.selfdrive.modeld.dmonitoringmodeld", driverview, enabled=(WEBCAM or not PC)),
+  PythonProcess("dmonitoringmodeld", "openpilot.selfdrive.modeld.dmonitoringmodeld", driver_monitoring_model, enabled=(WEBCAM or not PC)),
 
   PythonProcess("sensord", "openpilot.system.sensord.sensord", only_onroad, enabled=not PC),
   PythonProcess("ui", "openpilot.selfdrive.ui.ui", always_run, restart_if_crash=True),
@@ -134,6 +137,7 @@ procs = [
   PythonProcess("navi_controller", "openpilot.selfdrive.controls.neokii.navi_controller", always_run, restart_if_crash=True),
   PythonProcess("ntune_web", "openpilot.selfdrive.controls.neokii.ntune_web", always_run, restart_if_crash=True),
   PythonProcess("ffsd_perceptiond", "openpilot.selfdrive.controls.neokii.ffsd_perceptiond", only_onroad, restart_if_crash=True),
+  PythonProcess("frontgreend", "openpilot.selfdrive.controls.neokii.front_greend", only_onroad, restart_if_crash=True),
 ]
 
 managed_processes = {p.name: p for p in procs}

@@ -24,6 +24,14 @@ from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.selfdrive.controls.ntune import ntune_scc_get
 from openpilot.selfdrive.controls.neokii.cits_traffic_light import CitsTrafficLightController
+from openpilot.selfdrive.controls.neokii.front_green import FrontGreenController
+from openpilot.selfdrive.controls.neokii.ev4_long_enhancements import (
+  FollowBoost,
+  FreeRoadRaise,
+  LaunchEnhancer,
+  LongDecisionTracer,
+  curve_over_steer_limit,
+)
 try:
   from openpilot.selfdrive.controls.neokii.ev4_adas_navi import read_ev4_adas_navi_shm
 except Exception:
@@ -346,6 +354,11 @@ class LongitudinalPlanner:
     self.open_road_guard = OpenRoadCruiseGuard()
     self.cits_tl_ctrl = CitsTrafficLightController()
     self.dynamic_gap = DynamicGapController()
+    self.front_green = FrontGreenController()
+    self.free_road_raise = FreeRoadRaise()
+    self.follow_boost = FollowBoost()
+    self.launch_enhancer = LaunchEnhancer()
+    self.decision_tracer = LongDecisionTracer()
     self._ev4_shm_cache: dict | None = None
     self._atc_shm_cache: dict | None = None
     self._ev4_shm_poll_mono: float = 0.0
@@ -415,6 +428,7 @@ class LongitudinalPlanner:
       self.accel_boost.reset()
       self.curve_speed.reset()
       self.open_road_guard.reset()
+      self.launch_enhancer.reset()
 
     # Prevent divergence, smooth in current v_ego
     self.v_desired_filter.x = max(0.0, self.v_desired_filter.update(v_ego))
@@ -597,6 +611,7 @@ class LongitudinalPlanner:
     curve_offset = self.curve_speed.update(sm['modelV2'], sm['vehicleParameters'].roll)
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration + curve_offset
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
+    raw_should_stop_e2e = bool(output_should_stop_e2e)
     desired_curv = float(sm['modelV2'].action.desiredCurvature)
 
     # FSD v3 Overtake Punch Acceleration: unlock highway accel ceiling (0.325 -> 0.90..1.35 m/s^2)
@@ -615,6 +630,16 @@ class LongitudinalPlanner:
     )
 
     if v_cruise_initialized or sm['controlsState'].forceDecel:
+      # Steer-limit-aware curve decel cap: widen -0.5 -> -1.2 m/s^2 only on sharp steer-saturating bends
+      try:
+        use_curve_steer_decel = float(ntune_scc_get('curveSteerDecel')) >= 0.5
+      except Exception:
+        use_curve_steer_decel = True
+      cs_clu_tmp = float(getattr(sm['carState'], 'vCruiseCluster', 0.0) or 0.0)
+      curve_cap_on = (curve_offset < -0.02) or (0.0 < v_cruise_kph < cs_clu_tmp - 0.5 and 0.0 < cs_clu_tmp < 250.0)
+      if use_curve_steer_decel and curve_cap_on and not sm['controlsState'].forceDecel:
+        if curve_over_steer_limit(sm['modelV2'], v_ego, float(sm['vehicleParameters'].roll)):
+          a_cruise_min = A_FORCE_DECEL_MIN
       self.a_cruise = get_cruise_accel(
         v_cruise, self.v_desired_filter.x, self.a_cruise, self.output_a_target, self.dt,
         a_min=a_cruise_min, a_max=a_max_car,
@@ -629,10 +654,107 @@ class LongitudinalPlanner:
       self.accel_boost.reset()
     else:
       output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
+
+    # Read enhancement toggles safely
+    try:
+      fg_enabled = float(ntune_scc_get('frontGreenGo')) >= 0.5
+    except Exception:
+      fg_enabled = True
+    try:
+      city_raise_enabled = float(ntune_scc_get('cityFreeRoadBoost')) >= 0.5
+    except Exception:
+      city_raise_enabled = True
+    try:
+      follow_boost_enabled = float(ntune_scc_get('followLeadBoost')) >= 0.5
+    except Exception:
+      follow_boost_enabled = True
+
+    cits_active_now = bool(cits_should_stop or cits_obs is not None)
+    cs_clu_ref = float(getattr(sm['carState'], 'vCruiseCluster', 0.0) or 0.0)
+    cap_active_now = bool(0.0 < v_cruise_kph < (cs_clu_ref - 0.5) and 0.0 < cs_clu_ref < 250.0)
+    gap_bar_now = int(getattr(sm['carState'].cruiseState, 'leadDistanceBars', 0) or 2)
+    has_any_lead = bool(
+      getattr(lead_one_now, 'present', False)
+      or getattr(sm['radarState'].leadTwo, 'present', False)
+    )
+
+    # Compute 6s model plan speed drop for FreeRoadRaise safety gate
+    plan_drop_6s_ms = 0.0
+    try:
+      vel_m = getattr(sm['modelV2'], 'velocity', None)
+      vx_m = getattr(vel_m, 'x', None) if vel_m is not None else None
+      if vx_m is not None and len(vx_m) >= 6:
+        idx_6s = min(len(vx_m) - 1, 25)  # T_IDXS[25] = 6.10s
+        plan_drop_6s_ms = max(0.0, float(vx_m[0]) - min(float(vx_m[i]) for i in range(1, idx_6s + 1)))
+      model_end_v_ms = float(vx_m[len(vx_m) - 1]) if (vx_m is not None and len(vx_m) >= 2) else None
+    except Exception:
+      model_end_v_ms = None
+
+    # Front green-light auto-launch (yields strictly to C-ITS)
+    # Align `stopped` with front_greend (`standstill and v_ego < 0.1`); FrontGreenController holds launch rollout to 2.2 m/s
+    is_stopped_now = bool(sm['carState'].standstill and abs(v_ego) < 0.1)
+    fg_go = self.front_green.update(
+      enabled=(fg_enabled and not reset_state and v_cruise_initialized and not sm['controlsState'].forceDecel),
+      dt=self.dt,
+      stopped=is_stopped_now,
+      cits_active=cits_active_now,
+      radar_state=sm['radarState'],
+      model_v2=sm['modelV2'],
+      blinker_active=bool(sm['carState'].leftBlinker or sm['carState'].rightBlinker),
+      v_ego=v_ego,
+      a_e2e=output_a_target_e2e,
+    )
+
+    # City/suburban (<52 km/h) clear-road raise (lifts model candidate only, never exceeds MPC/cruise)
+    if not reset_state and v_cruise_initialized and not sm['controlsState'].forceDecel:
+      city_raise_a = self.free_road_raise.update(
+        enabled=city_raise_enabled,
+        dt=self.dt,
+        v_ego=v_ego,
+        v_cruise=v_cruise,
+        a_e2e=output_a_target_e2e,
+        should_stop_e2e=bool(output_should_stop_e2e),
+        gap_bar=gap_bar_now,
+        has_lead=has_any_lead,
+        cap_active=cap_active_now,
+        curve_offset=curve_offset,
+        cits_active=cits_active_now,
+        plan_drop_6s_ms=plan_drop_6s_ms,
+        extra_obstacle=(cutin_obs is not None or target_lane_obs is not None),
+      )
+      if city_raise_a is not None:
+        output_a_target_e2e = max(output_a_target_e2e, city_raise_a)
+
+      # Accelerating-lead follow boost (3-tier hysteresis + 1s cooldown)
+      l_present = bool(getattr(lead_one_now, 'present', False))
+      l_radar = bool(getattr(lead_one_now, 'radar', False))
+      l_prob = float(getattr(lead_one_now, 'modelProb', 0.0) or 0.0)
+      l_vrel = float(getattr(lead_one_now, 'vRel', 0.0) or 0.0)
+      l_alead = float(getattr(lead_one_now, 'aLeadK', 0.0) or 0.0)
+      f_boost = self.follow_boost.update(
+        enabled=follow_boost_enabled,
+        dt=self.dt,
+        v_ego=v_ego,
+        gap_bar=gap_bar_now,
+        a_e2e=output_a_target_e2e,
+        has_radar_lead=(l_present and l_radar),
+        lead_model_prob=l_prob,
+        v_rel=l_vrel,
+        a_lead=l_alead,
+        cits_active=cits_active_now,
+        cap_active=cap_active_now,
+        should_stop=bool(output_should_stop_mpc or output_should_stop_e2e),
+      )
+      if f_boost > 0.0:
+        output_a_target_e2e += f_boost
+    else:
+      self.free_road_raise.reset()
+      self.follow_boost.reset()
+
     # Honor modelV2.action.shouldStop cleanly below 1.2 m/s while still releasing when AccelBoost commands launch (>= 0.1).
     output_should_stop_e2e = bool(output_should_stop_e2e) and (output_a_target_e2e < 0.1) and (v_ego < 1.2)
 
-    lead_launch_override = self.lead_launch_guard.update(
+    base_lead_launch = self.lead_launch_guard.update(
       reset=reset_state,
       v_ego=v_ego,
       standstill=bool(sm['carState'].standstill),
@@ -645,6 +767,37 @@ class LongitudinalPlanner:
       force_decel=bool(sm['controlsState'].forceDecel),
       dt=self.dt,
     )
+    launch_enh_enabled = (
+      (not reset_state)
+      and v_cruise_initialized
+      and (not sm['controlsState'].forceDecel)
+      and (not cits_active_now)
+      and v_cruise > 1.0
+      and (not output_should_stop_mpc)
+      and (not cruise_should_stop)
+      and (output_a_target_mpc > 0.05 if (base_lead_launch or self.launch_enhancer.rolling_active) else output_a_target_mpc >= 0.15)
+      and output_a_target_e2e >= LEAD_LAUNCH_E2E_BRAKE_GUARD
+    )
+    raw_lead_d = getattr(lead_one_now, 'dRel', None)
+    raw_lead_v = getattr(lead_one_now, 'vLead', None)
+    launch_info = self.launch_enhancer.update(
+      dt=self.dt,
+      stopped=bool(sm['carState'].standstill or v_ego < 0.4),
+      v_ego=v_ego,
+      lead_present=bool(getattr(lead_one_now, 'present', False)),
+      lead_radar=bool(getattr(lead_one_now, 'radar', False)),
+      lead_d_rel=(float(raw_lead_d) if raw_lead_d is not None else 999.0),
+      lead_v_lead=(float(raw_lead_v) if raw_lead_v is not None else 0.0),
+      model_end_v_ms=model_end_v_ms,
+      base_lead_launch=base_lead_launch,
+      front_green_go=fg_go,
+      a_e2e=output_a_target_e2e,
+      enabled=launch_enh_enabled,
+    )
+    lead_launch_override = bool(launch_info["allow_lead_launch"] or fg_go)
+    # 0.5s standing release confirmation guard prevents chatter when model shouldStop briefly flips False
+    if (sm['carState'].standstill or v_ego < 0.4) and not reset_state and (raw_should_stop_e2e or self.output_should_stop) and not lead_launch_override and not launch_info["release_confirmed"]:
+      output_should_stop_e2e = True
 
     pos = sm['modelV2'].position
     plan_ahead = (float(pos.x[-1]) / float(pos.t[-1]) - max(v_ego, 1.0)) if (len(pos.x) and len(pos.t) and pos.t[-1] > 0.1) else 0.0
@@ -708,6 +861,12 @@ class LongitudinalPlanner:
                     (output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e)]
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
+    try:
+      stop_mask = (1 if output_should_stop_mpc else 0) | (2 if cruise_should_stop else 0) | (4 if output_should_stop_e2e else 0) | (8 if cits_should_stop else 0)
+      wait_mask = (1 if fg_go else 0) | (2 if launch_info.get("rolling_30m_go") else 0) | (4 if not launch_info.get("release_confirmed", True) else 0)
+      self.decision_tracer.update(str(self.mpc.source), stop_mask, wait_mask)
+    except Exception:
+      pass
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
     # neokii: crawling up close to a stopped lead -> stop now
     lead_close = sm['radarState'].leadOne

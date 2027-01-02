@@ -778,6 +778,7 @@ class LongitudinalMpc:
     else:
       lead_danger_factor = LEAD_DANGER_FACTOR
 
+    stop_delta = STOP_DISTANCE - stop_distance
     danger_factors = np.full(N + 1, lead_danger_factor, dtype=np.float64)
     # carrot: scale danger factor up to 0.90 on primary moving-lead nodes while closing
     if (self.source == LongitudinalPlanSource.lead0 and getattr(lead1, 'present', False)
@@ -785,12 +786,19 @@ class LongitudinalMpc:
         and lead1.vLead > 0. and lead1.vRel < -0.1):
       v_ego = float(self.x0[1])
       gap_v = np.maximum(0.0, self.x_sol[:, 1] + v_ego - self.x_sol[0, 1])
-      gap_safe_distance = get_safe_obstacle_distance(gap_v, t_follow)
+      gap_safe_distance = np.maximum(1.0, get_safe_obstacle_distance(gap_v, t_follow) - stop_delta)
       # Only tighten horizon nodes where lead0 is strictly the limiting obstacle
       primary = x_obstacles[:, 0] < np.min(x_obstacles[:, 1:], axis=1)
       if np.any(primary):
         mv_factors = moving_lead_danger_factors(lead_xv_0[:, 1], gap_safe_distance, lead1.vRel, brake=comfort_brake)
         danger_factors[primary] = np.maximum(danger_factors[primary], mv_factors[primary])
+
+    # kovapilot D6 compensation: shifting x_obstacles by +stop_delta leaves compiled ACADOS D6=6.0 intact;
+    # adjust danger_factors so physical safety margin matches the configured stop_distance without recompiling.
+    if abs(stop_delta) > 1e-6:
+      d6_v = np.maximum(0.0, self.x_sol[:, 1] + float(self.x0[1]) - self.x_sol[0, 1])
+      d6 = get_safe_obstacle_distance(d6_v, t_follow)  # uses compiled COMFORT_BRAKE = 2.5
+      danger_factors = np.clip(danger_factors + (1.0 - danger_factors) * (stop_delta / d6), 0.65, 0.96)
 
     self.params[:,0] = ACCEL_MIN
     self.params[:,1] = ACCEL_MAX

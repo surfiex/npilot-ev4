@@ -366,8 +366,27 @@ class DriverMonitoring:
     else:
       self.always_on_sleep_filter.reset()
 
+  def _always_on_sleep_enabled(self) -> bool:
+    try:
+      from openpilot.selfdrive.controls.ntune import ntune_common_enabled
+      return bool(ntune_common_enabled("dmAlwaysOnSleep"))
+    except Exception:
+      return False
+
   def _update_events(self, driver_engaged, op_engaged, lowspeed, wrong_gear):
-    self.always_on_sleep_filter.update_warning(self.active_policy == MonitoringPolicy.vision)
+    sleep_policy_on = self._always_on_sleep_enabled()
+    if sleep_policy_on:
+      self.always_on_sleep_filter.update_warning(self.active_policy == MonitoringPolicy.vision)
+    else:
+      if (self.lockout_active
+          and self.sleep_alert_1_cnt >= self.settings._EXCESSIVE_SLEEP_ALERT_LOCKOUT_COUNT
+          and self.alert_3_cnt < self.settings._MAX_ALERT_3
+          and self.no_response_cnt < self.settings._MAX_NO_RESPONSE
+          and self.lockout_time_elapsed == 0):
+        self.lockout_active = False
+      self.always_on_sleep_filter.reset()
+      self.always_on_sleep_filter.warning = False
+      self.sleep_alert_1_cnt = 0
     self.sleep_alert_1_cnt_cooldown = max(self.sleep_alert_1_cnt_cooldown - 1, 0)
     alert_level_prev = self.alert_level
     self.alert_level = AlertLevel.none
@@ -443,9 +462,10 @@ class DriverMonitoring:
         self.alert_level = AlertLevel.one
         if alert_level_prev == AlertLevel.none and self.active_policy == MonitoringPolicy.vision and \
            certainly_distracted and self.distracted_types['sleep'] and self.sleep_alert_1_cnt_cooldown == 0:
-          self.sleep_alert_1_cnt = min(self.sleep_alert_1_cnt + 1, self.settings._EXCESSIVE_SLEEP_ALERT_LOCKOUT_COUNT)
-          self.sleep_alert_1_cnt_cooldown = int(self.settings._SLEEP_ALERT_1_CNT_COOLDOWN / DT_DMON)
-          self.lockout_active |= self.sleep_alert_1_cnt >= self.settings._EXCESSIVE_SLEEP_ALERT_LOCKOUT_COUNT
+          if sleep_policy_on:
+            self.sleep_alert_1_cnt = min(self.sleep_alert_1_cnt + 1, self.settings._EXCESSIVE_SLEEP_ALERT_LOCKOUT_COUNT)
+            self.sleep_alert_1_cnt_cooldown = int(self.settings._SLEEP_ALERT_1_CNT_COOLDOWN / DT_DMON)
+            self.lockout_active |= self.sleep_alert_1_cnt >= self.settings._EXCESSIVE_SLEEP_ALERT_LOCKOUT_COUNT
 
   def suppress(self):
     """nPilot: user disabled DM (DisableDM param).

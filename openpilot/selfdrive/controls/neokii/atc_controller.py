@@ -599,9 +599,12 @@ class Ev4AtcController:
     self._fork_done_key: tuple[str, str] | None = None
     self._atc_turn_done_key: tuple[str, str] | None = None
     self._atc_turn_peak_steer_deg: float = 0.0
+    self._atc_turn_yaw_accum_deg: float = 0.0
     self._atc_turn_stopped_s: float = 0.0
     self._atc_turn_rearm_on_go: bool = False
     self._atc_turn_rearm_fired: bool = False
+    self._atc_turn_rearm_count: int = 0
+    self._atc_turn_moving_after_rearm_s: float = 0.0
     self._last_tbt_dist_m: float = 0.0
     self._tbt_epoch: int = 0
     self._last_tbt_dir: str = "none"
@@ -670,9 +673,12 @@ class Ev4AtcController:
     self._active_blinker_key = None
     self._atc_turn_done_key = None
     self._atc_turn_peak_steer_deg = 0.0
+    self._atc_turn_yaw_accum_deg = 0.0
     self._atc_turn_stopped_s = 0.0
     self._atc_turn_rearm_on_go = False
     self._atc_turn_rearm_fired = False
+    self._atc_turn_rearm_count = 0
+    self._atc_turn_moving_after_rearm_s = 0.0
     self._ot_manual_return_until = 0.0
     self._ot_low_qual_timer = 0.0
     self._lead_v_hist.clear()
@@ -2925,14 +2931,17 @@ class Ev4AtcController:
         self.publish_status(dec, "idle", t)
       return dec
 
-    if tbt_dir != self._last_tbt_dir or (dist_m > self._last_tbt_dist_m + 150.0 and self._last_tbt_dist_m > 0.0):
+    if tbt_dir != self._last_tbt_dir or (self._last_tbt_dir != "none" and dist_m > self._last_tbt_dist_m + 150.0):
       self._tbt_epoch += 1
       self._fork_done_key = None
       self._atc_turn_done_key = None
       self._atc_turn_peak_steer_deg = 0.0
+      self._atc_turn_yaw_accum_deg = 0.0
       self._atc_turn_stopped_s = 0.0
       self._atc_turn_rearm_on_go = False
       self._atc_turn_rearm_fired = False
+      self._atc_turn_rearm_count = 0
+      self._atc_turn_moving_after_rearm_s = 0.0
       self._suppressed_key = None
     self._last_tbt_dir = tbt_dir
     self._last_tbt_dist_m = dist_m
@@ -3170,8 +3179,7 @@ class Ev4AtcController:
       return dec
 
     lanes_to_edge = (max(0, lane_cnt - cur_lane) if side == "right" else max(0, cur_lane - 1)) if lane_pos_valid else -1
-    # Honor EV4 native vNAVI 2500 m fork target lane (0x099/0x09A/0x094) when available
-    adasis_dict = ev4_shm.get("adasis") if isinstance(ev4_shm, dict) and isinstance(ev4_shm.get("adasis"), dict) else {}
+    # Honor EV4 native vNAVI 2500 m fork target lane (0x099/0x09A/0x094) when available (reuses ev4_data adasis_dict)
     fork_prep_lane = int(adasis_dict.get("fork_prep_lane", 0) or 0)
     fork_lane_hold = bool(adasis_dict.get("fork_lane_hold", False))
     if lane_pos_valid and is_fork and 1 <= fork_prep_lane <= lane_cnt:
@@ -3335,7 +3343,7 @@ class Ev4AtcController:
     # ── Branch 2: Urban / Arterial Intersection (only when atcMode == FULL or GUIDE_ONLY) ──
     elif mode in (ATC_MODE_GUIDE_ONLY, ATC_MODE_FULL):
       turn_exec_dist = max(45.0, min(75.0, v_ego * 4.5))
-      turn_blink_dist = max(70.0, min(120.0, v_ego * 7.0))
+      turn_blink_dist = max(turn_exec_dist, min(100.0, v_ego * 7.0))
       steer_raw = float(getattr(carstate, "steeringAngleDeg", 0.0) or 0.0)
       steer_abs = abs(steer_raw)
 
@@ -3348,17 +3356,42 @@ class Ev4AtcController:
         signed_steer = steer_raw if side == "left" else -steer_raw
         if dist_m <= turn_exec_dist:
           self._atc_turn_peak_steer_deg = max(self._atc_turn_peak_steer_deg, signed_steer)
-        if (
+        # Track signed cumulative yaw inside the intersection zone (left=+yaw_rate, curvature left=-)
+        if v_ego > 0.3 and dt > 0.0 and dist_m <= min(turn_exec_dist, 30.0):
+          yaw_rate = float(getattr(carstate, "yawRate", 0.0) or 0.0)
+          if not math.isfinite(yaw_rate) or abs(yaw_rate) < 1e-4:
+            yaw_rate = -float(v_ego) * float(curvature or 0.0)
+          if math.isfinite(yaw_rate):
+            signed_yr = yaw_rate if side == "left" else -yaw_rate
+            dyaw = math.degrees(signed_yr * dt)
+            if abs(dyaw) <= 30.0:
+              self._atc_turn_yaw_accum_deg = max(0.0, getattr(self, "_atc_turn_yaw_accum_deg", 0.0) + dyaw)
+        yaw_done = (
+          dist_m <= 25.0
+          and getattr(self, "_atc_turn_yaw_accum_deg", 0.0) >= 20.0
+          and self._atc_turn_peak_steer_deg >= 30.0
+          and abs(signed_steer) < 20.0
+        )
+        peak_done = (
           dist_m <= 15.0
           and self._atc_turn_peak_steer_deg >= 60.0
           and signed_steer <= max(25.0, self._atc_turn_peak_steer_deg - 40.0)
           and signed_steer < 45.0
-        ):
+        )
+        if peak_done or yaw_done:
           self._atc_turn_done_key = maneuver_key
           self._atc_turn_peak_steer_deg = 0.0
+          self._atc_turn_yaw_accum_deg = 0.0
           self._atc_turn_stopped_s = 0.0
           self._atc_turn_rearm_on_go = False
           self._atc_turn_rearm_fired = False
+          self._atc_turn_rearm_count = 0
+          self._atc_turn_moving_after_rearm_s = 0.0
+          try:
+            from openpilot.selfdrive.controls.neokii.ev4_feature_diag import log_feature_event
+            log_feature_event("navi", "atc_turn_complete", reason="yaw_steer" if yaw_done else "peak_unwind", side=side, dist_m=round(dist_m, 1))
+          except Exception:
+            pass
           dec.hud_badge = f"ATC {side_kr} 회전완료"
           if publish_shm:
             self.publish_status(dec, "done", t)
@@ -3396,15 +3429,29 @@ class Ev4AtcController:
           dec.blocked_reason = "터널 대기"
         else:
           dec.gates_clear = True
+        if self._atc_turn_rearm_fired:
+          if v_ego >= 1.0:
+            self._atc_turn_moving_after_rearm_s = getattr(self, "_atc_turn_moving_after_rearm_s", 0.0) + dt
+            if self._atc_turn_moving_after_rearm_s >= 2.0:
+              # Allow a second blinker re-arm if vehicle stops again in a long intersection queue
+              self._atc_turn_rearm_fired = False
+              self._atc_turn_rearm_on_go = False
+              self._atc_turn_stopped_s = 0.0
+              self._atc_turn_moving_after_rearm_s = 0.0
+          else:
+            self._atc_turn_moving_after_rearm_s = 0.0
         if v_ego < 0.3 and not self._atc_turn_rearm_fired:
           self._atc_turn_stopped_s = min(60.0, self._atc_turn_stopped_s + dt)
           if self._atc_turn_stopped_s >= 2.0:
             self._atc_turn_rearm_on_go = True
         if mode == ATC_MODE_FULL and vehicle_ready and not steering_pressed and not tunnel_active and v_ego <= ATC_CITY_TURN_MAX_SPEED_MS:
           dec.blinker_req = side
-          if self._atc_turn_rearm_on_go and v_ego >= 0.5:
+          if self._atc_turn_rearm_on_go and not self._atc_turn_rearm_fired and v_ego >= 0.5:
             self._atc_turn_rearm_fired = True
-          blink_action = f"{dec.action}_go" if self._atc_turn_rearm_fired else dec.action
+            self._atc_turn_rearm_count = getattr(self, "_atc_turn_rearm_count", 0) + 1
+            self._atc_turn_moving_after_rearm_s = 0.0
+          rearm_cnt = getattr(self, "_atc_turn_rearm_count", 0)
+          blink_action = f"{dec.action}_go{rearm_cnt}" if rearm_cnt > 0 else dec.action
           dec.blinker_req_id = self._next_blinker_id(blink_action, side)
         dec.hud_badge = f"ATC {side_kr} 회전" if dec.gates_clear else f"ATC {dec.blocked_reason or '회전 대기'}"
 

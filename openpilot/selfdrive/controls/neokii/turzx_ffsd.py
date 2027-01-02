@@ -2945,19 +2945,38 @@ def _draw_minimap_25d(
 
 def _resolve_safety_warning(st: Any, stock_backup_enabled: bool, camera_tsr_enabled: bool) -> dict[str, Any] | None:
   """Select single highest-priority contextual safety/camera warning for left-edge slot."""
-  # 1) Section speed camera
+  # 1) Section speed camera (includes fused section_avg target/cannotMeet + adasis fallback)
   sec_lim = int(getattr(st, "section_limit_kph", 0) or (getattr(st, "adasis_section_kph", 0) if stock_backup_enabled else 0))
   sec_dist = int(getattr(st, "section_dist_m", 0) or (getattr(st, "adasis_section_dist_m", 0) if stock_backup_enabled else 0))
-  if sec_lim > 0 and sec_dist > 0:
-    avg_kph = int(round(_f(getattr(st, "section_avg_kph", 0.0))))
-    sub = f"평균 {avg_kph}" if avg_kph > 0 else "구간단속"
+  sec_active = bool(sec_lim > 0 and (
+    sec_dist > 0
+    or (stock_backup_enabled and getattr(st, "adasis_section_active", False))
+    or _f(getattr(st, "section_target_kph", 0.0)) > 0.0
+    or bool(getattr(st, "section_cannot_meet", False))
+  ))
+  if sec_active:
+    avg_kph = int(round(_f(getattr(st, "section_avg_kph", 0.0) or (getattr(st, "adasis_section_avg_kph", 0.0) if stock_backup_enabled else 0.0))))
+    sec_tgt = int(round(_f(getattr(st, "section_target_kph", 0.0))))
+    cannot_meet = bool(getattr(st, "section_cannot_meet", False))
+    if cannot_meet:
+      sub = f"초과불가·목표 {sec_tgt}" if sec_tgt > 0 else "초과불가"
+      wcol = "#EF4444"
+    elif avg_kph > 0 and sec_tgt > 0:
+      sub = f"평균 {avg_kph}·목표 {sec_tgt}"
+      wcol = "#EF4444" if avg_kph > sec_lim else "#F59E0B"
+    elif avg_kph > 0:
+      sub = f"평균 {avg_kph}"
+      wcol = "#EF4444" if avg_kph > sec_lim else "#F59E0B"
+    else:
+      sub = "구간단속"
+      wcol = "#F59E0B"
     return {
       "kind": "cam",
       "limit": sec_lim,
-      "dist_m": sec_dist,
+      "dist_m": max(0, sec_dist),
       "sub": sub,
-      "warn_col": "#EF4444" if avg_kph > sec_lim else "#F59E0B",
-      "frac": _clamp(1.0 - sec_dist / 3000.0, 0.08, 0.96),
+      "warn_col": wcol,
+      "frac": _clamp(1.0 - sec_dist / 3000.0, 0.08, 0.96) if sec_dist > 0 else 0.5,
     }
 
   # 2) Point / rear speed camera (including rear-passed red hold & cam_type==22 speed bump)

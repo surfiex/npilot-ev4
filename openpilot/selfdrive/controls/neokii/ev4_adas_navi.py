@@ -105,7 +105,7 @@ ADASIS_ROAD_CLASS_PROMOTE_MARGIN_M = 50.0
 ADASIS_BUMP_RECONFIRM_DELTA_M = 15.0
 ADASIS_BUMP_MAX_ROAD_LIMIT_KPH = 60   # >= 60 km/h arterial roads must not accept phantom 30 km/h bumps
 ADASIS_SECTION_DIST_SCALE = 20.0
-ADASIS_RANGE_AVG_MAX_SPEED = 255       # Rejects 510 (0x1FE boot invalid) and 511 (0x1FF)
+ADASIS_RANGE_AVG_MAX_SPEED = 509       # Rejects 510 (0x1FE boot invalid) and 511 (0x1FF)
 ADASIS_CONTROLLED_ACCESS_LINK_CLASSES = (1, 2, 3)
 
 # EV4 A-CAN 0x380 (Bus 1, 24 bytes): byte 10 == 0x10 exact section-enforcement alert (~5s pulse),
@@ -3372,6 +3372,10 @@ class Ev4AdasNaviManager:
     sec_speed = 0
     sec_dist = 0.0
     sec_key: Any = None
+    fresh_363 = (self.adasis.last_363_mono > 0.0 and (now - self.adasis.last_363_mono) <= 1.5)
+    fresh_364 = (self.adasis.last_364_mono > 0.0 and (now - self.adasis.last_364_mono) <= 3.0)
+    raw_avg_363 = int(getattr(self.adasis, "pos_range_avg_raw", 511))
+    car_avg_valid = fresh_363 and (1 <= raw_avg_363 <= ADASIS_RANGE_AVG_MAX_SPEED)
     if not early_exit:
       sec = self.adasis.section
       if sec is not None and (sec["start"] - 20.0) <= d <= sec["end"]:
@@ -3382,11 +3386,21 @@ class Ev4AdasNaviManager:
             and self.tsr.section_alert_380 and self.tsr.speed_limit_380 > 0):
         sec_speed = int(self.tsr.speed_limit_380)
         sec_key = ("380", sec_speed)
-      elif (self.adasis.last_363_mono > 0.0 and (now - self.adasis.last_363_mono) <= 1.5
-            and self.adasis.pos_range_avg_speed_kph > 0):
-        sec_speed = int(self.adasis.pos_range_avg_speed_kph)
-        sec_key = ("363", sec_speed)
+      elif car_avg_valid:
+        # 0x363 POS_RANGE_AVG_SPEED is the vehicle's measured average speed (cluster basis, ~1.03x actual),
+        # NOT the zone speed limit. Use fresh 0x364 SPEED_LIMIT (or fresh 0x363 map limit) as authoritative limit.
+        lim_364 = int(self.adasis.speed_limit_kph) if (fresh_364 and 30 < int(self.adasis.speed_limit_kph) <= 200) else 0
+        if lim_364 <= 0 and 30 < int(self.adasis.pos_map_speed_limit_kph) <= 200:
+          lim_364 = int(self.adasis.pos_map_speed_limit_kph)
+        if lim_364 > 0:
+          sec_speed = lim_364
+          sec_key = ("363", sec_speed)
 
+    car_avg_valid_eff = car_avg_valid and not early_exit
+    car_avg_kph = round(float(raw_avg_363) / 1.03, 1) if car_avg_valid_eff else 0.0
+    # Export real 0x363 reading (None when stale or 510/511 unavailable) without synthesizing 0 on early_exit;
+    # Ev4FusedSectionAverage handles car_early_exit explicitly without poisoning _car_out_ns or stripping app_in car avg.
+    car_avg_raw_out = raw_avg_363 if (fresh_363 and raw_avg_363 < 510) else None
     self.section_avg.update(sec_speed > 0, float(sec_speed), now, d, section_key=sec_key)
     rem = sec_dist if sec_dist > 0.0 else None
     return {
@@ -3395,7 +3409,9 @@ class Ev4AdasNaviManager:
       "section_dist_m": sec_dist if not early_exit else 0.0,
       "section_bank_s": round(self.section_avg.bank_seconds(now, d), 2) if self.section_avg.active else 0.0,
       "section_allowance_kph": self.section_avg.allowance_kph(now, d, remaining_distance=rem) if (self.section_avg.active and not early_exit) else 0.0,
-      "section_avg_kph": self.section_avg.avg_speed_kph(now, d) if self.section_avg.active else 0.0,
+      "section_avg_kph": car_avg_kph if car_avg_kph > 0.0 else (self.section_avg.avg_speed_kph(now, d) if self.section_avg.active else 0.0),
+      "car_section_avg_kph": car_avg_kph,
+      "car_section_avg_raw": car_avg_raw_out,
       "section_early_exit": early_exit,
     }
 

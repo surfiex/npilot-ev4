@@ -1,8 +1,10 @@
+import contextlib
 import json
 import math
 import os
 import signal
 import tempfile
+import threading
 import time
 import weakref
 from enum import Enum
@@ -101,6 +103,20 @@ NTUNE_SCHEMA: dict[str, list[dict]] = {
      "choices": [0.0, 1.0, 2.0],
      "labels": ["자동 감지 (권장)", "SCC0 강제 (Bus 0)", "SCC2 강제 (Bus 2)"],
      "desc": "자동 감지(권장): 시동 시 실제 CAN 버스 신호(CAN-FD 0x1A0 / 구형 CAN 0x420)를 읽어 SCC0(Bus 0)와 SCC2(Bus 2)를 자동 인식합니다. 인식 오류가 있을 때만 강제 모드를 선택하세요 (변경 후 다음 시동/재부팅 시 반영)."},
+    {"key": "frontGreenGo", "label": "맨 앞 초록불 자동 출발 (비C-ITS)", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool", "rec": "권장",
+     "desc": "C-ITS 없는 일반 교차로 맨 앞에서 가로형 신호등 적→녹 전환과 모델 경로(>25m)를 함께 확인해 출발합니다 (C-ITS 활성 시 자동 양보, 깜빡이 켜짐 시 차단)."},
+    {"key": "cityFreeRoadBoost", "label": "도심 빈 길 가속 보완 (<50km/h)", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool", "rec": "권장",
+     "desc": "10.8~52 km/h 탁 트인 도심 직선에서 앞차·커브·신호 감속이 없을 때 설정속도까지 부드럽게 가속합니다."},
+    {"key": "followLeadBoost", "label": "앞차 가속 추종 부스트", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool", "rec": "권장",
+     "desc": "레이더 앞차가 가속하며 멀어질 때 부드럽게 따라붙습니다 (울컥임 방지 3단 히스테리시스 + 1초 쿨다운 포함)."},
+    {"key": "curveSteerDecel", "label": "급커브 조향한계 감속 강화", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool", "rec": "권장",
+     "desc": "완만한 커브는 -0.5 m/s²로 유지하고, 조향 한계(90%)를 넘는 급커브에서만 -1.2 m/s²까지 감속합니다."},
+    {"key": "scurveCameraDecel", "label": "S-커브 부드러운 카메라 감속", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool", "rec": "권장",
+     "desc": "과속카메라 감속 시 저크 제한(0.8 m/s³) S-커브 감속 프로파일을 적용합니다."},
+    {"key": "sectionActiveControl", "label": "구간단속 통합 평균속도 제어", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool", "rec": "권장",
+     "desc": "순정 CAN(0x363/0x364)과 앱 잔여거리를 융합하고 터널 10분 보정·끝점 150m까지 평균속도 목표를 적용합니다."},
+    {"key": "mobileCameraDecel", "label": "이동식 단속 카메라 감속", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool",
+     "desc": "TMAP 이동식 단속 카메라(타입 7·8) 안내 시 감속 여부를 선택합니다."},
   ],
   GroupType.COMMON: [
     {"key": "useLiveSteerRatio", "label": "실시간 조향비 자동 학습", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool", "rec": "권장",
@@ -215,6 +231,16 @@ NTUNE_SCHEMA: dict[str, list[dict]] = {
      "desc": "0%는 자동 밝기, 5~100%는 원하는 밝기로 고정합니다."},
     {"key": "screenOffOnroad", "label": "주행 중 화면 자동 끄기", "min": 0.0, "max": 1.0, "default": 0.0, "step": 1.0, "unit": "", "kind": "bool",
      "desc": "외장 HUD 사용 시 5초 뒤 콤마4 화면을 꺼서 야간 눈부심을 줄입니다. 터치 시 즉시 켜집니다."},
+    {"key": "ev4SafetyGuards", "label": "안전가드 고도화 (무음해제·300ms컷·순간유예)", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool", "rec": "권장",
+     "desc": "의도치 않은 조향 해제 최우선 경고, 순간 소프트 오류(0.5s/1.0s) 유예, 정차 중 벨트/문 조용한 일시정지, Panda 권한 상실 ~300ms 신속 종방향 해제를 활성화합니다."},
+    {"key": "dmAlwaysOnSleep", "label": "DM 켬 시 항시 졸음경고·15회 잠금", "min": 0.0, "max": 1.0, "default": 0.0, "step": 1.0, "unit": "", "kind": "bool",
+     "desc": "DisableDM=0으로 운전자 모니터링을 켰을 때 1.0.1 항시 졸음 경고와 15회 재시동 잠금을 허용합니다 (기본 OFF)."},
+    {"key": "screenMode", "label": "주행 중 콤마 화면 모드", "min": 0.0, "max": 2.0, "default": 0.0, "step": 1.0, "unit": "", "kind": "choice",
+     "choices": [0.0, 1.0, 2.0],
+     "labels": ["카메라 화면", "시계 (번인방지)", "화면 끄기"],
+     "desc": "외장 HUD를 주로 볼 때 '시계 (번인방지)' 모드로 카메라 렌더링을 꺼서 발열과 OLED 번인을 줄이고 KST 시계·핵심 상태만 표시합니다."},
+    {"key": "autoDarkBrightness", "label": "자동 밝기 야간 10% 확장 (AUTO_DARK)", "min": 0.0, "max": 1.0, "default": 0.0, "step": 1.0, "unit": "", "kind": "bool",
+     "desc": "자동 밝기 사용 시 야간 하한을 18%에서 10%(OLED 디밍)까지 낮춰 눈부심을 줄입니다. 경고 시 자동으로 밝기가 복귀됩니다."},
   ],
   GroupType.TORQUE: [
     {"key": "latAccelFactor", "label": "횡가속 계수 (latAccelFactor)", "min": 0.5, "max": 4.5, "default": 2.7, "step": 0.05, "unit": "", "kind": "float",
@@ -363,6 +389,8 @@ def ntune_read_group(group: str, conf_path: str | None = None) -> dict[str, floa
         out[key] = defaults[key]
     else:
       out[key] = defaults[key]
+  if group == GroupType.COMMON and int(round(out.get("screenMode", 0.0))) == 0 and out.get("screenOffOnroad", 0.0) >= 0.5:
+    out["screenMode"] = 2.0
   return out
 
 
@@ -378,6 +406,16 @@ def ntune_write_group(group: str, updates: dict, conf_path: str | None = None) -
     if key not in spec_map:
       raise ValueError(f"Unknown key '{key}' in group '{group}'")
     current[key] = _normalize_schema_value(spec_map[key], raw_val)
+
+  # Keep screenMode (0/1/2) and legacy screenOffOnroad (0/1) bidirectionally synced
+  if group == GroupType.COMMON and "screenMode" in spec_map and "screenOffOnroad" in spec_map:
+    if "screenMode" in updates and "screenOffOnroad" not in updates:
+      current["screenOffOnroad"] = 1.0 if int(round(current["screenMode"])) == 2 else 0.0
+    elif "screenOffOnroad" in updates and "screenMode" not in updates:
+      if current["screenOffOnroad"] >= 0.5:
+        current["screenMode"] = 2.0
+      elif int(round(current["screenMode"])) == 2:
+        current["screenMode"] = 0.0
 
   path = _group_file_path(group, conf_path)
   _atomic_write_json(path, current)
@@ -556,7 +594,11 @@ class nTune:
       self.updateTorque()
 
   def checkValidCommon(self):
-    return self._checkValidGroup(GroupType.COMMON)
+    updated = self._checkValidGroup(GroupType.COMMON)
+    if int(round(float(self.config.get("screenMode", 0.0)))) == 0 and float(self.config.get("screenOffOnroad", 0.0)) >= 0.5:
+      self.config["screenMode"] = 2.0
+      updated = True
+    return updated
 
   def checkValidTorque(self):
     return self._checkValidGroup(GroupType.TORQUE)
@@ -641,6 +683,182 @@ def ntune_init():
   for group in group_values:
     if group != GroupType.NONE:
       nTune(group=group)
+
+
+PENDING_REBOOT_PARAMS_PATH = os.path.join(CONF_PATH, "pending_reboot_params.json")
+
+
+def put_verified(params, key: str, value, *, is_bool: bool = False, spec_type: str | None = None) -> bool:
+  """Write a Param and immediately read it back to guard against silent C++ Params::put failures."""
+  try:
+    resolved_type = (spec_type or "").lower()
+    if is_bool or resolved_type == "bool":
+      target = bool(value)
+      params.put_bool(key, target, block=True)
+      return bool(params.get_bool(key)) == target
+    # Detect ParamKeyType.INT / FLOAT / BOOL (Python 3.12 IntEnum.__str__ returns digits, so use .name)
+    if not resolved_type and hasattr(params, "get_type"):
+      try:
+        raw_pt = params.get_type(key)
+        pt = getattr(raw_pt, "name", str(raw_pt)).upper()
+        if "INT" in pt:
+          resolved_type = "int"
+        elif "FLOAT" in pt:
+          resolved_type = "float"
+        elif "BOOL" in pt:
+          resolved_type = "bool"
+      except Exception:
+        pass
+    if resolved_type == "bool":
+      target = bool(value)
+      params.put_bool(key, target, block=True)
+      return bool(params.get_bool(key)) == target
+    if resolved_type == "int":
+      target_int = int(value)
+      params.put(key, target_int, block=True)
+      got = params.get(key)
+      if isinstance(got, (bytes, bytearray)):
+        got = got.decode("utf-8", errors="ignore").strip()
+      return got is not None and int(got) == target_int
+    if resolved_type == "float":
+      import math as _math
+      target_f = float(value)
+      params.put(key, target_f, block=True)
+      got = params.get(key)
+      if isinstance(got, (bytes, bytearray)):
+        got = got.decode("utf-8", errors="ignore").strip()
+      return got is not None and _math.isclose(float(got), target_f, rel_tol=1e-6, abs_tol=1e-6)
+    target_str = str(value)
+    params.put(key, target_str, block=True)
+    got = params.get(key)
+    if isinstance(got, (bytes, bytearray)):
+      got = got.decode("utf-8", errors="ignore")
+    if target_str == "":
+      return got in (None, "")
+    return got == target_str
+  except Exception:
+    return False
+
+
+def _pending_path(path: str | None = None) -> str:
+  return path or os.path.join(CONF_PATH, "pending_reboot_params.json")
+
+
+def read_pending_reboot_params(path: str | None = None) -> dict[str, dict]:
+  p = _pending_path(path)
+  if not os.path.exists(p):
+    return {}
+  try:
+    with open(p, encoding="utf-8") as f:
+      data = json.load(f)
+    if isinstance(data, dict):
+      return {str(k): v for k, v in data.items() if isinstance(v, dict) and "value" in v}
+  except Exception:
+    pass
+  return {}
+
+
+_PENDING_PARAMS_THREAD_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _pending_params_lock(path: str):
+  """Serialize cross-process & cross-thread RMW on pending_reboot_params.json."""
+  with _PENDING_PARAMS_THREAD_LOCK:
+    lock_path = f"{path}.lock"
+    fd = None
+    try:
+      parent = os.path.dirname(lock_path)
+      if parent:
+        os.makedirs(parent, exist_ok=True)
+      fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+      if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except OSError:
+      if fd is not None:
+        try:
+          os.close(fd)
+        except OSError:
+          pass
+        fd = None
+    try:
+      yield
+    finally:
+      if fd is not None:
+        try:
+          if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+          pass
+        try:
+          os.close(fd)
+        except OSError:
+          pass
+
+
+def queue_pending_reboot_param(key: str, value, spec_type: str = "string", path: str | None = None) -> dict[str, dict]:
+  """Queue a requires_reboot Param update to be applied atomically at next manager_init()."""
+  import time as _time
+  p = _pending_path(path)
+  st = str(spec_type).lower()
+  if st == "bool":
+    norm_val = bool(value)
+  elif st == "int":
+    norm_val = int(value)
+  elif st == "float":
+    norm_val = float(value)
+  else:
+    norm_val = str(value)
+  with _pending_params_lock(p):
+    cur = read_pending_reboot_params(p)
+    cur[str(key)] = {
+      "value": norm_val,
+      "type": st,
+      "queued_at": round(_time.time(), 3),
+    }
+    _atomic_write_json(p, cur)
+    return cur
+
+
+def cancel_pending_reboot_param(key: str, path: str | None = None) -> dict[str, dict]:
+  p = _pending_path(path)
+  with _pending_params_lock(p):
+    cur = read_pending_reboot_params(p)
+    if str(key) in cur:
+      cur.pop(str(key), None)
+      if cur:
+        _atomic_write_json(p, cur)
+      else:
+        try:
+          os.remove(p)
+        except OSError:
+          pass
+    return cur
+
+
+def apply_pending_reboot_params(params, path: str | None = None) -> dict[str, bool]:
+  """Apply queued reboot Params on boot with read-back verification. Returns {key: ok}."""
+  p = _pending_path(path)
+  with _pending_params_lock(p):
+    pending = read_pending_reboot_params(p)
+    if not pending:
+      return {}
+    results: dict[str, bool] = {}
+    remaining: dict[str, dict] = {}
+    for key, entry in pending.items():
+      st = str(entry.get("type") or "string").lower()
+      ok = put_verified(params, key, entry.get("value"), is_bool=(st == "bool"), spec_type=st)
+      results[key] = ok
+      if not ok:
+        remaining[key] = entry
+    if remaining:
+      _atomic_write_json(p, remaining)
+    else:
+      try:
+        os.remove(p)
+      except OSError:
+        pass
+    return results
 
 
 if __name__ == "__main__":

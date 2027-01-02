@@ -2397,7 +2397,8 @@ class DriveSummaryCollector:
         if sm is None:
           if messaging_mod is None:
             import openpilot.cereal.messaging as messaging_mod
-          sm = messaging_mod.SubMaster(COLLECTOR_SERVICES)
+          from openpilot.selfdrive.controls.neokii.quiet_sub import make_quiet_submaster
+          sm = make_quiet_submaster(messaging_mod, COLLECTOR_SERVICES)
           last_mono = time.monotonic()
 
         if self._session is None:

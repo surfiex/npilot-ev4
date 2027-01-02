@@ -398,6 +398,7 @@ class LaneChangeAbortCurvatureGuard:
       return min(0.0, max(-ABORT_GUARD_MAX_CENTER_DELTA, d))
     return d
 
+from openpilot.selfdrive.controls.neokii.ev4_safety_guards import AngleCommandFilter
 ACTUATOR_FIELDS = tuple(car.CarControl.Actuators.schema.fields.keys())
 
 MAD_DECEL_LEAD_ENTER_ACCEL = -0.45
@@ -588,6 +589,7 @@ class Controls:
     self.pm = messaging.PubMaster(['carControl', 'controlsState'])
 
     self.steer_limited_by_safety = False
+    self._angle_cmd_filter = AngleCommandFilter()
     self.curvature = 0.0
     self.desired_curvature = 0.0
     self.mad_decel_guard = MadDecelAssistGuard()
@@ -1007,10 +1009,22 @@ class Controls:
     if self.sm['selfdriveState'].active:
       CO = self.sm['carOutput']
       if self.CP.steerControlType == car.CarParams.SteerControlType.angle:
-        self.steer_limited_by_safety = abs(CC.actuators.steeringAngleDeg - CO.actuatorsOutput.steeringAngleDeg) > \
-                                              STEER_ANGLE_SATURATION_THRESHOLD
+        raw_des = float(CC.actuators.steeringAngleDeg)
+        try:
+          use_ang_filter = (self.CP.carFingerprint == "KIA_EV4") and bool(ntune_common_enabled("ev4SafetyGuards"))
+        except Exception:
+          use_ang_filter = False
+        if use_ang_filter:
+          smoothed_des = self._angle_cmd_filter.update(raw_des, float(CS.vEgoRaw), DT_CTRL, bool(CC.latActive))
+        else:
+          self._angle_cmd_filter.reset(raw_des)
+          smoothed_des = raw_des
+        self.steer_limited_by_safety = abs(smoothed_des - float(CO.actuatorsOutput.steeringAngleDeg)) > STEER_ANGLE_SATURATION_THRESHOLD
       else:
         self.steer_limited_by_safety = abs(CC.actuators.torque - CO.actuatorsOutput.torque) > 1e-2
+    else:
+      self.steer_limited_by_safety = False
+      self._angle_cmd_filter.reset(float(CS.steeringAngleDeg))
 
     # TODO: both controlsState and carControl valids should be set by
     #       sm.all_checks(), but this creates a circular dependency

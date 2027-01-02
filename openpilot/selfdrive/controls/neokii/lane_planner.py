@@ -155,6 +155,33 @@ class LanePlanner:
     return float(new_curvature), limited_accel or limited_max_curv
 
 
+def turn_back_end(px_arr: np.ndarray, py_arr: np.ndarray, step_min: float = 0.5) -> int | None:
+  """Return last index before a tight (>90 deg) ramp path turns back in x, or None."""
+  n = min(len(px_arr), len(py_arr))
+  if n < 3:
+    return None
+  dx = np.diff(px_arr[:n])
+  dy = np.diff(py_arr[:n])
+  idx = np.flatnonzero(dx <= 0.0)
+  if idx.size == 0:
+    return None
+  k = int(idx[0])
+  if k < 1 or (k + 1) >= n:
+    return None
+  back = float(dx[k])
+  side = float(dy[k])
+  before = float(dx[k - 1])
+  before_side = float(dy[k - 1])
+  if not (
+    math.hypot(back, side) >= step_min
+    and abs(side) >= -back
+    and abs(before_side) >= before
+    and (side * before_side) > 0.0
+  ):
+    return None
+  return k
+
+
 class CornerLaneCenterGuard:
   """Near-field (x=0 + short 0.45s preview) E2E lane-centering and road-edge curvature guard.
 
@@ -326,6 +353,10 @@ class CornerLaneCenterGuard:
       l_ya_arr = np.fromiter((l_ys[i] for i in range(n_l)), dtype=float, count=n_l)
       r_ya_arr = np.fromiter((r_ys[i] for i in range(n_l)), dtype=float, count=n_l)
       if all(np.all(np.isfinite(a)) for a in (px_arr, py_arr, lx_arr, l_ya_arr, r_ya_arr)):
+        tb = turn_back_end(px_arr, py_arr)
+        if tb is not None:
+          px_arr = px_arr[:tb + 1]
+          py_arr = py_arr[:tb + 1]
         px_mono = np.maximum.accumulate(np.maximum(px_arr, 0.0))
         lx_mono = np.maximum.accumulate(np.maximum(lx_arr, 0.0))
         look = (px_mono, py_arr, lx_mono, l_ya_arr, r_ya_arr)
