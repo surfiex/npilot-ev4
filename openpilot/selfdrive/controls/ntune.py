@@ -45,8 +45,8 @@ NTUNE_GROUPS: list[dict[str, str]] = [
 
 NTUNE_SCHEMA: dict[str, list[dict]] = {
   GroupType.SCC: [
-    {"key": "stopDistance", "label": "앞차 정차 거리", "min": 4.0, "max": 7.0, "default": 5.0, "step": 0.1, "unit": "m", "kind": "float",
-     "desc": "앞차가 멈출 때 유지할 목표 거리입니다 (기본 5.0m)."},
+    {"key": "stopDistance", "label": "앞차 정차 거리", "min": 3.5, "max": 7.0, "default": 5.0, "step": 0.1, "unit": "m", "kind": "float",
+     "desc": "앞차가 멈출 때 유지할 목표 거리입니다 (기본 5.0m; 능동 자동 차간거리 ON 시 5.0m 기준으로 1단 3.8m / 2단 4.4m / 3단 5.0m / 4단 5.6m 자동 적용)."},
     {"key": "comportBrake", "label": "감속 부드러움", "min": 2.3, "max": 2.7, "default": 2.6, "step": 0.05, "unit": "m/s²", "kind": "float",
      "desc": "높을수록 미리 여유롭게 감속하고, 낮을수록 단단하게 감속합니다."},
     {"key": "accelTargetFactor", "label": "가속 반응 배율", "min": 0.7, "max": 1.5, "default": 1.0, "step": 0.02, "unit": "x", "kind": "float",
@@ -59,6 +59,8 @@ NTUNE_SCHEMA: dict[str, list[dict]] = {
      "desc": "낮을수록 완전히 멈추는 순간의 울컥거림이 줄어듭니다."},
     {"key": "followDistanceFactor", "label": "주행 차간거리 배율", "min": 0.7, "max": 1.4, "default": 1.0, "step": 0.05, "unit": "x", "kind": "float",
      "desc": "핸들 1~4단 차간거리의 전체 여유 폭을 조절합니다 (높을수록 멀리 추종)."},
+    {"key": "dynamicAutoGap", "label": "능동 자동 차간거리 (속도·상황 연동)", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool", "rec": "권장",
+     "desc": "ON(권장): 저속은 밀착(끼어들기 방지), 고속은 급제동 방어 거리로 자동 확장하고 1~4단별 정차거리(3.8~5.6m)·급감속·2대앞·우천/슬립에 능동 대응합니다. OFF 시 기존 고정 차간거리 사용."},
     {"key": "curveSpeedFactor", "label": "커브 자동 감속 민감도", "min": 0.0, "max": 2.0, "default": 1.0, "step": 0.05, "unit": "x", "kind": "float",
      "desc": "0이면 끄기, 높을수록 커브 진입 전 더 여유 있게 속도를 줄입니다."},
     {"key": "curveMinSpeedKph", "label": "커브 감속 최저 속도", "min": 20.0, "max": 80.0, "default": 35.0, "step": 5.0, "unit": "km/h", "kind": "float",
@@ -95,6 +97,10 @@ NTUNE_SCHEMA: dict[str, list[dict]] = {
      "desc": "+값이면 정지선보다 더 앞에서 여유 있게, -값이면 정지선에 더 가깝게 멈춥니다."},
     {"key": "ev4MultiRadarCutin", "label": "끼어들기 차량 조기 감속", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool", "rec": "권장",
      "desc": "12 km/h 이상 도심·고속·완만한 커브에서 옆 차로 진입 차량을 레이더로 먼저 감지해 조기 감속합니다."},
+    {"key": "sccBusMode", "label": "SCC CAN 버스 감지 모드", "min": 0.0, "max": 2.0, "default": 0.0, "step": 1.0, "unit": "", "kind": "choice", "rec": "권장",
+     "choices": [0.0, 1.0, 2.0],
+     "labels": ["자동 감지 (권장)", "SCC0 강제 (Bus 0)", "SCC2 강제 (Bus 2)"],
+     "desc": "자동 감지(권장): 시동 시 실제 CAN 버스 신호(CAN-FD 0x1A0 / 구형 CAN 0x420)를 읽어 SCC0(Bus 0)와 SCC2(Bus 2)를 자동 인식합니다. 인식 오류가 있을 때만 강제 모드를 선택하세요 (변경 후 다음 시동/재부팅 시 반영)."},
   ],
   GroupType.COMMON: [
     {"key": "useLiveSteerRatio", "label": "실시간 조향비 자동 학습", "min": 0.0, "max": 1.0, "default": 1.0, "step": 1.0, "unit": "", "kind": "bool", "rec": "권장",

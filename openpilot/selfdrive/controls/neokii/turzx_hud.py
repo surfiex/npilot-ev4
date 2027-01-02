@@ -12977,16 +12977,21 @@ class TurzxHudController:
     return ""
 
   def _read_scc_bus(self) -> int:
-    """Return active SCC CAN bus (0=SCC0, 2=SCC2) from live CarParams or SccOnBus2 toggle."""
+    """Return active SCC CAN bus (0=SCC0, 2=SCC2) from live CarParams, sccBusMode, or SccOnBus2."""
     try:
       raw_cp = self.params.get("CarParams") or self.params.get("CarParamsPersistent")
       if raw_cp:
-        import openpilot.cereal.messaging as messaging_mod
-        with messaging_mod.log_from_bytes(raw_cp) as cp_evt:
-          cp = getattr(cp_evt, "carParams", cp_evt)
-          bus = getattr(cp, "sccBus", None)
-          if bus is not None:
-            return int(bus)
+        from opendbc.car import structs
+        with structs.CarParams.from_bytes(raw_cp) as cp:
+          return int(cp.sccBus)
+    except Exception:
+      pass
+    try:
+      mode = int(round(float(ntune_read_group("scc_v3", self.conf_path).get("sccBusMode", 0.0))))
+      if mode == 2:
+        return 2
+      if mode == 1:
+        return 0
     except Exception:
       pass
     try:

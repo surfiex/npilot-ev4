@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+import json
+import math
 import os
 import time
 import numpy as np
@@ -22,6 +24,319 @@ else:
 
 CRUISE_GAP_BP = [1., 2., 3., 4.]
 CRUISE_GAP_V = [1.0, 1.2, 1.5, 1.8]
+
+DYNAMIC_GAP_SHM_PATH = "/dev/shm/ev4_dynamic_gap.json"
+# Speed breakpoints in m/s: [0, 10, 25, 50, 80, 100, 120] km/h
+DYN_GAP_V_BP = [0.0, 2.78, 6.94, 13.89, 22.22, 27.78, 33.33]
+DYN_GAP_T_FOLLOW: dict[int, list[float]] = {
+  1: [0.75, 0.75, 0.80, 0.95, 1.30, 1.55, 1.75],
+  2: [0.85, 0.85, 0.90, 1.10, 1.45, 1.75, 1.95],
+  3: [1.00, 1.00, 1.05, 1.25, 1.65, 1.95, 2.15],
+  4: [1.15, 1.15, 1.20, 1.40, 1.85, 2.15, 2.35],
+}
+DYN_GAP_STOP_DIST: dict[int, float] = {1: 3.8, 2: 4.4, 3: 5.0, 4: 5.6}
+DYN_GAP_STOP_REF_M = 5.0
+DYN_GAP_STOP_MIN_M = 3.5
+DYN_GAP_STOP_MAX_M = 7.0
+DYN_GAP_T_FOLLOW_MIN = 0.70
+DYN_GAP_T_FOLLOW_MAX = 3.00
+DYN_GAP_MAX_EMERG_BOOST_S = 0.45
+DYN_GAP_APPROACH_PAD_MAX_M = 0.80
+
+
+def _finite_float_or_none(val):
+  try:
+    if val is None:
+      return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+  except (TypeError, ValueError):
+    return None
+
+
+def read_ev4_dynamic_gap_shm(
+  max_age_s: float = 2.0,
+  shm_path: str = DYNAMIC_GAP_SHM_PATH,
+  *,
+  now_mono: float | None = None,
+) -> dict | None:
+  try:
+    with open(shm_path, "r", encoding="utf-8") as f:
+      data = json.load(f)
+    if not isinstance(data, dict):
+      return None
+    mono = _finite_float_or_none(data.get("mono"))
+    if mono is not None:
+      ref_mono = time.monotonic() if now_mono is None else float(now_mono)
+      age = ref_mono - mono
+      return data if (-0.5 <= age <= max_age_s) else None
+    wall = _finite_float_or_none(data.get("wall"))
+    if wall is not None:
+      age_w = time.time() - wall
+      return data if (-0.5 <= age_w <= max_age_s) else None
+    return None
+  except Exception:
+    return None
+
+
+def _personality_default_gap(personality) -> int:
+  if personality == log.LongitudinalPersonality.aggressive:
+    return 1
+  if personality == log.LongitudinalPersonality.relaxed:
+    return 3
+  return 2
+
+
+def compute_dynamic_gap_target(
+  v_ego: float,
+  cruise_gap: int,
+  dynamic_enabled: bool,
+  *,
+  follow_factor: float = 1.0,
+  stop_distance_setting: float = 5.0,
+  personality=log.LongitudinalPersonality.standard,
+  lead_one=None,
+  lead_two=None,
+  ev4_shm: dict | None = None,
+  stock_fcw: bool = False,
+  stock_aeb: bool = False,
+) -> dict:
+  """Compute Method-A dynamic auto GAP targets (t_follow, stop_distance) and telemetry."""
+  v_raw = _finite_float_or_none(v_ego)
+  v = max(0.0, v_raw if v_raw is not None else 0.0)
+  ff_raw = _finite_float_or_none(follow_factor)
+  ff = float(np.clip(ff_raw if ff_raw is not None else 1.0, 0.7, 1.4))
+  sd_raw = _finite_float_or_none(stop_distance_setting)
+  sd_set = float(np.clip(sd_raw if sd_raw is not None else DYN_GAP_STOP_REF_M, DYN_GAP_STOP_MIN_M, DYN_GAP_STOP_MAX_M))
+
+  l1_present = bool(getattr(lead_one, "present", False)) if lead_one is not None else False
+  d_rel1 = _finite_float_or_none(getattr(lead_one, "dRel", None)) if l1_present else None
+  v_lead1 = _finite_float_or_none(getattr(lead_one, "vLead", None)) if l1_present else None
+  v_rel1 = _finite_float_or_none(getattr(lead_one, "vRel", None)) if l1_present else None
+  a_lead1 = _finite_float_or_none(getattr(lead_one, "aLeadK", None)) if l1_present else None
+  l1_valid = bool(l1_present and d_rel1 is not None and 0.0 < d_rel1 <= 120.0)
+
+  l2_present = bool(getattr(lead_two, "present", False)) if lead_two is not None else False
+  d_rel2 = _finite_float_or_none(getattr(lead_two, "dRel", None)) if l2_present else None
+  a_lead2 = _finite_float_or_none(getattr(lead_two, "aLeadK", None)) if l2_present else None
+  l2_valid = bool(l2_present and d_rel2 is not None and 0.0 < d_rel2 <= 90.0)
+
+  cg_raw = _finite_float_or_none(cruise_gap)
+  cg = int(cg_raw) if cg_raw is not None else 0
+
+  if not dynamic_enabled:
+    gap = int(np.clip(cg, 1, 4)) if cg > 0 else 0
+    base_t = float(np.interp(float(gap), CRUISE_GAP_BP, CRUISE_GAP_V)) if gap > 0 else get_T_FOLLOW(personality)
+    eff_t = float(np.clip(base_t * ff, 0.8, 3.0))
+    return {
+      "enabled": False,
+      "gap": gap,
+      "base_t_follow": round(base_t, 3),
+      "target_t_follow": round(eff_t, 3),
+      "eff_t_follow": eff_t,
+      "base_stop_dist": round(sd_set, 2),
+      "target_stop_dist": round(sd_set, 2),
+      "eff_stop_dist": sd_set,
+      "emergency_boost_s": 0.0,
+      "lead1_boost_s": 0.0,
+      "lead2_boost_s": 0.0,
+      "weather_boost_s": 0.0,
+      "weather_reason": "",
+      "approach_pad_m": 0.0,
+      "v_ego_kph": round(v * 3.6, 1),
+      "d_rel": round(d_rel1, 1) if l1_valid and d_rel1 is not None else None,
+      "v_rel": round(v_rel1, 2) if l1_valid and v_rel1 is not None else None,
+      "a_lead": round(a_lead1, 2) if l1_valid and a_lead1 is not None else None,
+    }
+
+  gap = int(np.clip(cg, 1, 4)) if cg > 0 else _personality_default_gap(personality)
+  base_t = float(np.interp(v, DYN_GAP_V_BP, DYN_GAP_T_FOLLOW[gap]))
+
+  lead1_boost = 0.0
+  if l1_valid:
+    a1 = a_lead1 if a_lead1 is not None else 0.0
+    vr1 = v_rel1 if v_rel1 is not None else 0.0
+    decel_b = float(np.interp(-a1, [1.0, 3.5], [0.0, 0.30]))
+    close_scale = float(np.interp(v, [2.0, 6.0], [0.3, 1.0]))
+    close_b = float(np.interp(-vr1, [2.0, 7.0], [0.0, 0.25])) * close_scale
+    lead1_boost = min(0.40, max(decel_b, close_b) + 0.35 * min(decel_b, close_b))
+  if stock_fcw or stock_aeb:
+    lead1_boost = max(lead1_boost, DYN_GAP_MAX_EMERG_BOOST_S)
+
+  lead2_boost = 0.0
+  if l2_valid and v >= 5.5 and a_lead2 is not None and a_lead2 <= -1.5:
+    lead2_boost = float(np.interp(-a_lead2, [1.5, 4.0], [0.0, 0.25]))
+
+  emergency_boost = min(DYN_GAP_MAX_EMERG_BOOST_S, lead1_boost + 0.6 * lead2_boost)
+
+  weather_reason = ""
+  raw_w = 0.0
+  if isinstance(ev4_shm, dict):
+    ch = ev4_shm.get("chassis") if isinstance(ev4_shm.get("chassis"), dict) else {}
+    tsr = ev4_shm.get("tsr") if isinstance(ev4_shm.get("tsr"), dict) else {}
+    try:
+      w_code = int(tsr.get("weather_code", 0) or 0)
+    except (TypeError, ValueError):
+      w_code = 0
+    if bool(ch.get("slip_active")) or bool(tsr.get("icy_warn")) or w_code in (2, 3):
+      raw_w = 0.35
+      weather_reason = "icy_slip"
+    elif bool(ch.get("wiper_wet_road")) or bool(ch.get("wiper_active")) or w_code == 1:
+      raw_w = 0.25
+      weather_reason = "rain_wiper"
+  weather_boost = raw_w * float(np.interp(v, [2.78, 8.33], [0.25, 1.0]))
+
+  target_t = float(np.clip(base_t * ff + emergency_boost + weather_boost, DYN_GAP_T_FOLLOW_MIN, DYN_GAP_T_FOLLOW_MAX))
+
+  user_stop_delta = float(np.clip(sd_set - DYN_GAP_STOP_REF_M, -1.5, 2.0))
+  base_stop = float(np.clip(DYN_GAP_STOP_DIST[gap] + user_stop_delta, DYN_GAP_STOP_MIN_M, DYN_GAP_STOP_MAX_M))
+  speed_gate = float(np.interp(v, [2.0, 5.5], [0.0, 1.0]))
+  urg = 0.0
+  if l1_valid and d_rel1 is not None and d_rel1 <= 60.0:
+    a1 = a_lead1 if a_lead1 is not None else 0.0
+    vr1 = v_rel1 if v_rel1 is not None else 0.0
+    urg = max(float(np.interp(-vr1, [1.5, 6.0], [0.0, 1.0])), float(np.interp(-a1, [0.8, 3.0], [0.0, 1.0])))
+    if v_lead1 is not None and v_lead1 < 2.0 and d_rel1 <= 40.0:
+      urg = max(urg, float(np.interp(v, [3.0, 10.0], [0.0, 0.75])))
+  if stock_fcw or stock_aeb:
+    urg = 1.0
+  approach_pad = DYN_GAP_APPROACH_PAD_MAX_M * speed_gate * urg
+  target_stop = float(np.clip(base_stop + approach_pad, DYN_GAP_STOP_MIN_M, DYN_GAP_STOP_MAX_M))
+
+  return {
+    "enabled": True,
+    "gap": gap,
+    "base_t_follow": round(base_t, 3),
+    "target_t_follow": round(target_t, 3),
+    "eff_t_follow": target_t,
+    "base_stop_dist": round(base_stop, 2),
+    "target_stop_dist": round(target_stop, 2),
+    "eff_stop_dist": target_stop,
+    "emergency_boost_s": round(emergency_boost, 3),
+    "lead1_boost_s": round(lead1_boost, 3),
+    "lead2_boost_s": round(lead2_boost, 3),
+    "weather_boost_s": round(weather_boost, 3),
+    "weather_reason": weather_reason,
+    "approach_pad_m": round(approach_pad, 2),
+    "v_ego_kph": round(v * 3.6, 1),
+    "d_rel": round(d_rel1, 1) if l1_valid and d_rel1 is not None else None,
+    "v_rel": round(v_rel1, 2) if l1_valid and v_rel1 is not None else None,
+    "a_lead": round(a_lead1, 2) if l1_valid and a_lead1 is not None else None,
+  }
+
+
+class DynamicGapController:
+  """Asymmetric slew-limited controller for Method-A dynamic auto GAP + 5 Hz SHM publisher."""
+
+  def __init__(self) -> None:
+    self.eff_t_follow: float | None = None
+    self.eff_stop_dist: float | None = None
+    self._last_gap: int | None = None
+    self._last_enabled: bool | None = None
+    self._last_state: dict | None = None
+    self._last_shm_write_mono: float = 0.0
+
+  def reset(self) -> None:
+    self.eff_t_follow = None
+    self.eff_stop_dist = None
+    self._last_gap = None
+    self._last_enabled = None
+
+  def update(
+    self,
+    *,
+    v_ego: float,
+    cruise_gap: int,
+    dynamic_enabled: bool,
+    follow_factor: float = 1.0,
+    stop_distance_setting: float = 5.0,
+    personality=log.LongitudinalPersonality.standard,
+    lead_one=None,
+    lead_two=None,
+    ev4_shm: dict | None = None,
+    stock_fcw: bool = False,
+    stock_aeb: bool = False,
+    dt: float = DT_MDL,
+    reset: bool = False,
+    long_active: bool = False,
+  ) -> dict:
+    tgt = compute_dynamic_gap_target(
+      v_ego=v_ego,
+      cruise_gap=cruise_gap,
+      dynamic_enabled=dynamic_enabled,
+      follow_factor=follow_factor,
+      stop_distance_setting=stop_distance_setting,
+      personality=personality,
+      lead_one=lead_one,
+      lead_two=lead_two,
+      ev4_shm=ev4_shm,
+      stock_fcw=stock_fcw,
+      stock_aeb=stock_aeb,
+    )
+    dt_s = float(np.clip(dt if math.isfinite(dt) and dt > 0.0 else DT_MDL, 0.005, 0.5))
+    target_t = float(tgt["eff_t_follow"])
+    target_s = float(tgt["eff_stop_dist"])
+    snap = (
+      reset
+      or self.eff_t_follow is None
+      or self.eff_stop_dist is None
+      or tgt["gap"] != self._last_gap
+      or bool(dynamic_enabled) != self._last_enabled
+    )
+    if snap:
+      self.eff_t_follow = target_t
+      self.eff_stop_dist = target_s
+    else:
+      t_up_rate = 0.60 if (tgt["emergency_boost_s"] >= 0.05 or stock_fcw or stock_aeb) else 0.25
+      t_dn_rate = 0.25
+      dt_step = target_t - self.eff_t_follow
+      if dt_step > 0.0:
+        self.eff_t_follow += min(dt_step, t_up_rate * dt_s)
+      else:
+        self.eff_t_follow += max(dt_step, -t_dn_rate * dt_s)
+
+      s_step = target_s - self.eff_stop_dist
+      if s_step > 0.0:
+        self.eff_stop_dist += min(s_step, 1.20 * dt_s)
+      else:
+        self.eff_stop_dist += max(s_step, -0.60 * dt_s)
+
+    self._last_gap = int(tgt["gap"])
+    self._last_enabled = bool(dynamic_enabled)
+    tgt["eff_t_follow"] = round(float(self.eff_t_follow), 3)
+    tgt["eff_stop_dist"] = round(float(self.eff_stop_dist), 2)
+    tgt["long_active"] = bool(long_active)
+    self._last_state = tgt
+    return tgt
+
+  def maybe_write_shm(
+    self,
+    now: float | None = None,
+    min_interval: float = 0.20,
+    shm_path: str = DYNAMIC_GAP_SHM_PATH,
+  ) -> bool:
+    if self._last_state is None:
+      return False
+    t = time.monotonic() if now is None else float(now)
+    if self._last_shm_write_mono > 0.0 and (t - self._last_shm_write_mono) < min_interval:
+      return False
+    payload = dict(self._last_state)
+    payload["mono"] = round(t, 3)
+    payload["wall"] = round(time.time(), 3)
+    tmp_path = f"{shm_path}.tmp.{os.getpid()}"
+    try:
+      with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, separators=(",", ":"))
+      os.replace(tmp_path, shm_path)
+      self._last_shm_write_mono = t
+      return True
+    except OSError:
+      try:
+        if os.path.exists(tmp_path):
+          os.unlink(tmp_path)
+      except OSError:
+        pass
+      return False
 
 MODEL_NAME = 'long'
 LONG_MPC_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -407,15 +722,24 @@ class LongitudinalMpc:
 
     return radar_xv
 
-  def update(self, modelV2, radarstate, personality=log.LongitudinalPersonality.standard, carstate=None, navi_obstacles=None, extra_obstacles=None):
-    if carstate is not None and carstate.cruiseState.leadDistanceBars > 0:
-      cruise_gap = int(np.clip(carstate.cruiseState.leadDistanceBars, 1, 4))
-      t_follow = float(np.interp(float(cruise_gap), CRUISE_GAP_BP, CRUISE_GAP_V))
+  def update(self, modelV2, radarstate, personality=log.LongitudinalPersonality.standard, carstate=None, navi_obstacles=None, extra_obstacles=None,
+             t_follow_override=None, stop_distance_override=None):
+    tf_ovr = _finite_float_or_none(t_follow_override)
+    if tf_ovr is not None:
+      t_follow = float(np.clip(tf_ovr, DYN_GAP_T_FOLLOW_MIN, DYN_GAP_T_FOLLOW_MAX))
     else:
-      t_follow = get_T_FOLLOW(personality)
-    t_follow = float(np.clip(t_follow * float(ntune_scc_get('followDistanceFactor')), 0.8, 3.0))
+      if carstate is not None and carstate.cruiseState.leadDistanceBars > 0:
+        cruise_gap = int(np.clip(carstate.cruiseState.leadDistanceBars, 1, 4))
+        t_follow = float(np.interp(float(cruise_gap), CRUISE_GAP_BP, CRUISE_GAP_V))
+      else:
+        t_follow = get_T_FOLLOW(personality)
+      t_follow = float(np.clip(t_follow * float(ntune_scc_get('followDistanceFactor')), 0.8, 3.0))
 
-    stop_distance = ntune_scc_get('stopDistance')
+    sd_ovr = _finite_float_or_none(stop_distance_override)
+    if sd_ovr is not None:
+      stop_distance = float(np.clip(sd_ovr, DYN_GAP_STOP_MIN_M, DYN_GAP_STOP_MAX_M))
+    else:
+      stop_distance = ntune_scc_get('stopDistance')
     comfort_brake = ntune_scc_get('comportBrake')
 
     lead_xv_0 = self.process_lead(modelV2.leadsV3[0] if modelV2 is not None else None, radarstate.leadOne, stop_distance=stop_distance)

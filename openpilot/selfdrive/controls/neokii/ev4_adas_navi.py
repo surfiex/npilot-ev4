@@ -10,7 +10,7 @@ from typing import Any
 EV4_NAVI_BUS0_ADDRS = (0x093, 0x094, 0x098, 0x099, 0x09A, 0x206, 0x2A3, 0x363, 0x364)
 EV4_MULTI_RADAR_BUS1_ADDRS = tuple(range(0x3A5, 0x3C5)) + tuple(range(0x235, 0x249))
 EV4_NAVI_BUS1_ADDRS = (0x362, 0x380) + EV4_MULTI_RADAR_BUS1_ADDRS
-EV4_EXTRA_BUS0_ADDRS = (0x04A, 0x060, 0x0A0, 0x175, 0x1B5, 0x1FA, 0x2BA)
+EV4_EXTRA_BUS0_ADDRS = (0x04A, 0x060, 0x0A0, 0x175, 0x1B5, 0x1FA, 0x2BA, 0x3D7)
 EV4_RADAR_BUS2_ADDRS = (0x1EA, 0x161, 0x162, 0x1BA, 0x1E5)
 EV4_ADAS_NAVI_SHM_PATH = "/dev/shm/ev4_adas_navi.json"
 
@@ -37,6 +37,7 @@ SLIP_STRAIGHT_PCT = 6.0      # Front-vs-rear axle diff >= 6.0% when |steer| < 25
 SLIP_CORNER_PCT = 8.5        # Higher threshold during sharp cornering
 SLIP_SUSTAIN_S = 0.25        # Must persist >= 0.25s to reject 1-frame road bumps
 SLIP_LATCH_HOLD_S = 5.0      # Hold warning & conservative curve speed for 5.0s after slip clears
+WIPER_WET_HOLD_S = 20.0      # Hold wet-road weather flag for 20s across intermittent wiper sweeps
 
 # Verified 0x161 CCNC_0x161 lane-line code -> canonical lane style
 # Validated against 4,800+ real Kia EV4 frames (0x161@b2 vs 0x362@b1 & 0x1EA 1/2·2/2·2/3 lane pos):
@@ -2408,6 +2409,10 @@ class Ev4ChassisMonitor:
     self._ts_0a0: float = 0.0
     self._ts_175: float = 0.0
     self._ts_2ba: float = 0.0
+    self.wiper_active: bool = False   # 0x3D7 EV4_WIPER_MOTOR_STATUS (dat[4] bit 2 == 0 sweeping)
+    self.wiper_stage: int = 0         # 0x3D7 dat[5] wiper stage
+    self._wiper_wet_until: float = 0.0
+    self._ts_3d7: float = 0.0
 
   def update_context(self, *, steer_deg: float = 0.0, icy_warn: bool = False, gear_str: str = "") -> None:
     self._steer_deg = float(steer_deg)
@@ -2508,6 +2513,18 @@ class Ev4ChassisMonitor:
       self._ts_0a0 = t
       self._eval_slip(t)
       return True
+    if addr == 0x3D7 and n >= 6:
+      # EV4_WIPER_MOTOR_STATUS (Bus 0, 5 Hz): dat[4] bit 2 == 0 active/sweeping, == 1 parked; dat[5] stage.
+      # Reject all-zero uninitialized buffers so empty frames cannot falsely trigger wiper_active.
+      if not any(dat[:6]):
+        return False
+      sweeping = ((dat[4] >> 2) & 0x1) == 0
+      self.wiper_active = sweeping
+      self.wiper_stage = int(dat[5])
+      if sweeping:
+        self._wiper_wet_until = t + WIPER_WET_HOLD_S
+      self._ts_3d7 = t
+      return True
     return False
 
   def to_dict(self, now: float) -> dict[str, Any]:
@@ -2516,9 +2533,10 @@ class Ev4ChassisMonitor:
     fresh_whl = self._ts_0a0 > 0.0 and (now - self._ts_0a0) <= 1.0
     fresh_tcs = self._ts_175 > 0.0 and (now - self._ts_175) <= 1.0
     fresh_2ba = self._ts_2ba > 0.0 and (now - self._ts_2ba) <= 2.0
+    fresh_3d7 = self._ts_3d7 > 0.0 and (now - self._ts_3d7) <= 2.0
     slip_active = bool((fresh_whl and now < self._slip_hold_until) or self._icy_warn)
     return {
-      "available": bool(fresh_imu or fresh_esp or fresh_whl or fresh_tcs),
+      "available": bool(fresh_imu or fresh_esp or fresh_whl or fresh_tcs or fresh_3d7),
       "imu_available": fresh_imu,
       "lat_g": round(self.lat_g, 3) if fresh_imu else 0.0,
       "long_g": round(self.long_g, 3) if fresh_imu else 0.0,
@@ -2531,6 +2549,10 @@ class Ev4ChassisMonitor:
       "epb_active": bool(fresh_tcs and self.epb_active),
       "ambient_dark_available": fresh_2ba,
       "ambient_dark": bool(fresh_2ba and self.ambient_dark),
+      "wiper_available": fresh_3d7,
+      "wiper_active": bool(fresh_3d7 and self.wiper_active),
+      "wiper_wet_road": bool(fresh_3d7 and (self.wiper_active or now < self._wiper_wet_until)),
+      "wiper_stage": self.wiper_stage if fresh_3d7 else 0,
       "axle_slip_pct": self.axle_slip_pct if fresh_whl else 0.0,
       "slip_active": slip_active,
       "slip_events": self.slip_event_count,
@@ -3299,7 +3321,7 @@ class Ev4AdasNaviManager:
       hit = self.lane_cam.feed_frame(src, addr, dat, t)
     elif addr in (0x1FA, 0x380):
       hit = self.tsr.feed_frame(src, addr, dat, t)
-    elif addr in (0x04A, 0x060, 0x0A0, 0x175, 0x2BA):
+    elif addr in (0x04A, 0x060, 0x0A0, 0x175, 0x2BA, 0x3D7):
       hit = self.chassis.feed_frame(src, addr, dat, t)
     elif addr == 0x206:
       hit = self.gps.feed_frame(src, addr, dat, t)

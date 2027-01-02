@@ -218,11 +218,14 @@ function updateTopbarStatus() {
       el.dataset.state = 'offroad';
     } else if (dev.onroad) {
       const spd = Math.round(Number(dev.v_kph || 0));
-      el.textContent = `${dev.engaged ? '주행 보조 중' : '주행 중'} · ${spd} km/h`;
+      const dcActive = Boolean(dev.dashcam?.active);
+      el.textContent = dcActive
+        ? `대시캠 모드 · ${spd} km/h`
+        : `${dev.engaged ? '주행 보조 중' : '주행 중'} · ${spd} km/h`;
       el.dataset.state = 'onroad';
     } else {
       const car = (dev.selected_car || 'EV4').replace(/^(KIA|HYUNDAI|GENESIS)\s+/i, '').slice(0, 14);
-      el.textContent = `${car} · 대기 중`;
+      el.textContent = dev.dashcam?.enabled ? `${car} · 대시캠 모드` : `${car} · 대기 중`;
       el.dataset.state = 'offroad';
     }
   }
@@ -489,6 +492,85 @@ async function saveHudConfig(patch, toastLabel = '') {
     showToast(`HUD 설정 오류: ${e.message}`, 'danger', 3000);
   } finally {
     keys.forEach((k) => S.pendingSaves.delete(`hud:${k}`));
+  }
+}
+
+function dashcamBadgeMeta(dc, onroad) {
+  const d = dc || {};
+  const enabled = Boolean(d.enabled);
+  const active = d.active != null ? Boolean(d.active) : enabled;
+  const switching = Boolean(d.switching);
+  const canToggle = d.can_toggle !== false;
+  const blockedReason = String(d.blocked_reason || '');
+  let badgeCls = 'np-badge np-badge-ok';
+  let badgeText = '오픈파일럿 활성';
+  if (switching) {
+    badgeCls = 'np-badge np-badge-warn';
+    badgeText = '전환 중...';
+  } else if (onroad ? active : enabled) {
+    badgeCls = 'np-badge np-badge-accent';
+    badgeText = '대시캠 모드 ON';
+  }
+  const baseDesc = onroad
+    ? 'ON 시 순정 ADAS + 녹화 전용 (정차 중 재부팅 없이 ~3초 전환 · 핸들 CANCEL 5회 연동)'
+    : 'ON 시 다음 시동부터 순정 ADAS + 녹화 전용으로 동작 (재부팅 불필요)';
+  const desc = (!canToggle && blockedReason) ? blockedReason : baseDesc;
+  return { enabled, active, switching, canToggle, badgeCls, badgeText, desc };
+}
+
+function patchDashcamAndSccLive() {
+  const dev = S.state?.device || {};
+  const onroad = Boolean(dev.onroad);
+  const meta = dashcamBadgeMeta(dev.dashcam, onroad);
+  const sccSummary = String(dev.scc_bus?.summary || '자동 감지 대기');
+
+  const applyDc = (prefix) => {
+    const b = document.getElementById(`${prefix}-dc-badge`);
+    if (b) {
+      b.className = meta.badgeCls;
+      b.textContent = meta.badgeText;
+    }
+    const d = document.getElementById(`${prefix}-dc-desc`);
+    if (d) d.textContent = meta.desc;
+    const sw = document.getElementById(`${prefix}-dc-sw`);
+    if (sw && !S.pendingSaves.has('dashcam')) {
+      if (typeof sw.setChecked === 'function') sw.setChecked(meta.enabled);
+      else sw.setAttribute('aria-checked', String(meta.enabled));
+      sw.disabled = !meta.canToggle;
+    }
+    const sccEl = document.getElementById(`${prefix}-scc-bus`);
+    if (sccEl) sccEl.textContent = sccSummary;
+  };
+  applyDc('lv');
+  applyDc('sys');
+}
+
+async function toggleDashcamMode(nextEnabled, swBtn) {
+  if (S.pendingSaves.has('dashcam')) return;
+  S.pendingSaves.add('dashcam');
+  if (swBtn) swBtn.disabled = true;
+  try {
+    const res = await apiPost('/api/dashcam', { enabled: Boolean(nextEnabled) });
+    if (S.state?.device) {
+      S.state.device.dashcam = res.dashcam || {
+        ...(S.state.device.dashcam || {}),
+        enabled: Boolean(res.dashcam_mode),
+      };
+    }
+    if (S.state?.params) {
+      S.state.params.OpenpilotEnabledToggle = !Boolean(res.dashcam_mode);
+    }
+    updateTopbarStatus();
+    showToast(res.message || (res.dashcam_mode ? '대시캠 모드 ON' : '대시캠 모드 OFF'), 'ok', 2800);
+  } catch (e) {
+    if (swBtn) {
+      if (typeof swBtn.setChecked === 'function') swBtn.setChecked(!Boolean(nextEnabled));
+      else swBtn.setAttribute('aria-checked', String(!Boolean(nextEnabled)));
+    }
+    showToast(`전환 실패: ${e.message}`, 'danger', 3400);
+  } finally {
+    S.pendingSaves.delete('dashcam');
+    patchDashcamAndSccLive();
   }
 }
 
@@ -936,6 +1018,8 @@ function renderDriveLive(root) {
     ? `연결됨${ns.carrot_v2_app_version ? ` v${ns.carrot_v2_app_version}` : ''} · ${ns.carrot_v2_rx_packets || 0}pkt${ns.carrot_v2_remote_ip ? ` (${ns.carrot_v2_remote_ip})` : ''}${recTxt}${crvTxt}`
     : (ns.carrot_v2_listening ? `리슨중 · 대기${ns.carrot_v2_rx_packets ? ` (${ns.carrot_v2_rx_packets}pkt)` : ''}` : (ns.carrot_v2_last_error || '대기'));
   const rawKeys = [...(ns.route_last_raw_keys || []), ...(ns.last_raw_keys || [])].slice(0, 10).join(', ') || '미수신';
+  const dcMeta = dashcamBadgeMeta(dev.dashcam, Boolean(dev.onroad));
+  const sccSummary = String(dev.scc_bus?.summary || '자동 감지 대기');
 
   root.innerHTML = `
     <section class="np-card np-card-pad">
@@ -946,6 +1030,20 @@ function renderDriveLive(root) {
         <div class="np-metric-box"><div class="np-metric-lbl">장치 온도</div><div class="np-metric-val" id="lv-temp">${health.max_temp_c ?? '—'}°C</div></div>
         <div class="np-metric-box"><div class="np-metric-lbl">메모리 사용</div><div class="np-metric-val" id="lv-mem">${health.mem_used_pct ?? '—'}%</div></div>
       </div>
+    </section>
+    <section class="np-card">
+      <ul class="np-list">
+        <li class="np-row" style="min-height:64px;">
+          <div class="np-row-main">
+            <div class="np-row-label" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span>대시캠 모드</span>
+              <span id="lv-dc-badge" class="${dcMeta.badgeCls}">${escapeHtml(dcMeta.badgeText)}</span>
+            </div>
+            <div class="np-row-desc" id="lv-dc-desc">${escapeHtml(dcMeta.desc)}</div>
+          </div>
+          <div class="np-row-end" id="lv-dc-sw-host"></div>
+        </li>
+      </ul>
     </section>
     <section class="np-card np-card-pad">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
@@ -965,11 +1063,23 @@ function renderDriveLive(root) {
     <section class="np-card">
       <ul class="np-list">
         <li class="np-row np-kv-row"><div class="np-row-main"><div class="np-row-label">선택 차량</div></div><span class="np-row-value">${escapeHtml(dev.selected_car || 'KIA EV4')}</span></li>
+        <li class="np-row np-kv-row"><div class="np-row-main"><div class="np-row-label">SCC CAN 버스</div></div><span class="np-row-value" id="lv-scc-bus">${escapeHtml(sccSummary)}</span></li>
         <li class="np-row np-kv-row"><div class="np-row-main"><div class="np-row-label">캘리브레이션</div></div><span class="np-row-value">${escapeHtml(cal.summary || '—')}</span></li>
         <li class="np-row np-kv-row"><div class="np-row-main"><div class="np-row-label">네트워크 주소</div></div><span class="np-row-value mono">${escapeHtml(dev.ip || '—')}:${dev.port || 8080}</span></li>
       </ul>
     </section>
   `;
+  const lvDcHost = root.querySelector('#lv-dc-sw-host');
+  if (lvDcHost) {
+    const lvSw = createSwitch({
+      label: '대시캠 모드 전환',
+      checked: dcMeta.enabled,
+      disabled: !dcMeta.canToggle,
+      onChange: (next) => toggleDashcamMode(next, lvSw),
+    });
+    lvSw.id = 'lv-dc-sw';
+    lvDcHost.appendChild(lvSw);
+  }
   root.querySelector('#btn-navi-ref')?.addEventListener('click', async () => {
     try {
       S.hud = await apiGet('/api/hud');
@@ -1187,6 +1297,7 @@ const SETTING_CATEGORIES = [
 ];
 
 function classifySettingCategory(groupId, key) {
+  if (key === 'sccBusMode') return 'base';
   const k = `${groupId} ${key}`.toLowerCase();
   if (groupId === 'scc_v3' || k.includes('scc') || k.includes('curve') || k.includes('stop') || k.includes('accel') || k.includes('decel') || k.includes('cits') || k.includes('cutin') || k.includes('tsr')) return 'long';
   if (k.includes('atc') || k.includes('lane') || k.includes('overtake') || k.includes('alc') || k.includes('shy') || k.includes('solid')) return 'lane';
@@ -1196,6 +1307,7 @@ function classifySettingCategory(groupId, key) {
 }
 
 function classifyParamCategory(p) {
+  if (p.key === 'SccOnBus2') return 'base';
   const k = `${p.group || ''} ${p.key || ''} ${p.label || ''}`.toLowerCase();
   if (k.includes('sound') || k.includes('vol') || k.includes('경고음') || k.includes('음량') || k.includes('화면') || k.includes('mici')) return 'comfort';
   if (k.includes('lane') || k.includes('차선') || k.includes('atc')) return 'lane';
@@ -1214,9 +1326,13 @@ function collectAllSettings() {
       const val = ntune?.[gid]?.[f.key] ?? f.default;
       const def = f.default;
       const modified = def != null && Math.abs(Number(val) - Number(def)) > 1e-6;
+      const ntuneKind = f.kind || 'float';
       out.push({
         id: `${gid}.${f.key}`,
         kind: 'ntune',
+        ntuneKind,
+        choices: Array.isArray(f.choices) ? f.choices : null,
+        choiceLabels: Array.isArray(f.labels) ? f.labels : null,
         group: gid,
         key: f.key,
         label: f.label || f.key,
@@ -1229,7 +1345,7 @@ function collectAllSettings() {
         unit: f.unit || '',
         modified,
         cat: classifySettingCategory(gid, f.key),
-        isBool: Number(f.min) === 0 && Number(f.max) === 1 && Number(f.step) === 1,
+        isBool: ntuneKind === 'bool' || (ntuneKind !== 'choice' && Number(f.min) === 0 && Number(f.max) === 1 && Number(f.step) === 1),
       });
     });
   }
@@ -1259,6 +1375,16 @@ function collectAllSettings() {
   return out;
 }
 
+function formatSettingValue(item, rawVal) {
+  if (item.kind === 'ntune' && item.ntuneKind === 'choice' && Array.isArray(item.choices)) {
+    const idx = item.choices.findIndex((c) => Math.abs(Number(c) - Number(rawVal)) < 1e-6);
+    if (idx >= 0 && Array.isArray(item.choiceLabels) && item.choiceLabels[idx] != null) {
+      return `${item.choiceLabels[idx]} (${rawVal})`;
+    }
+  }
+  return String(rawVal ?? '—');
+}
+
 function openSettingDetailDialog(item, onUpdated) {
   const hist = LocalStore.getHistory(item.id).slice(0, 6);
   const body = document.createElement('div');
@@ -1269,8 +1395,8 @@ function openSettingDetailDialog(item, onUpdated) {
     <div class="np-card" style="margin-bottom:12px;">
       <ul class="np-list">
         <li class="np-row np-kv-row"><span class="np-row-label">파라미터 키</span><span class="np-row-value mono">${escapeHtml(item.key)}</span></li>
-        <li class="np-row np-kv-row"><span class="np-row-label">현재 값</span><span class="np-row-value mono">${escapeHtml(String(item.value ?? '—'))}</span></li>
-        ${item.defaultVal != null ? `<li class="np-row np-kv-row"><span class="np-row-label">기본값</span><span class="np-row-value mono">${escapeHtml(String(item.defaultVal))}</span></li>` : ''}
+        <li class="np-row np-kv-row"><span class="np-row-label">현재 값</span><span class="np-row-value mono">${escapeHtml(formatSettingValue(item, item.value))}</span></li>
+        ${item.defaultVal != null ? `<li class="np-row np-kv-row"><span class="np-row-label">기본값</span><span class="np-row-value mono">${escapeHtml(formatSettingValue(item, item.defaultVal))}</span></li>` : ''}
         ${item.kind === 'ntune' ? `<li class="np-row np-kv-row"><span class="np-row-label">범위 / 단위</span><span class="np-row-value mono">${item.min} ~ ${item.max} (step ${item.step})</span></li>` : ''}
       </ul>
     </div>
@@ -1496,6 +1622,19 @@ function renderSettingsTab(root) {
     <div style="margin-bottom:var(--sp-3);">
       <input id="set-search-in" class="np-input" type="search" placeholder="이 목록에서 필터..." value="${escapeHtml(S.settingsQuery)}">
     </div>
+    ${S.settingsCat === 'base' ? `
+      <section class="np-card">
+        <ul class="np-list">
+          <li class="np-row np-kv-row">
+            <div class="np-row-main">
+              <div class="np-row-label">SCC CAN 버스 상태</div>
+              <div class="np-row-desc">시동 시 실제 CAN 신호(0x1A0 / 0x420) 기준으로 SCC0/SCC2를 자동 감지합니다.</div>
+            </div>
+            <span class="np-badge np-badge-accent">${escapeHtml(S.state?.device?.scc_bus?.summary || '자동 감지 대기')}</span>
+          </li>
+        </ul>
+      </section>
+    ` : ''}
     ${S.settingsCat === 'comfort' ? `
       <section class="np-card np-card-pad">
         <div style="font-size:var(--text-sm);font-weight:700;margin-bottom:8px;">${icon('volume', 16)} 경고음 미리듣기</div>
@@ -1575,6 +1714,22 @@ function renderSettingsTab(root) {
         checked: Number(it.value) >= 0.5,
         onChange: (next) => saveNtuneValue(it.group, it.key, next ? 1 : 0, it.label),
       }));
+    } else if (it.kind === 'ntune' && it.ntuneKind === 'choice' && Array.isArray(it.choices) && it.choices.length) {
+      const sel = document.createElement('select');
+      sel.className = 'np-select';
+      sel.style.width = '190px';
+      sel.setAttribute('aria-label', it.label);
+      it.choices.forEach((cVal, idx) => {
+        const o = document.createElement('option');
+        o.value = String(cVal);
+        o.textContent = (Array.isArray(it.choiceLabels) && it.choiceLabels[idx] != null) ? it.choiceLabels[idx] : String(cVal);
+        if (Math.abs(Number(it.value) - Number(cVal)) < 1e-6) o.selected = true;
+        sel.appendChild(o);
+      });
+      sel.addEventListener('change', () => {
+        saveNtuneValue(it.group, it.key, Number(sel.value), it.label);
+      });
+      end.appendChild(sel);
     } else if (it.kind === 'ntune') {
       end.appendChild(createNumberField({
         label: it.label,
@@ -1652,6 +1807,8 @@ function renderSystemTab(root) {
   const health = st.system?.health || {};
   const commitShort = (git.commit || '—').slice(0, 8);
   const carShort = (dev.selected_car || 'KIA EV4').replace(/^(KIA|HYUNDAI|GENESIS)\s+/i, '');
+  const dcMeta = dashcamBadgeMeta(dev.dashcam, Boolean(dev.onroad));
+  const sccSummary = String(dev.scc_bus?.summary || '자동 감지 대기');
 
   root.innerHTML = `
     <h1 class="np-page-title">시스템</h1>
@@ -1659,6 +1816,20 @@ function renderSystemTab(root) {
     <!-- Top Summary Card (Screenshot #2 DNA) -->
     <section class="np-card">
       <ul class="np-list">
+        <li class="np-row" style="min-height:64px;">
+          <div class="np-row-main">
+            <div class="np-row-label" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span>대시캠 모드</span>
+              <span id="sys-dc-badge" class="${dcMeta.badgeCls}">${escapeHtml(dcMeta.badgeText)}</span>
+            </div>
+            <div class="np-row-desc" id="sys-dc-desc">${escapeHtml(dcMeta.desc)}</div>
+          </div>
+          <div class="np-row-end" id="sys-dc-sw-host"></div>
+        </li>
+        <li class="np-row np-kv-row">
+          <div class="np-row-main"><div class="np-row-label">SCC CAN 버스</div></div>
+          <span class="np-row-value" id="sys-scc-bus">${escapeHtml(sccSummary)}</span>
+        </li>
         <li class="np-row np-kv-row">
           <div class="np-row-main"><div class="np-row-label">소프트웨어</div></div>
           <span class="np-row-value mono">${escapeHtml(commitShort)}</span>
@@ -1811,6 +1982,17 @@ function renderSystemTab(root) {
     </section>
   `;
 
+  const sysDcHost = root.querySelector('#sys-dc-sw-host');
+  if (sysDcHost) {
+    const sysSw = createSwitch({
+      label: '대시캠 모드 전환',
+      checked: dcMeta.enabled,
+      disabled: !dcMeta.canToggle,
+      onChange: (next) => toggleDashcamMode(next, sysSw),
+    });
+    sysSw.id = 'sys-dc-sw';
+    sysDcHost.appendChild(sysSw);
+  }
   root.querySelectorAll('[data-sys-go]').forEach((b) => {
     b.addEventListener('click', () => { S.systemView = b.dataset.sysGo; renderSystemTab(root); });
   });
@@ -2515,6 +2697,7 @@ async function boot() {
   poll.register('state', async () => {
     S.state = await apiGet('/api/state');
     updateTopbarStatus();
+    patchDashcamAndSccLive();
     if (S.tab === 'drive' && S.driveSub === 'live') {
       const dev = S.state?.device || {};
       const health = S.state?.system?.health || {};

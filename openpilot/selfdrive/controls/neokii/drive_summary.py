@@ -49,6 +49,12 @@ except Exception:
   def read_cits_stop_status_shm(*_args: Any, **_kwargs: Any) -> dict[str, Any] | None:  # type: ignore[misc]
     return None
 
+try:
+  from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import read_ev4_dynamic_gap_shm
+except Exception:
+  def read_ev4_dynamic_gap_shm(*_args: Any, **_kwargs: Any) -> dict[str, Any] | None:  # type: ignore[misc]
+    return None
+
 SCHEMA_VERSION = 1
 MAX_SAVED_SUMMARIES = 20
 MIN_SAVE_DURATION_S = 15.0
@@ -436,6 +442,219 @@ class _LatBandStats:
     }
 
 
+class _GapBandStats:
+  """Per-GAP × speed-band time-weighted following/override/safety accumulator."""
+
+  __slots__ = (
+    "active_s",
+    "lead_s",
+    "d_rel_sum_w",
+    "d_rel_min",
+    "thw_sum_w",
+    "thw_w",
+    "thw_min",
+    "t_follow_sum_w",
+    "t_follow_w",
+    "t_follow_min",
+    "t_follow_max",
+    "stop_target_sum_w",
+    "stop_target_w",
+    "emerg_boost_s",
+    "weather_boost_s",
+    "gas_override_count",
+    "gas_lead_override_count",
+    "brake_override_count",
+    "brake_lead_override_count",
+    "hard_decel_count",
+    "stock_fcw_count",
+    "stock_aeb_count",
+    "cutin_count",
+  )
+
+  def __init__(self) -> None:
+    self.active_s = 0.0
+    self.lead_s = 0.0
+    self.d_rel_sum_w = 0.0
+    self.d_rel_min: float | None = None
+    self.thw_sum_w = 0.0
+    self.thw_w = 0.0
+    self.thw_min: float | None = None
+    self.t_follow_sum_w = 0.0
+    self.t_follow_w = 0.0
+    self.t_follow_min: float | None = None
+    self.t_follow_max: float | None = None
+    self.stop_target_sum_w = 0.0
+    self.stop_target_w = 0.0
+    self.emerg_boost_s = 0.0
+    self.weather_boost_s = 0.0
+    self.gas_override_count = 0
+    self.gas_lead_override_count = 0
+    self.brake_override_count = 0
+    self.brake_lead_override_count = 0
+    self.hard_decel_count = 0
+    self.stock_fcw_count = 0
+    self.stock_aeb_count = 0
+    self.cutin_count = 0
+
+  def add_sample(
+    self,
+    dt: float,
+    *,
+    v_ego: float,
+    lead_present: bool,
+    lead_d_rel: float | None,
+    t_follow: float | None = None,
+    stop_target: float | None = None,
+    emerg_boost: float = 0.0,
+    weather_boost: float = 0.0,
+  ) -> None:
+    self.active_s += dt
+    if lead_present and lead_d_rel is not None and lead_d_rel > 0.0:
+      self.lead_s += dt
+      self.d_rel_sum_w += lead_d_rel * dt
+      if self.d_rel_min is None or lead_d_rel < self.d_rel_min:
+        self.d_rel_min = lead_d_rel
+      if v_ego > 3.0:
+        thw = lead_d_rel / v_ego
+        if 0.05 <= thw <= 10.0:
+          self.thw_sum_w += thw * dt
+          self.thw_w += dt
+          if self.thw_min is None or thw < self.thw_min:
+            self.thw_min = thw
+    if t_follow is not None and math.isfinite(t_follow):
+      self.t_follow_sum_w += t_follow * dt
+      self.t_follow_w += dt
+      if self.t_follow_min is None or t_follow < self.t_follow_min:
+        self.t_follow_min = t_follow
+      if self.t_follow_max is None or t_follow > self.t_follow_max:
+        self.t_follow_max = t_follow
+    if stop_target is not None and math.isfinite(stop_target):
+      self.stop_target_sum_w += stop_target * dt
+      self.stop_target_w += dt
+    if emerg_boost >= 0.05:
+      self.emerg_boost_s += dt
+    if weather_boost >= 0.05:
+      self.weather_boost_s += dt
+
+  def to_dict(self) -> dict[str, Any]:
+    mins = self.active_s / 600.0  # units of 10 min
+    gas_lead_rate = (self.gas_lead_override_count / mins) if mins >= 0.05 else 0.0
+    brk_lead_rate = (self.brake_lead_override_count / mins) if mins >= 0.05 else 0.0
+    return {
+      "active_s": _r(self.active_s, 1),
+      "lead_s": _r(self.lead_s, 1),
+      "d_rel_avg_m": _r(self.d_rel_sum_w / self.lead_s, 2) if self.lead_s > 0.0 else None,
+      "d_rel_min_m": _r(self.d_rel_min, 2) if self.d_rel_min is not None else None,
+      "thw_s": _r(self.thw_w, 1),
+      "thw_avg_s": _r(self.thw_sum_w / self.thw_w, 2) if self.thw_w > 0.0 else None,
+      "thw_min_s": _r(self.thw_min, 2) if self.thw_min is not None else None,
+      "t_follow_avg_s": _r(self.t_follow_sum_w / self.t_follow_w, 3) if self.t_follow_w > 0.0 else None,
+      "t_follow_min_s": _r(self.t_follow_min, 3) if self.t_follow_min is not None else None,
+      "t_follow_max_s": _r(self.t_follow_max, 3) if self.t_follow_max is not None else None,
+      "stop_dist_target_avg_m": _r(self.stop_target_sum_w / self.stop_target_w, 2) if self.stop_target_w > 0.0 else None,
+      "emerg_boost_s": _r(self.emerg_boost_s, 1),
+      "weather_boost_s": _r(self.weather_boost_s, 1),
+      "gas_override_count": int(self.gas_override_count),
+      "gas_lead_override_count": int(self.gas_lead_override_count),
+      "gas_override_per_10m": _r(gas_lead_rate, 1),
+      "brake_override_count": int(self.brake_override_count),
+      "brake_lead_override_count": int(self.brake_lead_override_count),
+      "brake_override_per_10m": _r(brk_lead_rate, 1),
+      "hard_decel_count": int(self.hard_decel_count),
+      "stock_fcw_count": int(self.stock_fcw_count),
+      "stock_aeb_count": int(self.stock_aeb_count),
+      "cutin_count": int(self.cutin_count),
+    }
+
+
+def _median_or_none(vals: list[float]) -> float | None:
+  if not vals:
+    return None
+  s = sorted(vals)
+  n = len(s)
+  mid = n // 2
+  if n % 2 == 1:
+    return s[mid]
+  return 0.5 * (s[mid - 1] + s[mid])
+
+
+class _GapFeedbackBucket:
+  """Per-GAP (1..4) telemetry container with low/city/high bands + stop distance distribution."""
+
+  def __init__(self, gap: int) -> None:
+    self.gap = int(gap)
+    self.bands: dict[str, _GapBandStats] = {
+      "low": _GapBandStats(),
+      "city": _GapBandStats(),
+      "high": _GapBandStats(),
+      "all": _GapBandStats(),
+    }
+    self.auto_stop_dists: list[float] = []
+    self.driver_brake_stop_dists: list[float] = []
+
+  def add_sample(self, band_key: str, dt: float, **kwargs: Any) -> None:
+    self.bands[band_key].add_sample(dt, **kwargs)
+    self.bands["all"].add_sample(dt, **kwargs)
+
+  def bump(self, band_key: str, attr: str, delta: int = 1) -> None:
+    setattr(self.bands[band_key], attr, getattr(self.bands[band_key], attr) + delta)
+    setattr(self.bands["all"], attr, getattr(self.bands["all"], attr) + delta)
+
+  def add_stop(self, stop_dist_m: float, *, driver_braked: bool) -> None:
+    if not (math.isfinite(stop_dist_m) and 0.3 <= stop_dist_m <= 15.0):
+      return
+    lst = self.driver_brake_stop_dists if driver_braked else self.auto_stop_dists
+    if len(lst) < 100:
+      lst.append(float(stop_dist_m))
+
+  def evaluate_verdict(self) -> tuple[str, str, str]:
+    all_b = self.bands["all"]
+    auto_n = len(self.auto_stop_dists)
+    if all_b.active_s < 30.0 and auto_n < 2:
+      return "insufficient_data", "데이터 부족", f"GAP {self.gap}단 주행 {all_b.active_s:.0f}초 · 자동정차 {auto_n}회"
+    mins = max(all_b.active_s / 600.0, 0.05)
+    gas_lead_rate = (all_b.gas_lead_override_count / mins) if all_b.active_s >= 30.0 else 0.0
+    brk_lead_rate = (all_b.brake_lead_override_count / mins) if all_b.active_s >= 30.0 else 0.0
+    auto_min = min(self.auto_stop_dists) if self.auto_stop_dists else None
+    auto_med = _median_or_none(self.auto_stop_dists)
+    if (all_b.stock_fcw_count + all_b.stock_aeb_count) > 0:
+      return "too_close", "너무 가까움", f"순정 FCA/AEB 감지 (경고 {all_b.stock_fcw_count} · 제동 {all_b.stock_aeb_count})"
+    if brk_lead_rate >= 4.0:
+      return "too_close", "너무 가까움", f"앞차 브레이크 개입 10분당 {brk_lead_rate:.1f}회"
+    if auto_min is not None and auto_min < 3.0:
+      return "too_close", "너무 가까움", f"자동정차 최소 {auto_min:.2f}m (FCA 경계 근접)"
+    if gas_lead_rate >= 6.0:
+      return "too_far", "너무 멂", f"앞차 추종 중 가속 보완 개입 10분당 {gas_lead_rate:.1f}회"
+    if auto_med is not None and auto_med > 5.8 and self.gap <= 2:
+      return "too_far", "너무 멂", f"자동정차 중앙값 {auto_med:.2f}m (기준 초과)"
+    return "good", "적정", "거리·개입 빈도·FCA 안전 기준 충족"
+
+  def to_dict(self) -> dict[str, Any]:
+    all_d = self.bands["all"].to_dict()
+    auto_avg = (sum(self.auto_stop_dists) / len(self.auto_stop_dists)) if self.auto_stop_dists else None
+    auto_min = min(self.auto_stop_dists) if self.auto_stop_dists else None
+    auto_max = max(self.auto_stop_dists) if self.auto_stop_dists else None
+    auto_med = _median_or_none(self.auto_stop_dists)
+    brk_avg = (sum(self.driver_brake_stop_dists) / len(self.driver_brake_stop_dists)) if self.driver_brake_stop_dists else None
+    v_code, v_label, v_reason = self.evaluate_verdict()
+    out = dict(all_d)
+    out.update({
+      "gap": self.gap,
+      "stop_count": len(self.auto_stop_dists),
+      "stop_d_avg_m": _r(auto_avg, 2) if auto_avg is not None else None,
+      "stop_d_min_m": _r(auto_min, 2) if auto_min is not None else None,
+      "stop_d_max_m": _r(auto_max, 2) if auto_max is not None else None,
+      "stop_d_median_m": _r(auto_med, 2) if auto_med is not None else None,
+      "driver_brake_stop_count": len(self.driver_brake_stop_dists),
+      "driver_brake_stop_avg_m": _r(brk_avg, 2) if brk_avg is not None else None,
+      "verdict": v_code,
+      "verdict_label": v_label,
+      "verdict_reason": v_reason,
+      "bands": {k: self.bands[k].to_dict() for k in ("low", "city", "high")},
+    })
+    return out
+
+
 class DriveSessionAccumulator:
   """O(1)-memory driving telemetry accumulator producing a 3-8 KB AI-tunable JSON summary."""
 
@@ -655,6 +874,20 @@ class DriveSessionAccumulator:
     self._prev_cutin_active = False
     self._last_cutin_ev_s = -1e9
 
+    # Per-GAP (1..4) dynamic auto-gap feedback & EV4 stock FCA/AEB (0x161 ALERTS_1) tracking
+    self.gap_buckets: dict[int, _GapFeedbackBucket] = {g: _GapFeedbackBucket(g) for g in (1, 2, 3, 4)}
+    self._dyn_gap_poll_accum_s = 0.25
+    self._dyn_gap_last: dict[str, Any] | None = None
+    self._dyn_gap_seen_enabled = False
+    self.stock_fcw_count = 0
+    self.stock_aeb_count = 0
+    self.stock_fcw_engaged_count = 0
+    self.stock_aeb_engaged_count = 0
+    self.fca_aeb_events: list[dict[str, Any]] = []
+    self._prev_stock_fcw = False
+    self._prev_stock_aeb = False
+    self._prev_gap_hard_decel = False
+
   def _classify_steer_episode(self) -> tuple[str, bool]:
     if self._steer_ovr_blinker or self._steer_ovr_v_kph < 20.0:
       return "blinker_or_turn", False
@@ -704,6 +937,7 @@ class DriveSessionAccumulator:
     navi_data: Any = None,
     nda_status: dict[str, Any] | None = None,
     cits_status: dict[str, Any] | None = None,
+    dynamic_gap_status: dict[str, Any] | None = None,
   ) -> None:
     if not math.isfinite(dt) or dt <= 0.0 or dt > 1.0:
       dt = 0.1
@@ -1091,10 +1325,110 @@ class DriveSessionAccumulator:
         if self.lead_gap_min_s is None or t_gap < self.lead_gap_min_s:
           self.lead_gap_min_s = t_gap
 
-    # --- Driver longitudinal interventions (context-classified) ---
+    # --- Per-GAP Dynamic Auto-Gap telemetry & FCA/AEB tracking ---
+    if dynamic_gap_status is not None:
+      self._dyn_gap_poll_accum_s = 0.0
+      if isinstance(dynamic_gap_status, dict):
+        self._dyn_gap_last = dynamic_gap_status
+        if bool(dynamic_gap_status.get("enabled")):
+          self._dyn_gap_seen_enabled = True
+      else:
+        self._dyn_gap_last = None
+    else:
+      self._dyn_gap_poll_accum_s += dt
+      if self._dyn_gap_poll_accum_s >= 0.25:
+        self._dyn_gap_poll_accum_s = 0.0
+        dg_shm = read_ev4_dynamic_gap_shm()
+        if isinstance(dg_shm, dict):
+          self._dyn_gap_last = dg_shm
+          if bool(dg_shm.get("enabled")):
+            self._dyn_gap_seen_enabled = True
+        else:
+          self._dyn_gap_last = None
+
+    bars_now = int(_finite(getattr(cruise_state, "leadDistanceBars", 0), 0)) if cruise_state is not None else 0
+    if 1 <= bars_now <= 4:
+      active_gap = bars_now
+    elif isinstance(self._dyn_gap_last, dict) and 1 <= int(_finite(self._dyn_gap_last.get("gap"), 0)) <= 4:
+      active_gap = int(_finite(self._dyn_gap_last.get("gap"), 2))
+    elif self.lead_distance_bars_last is not None and 1 <= self.lead_distance_bars_last <= 4:
+      active_gap = int(self.lead_distance_bars_last)
+    else:
+      active_gap = 2
+    gap_band = "low" if v_kph < 30.0 else ("city" if v_kph < 70.0 else "high")
+    gap_bucket = self.gap_buckets[active_gap]
+    dyn_tf_now: float | None = None
+    dyn_sd_now: float | None = None
+    dyn_eb_now = 0.0
+    dyn_wb_now = 0.0
+    if isinstance(self._dyn_gap_last, dict):
+      dyn_tf_now = _finite_or_none(self._dyn_gap_last.get("eff_t_follow"))
+      dyn_sd_now = _finite_or_none(self._dyn_gap_last.get("eff_stop_dist"))
+      dyn_eb_now = _finite(self._dyn_gap_last.get("emergency_boost_s"), 0.0)
+      dyn_wb_now = _finite(self._dyn_gap_last.get("weather_boost_s"), 0.0)
+
+    if long_active:
+      gap_bucket.add_sample(
+        gap_band,
+        dt,
+        v_ego=v_ego,
+        lead_present=lead_present,
+        lead_d_rel=lead_d_rel,
+        t_follow=dyn_tf_now,
+        stop_target=dyn_sd_now,
+        emerg_boost=dyn_eb_now,
+        weather_boost=dyn_wb_now,
+      )
+    if long_active and a_ego < -2.0 and not self._prev_gap_hard_decel:
+      gap_bucket.bump(gap_band, "hard_decel_count", 1)
+    self._prev_gap_hard_decel = bool(long_active and a_ego < -2.0)
+
+    stock_fcw_now = bool(getattr(car_state, "stockFcw", False))
+    stock_aeb_now = bool(getattr(car_state, "stockAeb", False))
     long_context = long_active or self._prev_long_active
+    if stock_fcw_now and not self._prev_stock_fcw:
+      self.stock_fcw_count += 1
+      if long_context:
+        self.stock_fcw_engaged_count += 1
+        gap_bucket.bump(gap_band, "stock_fcw_count", 1)
+      if len(self.fca_aeb_events) < MAX_EVENTS:
+        self.fca_aeb_events.append({
+          "t_s": _r(self.duration_s, 1),
+          "kind": "fcw",
+          "engaged": bool(long_context),
+          "gap_bars": active_gap,
+          "v_kph": _r(v_kph, 1),
+          "a_ego": _r(a_ego, 2),
+          "lead_m": _r(lead_d_rel, 1) if lead_d_rel is not None else None,
+          "lead_v_rel": _r(lead_v_rel, 2) if lead_v_rel is not None else None,
+          "brake_pressed": bool(brake_pressed),
+        })
+    if stock_aeb_now and not self._prev_stock_aeb:
+      self.stock_aeb_count += 1
+      if long_context:
+        self.stock_aeb_engaged_count += 1
+        gap_bucket.bump(gap_band, "stock_aeb_count", 1)
+      if len(self.fca_aeb_events) < MAX_EVENTS:
+        self.fca_aeb_events.append({
+          "t_s": _r(self.duration_s, 1),
+          "kind": "aeb",
+          "engaged": bool(long_context),
+          "gap_bars": active_gap,
+          "v_kph": _r(v_kph, 1),
+          "a_ego": _r(a_ego, 2),
+          "lead_m": _r(lead_d_rel, 1) if lead_d_rel is not None else None,
+          "lead_v_rel": _r(lead_v_rel, 2) if lead_v_rel is not None else None,
+          "brake_pressed": bool(brake_pressed),
+        })
+    self._prev_stock_fcw = stock_fcw_now
+    self._prev_stock_aeb = stock_aeb_now
+
+    # --- Driver longitudinal interventions (context-classified) ---
     if long_context and brake_pressed and not self._prev_brake_pressed:
       self.driver_brake_interventions += 1
+      gap_bucket.bump(gap_band, "brake_override_count", 1)
+      if lead_present and lead_d_rel is not None and lead_d_rel <= 35.0:
+        gap_bucket.bump(gap_band, "brake_lead_override_count", 1)
       t_gap_now = (lead_d_rel / v_ego) if (lead_present and lead_d_rel is not None and v_ego > 3.0) else None
       lead_close = bool(lead_present and lead_d_rel is not None and (lead_d_rel < 25.0 or (t_gap_now is not None and t_gap_now < 1.6)))
       decel_weak = bool(a_target is None or a_target > -1.2 or (lead_v_rel is not None and lead_v_rel < -2.0))
@@ -1115,6 +1449,7 @@ class DriveSessionAccumulator:
           "cause": b_cause,
           "cause_label": INTERVENTION_CAUSE_LABELS[b_cause],
           "tuning_relevant": b_rel,
+          "gap_bars": active_gap,
           "v_kph": _r(v_kph, 1),
           "lead_m": _r(lead_d_rel, 1) if lead_d_rel is not None else None,
           "lead_v_rel": _r(lead_v_rel, 1) if lead_v_rel is not None else None,
@@ -1122,6 +1457,18 @@ class DriveSessionAccumulator:
         })
     if long_context and gas_pressed and not self._prev_gas_pressed:
       self.driver_gas_interventions += 1
+      gap_bucket.bump(gap_band, "gas_override_count", 1)
+      gap_gas_lead_dist = max(45.0, v_ego * 3.0)
+      below_set_gap = bool(set_speed_kph is None or v_kph < set_speed_kph - 2.0)
+      if (
+        v_kph >= 10.0
+        and not blinker_on
+        and below_set_gap
+        and lead_present
+        and lead_d_rel is not None
+        and lead_d_rel <= gap_gas_lead_dist
+      ):
+        gap_bucket.bump(gap_band, "gas_lead_override_count", 1)
       lead_clear = bool(not lead_present or (lead_d_rel is not None and lead_d_rel > 22.0))
       below_set = bool(set_speed_kph is None or v_kph < set_speed_kph - 4.0)
       if v_kph < 10.0:
@@ -1140,6 +1487,7 @@ class DriveSessionAccumulator:
           "cause": g_cause,
           "cause_label": INTERVENTION_CAUSE_LABELS[g_cause],
           "tuning_relevant": g_rel,
+          "gap_bars": active_gap,
           "v_kph": _r(v_kph, 1),
           "set_kph": _r(set_speed_kph, 0) if set_speed_kph is not None else None,
           "lead_m": _r(lead_d_rel, 1) if lead_d_rel is not None else None,
@@ -1149,7 +1497,7 @@ class DriveSessionAccumulator:
     # --- Stop events (split pure comma 4 auto-stop vs driver-braked stop) ---
     if standstill and not self._prev_standstill and self._was_moving:
       if long_context or brake_hold_active or auto_hold:
-        driver_braked_stop = bool(brake_pressed or self._pre_stop_brake_pressed)
+        driver_braked_stop = bool((not long_context) or brake_pressed or self._pre_stop_brake_pressed)
         self.stop_total_count += 1
         stop_dist = _r(lead_d_rel, 2) if (lead_present and lead_d_rel is not None) else None
         if stop_dist is not None:
@@ -1157,6 +1505,7 @@ class DriveSessionAccumulator:
           self.stop_dist_sum += stop_dist
           if self.stop_dist_min is None or stop_dist < self.stop_dist_min:
             self.stop_dist_min = stop_dist
+          gap_bucket.add_stop(stop_dist, driver_braked=driver_braked_stop)
         self.pre_stop_jerk_sum += self._pre_stop_max_jerk
         if self._pre_stop_max_jerk > self.pre_stop_jerk_max:
           self.pre_stop_jerk_max = self._pre_stop_max_jerk
@@ -1179,6 +1528,8 @@ class DriveSessionAccumulator:
             "t_s": _r(self.duration_s, 1),
             "lead": lead_present,
             "stop_dist_m": stop_dist,
+            "gap_bars": active_gap,
+            "dyn_stop_target_m": _r(dyn_sd_now, 2) if dyn_sd_now is not None else None,
             "pre_stop_max_jerk": _r(self._pre_stop_max_jerk, 2),
             "pre_stop_min_accel": _r(self._pre_stop_min_accel, 2),
             "auto_hold": auto_hold or brake_hold_active,
@@ -1418,6 +1769,8 @@ class DriveSessionAccumulator:
             self.cutin_alert_events += 1
           if str(ci.get("source") or "") == "front_corner_1ea":
             self.cutin_1ea_events += 1
+          if long_active:
+            gap_bucket.bump(gap_band, "cutin_count", 1)
       self._prev_cutin_active = ci_now
 
   def build_diagnostics(self) -> list[str]:
@@ -1451,11 +1804,22 @@ class DriveSessionAccumulator:
     if self.pre_stop_jerk_max >= 3.0 or avg_pre_stop_jerk >= 2.2:
       hints.append("정차 직전 저크 높음 -> scc_v3.stoppingDecelRate 0.1~0.2 하향 권장")
 
-    if self.stop_dist_min is not None and self.stop_dist_min < 3.8:
-      hints.append("선행차 정차 거리 가까움 -> scc_v3.stopDistance 0.3~0.5m 상향 권장")
+    min_stop_thr = 3.4 if self._dyn_gap_seen_enabled else 3.8
+    if self.auto_stop_dist_min is not None and self.auto_stop_dist_min < min_stop_thr:
+      hints.append("선행차 자동정차 거리 가까움 -> scc_v3.stopDistance 0.3~0.5m 상향 권장")
 
     if self.hard_brake_count >= 3 or self.driver_brake_interventions >= 3:
       hints.append("급감속/브레이크 개입 감지 -> scc_v3.comportBrake, decelTargetFactor, followDistanceFactor 조정 검토")
+
+    if self.stock_aeb_count > 0:
+      hints.append(f"EV4 순정 FCA/AEB 긴급제동 {self.stock_aeb_count}회 감지 (제어중 {self.stock_aeb_engaged_count}회) -> 차간거리 여유 확대 검토")
+    elif self.stock_fcw_count > 0:
+      hints.append(f"EV4 순정 FCA 전방충돌 경고 {self.stock_fcw_count}회 감지 (제어중 {self.stock_fcw_engaged_count}회) -> 1~4단별 피드백 확인 권장")
+
+    for g in (1, 2, 3, 4):
+      vc, vl, vr = self.gap_buckets[g].evaluate_verdict()
+      if vc in ("too_close", "too_far"):
+        hints.append(f"GAP {g}단 판정 [{vl}]: {vr}")
 
     if self.fault_count > 0 or self.steer_fault_temp > 0 or self.steer_fault_perm > 0:
       hints.append("주행 중 경고/오류 이벤트 발생 -> events 타임라인 확인 필요")
@@ -1692,6 +2056,17 @@ class DriveSessionAccumulator:
         "override_count": int(self.cits_override_count),
         "dilemma_count": int(self.cits_dilemma_count),
         "events": list(self.cits_events),
+      },
+      "gap_feedback": {
+        "dynamic_auto_gap_active": bool(self._dyn_gap_seen_enabled),
+        "by_gap": {str(g): self.gap_buckets[g].to_dict() for g in (1, 2, 3, 4)},
+      },
+      "fca_aeb": {
+        "stock_fcw_count": int(self.stock_fcw_count),
+        "stock_aeb_count": int(self.stock_aeb_count),
+        "stock_fcw_engaged_count": int(self.stock_fcw_engaged_count),
+        "stock_aeb_engaged_count": int(self.stock_aeb_engaged_count),
+        "events": list(self.fca_aeb_events),
       },
       "diagnostics": self.build_diagnostics(),
     }
@@ -2236,6 +2611,30 @@ def build_tuning_advisor(
   cutin_events = 0
   max_slip_pct = 0.0
   fault_count = 0
+  stock_fcw_total = 0
+  stock_aeb_total = 0
+  stock_fcw_engaged_total = 0
+  stock_aeb_engaged_total = 0
+  gap_agg: dict[str, dict[str, Any]] = {
+    str(g): {
+      "gap": g,
+      "active_s": 0.0,
+      "lead_s": 0.0,
+      "thw_sum_w": 0.0,
+      "thw_w": 0.0,
+      "thw_min_s": None,
+      "stop_count": 0,
+      "stop_d_sum": 0.0,
+      "stop_d_min_m": None,
+      "gas_lead_override_count": 0,
+      "brake_lead_override_count": 0,
+      "hard_decel_count": 0,
+      "stock_fcw_count": 0,
+      "stock_aeb_count": 0,
+      "cutin_count": 0,
+    }
+    for g in (1, 2, 3, 4)
+  }
   latest_snap_ntune: dict[str, Any] = {}
   if selected and isinstance(selected[0], dict):
     cfg0 = selected[0].get("config_snapshot")
@@ -2410,6 +2809,45 @@ def build_tuning_advisor(
     max_slip_pct = max(max_slip_pct, _finite(chassis.get("max_slip_pct"), 0.0))
     cutin_obj = rep.get("cutin") if isinstance(rep.get("cutin"), dict) else {}
     cutin_events += int(_finite(cutin_obj.get("events"), 0))
+    fca_obj = rep.get("fca_aeb") if isinstance(rep.get("fca_aeb"), dict) else {}
+    stock_fcw_total += int(_finite(fca_obj.get("stock_fcw_count"), 0))
+    stock_aeb_total += int(_finite(fca_obj.get("stock_aeb_count"), 0))
+    stock_fcw_engaged_total += int(_finite(fca_obj.get("stock_fcw_engaged_count"), 0))
+    stock_aeb_engaged_total += int(_finite(fca_obj.get("stock_aeb_engaged_count"), 0))
+    gf_obj = rep.get("gap_feedback") if isinstance(rep.get("gap_feedback"), dict) else {}
+    by_gap = gf_obj.get("by_gap") if isinstance(gf_obj.get("by_gap"), dict) else {}
+    for g in (1, 2, 3, 4):
+      gk = str(g)
+      gd = by_gap.get(gk)
+      if not isinstance(gd, dict):
+        continue
+      ga = gap_agg[gk]
+      act_s = max(0.0, _finite(gd.get("active_s"), 0.0))
+      ld_s = max(0.0, _finite(gd.get("lead_s"), 0.0))
+      ga["active_s"] += act_s
+      ga["lead_s"] += ld_s
+      thw_w_trip = max(0.0, _finite(gd.get("thw_s"), ld_s)) if ("thw_s" in gd) else ld_s
+      thw_avg = _finite_or_none(gd.get("thw_avg_s"))
+      if thw_avg is not None and thw_w_trip > 0.0:
+        ga["thw_sum_w"] += thw_avg * thw_w_trip
+        ga["thw_w"] += thw_w_trip
+      thw_mn = _finite_or_none(gd.get("thw_min_s"))
+      if thw_mn is not None and (ga["thw_min_s"] is None or thw_mn < ga["thw_min_s"]):
+        ga["thw_min_s"] = thw_mn
+      sc = int(_finite(gd.get("stop_count"), 0))
+      ga["stop_count"] += sc
+      s_avg = _finite_or_none(gd.get("stop_d_avg_m"))
+      if s_avg is not None and sc > 0:
+        ga["stop_d_sum"] += s_avg * sc
+      s_mn = _finite_or_none(gd.get("stop_d_min_m"))
+      if s_mn is not None and (ga["stop_d_min_m"] is None or s_mn < ga["stop_d_min_m"]):
+        ga["stop_d_min_m"] = s_mn
+      ga["gas_lead_override_count"] += int(_finite(gd.get("gas_lead_override_count"), 0))
+      ga["brake_lead_override_count"] += int(_finite(gd.get("brake_lead_override_count"), 0))
+      ga["hard_decel_count"] += int(_finite(gd.get("hard_decel_count"), 0))
+      ga["stock_fcw_count"] += int(_finite(gd.get("stock_fcw_count"), 0))
+      ga["stock_aeb_count"] += int(_finite(gd.get("stock_aeb_count"), 0))
+      ga["cutin_count"] += int(_finite(gd.get("cutin_count"), 0))
 
   # Derived aggregate metrics
   bands_agg: dict[str, dict[str, float]] = {}
@@ -2691,9 +3129,16 @@ def build_tuning_advisor(
     else:
       checks_ok.append(f"자동정차 저크 양호 (평균 {avg_pre_stop_jerk:.2f} m/s³)")
 
-  # 6. Lead stop distance -> stopDistance (pure comma 4 auto-stops only)
+  # 6. Lead stop distance -> stopDistance (pure comma 4 auto-stops only; dynamic-gap aware)
+  dyn_gap_on = _cur_ntune(current_ntune, "scc_v3", "dynamicAutoGap") >= 0.5
   if auto_lead_stop_count >= 2 and avg_stop_dist_m is not None:
-    if (stop_dist_min is not None and stop_dist_min < 3.9) or avg_stop_dist_m < 4.3:
+    low_min_thr = 3.4 if dyn_gap_on else 3.9
+    low_avg_thr = 3.7 if dyn_gap_on else 4.3
+    sd_hard_max = 5.6 if dyn_gap_on else 6.0
+    high_avg_thr = 5.6 if dyn_gap_on else 6.2
+    high_min_thr = 4.6 if dyn_gap_on else 5.0
+    sd_hard_min = 4.5 if dyn_gap_on else 4.8
+    if (stop_dist_min is not None and stop_dist_min < low_min_thr) or avg_stop_dist_m < low_avg_thr:
       cur_sd = _cur_ntune(current_ntune, "scc_v3", "stopDistance")
       inc_sd = 0.5 if (stop_dist_min is not None and stop_dist_min < 3.4) else 0.3
       min_txt = f", 최소 {stop_dist_min:.1f}m" if stop_dist_min is not None else ""
@@ -2706,9 +3151,9 @@ def build_tuning_advisor(
         confidence_score=min(1.0, auto_lead_stop_count / 4.0),
         title="선행차 정차 거리 여유 확보",
         reason=f"순수 자동정차 {auto_lead_stop_count}회 평균 {avg_stop_dist_m:.1f}m{min_txt}로 가까움 → 앞차 정차 거리를 +{inc_sd:.1f}m 늘립니다.",
-        hard_max=6.0,
+        hard_max=sd_hard_max,
       )
-    elif auto_lead_stop_count >= 3 and avg_stop_dist_m > 6.2 and (stop_dist_min is None or stop_dist_min > 5.0):
+    elif auto_lead_stop_count >= 3 and avg_stop_dist_m > high_avg_thr and (stop_dist_min is None or stop_dist_min > high_min_thr):
       cur_sd = _cur_ntune(current_ntune, "scc_v3", "stopDistance")
       if cur_sd > 5.05:
         add_rec(
@@ -2720,7 +3165,7 @@ def build_tuning_advisor(
           confidence_score=min(1.0, auto_lead_stop_count / 4.0),
           title="선행차 정차 거리 적정화",
           reason=f"순수 자동정차 평균 {avg_stop_dist_m:.1f}m로 다소 멂 → 앞차 정차 거리를 -0.3m 줄여 끼어들기를 방지합니다.",
-          hard_min=4.8,
+          hard_min=sd_hard_min,
         )
       else:
         checks_ok.append(f"자동정차 거리 적정 (평균 {avg_stop_dist_m:.1f}m)")
@@ -2805,6 +3250,59 @@ def build_tuning_advisor(
       reason=f"4륜 슬립 {chassis_slip_events}회(최대 편차 {max_slip_pct:.1f}%)가 감지되었습니다 → 노면 슬립 시 커브 감속 보호를 켜는 것을 강력 권장합니다.",
     )
 
+  # 10. EV4 stock FCA/AEB firing during openpilot longitudinal control -> raise followDistanceFactor
+  if stock_aeb_engaged_total >= 1 or stock_fcw_engaged_total >= 2:
+    cur_fdf = _cur_ntune(current_ntune, "scc_v3", "followDistanceFactor")
+    if cur_fdf < 1.18:
+      add_rec(
+        "scc_v3",
+        "followDistanceFactor",
+        cur_fdf + 0.05,
+        category="안전",
+        severity="high",
+        confidence_score=0.95,
+        title="순정 FCA/AEB 개입 감지 — 차간거리 확대",
+        reason=f"제어 중 EV4 순정 전방충돌 경고 {stock_fcw_engaged_total}회 · 긴급제동 {stock_aeb_engaged_total}회 감지 → 차간거리 배율을 +0.05 상향 권장합니다.",
+        hard_max=1.20,
+      )
+
+  gap_feedback_out: dict[str, Any] = {}
+  for g in (1, 2, 3, 4):
+    ga = gap_agg[str(g)]
+    act_s = ga["active_s"]
+    sc = ga["stop_count"]
+    mins = max(act_s / 600.0, 0.05)
+    gas_r = (ga["gas_lead_override_count"] / mins) if act_s >= 30.0 else 0.0
+    brk_r = (ga["brake_lead_override_count"] / mins) if act_s >= 30.0 else 0.0
+    s_avg = (ga["stop_d_sum"] / sc) if sc > 0 else None
+    s_min = ga["stop_d_min_m"]
+    if act_s < 30.0 and sc < 2:
+      v_code, v_lbl = "insufficient_data", "데이터 부족"
+    elif (ga["stock_fcw_count"] + ga["stock_aeb_count"]) > 0 or brk_r >= 4.0 or (s_min is not None and s_min < 3.0):
+      v_code, v_lbl = "too_close", "너무 가까움"
+    elif gas_r >= 6.0 or (s_avg is not None and s_avg > 5.8 and g <= 2):
+      v_code, v_lbl = "too_far", "너무 멂"
+    else:
+      v_code, v_lbl = "good", "적정"
+    gap_feedback_out[str(g)] = {
+      "gap": g,
+      "active_s": _r(act_s, 1),
+      "lead_s": _r(ga["lead_s"], 1),
+      "thw_avg_s": _r(ga["thw_sum_w"] / ga["thw_w"], 2) if ga["thw_w"] > 0.0 else None,
+      "thw_min_s": _r(ga["thw_min_s"], 2) if ga["thw_min_s"] is not None else None,
+      "stop_count": sc,
+      "stop_d_avg_m": _r(s_avg, 2) if s_avg is not None else None,
+      "stop_d_min_m": _r(s_min, 2) if s_min is not None else None,
+      "gas_override_per_10m": _r(gas_r, 1),
+      "brake_override_per_10m": _r(brk_r, 1),
+      "hard_decel_count": ga["hard_decel_count"],
+      "stock_fcw_count": ga["stock_fcw_count"],
+      "stock_aeb_count": ga["stock_aeb_count"],
+      "cutin_count": ga["cutin_count"],
+      "verdict": v_code,
+      "verdict_label": v_lbl,
+    }
+
   sev_rank = {"high": 0, "medium": 1, "low": 2}
   recommendations.sort(key=lambda r: (sev_rank.get(r["severity"], 3), r["category"], r["key"]))
 
@@ -2857,7 +3355,10 @@ def build_tuning_advisor(
       "cutin_events": int(cutin_events),
       "live_steer_ratio": _r(live_steer_ratio, 2) if live_steer_ratio is not None else None,
       "fault_count": int(fault_count),
+      "stock_fcw_count": int(stock_fcw_total),
+      "stock_aeb_count": int(stock_aeb_total),
     },
+    "gap_feedback": gap_feedback_out,
     "recommendations": recommendations,
     "checks_ok": checks_ok,
   }

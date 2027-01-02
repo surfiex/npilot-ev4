@@ -249,6 +249,28 @@ class _LongitudinalBucket:
     }
 
 
+class _GapCompareBucket:
+  """Manual vs comma GAP 1~4 headway & stop distance comparison bucket."""
+
+  def __init__(self) -> None:
+    self.time_s: float = 0.0
+    self.headway_s = _WeightedStats()
+    self.low_headway_s = _WeightedStats()
+    self.city_headway_s = _WeightedStats()
+    self.high_headway_s = _WeightedStats()
+    self.stop_dist_m = _WeightedStats()
+
+  def to_dict(self) -> dict[str, Any]:
+    return {
+      "time_s": _r(self.time_s, 1),
+      "headway_s": self.headway_s.to_dict(2),
+      "low_headway_s": self.low_headway_s.to_dict(2),
+      "city_headway_s": self.city_headway_s.to_dict(2),
+      "high_headway_s": self.high_headway_s.to_dict(2),
+      "stop_dist_m": self.stop_dist_m.to_dict(2),
+    }
+
+
 def get_compare_dir(conf_path: str | None = None) -> str:
   base = conf_path if conf_path is not None else CONF_PATH
   return os.path.join(base, "drive_compare")
@@ -429,6 +451,21 @@ def build_dev_insights(payload: dict[str, Any]) -> list[str]:
     insights.append(
       f"핵심 이벤트: 조향개입 {ovr_lat}회 · 브레이크해제 {ovr_brk}회 · 가속개입 {ovr_gas}회 · 수동 AI괴리 {man_div}회"
     )
+  fcw_n = int(evc.get("stock_fcw", 0) or 0)
+  aeb_n = int(evc.get("stock_aeb", 0) or 0)
+  if fcw_n or aeb_n:
+    insights.append(f"EV4 순정 FCA/AEB 감지: 전방충돌 경고 {fcw_n}회 · 긴급제동 {aeb_n}회")
+
+  gc = payload.get("gap_compare") or {}
+  man_stop = ((gc.get("manual_shadow") or {}).get("stop_dist_m") or {})
+  if (man_stop.get("samples") or 0) >= 2 and man_stop.get("mean") is not None:
+    parts = [f"수동 평균 {man_stop['mean']:.2f}m"]
+    for g in (1, 2, 3, 4):
+      gs = ((gc.get(f"gap_{g}") or {}).get("stop_dist_m") or {})
+      if (gs.get("samples") or 0) >= 1 and gs.get("mean") is not None:
+        parts.append(f"{g}단 {gs['mean']:.2f}m")
+    if len(parts) > 1:
+      insights.append("앞차 정차거리 비교: " + " vs ".join(parts))
   return insights
 
 
@@ -469,6 +506,9 @@ class DriveCompareAccumulator:
       "override": _LongitudinalBucket(),
       "manual_shadow": _LongitudinalBucket(),
     }
+    self.gap_compare: dict[str, _GapCompareBucket] = {
+      k: _GapCompareBucket() for k in ("manual_shadow", "gap_1", "gap_2", "gap_3", "gap_4")
+    }
 
     self.events: list[dict[str, Any]] = []
     self.event_counts: dict[str, int] = {
@@ -479,6 +519,8 @@ class DriveCompareAccumulator:
       "manual_turn_div": 0,
       "manual_brake_div": 0,
       "manual_accel_div": 0,
+      "stock_fcw": 0,
+      "stock_aeb": 0,
     }
 
     # Pre-event 1.2s rolling context buffer (12 ticks at 10 Hz)
@@ -490,6 +532,11 @@ class DriveCompareAccumulator:
     self._prev_brake: bool = False
     self._prev_hard_brake: bool = False
     self._prev_ai_decel_lead: bool = False
+    self._prev_stock_fcw: bool = False
+    self._prev_stock_aeb: bool = False
+    self._was_moving_stop: bool = False
+    self._pre_stop_brake: bool = False
+    self._prev_standstill: bool = False
     self._last_long_active_t: float = -99.0
     self._last_brake_disengage_t: float = -99.0
 
@@ -630,6 +677,57 @@ class DriveCompareAccumulator:
 
     lead_present, lead_d, lead_v_rel = _extract_lead(radar_state)
     lead_ttc = (lead_d / (-lead_v_rel)) if (lead_present and lead_d is not None and lead_v_rel is not None and lead_v_rel < -0.5) else None
+    standstill = bool(getattr(car_state, "standstill", v_ego < 0.1))
+    bars_now = int(_finite(getattr(getattr(car_state, "cruiseState", None), "leadDistanceBars", 0), 0))
+    stock_fcw = bool(getattr(car_state, "stockFcw", False))
+    stock_aeb = bool(getattr(car_state, "stockAeb", False))
+
+    if not forward_gear:
+      self._was_moving_stop = False
+      self._pre_stop_brake = False
+    else:
+      if v_ego > 3.5:
+        self._was_moving_stop = True
+        self._pre_stop_brake = False
+      elif v_ego > 2.0:
+        self._was_moving_stop = True
+      if 0.1 < v_ego <= 3.5 and brake_pressed:
+        self._pre_stop_brake = True
+
+    if stock_fcw and not self._prev_stock_fcw:
+      self._record_event("stock_fcw", {
+        "v_kph": _r(v_ego * 3.6, 1),
+        "a_ego": _r(a_ego, 2),
+        "lead_d_m": _r(lead_d, 1) if lead_d is not None else None,
+        "lead_v_rel": _r(lead_v_rel, 2) if lead_v_rel is not None else None,
+        "gap_bars": bars_now if 1 <= bars_now <= 4 else None,
+        "long_active": bool(long_active),
+        "brake_pressed": bool(brake_pressed),
+        "pre_1s": self._pre_context(),
+      })
+    if stock_aeb and not self._prev_stock_aeb:
+      self._record_event("stock_aeb", {
+        "v_kph": _r(v_ego * 3.6, 1),
+        "a_ego": _r(a_ego, 2),
+        "lead_d_m": _r(lead_d, 1) if lead_d is not None else None,
+        "lead_v_rel": _r(lead_v_rel, 2) if lead_v_rel is not None else None,
+        "gap_bars": bars_now if 1 <= bars_now <= 4 else None,
+        "long_active": bool(long_active),
+        "brake_pressed": bool(brake_pressed),
+        "pre_1s": self._pre_context(),
+      })
+    self._prev_stock_fcw = stock_fcw
+    self._prev_stock_aeb = stock_aeb
+
+    if standstill and not self._prev_standstill and self._was_moving_stop:
+      if forward_gear and lead_present and lead_d is not None and 0.5 <= lead_d <= 15.0:
+        if (not long_active) or brake_pressed or self._pre_stop_brake:
+          self.gap_compare["manual_shadow"].stop_dist_m.add(lead_d, 1.0)
+        elif 1 <= bars_now <= 4:
+          self.gap_compare[f"gap_{bars_now}"].stop_dist_m.add(lead_d, 1.0)
+      self._was_moving_stop = False
+      self._pre_stop_brake = False
+    self._prev_standstill = standstill
 
     dist_step = v_ego * dt
     self.distance_m += dist_step
@@ -716,6 +814,26 @@ class DriveCompareAccumulator:
         hw = lead_d / v_ego
         if 0.1 <= hw <= 10.0:
           gb.headway_s.add(hw, dt)
+
+      gc_key: str | None = None
+      if long_mode == "manual_shadow":
+        gc_key = "manual_shadow"
+      elif long_mode == "engaged_ai" and 1 <= bars_now <= 4:
+        gc_key = f"gap_{bars_now}"
+      if gc_key is not None:
+        gcb = self.gap_compare[gc_key]
+        gcb.time_s += dt
+        if lead_present and lead_d is not None and v_ego >= 3.0:
+          hw_g = lead_d / v_ego
+          if 0.1 <= hw_g <= 10.0:
+            gcb.headway_s.add(hw_g, dt)
+            vk = v_ego * 3.6
+            if vk < 30.0:
+              gcb.low_headway_s.add(hw_g, dt)
+            elif vk < 70.0:
+              gcb.city_headway_s.add(hw_g, dt)
+            else:
+              gcb.high_headway_s.add(hw_g, dt)
 
       # Track closing-lead brake initiation TTC/dist in manual_shadow & engaged_ai
       if lead_present and lead_d is not None and lead_ttc is not None and lead_ttc <= 15.0:
@@ -943,6 +1061,7 @@ class DriveCompareAccumulator:
       },
       "lateral_compare": {k: b.to_dict() for k, b in self.lat_buckets.items()},
       "longitudinal_compare": {k: b.to_dict() for k, b in self.long_buckets.items()},
+      "gap_compare": {k: b.to_dict() for k, b in self.gap_compare.items()},
       "event_counts": dict(self.event_counts),
       "events": list(self.events),
     }
@@ -1050,6 +1169,19 @@ def aggregate_compare_logs(
       "hard_brake_count": int(sum(int(x.get("hard_brake_count") or 0) for x in lng_items)),
     }
 
+  gap_keys = ("manual_shadow", "gap_1", "gap_2", "gap_3", "gap_4")
+  gap_agg: dict[str, Any] = {}
+  for gk in gap_keys:
+    g_items = [(r.get("gap_compare") or {}).get(gk) or {} for r in selected]
+    gap_agg[gk] = {
+      "time_s": _r(sum(_finite(x.get("time_s"), 0.0) for x in g_items), 1),
+      "headway_s": _merge_stat_dicts([x.get("headway_s") or {} for x in g_items], 2),
+      "low_headway_s": _merge_stat_dicts([x.get("low_headway_s") or {} for x in g_items], 2),
+      "city_headway_s": _merge_stat_dicts([x.get("city_headway_s") or {} for x in g_items], 2),
+      "high_headway_s": _merge_stat_dicts([x.get("high_headway_s") or {} for x in g_items], 2),
+      "stop_dist_m": _merge_stat_dicts([x.get("stop_dist_m") or {} for x in g_items], 2),
+    }
+
   ev_counts: dict[str, int] = {}
   for r in selected:
     for k, v in (r.get("event_counts") or {}).items():
@@ -1071,6 +1203,7 @@ def aggregate_compare_logs(
     },
     "lateral_compare": lat_agg,
     "longitudinal_compare": long_agg,
+    "gap_compare": gap_agg,
     "event_counts": ev_counts,
   }
   result["dev_insights"] = build_dev_insights(result)

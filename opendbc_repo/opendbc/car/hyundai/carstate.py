@@ -140,6 +140,25 @@ def ev4_virtual_gear_override(data: bytes | None, raw_gear: int) -> tuple[int, i
   return gear, step
 
 
+_CCNC_161_FCW_CODES = frozenset((1, 2, 3, 4, 5))
+_CCNC_161_AEB_CODES = frozenset((11, 12, 13, 14, 15, 21, 22, 23, 24, 25, 26))
+
+
+def ev4_fca_alerts_from_161(alerts1: int | None) -> tuple[bool, bool]:
+  """Decode CCNC_0x161 ALERTS_1 (byte 16 bits 0..5) -> (stockFcw, stockAeb).
+
+  DBC VAL_ 353 ALERTS_1:
+    1..5   : WARNING_ONLY_* (FCA forward collision warning) -> stockFcw
+    11..15 : EMERGENCY_BRAKING_* (FCA AEB) -> stockAeb
+    21..26 : EMERGENCY_STEERING_* (FCA evasive steering) -> stockAeb
+    33     : DRIVE_CAREFULLY -> (False, False)
+  """
+  if alerts1 is None:
+    return False, False
+  code = int(alerts1) & 0x3F
+  return (code in _CCNC_161_FCW_CODES), (code in _CCNC_161_AEB_CODES)
+
+
 def ev4_esp_disabled_from_060(data: bytes | None) -> bool:
   """True only when CRC16-valid EV4 0x060 (32B) has all 3 ESC-off indicators agreeing (excludes Limited/On)."""
   if data is None or len(data) != 32:
@@ -308,6 +327,7 @@ class CarState(CarStateBase):
     self.lfa_raw = None
     self.ccnc_0x161 = None
     self.ccnc_0x161_raw = None
+    self.ccnc_0x161_mono: float = 0.0
     self.ccnc_0x162 = None
     self.ccnc_0x162_raw = None
     self.ccnc_0x162_mono: float = 0.0
@@ -377,7 +397,9 @@ class CarState(CarStateBase):
         if getattr(self, raw_attr) is not raw or addr in cam_updated:
           setattr(self, attr, cam_vl[name])
           setattr(self, raw_attr, raw)
-          if addr == 0x162:
+          if addr == 0x161:
+            self.ccnc_0x161_mono = now_tmpl
+          elif addr == 0x162:
             self.ccnc_0x162_mono = now_tmpl
           elif addr == 0x1EA:
             self.adrv_0x1ea_mono = now_tmpl
@@ -940,6 +962,16 @@ class CarState(CarStateBase):
       self.lfa_enabled = bool(ret.cruiseState.available)
     elif not ret.cruiseState.enabled and self.lfa_enabled:
       ret.cruiseState.available = True
+
+    if self.ccnc_0x161 is not None and (self.ccnc_0x161_mono == 0.0 or (now_blink - self.ccnc_0x161_mono) <= 0.5):
+      alerts1_val = self.ccnc_0x161.get("ALERTS_1")
+      if alerts1_val is None and self.ccnc_0x161_raw is not None and len(self.ccnc_0x161_raw) >= 17:
+        alerts1_val = self.ccnc_0x161_raw[16] & 0x3F
+      fcw_161, aeb_161 = ev4_fca_alerts_from_161(int(alerts1_val) if alerts1_val is not None else None)
+      if fcw_161:
+        ret.stockFcw = True
+      if aeb_161:
+        ret.stockAeb = True
 
     self._update_spas_monitor(cp, now_blink)
     self.publish_ev4_blinker_driver_shm(now_blink)

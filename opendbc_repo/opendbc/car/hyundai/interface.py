@@ -1,5 +1,6 @@
 import copy
 from opendbc.car import Bus, get_safety_config, structs, uds
+from opendbc.car.carlog import carlog
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.disable_ecu import disable_ecu
 from opendbc.car.hyundai.carcontroller import CarController
@@ -28,6 +29,71 @@ Ecu = structs.CarParams.Ecu
 ENABLE_BUTTONS = (ButtonType.accelCruise, ButtonType.decelCruise, ButtonType.cancel, ButtonType.mainCruise)
 
 
+def _bus_msgs(fp, bus_idx: int):
+  if not fp:
+    return {}
+  return fp.get(bus_idx, {}) or {}
+
+
+def detect_hyundai_scc_bus(
+  flags: int,
+  candidate,
+  fingerprint,
+  *,
+  scc_bus_mode: int = 0,
+  scc_on_bus2_legacy: bool = False,
+  docs: bool = False,
+) -> tuple[int, bool, str]:
+  """Detect Hyundai/Kia/Genesis SCC CAN bus (0 vs 2) with 3-mode override.
+
+  Returns: (scc_bus, camera_scc_canfd, reason)
+  """
+  is_canfd = bool(flags & HyundaiFlags.CANFD)
+  mode = int(scc_bus_mode) if scc_bus_mode in (0, 1, 2) else 0
+  if mode == 1:
+    return (0, False, "forced_scc0")
+  if mode == 2:
+    return (2, is_canfd, "forced_scc2")
+
+  if is_canfd:
+    base_bus = CanBus(None, fingerprint)
+    bus_p0 = _bus_msgs(fingerprint, base_bus.offset)
+    bus_p1 = _bus_msgs(fingerprint, base_bus.offset + 1)
+    bus_cam = _bus_msgs(fingerprint, base_bus.CAM)
+    has_live = bool(bus_p0 or bus_p1 or bus_cam)
+    has_1a0_cam = 0x1A0 in bus_cam
+    has_1a0_ecan = (0x1A0 in bus_p0) or (0x1A0 in bus_p1)
+    has_pt_bus0 = any(a in bus_p0 for a in (0x35, 0x100, 0x105, 0xEA))
+    if has_live:
+      if has_1a0_cam and has_pt_bus0:
+        return (2, True, "canfd_auto_scc2_0x1a0_cam")
+      if has_1a0_cam and not has_1a0_ecan:
+        return (2, True, "canfd_auto_scc2_0x1a0_cam_only")
+      if has_1a0_ecan and not has_1a0_cam:
+        return (0, False, "canfd_auto_scc0_0x1a0_ecan")
+    if (not docs) and scc_on_bus2_legacy:
+      return (2, True, "legacy_param_scc2")
+    if bool(flags & HyundaiFlags.CANFD_CAMERA_SCC):
+      return (2, True, "canfd_model_default_scc2")
+    return (0, False, "canfd_model_default_scc0")
+
+  bus0 = _bus_msgs(fingerprint, 0)
+  bus2 = _bus_msgs(fingerprint, 2)
+  has_live = bool(bus0 or bus2)
+  scc_bus2 = (0x420 in bus2) or (0x421 in bus2)
+  scc_bus0 = (0x420 in bus0) or (0x421 in bus0)
+  if has_live:
+    if scc_bus2 and not scc_bus0:
+      return (2, False, "can_auto_scc2_0x420_bus2")
+    if scc_bus0 and not scc_bus2:
+      return (0, False, "can_auto_scc0_0x420_bus0")
+  if (not docs) and scc_on_bus2_legacy:
+    return (2, False, "legacy_param_scc2")
+  if (candidate in CAMERA_SCC_CAR) or bool(flags & HyundaiFlags.CAMERA_SCC):
+    return (2, False, "can_model_default_scc2")
+  return (0, False, "can_model_default_scc0")
+
+
 class CarInterface(CarInterfaceBase):
   CarState = CarState
   CarController = CarController
@@ -50,17 +116,39 @@ class CarInterface(CarInterfaceBase):
     canfd_hda2 = False if docs else params.get_bool('CanFdHda2')
     cruise_state_control = False if docs else params.get_bool('CruiseStateControl')
 
-    ret.sccBus = 2 if (candidate in CAMERA_SCC_CAR or bool(ret.flags & HyundaiFlags.CANFD_CAMERA_SCC) or scc_on_bus2) else 0
+    scc_bus_mode = 0
+    if not docs:
+      try:
+        from openpilot.selfdrive.controls.ntune import ntune_scc_get
+        raw_mode = int(round(float(ntune_scc_get("sccBusMode"))))
+        if raw_mode in (0, 1, 2):
+          scc_bus_mode = raw_mode
+      except Exception:
+        scc_bus_mode = 0
+
+    detected_scc_bus, camera_scc_canfd, scc_reason = detect_hyundai_scc_bus(
+      int(ret.flags),
+      candidate,
+      fingerprint,
+      scc_bus_mode=scc_bus_mode,
+      scc_on_bus2_legacy=scc_on_bus2,
+      docs=docs,
+    )
+    ret.sccBus = detected_scc_bus
+    if not docs:
+      carlog.info(
+        f"hyundai SCC bus resolved: candidate={candidate} mode={scc_bus_mode} "
+        f"sccBus={detected_scc_bus} camera_scc_canfd={camera_scc_canfd} reason={scc_reason}"
+      )
 
     if ret.flags & HyundaiFlags.CANFD:
       base_bus = CanBus(None, fingerprint)
-      camera_scc_canfd = bool(ret.flags & HyundaiFlags.CANFD_CAMERA_SCC) or scc_on_bus2 or (
-        0x1a0 in fingerprint[base_bus.CAM] and not (ret.flags & HyundaiFlags.CANFD_RADAR_SCC) and
-        any(a in fingerprint[base_bus.offset] for a in (0x35, 0x100, 0x105, 0xea))
-      )
       if camera_scc_canfd:
         ret.flags |= HyundaiFlags.CANFD_CAMERA_SCC.value
         ret.sccBus = 2
+      else:
+        ret.flags &= ~HyundaiFlags.CANFD_CAMERA_SCC.value
+        ret.sccBus = 0
 
       is_ev4 = candidate == CAR.KIA_EV4
       lka_bus = (1 + base_bus.offset) if camera_scc_canfd else base_bus.CAM
@@ -85,7 +173,7 @@ class CarInterface(CarInterfaceBase):
         if is_ev4 or 0x110 in fingerprint[lka_bus]:
           ret.flags |= HyundaiFlags.CANFD_LKA_STEER_MSG_ALT.value
       else:
-        if not (ret.flags & HyundaiFlags.CANFD_RADAR_SCC):
+        if (not (ret.flags & HyundaiFlags.CANFD_RADAR_SCC)) and scc_bus_mode != 1 and scc_reason != "canfd_auto_scc0_0x1a0_ecan":
           ret.flags |= HyundaiFlags.CANFD_CAMERA_SCC.value
 
       if is_ev4 or 0x1cf not in fingerprint[CAN.ECAN]:
@@ -138,6 +226,9 @@ class CarInterface(CarInterfaceBase):
         ret.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.hyundaiLegacy)]
       else:
         ret.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.hyundai, 0)]
+
+      if ret.sccBus == 0 and (scc_bus_mode == 1 or scc_reason == "can_auto_scc0_0x420_bus0"):
+        ret.flags &= ~HyundaiFlags.CAMERA_SCC.value
 
       if ret.flags & HyundaiFlags.CAMERA_SCC:
         ret.safetyConfigs[0].safetyParam |= HyundaiSafetyFlags.CAMERA_SCC.value

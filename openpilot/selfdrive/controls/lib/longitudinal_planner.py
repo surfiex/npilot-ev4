@@ -13,7 +13,12 @@ from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
-from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource, get_stopped_equivalence_factor
+from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import (
+  DynamicGapController,
+  LongitudinalMpc,
+  LongitudinalPlanSource,
+  get_stopped_equivalence_factor,
+)
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_from_plan, should_stop
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
@@ -340,6 +345,7 @@ class LongitudinalPlanner:
     self.lead_launch_guard = StandstillLeadLaunchGuard()
     self.open_road_guard = OpenRoadCruiseGuard()
     self.cits_tl_ctrl = CitsTrafficLightController()
+    self.dynamic_gap = DynamicGapController()
     self._ev4_shm_cache: dict | None = None
     self._atc_shm_cache: dict | None = None
     self._ev4_shm_poll_mono: float = 0.0
@@ -426,6 +432,24 @@ class LongitudinalPlanner:
     # No change cost when user is controlling the speed, or when standstill
     prev_accel_constraint = not (reset_state or sm['carState'].standstill)
 
+    # Poll EV4 multi-radar, chassis/weather & ATC status SHM before dynamic gap & C-ITS updates
+    long_active_now = (not long_control_off) and v_cruise_initialized
+    poll_interval_s = 0.05 if long_active_now else 0.25
+    now_m = time.monotonic()
+    if (now_m - self._ev4_shm_poll_mono) >= poll_interval_s:
+      self._ev4_shm_poll_mono = now_m
+      try:
+        self._ev4_shm_cache = read_ev4_adas_navi_shm()
+      except Exception:
+        self._ev4_shm_cache = None
+      if long_active_now:
+        try:
+          self._atc_shm_cache = read_ev4_atc_status_shm(max_age_s=1.5)
+        except Exception:
+          self._atc_shm_cache = None
+      else:
+        self._atc_shm_cache = None
+
     navi_obstacles = sm['naviObstacles'] if 'naviObstacles' in sm.data else None
     navi_data = sm['naviData'] if ('naviData' in sm.data and sm.alive.get('naviData', False)) else None
     navi_updated = bool(sm.updated.get('naviData', False)) if 'naviData' in sm.data else False
@@ -433,21 +457,47 @@ class LongitudinalPlanner:
       cits_enabled = float(ntune_scc_get('citsTrafficLightStop')) >= 0.5
       cits_offset_m = float(ntune_scc_get('citsStopLineOffset'))
       stop_dist_m = float(ntune_scc_get('stopDistance'))
+      follow_factor = float(ntune_scc_get('followDistanceFactor'))
+      dyn_gap_enabled = float(ntune_scc_get('dynamicAutoGap')) >= 0.5
     except Exception:
       cits_enabled = True
       cits_offset_m = 0.0
       stop_dist_m = 5.0
+      follow_factor = 1.0
+      dyn_gap_enabled = True
+
+    cs_gap = sm['carState']
+    rs_gap = sm['radarState']
+    dyn_state = self.dynamic_gap.update(
+      v_ego=v_ego,
+      cruise_gap=int(getattr(cs_gap.cruiseState, 'leadDistanceBars', 0) or 0),
+      dynamic_enabled=dyn_gap_enabled,
+      follow_factor=follow_factor,
+      stop_distance_setting=stop_dist_m,
+      personality=personality,
+      lead_one=rs_gap.leadOne,
+      lead_two=rs_gap.leadTwo,
+      ev4_shm=self._ev4_shm_cache,
+      stock_fcw=bool(getattr(cs_gap, 'stockFcw', False)),
+      stock_aeb=bool(getattr(cs_gap, 'stockAeb', False)),
+      dt=self.dt,
+      reset=reset_state,
+      long_active=long_active_now,
+    )
+    self.dynamic_gap.maybe_write_shm()
+    eff_t_follow = float(dyn_state["eff_t_follow"])
+    eff_stop_dist = float(dyn_state["eff_stop_dist"])
 
     cits_obs, cits_should_stop = self.cits_tl_ctrl.update(
       enabled=cits_enabled,
       stop_offset_m=cits_offset_m,
-      stop_distance=stop_dist_m,
+      stop_distance=eff_stop_dist,
       v_ego=v_ego,
       standstill=bool(sm['carState'].standstill),
       gas_pressed=bool(sm['carState'].gasPressed),
       left_blinker=bool(sm['carState'].leftBlinker),
       right_blinker=bool(sm['carState'].rightBlinker),
-      long_active=(not long_control_off and v_cruise_initialized),
+      long_active=long_active_now,
       navi_data=navi_data,
       navi_updated=navi_updated,
       dt=self.dt,
@@ -455,7 +505,6 @@ class LongitudinalPlanner:
     self.cits_tl_ctrl.maybe_write_shm()
     extra_obstacles = [cits_obs] if cits_obs is not None else []
 
-    # Poll EV4 multi-radar & ATC status SHM at 10 Hz when longitudinal control is active
     cutin_obs = None
     target_lane_obs = None
     try:
@@ -464,18 +513,6 @@ class LongitudinalPlanner:
     except Exception:
       cutin_enabled = True
       comfort_brake = 2.6
-    if (not long_control_off) and v_cruise_initialized:
-      now_m = time.monotonic()
-      if (now_m - self._ev4_shm_poll_mono) >= 0.05:
-        self._ev4_shm_poll_mono = now_m
-        try:
-          self._ev4_shm_cache = read_ev4_adas_navi_shm()
-        except Exception:
-          self._ev4_shm_cache = None
-        try:
-          self._atc_shm_cache = read_ev4_atc_status_shm(max_age_s=1.5)
-        except Exception:
-          self._atc_shm_cache = None
 
     # EV4 Bus 1 multi-radar anticipatory Cut-in (>=12 km/h) & Target-Lane Speed-Matching (>=30 km/h) obstacles
     if cutin_enabled and (not long_control_off) and v_cruise_initialized and v_ego >= 3.3:
@@ -518,11 +555,13 @@ class LongitudinalPlanner:
     if self.CP.openpilotLongitudinalControl:
       self.mpc.set_cur_state(self.v_desired_filter.x, self.output_a_target)
       self.mpc.update(sm['modelV2'], sm['radarState'], personality=personality, carstate=sm['carState'],
-                      navi_obstacles=navi_obstacles, extra_obstacles=extra_obstacles_arg)
+                      navi_obstacles=navi_obstacles, extra_obstacles=extra_obstacles_arg,
+                      t_follow_override=eff_t_follow, stop_distance_override=eff_stop_dist)
     else:
       self.mpc.set_cur_state(v_ego, sm['carState'].aEgo)
       self.mpc.update(None, sm['radarState'], personality=personality, carstate=sm['carState'],
-                      navi_obstacles=navi_obstacles, extra_obstacles=extra_obstacles_arg)
+                      navi_obstacles=navi_obstacles, extra_obstacles=extra_obstacles_arg,
+                      t_follow_override=eff_t_follow, stop_distance_override=eff_stop_dist)
 
     self.v_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.v_solution)
     self.a_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.a_solution)
@@ -543,7 +582,7 @@ class LongitudinalPlanner:
     stopped_lead_close = bool(
       getattr(lead_one_stop, 'present', False)
       and math.isfinite(lead_one_stop.dRel) and math.isfinite(lead_one_stop.vLead)
-      and 0.5 < lead_one_stop.dRel <= (stop_dist_m + 1.5)
+      and 0.5 < lead_one_stop.dRel <= (eff_stop_dist + 1.5)
       and lead_one_stop.vLead < 0.5
     )
     mpc_v_target = float(np.interp(action_t, CONTROL_N_T_IDX, self.v_desired_trajectory))

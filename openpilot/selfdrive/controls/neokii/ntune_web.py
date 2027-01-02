@@ -61,8 +61,14 @@ from openpilot.selfdrive.controls.neokii.npilot_terminal import (
   set_ssh_enabled,
 )
 from openpilot.selfdrive.controls.neokii.turzx_hud import TurzxHudController
+try:
+  from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import read_ev4_dynamic_gap_shm
+except Exception:
+  def read_ev4_dynamic_gap_shm(*_args: Any, **_kwargs: Any) -> dict[str, Any] | None:  # type: ignore[misc]
+    return None
 from openpilot.selfdrive.controls.ntune import (
   CONF_PATH,
+  GroupType,
   NTUNE_GROUPS,
   NTUNE_SCHEMA,
   _normalize_schema_value,
@@ -169,7 +175,7 @@ _PWA_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"
 </svg>
 """
 
-_PWA_SW_JS = r"""const CACHE_NAME = 'npilot-web-v1';
+_PWA_SW_JS = r"""const CACHE_NAME = 'npilot-web-v2';
 const SHELL_URLS = ['/', '/manifest.json', '/icon.svg', '/icon-192.png'];
 
 self.addEventListener('install', (event) => {
@@ -444,7 +450,7 @@ WEB_PARAMS_SCHEMA: list[dict[str, Any]] = [
     "section": "vehicle",
     "default": True,
     "requires_reboot": True,
-    "desc": "OFF 시 차량 순정 ADAS 모드로 동작 (재부팅 필요)",
+    "desc": "OFF 시 대시캠 모드(차량 순정 ADAS + 녹화 전용). 정차 중에는 웹 '대시캠 모드' 스위치나 핸들 CANCEL 5회로 재부팅 없이 전환 가능합니다.",
   },
   {
     "key": "AlphaLongitudinalEnabled",
@@ -475,12 +481,12 @@ WEB_PARAMS_SCHEMA: list[dict[str, Any]] = [
   },
   {
     "key": "SccOnBus2",
-    "label": "SCC 버스 2 개조",
+    "label": "SCC 버스 2 강제 (구형 호환)",
     "kind": "bool",
     "section": "vehicle",
     "default": False,
     "requires_reboot": True,
-    "desc": "SCC 레이더 배선이 CAN 버스 2에 연결된 차량 (재부팅 필요)",
+    "desc": "자동 감지(sccBusMode)가 우선 적용되며, 콤마 기본 토글 호환용입니다 (권장: 자동 감지 사용)",
   },
   {
     "key": "IsLdwsCar",
@@ -1749,11 +1755,220 @@ class AgyLiveBridge:
       return 502, {"ok": False, "reachable": False, "error": f"AGY 서버({base}) 연결 실패: {exc}"}
 
 
+_SCC_MODE_LABELS = {
+  0: "자동 감지",
+  1: "SCC0 강제",
+  2: "SCC2 강제",
+}
+
+_SCC_REASON_LABELS = {
+  "forced_scc0": "사용자 강제 (Bus 0)",
+  "forced_scc2": "사용자 강제 (Bus 2)",
+  "canfd_auto_scc2_0x1a0_cam": "CAN-FD 0x1A0 · Bus 2",
+  "canfd_auto_scc2_0x1a0_cam_only": "CAN-FD 0x1A0 · Bus 2",
+  "canfd_auto_scc0_0x1a0_ecan": "CAN-FD 0x1A0 · ECAN",
+  "can_auto_scc2_0x420_bus2": "CAN 0x420 · Bus 2",
+  "can_auto_scc0_0x420_bus0": "CAN 0x420 · Bus 0",
+  "legacy_param_scc2": "구형 SccOnBus2 설정",
+  "canfd_model_default_scc2": "차종 기본값 (SCC2)",
+  "can_model_default_scc2": "차종 기본값 (SCC2)",
+  "canfd_model_default_scc0": "차종 기본값 (SCC0)",
+  "can_model_default_scc0": "차종 기본값 (SCC0)",
+}
+
+
+def _read_car_params_summary(params: Any) -> dict[str, Any]:
+  empty = {
+    "present": False,
+    "source": "",
+    "fingerprint": "",
+    "scc_bus": None,
+    "flags": 0,
+    "passive": False,
+    "dashcam_only": False,
+  }
+  for key in ("CarParams", "CarParamsPersistent"):
+    try:
+      raw_cp = params.get(key)
+    except Exception:
+      raw_cp = None
+    if not raw_cp:
+      continue
+    if isinstance(raw_cp, dict):
+      return {
+        "present": True,
+        "source": key,
+        "fingerprint": str(raw_cp.get("carFingerprint") or ""),
+        "scc_bus": int(raw_cp["sccBus"]) if raw_cp.get("sccBus") is not None else None,
+        "flags": int(raw_cp.get("flags") or 0),
+        "passive": bool(raw_cp.get("passive", False)),
+        "dashcam_only": bool(raw_cp.get("dashcamOnly", False)),
+      }
+    if isinstance(raw_cp, (bytes, bytearray)):
+      try:
+        from opendbc.car import structs
+        with structs.CarParams.from_bytes(bytes(raw_cp)) as cp:
+          return {
+            "present": True,
+            "source": key,
+            "fingerprint": str(cp.carFingerprint),
+            "scc_bus": int(cp.sccBus),
+            "flags": int(cp.flags),
+            "passive": bool(cp.passive),
+            "dashcam_only": bool(cp.dashcamOnly),
+          }
+      except Exception:
+        continue
+  return empty
+
+
+def _parse_car_fingerprints(params: Any) -> dict[int, dict[int, int]]:
+  try:
+    raw = params.get("CarFingerprints")
+  except Exception:
+    return {}
+  if not raw:
+    return {}
+  try:
+    txt = raw.decode("utf-8", errors="ignore") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    data = json.loads(txt)
+  except Exception:
+    return {}
+  if not isinstance(data, dict):
+    return {}
+  out: dict[int, dict[int, int]] = {}
+  for bus_k, msgs in data.items():
+    try:
+      bus_idx = int(bus_k)
+    except (TypeError, ValueError):
+      continue
+    if not isinstance(msgs, dict):
+      continue
+    parsed_msgs: dict[int, int] = {}
+    for addr_k, length in msgs.items():
+      try:
+        parsed_msgs[int(addr_k)] = int(length)
+      except (TypeError, ValueError):
+        continue
+    out[bus_idx] = parsed_msgs
+  return out
+
+
+def _get_scc_bus_status(
+  params: Any,
+  conf_path: str | None,
+  cp_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+  cp = cp_info if cp_info is not None else _read_car_params_summary(params)
+  try:
+    raw_mode = int(round(float(ntune_read_group(GroupType.SCC, conf_path).get("sccBusMode", 0.0))))
+  except Exception:
+    raw_mode = 0
+  mode = raw_mode if raw_mode in (0, 1, 2) else 0
+  mode_label = _SCC_MODE_LABELS[mode]
+  try:
+    legacy_scc_on_bus2 = bool(params.get_bool("SccOnBus2"))
+  except Exception:
+    legacy_scc_on_bus2 = False
+
+  fp = _parse_car_fingerprints(params)
+  flags = int(cp.get("flags") or 0)
+  detected_bus = 2 if (mode == 2 or (mode == 0 and legacy_scc_on_bus2)) else 0
+  reason = "forced_scc2" if mode == 2 else ("forced_scc0" if mode == 1 else "legacy_param_scc2" if legacy_scc_on_bus2 else "can_model_default_scc0")
+
+  try:
+    from opendbc.car.hyundai.interface import detect_hyundai_scc_bus
+    from opendbc.car.hyundai.values import HyundaiFlags
+    if not cp.get("present") and fp:
+      is_canfd_fp = any(
+        any(ln > 8 or addr == 0x1A0 for addr, ln in msgs.items())
+        for bus_idx, msgs in fp.items()
+        if bus_idx in (0, 1, 2, 4, 5, 6)
+      )
+      if is_canfd_fp:
+        flags |= int(HyundaiFlags.CANFD)
+    detected_bus, _, reason = detect_hyundai_scc_bus(
+      flags,
+      cp.get("fingerprint") or "",
+      fp,
+      scc_bus_mode=mode,
+      scc_on_bus2_legacy=legacy_scc_on_bus2,
+      docs=False,
+    )
+  except Exception:
+    pass
+
+  reason_label = _SCC_REASON_LABELS.get(reason, reason)
+  active_bus = cp.get("scc_bus")
+  shown_bus = active_bus if (cp.get("present") and active_bus in (0, 2) and mode == 0 and not fp) else detected_bus
+  return {
+    "mode": mode,
+    "mode_label": mode_label,
+    "active_bus": active_bus,
+    "detected_bus": detected_bus,
+    "detected_reason": reason,
+    "detected_reason_label": reason_label,
+    "legacy_scc_on_bus2": legacy_scc_on_bus2,
+    "summary": f"{mode_label} · SCC{shown_bus} ({reason_label})",
+  }
+
+
+def _get_dashcam_status(
+  params: Any,
+  veh: dict[str, Any],
+  cp_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+  onroad = _is_onroad(params)
+  try:
+    op_raw = params.get_bool("OpenpilotEnabledToggle")
+    op_enabled = True if op_raw is None else bool(op_raw)
+  except Exception:
+    op_enabled = True
+  dashcam_enabled = not op_enabled
+  cp = cp_info if cp_info is not None else _read_car_params_summary(params)
+  cp_live = bool(cp.get("present") and cp.get("source") == "CarParams")
+  active_passive = bool(cp.get("passive")) if (onroad and cp_live) else dashcam_enabled
+  dashcam_only = bool(onroad and cp_live and cp.get("dashcam_only"))
+  switching = bool(onroad and cp_live and (active_passive != dashcam_enabled))
+
+  can_toggle = True
+  blocked_reason = ""
+  if onroad:
+    updated_mono = float(veh.get("updated_mono", 0.0) or 0.0)
+    age_s = (time.monotonic() - updated_mono) if updated_mono > 0.0 else 999.0
+    car_alive = bool(veh.get("car_alive", False))
+    v_ego = abs(float(veh.get("v_ego", 99.0)))
+    standstill = bool(veh.get("standstill", False))
+    engaged = bool(veh.get("engaged", False))
+    if dashcam_only and dashcam_enabled:
+      can_toggle = False
+      blocked_reason = "미지원 차량(dashcamOnly)은 대시캠 모드를 해제할 수 없습니다."
+    elif engaged:
+      can_toggle = False
+      blocked_reason = "주행 보조(크루즈)를 먼저 해제한 뒤 정차 상태에서 전환하세요."
+    elif not car_alive or age_s > 3.0:
+      can_toggle = False
+      blocked_reason = "차량 속도 신호 대기 중 — 완전 정차(0 km/h) 확인 후 전환 가능합니다."
+    elif v_ego > 0.5 or not standstill:
+      can_toggle = False
+      blocked_reason = "주행 중에는 전환할 수 없습니다. 정차(0 km/h) 후 전환하세요."
+
+  return {
+    "enabled": dashcam_enabled,
+    "active": active_passive,
+    "switching": switching,
+    "dashcam_only": dashcam_only,
+    "can_toggle": can_toggle,
+    "blocked_reason": blocked_reason,
+  }
+
+
 def _build_state_payload(server: "NTuneWebServer") -> dict[str, Any]:
   ip = get_local_ip()
   port = server.bind_port
   selected_car = _read_selected_car(server.params)
   veh = server.summary_collector.get_live_vehicle_state()
+  cp_info = _read_car_params_summary(server.params)
   git_info = _get_git_info(server.repo_path)
   server.git_updater.sync_head_commit(git_info.get("commit"))
   return {
@@ -1768,6 +1983,8 @@ def _build_state_payload(server: "NTuneWebServer") -> dict[str, Any]:
       "v_kph": round(float(veh.get("v_ego", 0.0)) * 3.6, 1),
       "engaged": bool(veh.get("engaged", False)),
       "car_alive": bool(veh.get("car_alive", False)),
+      "scc_bus": _get_scc_bus_status(server.params, server.conf_path, cp_info),
+      "dashcam": _get_dashcam_status(server.params, veh, cp_info),
     },
     "system": {
       "git": git_info,
@@ -1809,6 +2026,7 @@ class NTuneWebServer(ThreadingHTTPServer):
     self.repo_path = repo_path if repo_path is not None else BASEDIR
     self.write_lock = threading.Lock()
     self.action_lock = threading.Lock()
+    self._last_dashcam_cycle_mono: float = 0.0
     self.summary_dir = get_summary_dir(self.conf_path)
     self.compare_dir = get_compare_dir(self.conf_path)
     self.summary_collector = DriveSummaryCollector(
@@ -2220,6 +2438,35 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
     if path == "/api/ev4_adas":
       self._send_json(200, {"ok": True, **self.server.hud_controller.get_adas_navi_payload()})
       return
+    if path == "/api/dynamic_gap":
+      dyn_shm = read_ev4_dynamic_gap_shm()
+      live_sum = self.server.summary_collector.get_live_summary()
+      latest_name = ""
+      latest_gf = None
+      latest_fca = None
+      try:
+        items = list_summaries(self.server.summary_dir)
+        if items:
+          latest_name = str(items[0].get("name") or "")
+          if latest_name:
+            latest_data = read_summary(self.server.summary_dir, latest_name)
+            latest_gf = latest_data.get("gap_feedback")
+            latest_fca = latest_data.get("fca_aeb")
+      except Exception:
+        pass
+      self._send_json(
+        200,
+        {
+          "ok": True,
+          "live": dyn_shm,
+          "live_gap_feedback": live_sum.get("gap_feedback") if isinstance(live_sum, dict) else None,
+          "live_fca_aeb": live_sum.get("fca_aeb") if isinstance(live_sum, dict) else None,
+          "latest_summary_name": latest_name,
+          "latest_gap_feedback": latest_gf,
+          "latest_fca_aeb": latest_fca,
+        },
+      )
+      return
     if path == "/api/can_lab/catalog":
       self._send_json(200, {"ok": True, **self.server.can_lab.get_catalog_payload()})
       return
@@ -2305,6 +2552,9 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       return
     if path == "/api/params":
       self._handle_params_update(body)
+      return
+    if path == "/api/dashcam":
+      self._handle_dashcam_toggle(body)
       return
     if path == "/api/action":
       self._handle_device_action(body)
@@ -2467,6 +2717,11 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       with self.server.write_lock:
         before = ntune_read_group(group, self.server.conf_path)
         updated = ntune_write_group(group, values, self.server.conf_path)
+        if group == GroupType.SCC and "sccBusMode" in updated and not _is_onroad(self.server.params):
+          try:
+            self.server.params.put_bool("SccOnBus2", int(round(float(updated["sccBusMode"]))) == 2, block=True)
+          except Exception:
+            pass
     except ValueError as exc:
       self._send_json(400, {"ok": False, "error": str(exc)})
       return
@@ -2583,6 +2838,79 @@ class NTuneWebHandler(BaseHTTPRequestHandler):
       200,
       {"ok": True, "key": key, "value": written, "requires_reboot": bool(spec["requires_reboot"])},
     )
+
+  def _handle_dashcam_toggle(self, body: dict[str, Any]) -> None:
+    if "enabled" not in body:
+      self._send_json(400, {"ok": False, "error": "enabled boolean required"})
+      return
+    try:
+      desired_dashcam = _parse_bool_value(body["enabled"])
+    except ValueError as exc:
+      self._send_json(400, {"ok": False, "error": str(exc)})
+      return
+
+    with self.server.write_lock:
+      onroad = _is_onroad(self.server.params)
+      veh = self.server.summary_collector.get_live_vehicle_state()
+      cp_info = _read_car_params_summary(self.server.params)
+      if onroad:
+        cp_live = bool(cp_info.get("present") and cp_info.get("source") == "CarParams")
+        if (not desired_dashcam) and cp_live and cp_info.get("dashcam_only"):
+          self._send_json(409, {"ok": False, "error": "미지원 차량(dashcamOnly)은 대시캠 모드를 해제할 수 없습니다."})
+          return
+        updated_mono = float(veh.get("updated_mono", 0.0) or 0.0)
+        age_s = (time.monotonic() - updated_mono) if updated_mono > 0.0 else 999.0
+        car_alive = bool(veh.get("car_alive", False))
+        v_ego = abs(float(veh.get("v_ego", 99.0)))
+        standstill = bool(veh.get("standstill", False))
+        engaged = bool(veh.get("engaged", False))
+        if engaged:
+          self._send_json(409, {"ok": False, "error": "주행 보조(크루즈)를 먼저 해제한 뒤 정차 상태에서 전환하세요."})
+          return
+        if not car_alive or age_s > 3.0:
+          self._send_json(409, {"ok": False, "error": "차량 속도 신호 대기 중 — 완전 정차(0 km/h) 확인 후 전환 가능합니다."})
+          return
+        if v_ego > 0.5 or not standstill:
+          self._send_json(409, {"ok": False, "error": "주행 중에는 전환할 수 없습니다. 정차(0 km/h) 후 전환하세요."})
+          return
+        now_mono = time.monotonic()
+        if self.server._last_dashcam_cycle_mono > 0.0 and (now_mono - self.server._last_dashcam_cycle_mono) < 5.0:
+          self._send_json(409, {"ok": False, "error": "모드 전환이 진행 중입니다. 몇 초 후 다시 시도하세요."})
+          return
+        self.server.params.put_bool("OpenpilotEnabledToggle", not desired_dashcam, block=True)
+        self.server.params.put_bool("OnroadCycleRequested", True, block=True)
+        self.server._last_dashcam_cycle_mono = now_mono
+        dc_status = _get_dashcam_status(self.server.params, veh, cp_info)
+        label = "대시캠 모드 ON" if desired_dashcam else "오픈파일럿 모드 복귀"
+        self._send_json(
+          200,
+          {
+            "ok": True,
+            "dashcam_mode": desired_dashcam,
+            "openpilot_enabled": not desired_dashcam,
+            "onroad": True,
+            "onroad_cycle_requested": True,
+            "dashcam": dc_status,
+            "message": f"{label} 요청됨 (~3초 후 재부팅 없이 자동 전환됩니다)",
+          },
+        )
+        return
+
+      self.server.params.put_bool("OpenpilotEnabledToggle", not desired_dashcam, block=True)
+      dc_status = _get_dashcam_status(self.server.params, veh, cp_info)
+      label = "대시캠 모드 ON" if desired_dashcam else "대시캠 모드 OFF (오픈파일럿 활성)"
+      self._send_json(
+        200,
+        {
+          "ok": True,
+          "dashcam_mode": desired_dashcam,
+          "openpilot_enabled": not desired_dashcam,
+          "onroad": False,
+          "onroad_cycle_requested": False,
+          "dashcam": dc_status,
+          "message": f"{label} 저장됨 (다음 시동부터 바로 적용됩니다)",
+        },
+      )
 
   def _handle_git_updater_update(self, body: dict[str, Any]) -> None:
     try:
