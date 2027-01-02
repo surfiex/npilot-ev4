@@ -34,6 +34,7 @@ def _pack_3a5(d_m: float, y_m: float, v_rel_ms: float, vcnt: int = 30) -> bytes:
     vr = (vr + 0x4000) & 0x3FFF
   val = (ld << 63) | (lr << 76) | (vr << 88)
   b = bytearray(val.to_bytes(16, "little"))
+  b[3] |= (1 << 3)  # VALID2 = 1 (required by verified EV4 Bus-1 0x3A5 guard)
   b[5] = vcnt & 0xFF
   return bytes(b)
 

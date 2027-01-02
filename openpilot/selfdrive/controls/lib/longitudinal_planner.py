@@ -450,9 +450,12 @@ class LongitudinalPlanner:
       else:
         self._atc_shm_cache = None
 
-    navi_obstacles = sm['naviObstacles'] if 'naviObstacles' in sm.data else None
-    navi_data = sm['naviData'] if ('naviData' in sm.data and sm.alive.get('naviData', False)) else None
-    navi_updated = bool(sm.updated.get('naviData', False)) if 'naviData' in sm.data else False
+    has_sm_data = hasattr(sm, 'data')
+    has_navi_obs = ('naviObstacles' in sm.data) if has_sm_data else ('naviObstacles' in sm)
+    has_navi_data = ('naviData' in sm.data) if has_sm_data else ('naviData' in sm)
+    navi_obstacles = sm['naviObstacles'] if has_navi_obs else None
+    navi_data = sm['naviData'] if (has_navi_data and (sm.alive.get('naviData', False) if hasattr(sm, 'alive') else True)) else None
+    navi_updated = bool(sm.updated.get('naviData', False)) if (has_navi_data and hasattr(sm, 'updated')) else False
     try:
       cits_enabled = float(ntune_scc_get('citsTrafficLightStop')) >= 0.5
       cits_offset_m = float(ntune_scc_get('citsStopLineOffset'))

@@ -116,6 +116,29 @@ NB_MODULE(ekf_sym_pyx, m) {
       );
     }, "t"_a, "kind"_a, "z"_a, "R"_a,
        "extra_args"_a = std::vector<std::vector<double>>{{}}, "augment"_a = false)
+    .def("predict_and_update_pair", [](
+      EKFSym &self,
+      double t,
+      int kind1,
+      VectorXd z1,
+      MatrixXdr R1,
+      int kind2,
+      VectorXd z2,
+      MatrixXdr R2
+    ) -> std::optional<nb::tuple> {
+      if (z1.size() != 3 || z2.size() != 3 || R1.rows() != 3 || R1.cols() != 3 || R2.rows() != 3 || R2.cols() != 3) {
+        throw nb::value_error("expected two 3D measurements and 3x3 covariance matrices");
+      }
+      auto res = self.predict_and_update_pair(
+        t,
+        kind1, Eigen::Map<VectorXd>(z1.data(), 3), Eigen::Map<MatrixXdr>(R1.data(), 3, 3),
+        kind2, Eigen::Map<VectorXd>(z2.data(), 3), Eigen::Map<MatrixXdr>(R2.data(), 3, 3)
+      );
+      if (res.empty()) {
+        return std::nullopt;
+      }
+      return nb::make_tuple(res[1].xk, res[1].Pk, res[0].y[0], res[1].y[0]);
+    }, "t"_a, "kind1"_a, "z1"_a, "R1"_a, "kind2"_a, "z2"_a, "R2"_a)
     .def("augment", [](EKFSym &) {
       PyErr_SetNone(PyExc_NotImplementedError);
       throw nb::python_error();

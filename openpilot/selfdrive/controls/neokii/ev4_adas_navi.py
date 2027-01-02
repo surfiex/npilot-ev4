@@ -9,7 +9,15 @@ from typing import Any
 
 EV4_NAVI_BUS0_ADDRS = (0x093, 0x094, 0x098, 0x099, 0x09A, 0x206, 0x2A3, 0x363, 0x364)
 EV4_MULTI_RADAR_BUS1_ADDRS = tuple(range(0x3A5, 0x3C5)) + tuple(range(0x235, 0x249))
-EV4_NAVI_BUS1_ADDRS = (0x362, 0x380) + EV4_MULTI_RADAR_BUS1_ADDRS
+EV4_NAVI_BUS1_ADDRS = (0x360, 0x361, 0x362, 0x363, 0x364, 0x380) + EV4_MULTI_RADAR_BUS1_ADDRS
+EV4_STOCK_LANE_GEOM_ADDRS = (0x360, 0x361, 0x362, 0x363, 0x364)
+LANE_HEADING_UNAVAILABLE = 4094
+STOCK_LANE_GEOM_MAX_AGE_S = 0.6
+
+try:
+  from opendbc.car.hyundai.hyundaicanfd import hkg_can_fd_checksum as _hkg_can_fd_checksum
+except Exception:
+  _hkg_can_fd_checksum = None
 EV4_EXTRA_BUS0_ADDRS = (0x04A, 0x060, 0x0A0, 0x175, 0x1B5, 0x1FA, 0x2BA, 0x3D7)
 EV4_RADAR_BUS2_ADDRS = (0x1EA, 0x161, 0x162, 0x1BA, 0x1E5)
 EV4_ADAS_NAVI_SHM_PATH = "/dev/shm/ev4_adas_navi.json"
@@ -3192,6 +3200,133 @@ class Ev4MultiRadarTracker:
     }
 
 
+class Ev4StockLaneGeomReceiver:
+  """Passive CRC16-validated EV4 Bus 1 OEM lane geometry & road-edge receiver (0x360..0x364, 32B)."""
+
+  def __init__(self) -> None:
+    self._ego: tuple[float, dict[str, Any]] | None = None
+    self._outer: tuple[float, dict[str, Any]] | None = None
+    self._ranges: tuple[float, dict[str, Any]] | None = None
+    self._edge_left: tuple[float, dict[str, Any]] | None = None
+    self._edge_right: tuple[float, dict[str, Any]] | None = None
+
+  @staticmethod
+  def _valid_crc(addr: int, dat: bytes) -> bool:
+    if len(dat) != 32:
+      return False
+    if _hkg_can_fd_checksum is None:
+      return True
+    return int.from_bytes(dat[:2], "little") == _hkg_can_fd_checksum(addr, None, dat)
+
+  @staticmethod
+  def _fresh(item: tuple[float, dict[str, Any]] | None, now: float) -> dict[str, Any] | None:
+    if item is None:
+      return None
+    ts, val = item
+    if ts > 0.0 and 0.0 <= (now - ts) <= STOCK_LANE_GEOM_MAX_AGE_S:
+      return val
+    return None
+
+  def feed_frame(self, src: int, addr: int, dat: bytes, now: float | None = None) -> bool:
+    if src != 1 or addr not in EV4_STOCK_LANE_GEOM_ADDRS or not self._valid_crc(addr, dat):
+      return False
+    t = time.monotonic() if now is None else float(now)
+
+    if addr == 0x360:
+      left_off = int.from_bytes(dat[3:5], "little") & 0x1FFF
+      right_off = int.from_bytes(dat[5:7], "little") & 0x1FFF
+      left_hdg = int.from_bytes(dat[8:10], "little") & 0xFFF
+      right_hdg = int.from_bytes(dat[12:14], "little") & 0xFFF
+      left_curv = int.from_bytes(dat[16:20], "little") & 0x3FFFF
+      right_curv = int.from_bytes(dat[20:24], "little") & 0x3FFFF
+      left_ok = left_hdg != LANE_HEADING_UNAVAILABLE
+      right_ok = right_hdg != LANE_HEADING_UNAVAILABLE
+      if not (left_ok or right_ok):
+        return False
+      left_m = round(left_off * 0.01 - 30.0, 3) if left_ok else None
+      right_m = round(right_off * 0.01 - 30.0, 3) if right_ok else None
+      width_m = round(abs(left_m - right_m), 3) if (left_m is not None and right_m is not None) else None
+      self._ego = (t, {
+        "left_valid": left_ok,
+        "left_offset_m": left_m,
+        "left_heading_rad": round(left_hdg * 0.000977 - 2.0, 5) if left_ok else None,
+        "left_curvature": round(left_curv * 0.000000977 - 0.125, 6) if left_ok else None,
+        "right_valid": right_ok,
+        "right_offset_m": right_m,
+        "right_heading_rad": round(right_hdg * 0.000977 - 2.0, 5) if right_ok else None,
+        "right_curvature": round(right_curv * 0.000000977 - 0.125, 6) if right_ok else None,
+        "lane_width_m": width_m,
+      })
+      return True
+
+    if addr == 0x361:
+      l_hdg = int.from_bytes(dat[8:10], "little") & 0xFFF
+      r_hdg = int.from_bytes(dat[12:14], "little") & 0xFFF
+      l_ok = l_hdg != LANE_HEADING_UNAVAILABLE
+      r_ok = r_hdg != LANE_HEADING_UNAVAILABLE
+      if not (l_ok or r_ok):
+        return False
+      self._outer = (t, {
+        "left_valid": l_ok,
+        "left_offset_m": round((int.from_bytes(dat[3:5], "little") & 0x1FFF) * 0.01 - 30.0, 3) if l_ok else None,
+        "right_valid": r_ok,
+        "right_offset_m": round((int.from_bytes(dat[5:7], "little") & 0x1FFF) * 0.01 - 30.0, 3) if r_ok else None,
+      })
+      return True
+
+    if addr == 0x362:
+      l_end = round((int.from_bytes(dat[10:12], "little") & 0x7FF) * 0.1, 1)
+      r_end = round((int.from_bytes(dat[12:14], "little") & 0x7FF) * 0.1, 1)
+      l_start = round((int.from_bytes(dat[14:16], "little") & 0x7FF) * 0.1, 1)
+      r_start = round((int.from_bytes(dat[16:18], "little") & 0x7FF) * 0.1, 1)
+      l_ok = l_end > l_start
+      r_ok = r_end > r_start
+      if not (l_ok or r_ok):
+        return False
+      self._ranges = (t, {
+        "left_valid": l_ok,
+        "left_start_m": l_start if l_ok else None,
+        "left_end_m": l_end if l_ok else None,
+        "right_valid": r_ok,
+        "right_start_m": r_start if r_ok else None,
+        "right_end_m": r_end if r_ok else None,
+      })
+      return True
+
+    if addr in (0x363, 0x364):
+      side = dat[7] & 0xF
+      hdg = int.from_bytes(dat[24:26], "little") & 0xFFF
+      start_m = round(int.from_bytes(dat[10:12], "little") * 0.005, 2)
+      end_m = round(int.from_bytes(dat[12:14], "little") * 0.005, 2)
+      if hdg == LANE_HEADING_UNAVAILABLE or end_m <= start_m or side not in (1, 2):
+        return False
+      off_m = round((int.from_bytes(dat[28:30], "little") & 0x1FFF) * 0.01 - 30.0, 3)
+      rec = {"valid": True, "offset_m": off_m, "start_m": start_m, "end_m": end_m}
+      if side == 1:
+        self._edge_left = (t, rec)
+      else:
+        self._edge_right = (t, rec)
+      return True
+
+    return False
+
+  def to_dict(self, now: float | None = None) -> dict[str, Any]:
+    t = time.monotonic() if now is None else float(now)
+    ego = self._fresh(self._ego, t)
+    outer = self._fresh(self._outer, t)
+    ranges = self._fresh(self._ranges, t)
+    edge_l = self._fresh(self._edge_left, t)
+    edge_r = self._fresh(self._edge_right, t)
+    return {
+      "active": any(x is not None for x in (ego, outer, ranges, edge_l, edge_r)),
+      "ego": ego,
+      "outer": outer,
+      "ranges": ranges,
+      "left_road_edge": edge_l,
+      "right_road_edge": edge_r,
+    }
+
+
 class Ev4AdasNaviManager:
   """Unified manager owning EV4 radar, ADASIS, SectionAverage, NaviTurn, TBT, lane-cam, TSR, GPS, and chassis decoders."""
 
@@ -3203,6 +3338,7 @@ class Ev4AdasNaviManager:
     self.gps = Ev4VehicleGpsDecoder()
     self.tbt = Ev4TbtDecoder()
     self.lane_cam = Ev4LaneCamDecoder()
+    self.stock_lane_geom = Ev4StockLaneGeomReceiver()
     self.tsr = Ev4TsrDecoder()
     self.chassis = Ev4ChassisMonitor()
     self.multi_radar = Ev4MultiRadarTracker()
@@ -3305,6 +3441,13 @@ class Ev4AdasNaviManager:
       return hit
     t = time.monotonic() if now is None else float(now)
     hit = False
+    if src == 1 and addr in EV4_STOCK_LANE_GEOM_ADDRS:
+      hit = self.stock_lane_geom.feed_frame(src, addr, dat, t)
+      if addr == 0x362:
+        hit = self.lane_cam.feed_frame(src, addr, dat, t) or hit
+      if hit:
+        self._dirty = True
+      return hit
     if addr == 0x161:
       hit = self.lane_cam.feed_frame(src, addr, dat, t)
     elif addr == 0x162:
@@ -3456,6 +3599,7 @@ class Ev4AdasNaviManager:
       "adasis": adasis_d,
       "tbt": tbt_d,
       "lane_cam": lc_d,
+      "stock_lane_geom": self.stock_lane_geom.to_dict(t),
       "tsr": tsr_d,
       "gps": self.gps.to_dict(t),
       "chassis": chassis_d,

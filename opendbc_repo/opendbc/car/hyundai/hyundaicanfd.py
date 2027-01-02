@@ -1,3 +1,4 @@
+import binascii
 import copy
 import math
 import time
@@ -7,7 +8,6 @@ import numpy as np
 
 from opendbc.car import CanBusBase, DT_CTRL, structs
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.crc import CRC16_XMODEM
 from opendbc.car.hyundai.values import CAR, HyundaiFlags
 
 ACC_CONTROL_DT = 1.0 / 50.0
@@ -853,7 +853,7 @@ def create_ccnc_messages(CP, packer, CAN, frame, CC, CS, hud_control, left_lane_
       and not (real_sensor_or_aeb_fault or scc_fail_pre or bool(CS.out.steerFaultPermanent))
     )
 
-    if CS.ccnc_0x161 is not None:
+    if CS.ccnc_0x161 is not None and CS.ccnc_0x161.get("ALERTS_1", 0) not in EMERGENCY_STEERING_ALERTS:
       stock_161 = CS.ccnc_0x161
       set_speed_units = hud_control.setSpeed * (CV.MS_TO_KPH if CS.is_metric else CV.MS_TO_MPH)
       u161 = {
@@ -1126,12 +1126,9 @@ _HKG_CANFD_CRC_XOR = {8: 0x5F29, 16: 0x041D, 24: 0x819D, 32: 0x9F5B}
 
 
 def hkg_can_fd_checksum(address: int, sig, d: bytes | bytearray) -> int:
-  tbl = CRC16_XMODEM
-  crc = 0
-  for b in d[2:]:
-    crc = ((crc << 8) & 0xFFFF) ^ tbl[(crc >> 8) ^ b]
-  crc = ((crc << 8) & 0xFFFF) ^ tbl[(crc >> 8) ^ (address & 0xFF)]
-  crc = ((crc << 8) & 0xFFFF) ^ tbl[(crc >> 8) ^ ((address >> 8) & 0xFF)]
+  # XMODEM (poly 0x1021, init 0) over payload[2:] followed by 16-bit little-endian address
+  crc = binascii.crc_hqx(d[2:], 0)
+  crc = binascii.crc_hqx((address & 0xFFFF).to_bytes(2, "little"), crc)
   xor_val = _HKG_CANFD_CRC_XOR.get(len(d))
   if xor_val is not None:
     crc ^= xor_val

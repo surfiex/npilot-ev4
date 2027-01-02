@@ -392,6 +392,28 @@ class Device:
     self._screen_off_onroad: bool = False
     self._prev_screen_off_onroad: bool = False
     self._last_display_pref_ts: float = 0.0
+    self._last_ev4_illum_ts: float = 0.0
+    self._ev4_illum_raw: int | None = None
+
+  def _read_ev4_illumination(self) -> int | None:
+    now = time.monotonic()
+    if (now - self._last_ev4_illum_ts) < 1.0:
+      return self._ev4_illum_raw
+    self._last_ev4_illum_ts = now
+    try:
+      from openpilot.selfdrive.controls.neokii.ev4_battery import read_ev4_battery_shm
+      data = read_ev4_battery_shm(max_age_s=10.0)
+      if isinstance(data, dict):
+        raw = data.get("illumination_raw")
+        if raw is not None:
+          val = int(raw)
+          if 50 <= val <= 1000:
+            self._ev4_illum_raw = val
+            return val
+    except Exception:
+      pass
+    self._ev4_illum_raw = None
+    return None
 
   @property
   def awake(self) -> bool:
@@ -476,6 +498,11 @@ class Device:
           clipped_brightness = ((clipped_brightness + 16.0) / 116.0) ** 3.0
 
         clipped_brightness = float(np.interp(clipped_brightness, [0, 1], [BRIGHTNESS_MIN, 100]))
+      if ui_state.started:
+        ev4_illum = self._read_ev4_illumination()
+        if ev4_illum is not None and ev4_illum <= 160:
+          ev4_cap = float(np.interp(float(ev4_illum), [50.0, 140.0, 160.0], [18.0, 42.0, 100.0]))
+          clipped_brightness = min(clipped_brightness, ev4_cap)
       if self._prev_manual_brightness > 0.0:
         self._brightness_filter.x = clipped_brightness
         self._brightness_filter.initialized = True

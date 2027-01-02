@@ -4488,7 +4488,8 @@ def render_page1_ffsd(
     (safety_warn["kind"], safety_warn.get("limit"), safety_warn.get("dist_m"), safety_warn.get("sub"), safety_warn.get("warn_col")) if safety_warn else None,
   )
   right_key = (
-    "ffsd", theme, int(round(soc_val)), dte_km, t_str, now_hm,
+    "ffsd", theme, v_int, round(_f(getattr(st, "road_phase_m", 0.0)), 1),
+    int(round(soc_val)), dte_km, t_str, now_hm,
     show_telemetry_dock, tpms_always,
     int(round(tp_fl)), int(round(tp_fr)), int(round(tp_rl)), int(round(tp_rr)),
     int(round(c4_cpu)), int(round(c4_temp)), int(round(c4_mem)), round(aux_12v_f, 1),

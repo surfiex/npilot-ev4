@@ -89,8 +89,8 @@ void PandaTest::test_can_recv(uint32_t rx_chunk_size) {
   CHECK(frames.size() == can_list_size);
   for (int i = 0; i < frames.size(); ++i) {
     CHECK(frames[i].address == i);
-    CHECK(test_data.find(frames[i].dat.size()) != test_data.end());
-    const std::string &dat = test_data[frames[i].dat.size()];
+    CHECK(test_data.find(frames[i].len) != test_data.end());
+    const std::string &dat = test_data[frames[i].len];
     CHECK(memcmp(dat.data(), frames[i].dat.data(), dat.size()) == 0);
   }
 }

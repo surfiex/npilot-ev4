@@ -399,10 +399,10 @@ class TestEv4ReverseAutoHazard(unittest.TestCase):
     self.assertEqual(specs["ev4SpasSteerMaxKph"]["max"], 25.0)
     self.assertEqual(specs["ev4ReverseAutoHazard"]["choices"], [0.0, 1.0, 2.0])
 
-    web_src = Path(__file__).resolve().parents[1] / "neokii" / "ntune_web.py"
-    text = web_src.read_text(encoding="utf-8")
-    self.assertIn('"ev4SpasSteerMaxKph"', text)
-    self.assertIn('"ev4ReverseAutoHazard"', text)
+    app_js = Path(__file__).resolve().parents[1] / "neokii" / "web_static" / "js" / "app.js"
+    js_text = app_js.read_text(encoding="utf-8")
+    self.assertIn("S.state?.schema", js_text)
+    self.assertIn("ntuneKind === 'choice'", js_text)
 
 
 if __name__ == "__main__":

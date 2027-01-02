@@ -550,19 +550,23 @@ class TestTurzxHudAndWebBatteryUds(unittest.TestCase):
     self.assertEqual(im_pending.size, (1920, 462))
 
   def test_ntune_web_contains_uds_endpoint_and_ui_card(self):
-    web_path = os.path.join(
+    neokii_dir = os.path.join(
       os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
       "neokii",
-      "ntune_web.py",
     )
+    web_path = os.path.join(neokii_dir, "ntune_web.py")
+    app_js_path = os.path.join(neokii_dir, "web_static", "js", "app.js")
     with open(web_path, "r", encoding="utf-8") as f:
       src = f.read()
+    with open(app_js_path, "r", encoding="utf-8") as f:
+      js_src = f.read()
     self.assertIn("/api/battery/uds_refresh", src)
-    self.assertIn("EV4 BMS 생애 진단", src)
-    self.assertIn("배터리 열화상태 (SOH)", src)
-    self.assertIn("총 배터리 동작시간", src)
-    self.assertIn("누적 충전량 (CEC / CCC)", src)
-    self.assertIn("급속(DC) / 완속(AC) 충전 횟수", src)
+    self.assertIn("/api/battery/uds_refresh", js_src)
+    self.assertIn("EV4 93S 고전압 배터리 (BMS)", js_src)
+    self.assertIn("건강도 (SOH)", js_src)
+    self.assertIn("충전 횟수 (급속 · 완속)", js_src)
+    self.assertIn("실시간 전비 · 누적 전력량", js_src)
+    self.assertIn("실시간 충전 · 실내 조도", js_src)
 
 
 if __name__ == "__main__":
